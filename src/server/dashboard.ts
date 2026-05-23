@@ -1,0 +1,244 @@
+// Dashboard JSON API (design-spec §9). Every route here is GATED by the auth middleware in
+// webhook.ts (a valid signed session cookie); this module assumes the caller is authenticated.
+//
+// Routes (all under /api):
+//   GET    /api/symbols                  → list per-symbol config
+//   POST   /api/symbols                  → upsert a SymbolConfig (validated)
+//   DELETE /api/symbols/:symbol          → remove a symbol
+//   POST   /api/symbols/:symbol/enabled  → { enabled } toggle
+//   GET    /api/settings                 → global settings
+//   PUT    /api/settings                 → partial settings update (validated)
+//   POST   /api/kill-switch              → { armed } → settings.kill_switch
+//   GET    /api/status                   → operator status snapshot
+//   GET    /api/positions                → { active, closed }
+//   GET    /api/log?limit=               → { entries } (recent audit rows)
+//
+// Kept thin: the createApp router delegates here so webhook.ts stays focused on the hot path.
+
+import type { Database } from "bun:sqlite";
+import type { Broker } from "../broker/types.ts";
+import type { Product, SymbolConfig, Settings } from "../engine/types.ts";
+import {
+  symbolsRepo,
+  settingsRepo,
+  positionsRepo,
+  dayStateRepo,
+  lockoutRepo,
+  auditRepo,
+  angelSessionRepo,
+} from "../store/repositories.ts";
+
+export interface DashboardDeps {
+  db: Database;
+  broker: Broker;
+  now: () => Date;
+}
+
+const PRODUCTS: readonly Product[] = ["MIS", "CNC"];
+
+function isPositiveInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v > 0;
+}
+
+function isNonNegNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+/** Validate + coerce a raw body into a SymbolConfig; returns an error string if invalid. */
+function parseSymbolConfig(raw: Record<string, unknown>): { cfg: SymbolConfig } | { error: string } {
+  const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
+  if (symbol.length === 0) return { error: "symbol required" };
+  if (!isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
+  if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
+    return { error: "product must be MIS or CNC" };
+  }
+  for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
+    if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
+  }
+  return {
+    cfg: {
+      symbol,
+      enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+      product: raw.product as Product,
+      qty: raw.qty,
+      slPct: raw.slPct as number,
+      targetPct: raw.targetPct as number,
+      bandLowerPct: raw.bandLowerPct as number,
+      bandUpperPct: raw.bandUpperPct as number,
+    },
+  };
+}
+
+/** Validate a partial settings update; returns the cleaned partial or an error string. */
+function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<Settings> } | { error: string } {
+  const partial: Partial<Settings> = {};
+  if (raw.killSwitch !== undefined) partial.killSwitch = Boolean(raw.killSwitch);
+  if (raw.maxOpenPositions !== undefined) {
+    if (!isPositiveInt(raw.maxOpenPositions)) return { error: "maxOpenPositions must be a positive integer" };
+    partial.maxOpenPositions = raw.maxOpenPositions;
+  }
+  if (raw.maxDailyLoss !== undefined) {
+    if (!isNonNegNumber(raw.maxDailyLoss)) return { error: "maxDailyLoss must be a number >= 0" };
+    partial.maxDailyLoss = raw.maxDailyLoss;
+  }
+  if (raw.tradingStart !== undefined) {
+    if (typeof raw.tradingStart !== "string") return { error: "tradingStart must be a string" };
+    partial.tradingStart = raw.tradingStart;
+  }
+  if (raw.tradingEnd !== undefined) {
+    if (typeof raw.tradingEnd !== "string") return { error: "tradingEnd must be a string" };
+    partial.tradingEnd = raw.tradingEnd;
+  }
+  if (raw.webhookSecret !== undefined) {
+    if (typeof raw.webhookSecret !== "string") return { error: "webhookSecret must be a string" };
+    partial.webhookSecret = raw.webhookSecret;
+  }
+  return { partial };
+}
+
+/** Current wall-clock time in IST as "HH:MM" (IST is UTC+5:30, no DST). */
+function istHHMM(now: Date): string {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  const hh = String(ist.getUTCHours()).padStart(2, "0");
+  const mm = String(ist.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/** Today's date in IST as YYYY-MM-DD (matches the rest of the app's day keys). */
+function istToday(now: Date): string {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await req.json();
+    return (body ?? {}) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Route a (already-authenticated) dashboard API request. Returns null if `pathname` is not a
+ * dashboard route this module owns (the caller then tries /api/session, /api/capital, etc.).
+ */
+export async function handleDashboardApi(
+  req: Request,
+  pathname: string,
+  deps: DashboardDeps,
+): Promise<Response | null> {
+  const { db, broker, now } = deps;
+  const method = req.method;
+
+  // ── symbols ──────────────────────────────────────────────────────────────
+  if (pathname === "/api/symbols") {
+    if (method === "GET") {
+      return Response.json({ symbols: symbolsRepo.list(db) });
+    }
+    if (method === "POST") {
+      const raw = await readJson(req);
+      if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      const parsed = parseSymbolConfig(raw);
+      if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      symbolsRepo.upsert(db, parsed.cfg);
+      return Response.json({ ok: true, symbol: parsed.cfg.symbol });
+    }
+    return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 });
+  }
+
+  const enabledMatch = pathname.match(/^\/api\/symbols\/([^/]+)\/enabled$/);
+  if (enabledMatch && method === "POST") {
+    const symbol = decodeURIComponent(enabledMatch[1]!);
+    const raw = await readJson(req);
+    if (!raw || typeof raw.enabled !== "boolean") {
+      return Response.json({ ok: false, error: "enabled (boolean) required" }, { status: 400 });
+    }
+    if (!symbolsRepo.get(db, symbol)) {
+      return Response.json({ ok: false, error: "unknown_symbol" }, { status: 404 });
+    }
+    symbolsRepo.setEnabled(db, symbol, raw.enabled);
+    return Response.json({ ok: true, symbol, enabled: raw.enabled });
+  }
+
+  const symbolMatch = pathname.match(/^\/api\/symbols\/([^/]+)$/);
+  if (symbolMatch && method === "DELETE") {
+    const symbol = decodeURIComponent(symbolMatch[1]!);
+    symbolsRepo.remove(db, symbol);
+    return Response.json({ ok: true, symbol });
+  }
+
+  // ── settings ─────────────────────────────────────────────────────────────
+  if (pathname === "/api/settings") {
+    if (method === "GET") {
+      return Response.json({ settings: settingsRepo.get(db) });
+    }
+    if (method === "PUT") {
+      const raw = await readJson(req);
+      if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      const parsed = parseSettingsPartial(raw);
+      if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      settingsRepo.update(db, parsed.partial);
+      return Response.json({ ok: true, settings: settingsRepo.get(db) });
+    }
+    return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 });
+  }
+
+  // ── kill-switch ──────────────────────────────────────────────────────────
+  if (pathname === "/api/kill-switch" && method === "POST") {
+    const raw = await readJson(req);
+    if (!raw || typeof raw.armed !== "boolean") {
+      return Response.json({ ok: false, error: "armed (boolean) required" }, { status: 400 });
+    }
+    settingsRepo.update(db, { killSwitch: raw.armed });
+    auditRepo.append(db, "order", JSON.stringify({ armed: raw.armed }), "KILL_SWITCH", null);
+    return Response.json({ ok: true, killSwitch: raw.armed });
+  }
+
+  // ── status ───────────────────────────────────────────────────────────────
+  if (pathname === "/api/status" && method === "GET") {
+    const nowDate = now();
+    const settings = settingsRepo.get(db);
+    const today = istToday(nowDate);
+    const day = dayStateRepo.ensureToday(db, today);
+    const hhmm = istHHMM(nowDate);
+    const marketOpen = hhmm >= settings.tradingStart && hhmm <= settings.tradingEnd;
+    return Response.json({
+      sessionValid: angelSessionRepo.get(db) !== undefined,
+      capitalConfirmed: day.capitalConfirmed,
+      killSwitch: settings.killSwitch,
+      openPositions: positionsRepo.getActive(db).length,
+      realizedPnl: day.realizedPnl,
+      maxDailyLoss: settings.maxDailyLoss,
+      totalCapital: settings.totalCapital,
+      deployedCapital: day.deployedCapital,
+      tradesCount: day.tradesCount,
+      halted: day.halted,
+      marketOpen,
+      nowIst: hhmm,
+      date: today,
+      stoppedOutToday: lockoutRepo.listSymbols(db, today),
+    });
+  }
+
+  // ── positions ────────────────────────────────────────────────────────────
+  if (pathname === "/api/positions" && method === "GET") {
+    return Response.json({
+      active: positionsRepo.getActive(db),
+      closed: positionsRepo.getRecentClosed(db, 50),
+    });
+  }
+
+  // ── log ──────────────────────────────────────────────────────────────────
+  if (pathname === "/api/log" && method === "GET") {
+    const limitParam = new URL(req.url).searchParams.get("limit");
+    const parsed = limitParam ? Number(limitParam) : NaN;
+    const limit = Number.isInteger(parsed) && parsed > 0 && parsed <= 500 ? parsed : 100;
+    return Response.json({ entries: auditRepo.getRecent(db, limit) });
+  }
+
+  // mark unused param so strict noUnusedParameters-style lint stays happy if enabled later.
+  void broker;
+
+  return null;
+}

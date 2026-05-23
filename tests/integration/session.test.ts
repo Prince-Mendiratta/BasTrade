@@ -98,10 +98,23 @@ describe("generateSession", () => {
 
 // ── App-level: /api/session route + webhook session gate ──────────────────────
 
+// Dashboard auth (Task 1.9): /api/session is now gated, so the test logs in and replays
+// the issued session cookie on every /api/session call.
+const PASSWORD = "dash-pw";
+const SESSION_SECRET = "dash-session-secret";
+
 describe("POST /api/session + session gate", () => {
   let db: Database;
   let broker: MockBroker;
   let fetch: (req: Request) => Promise<Response>;
+  let cookie: string;
+
+  /** A POST /api/session request carrying the dashboard session cookie. */
+  function postSession(): Promise<Response> {
+    return fetch(
+      new Request("http://localhost/api/session", { method: "POST", headers: { cookie } }),
+    );
+  }
 
   function seed(): void {
     db.query(
@@ -116,7 +129,7 @@ describe("POST /api/session + session gate", () => {
     dayStateRepo.update(db, TODAY, { capitalConfirmed: true });
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = openDb(":memory:");
     broker = new MockBroker();
     seed();
@@ -130,7 +143,16 @@ describe("POST /api/session + session gate", () => {
       sessionRest: makeRest(),
       totpProvider: () => "987654",
       sessionCredentials: { clientCode: "C123", mpin: "1234" },
+      auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
     }).fetch;
+    const login = await fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      }),
+    );
+    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   });
 
   afterEach(() => db.close());
@@ -154,7 +176,7 @@ describe("POST /api/session + session gate", () => {
   }
 
   it("POST /api/session logs in and stores jwt+feed tokens", async () => {
-    const res = await fetch(new Request("http://localhost/api/session", { method: "POST" }));
+    const res = await postSession();
     expect(res.status).toBe(200);
     const json = (await res.json()) as { ok: boolean };
     expect(json.ok).toBe(true);
@@ -170,7 +192,7 @@ describe("POST /api/session + session gate", () => {
 
   it("POST /api/session returns failure JSON on a login error", async () => {
     loginResponder = () => ({ status: false, message: "Invalid totp", errorcode: "AB1050", data: null });
-    const res = await fetch(new Request("http://localhost/api/session", { method: "POST" }));
+    const res = await postSession();
     const json = (await res.json()) as { ok: boolean; error?: string };
     expect(json.ok).toBe(false);
     expect(angelSessionRepo.get(db)).toBeUndefined();
@@ -196,7 +218,7 @@ describe("POST /api/session + session gate", () => {
   });
 
   it("webhook trades after a session is established via /api/session", async () => {
-    await fetch(new Request("http://localhost/api/session", { method: "POST" }));
+    await postSession();
     const res = await postWebhook(validAlert);
     const json = (await res.json()) as { decision: string };
     expect(json.decision).toBe("PLACE");

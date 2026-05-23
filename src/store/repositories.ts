@@ -53,6 +53,9 @@ interface PositionRow {
   product: string;
   status: string;
   opened_at: string | null;
+  closed_at: string | null;
+  exit_reason: string | null;
+  pnl: number | null;
   entry_order_id: string | null;
   sl_order_id: string | null;
   target_order_id: string | null;
@@ -146,6 +149,11 @@ export const symbolsRepo = {
 
   setEnabled(db: Database, symbol: string, enabled: boolean): void {
     db.query("UPDATE symbols SET enabled = ? WHERE symbol = ?").run(enabled ? 1 : 0, symbol);
+  },
+
+  /** Remove a symbol from the allow-list. Idempotent (a missing symbol is a no-op). */
+  remove(db: Database, symbol: string): void {
+    db.query("DELETE FROM symbols WHERE symbol = ?").run(symbol);
   },
 };
 
@@ -463,7 +471,48 @@ export const positionsRepo = {
        WHERE id = ? AND status = 'pending'`,
     ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), id);
   },
+
+  /**
+   * The N most-recently-closed positions, newest first — for the dashboard's Positions
+   * panel. Read-only view (id + the closed-out fields), distinct from the lifecycle-focused
+   * PositionRecord/OpenPosition shapes.
+   */
+  getRecentClosed(db: Database, limit: number): ClosedPosition[] {
+    return db
+      .query<PositionRow, [number]>(
+        "SELECT * FROM positions WHERE status = 'closed' ORDER BY id DESC LIMIT ?",
+      )
+      .all(limit)
+      .map(toClosedPosition);
+  },
 };
+
+/** A closed position as the dashboard displays it (entry/exit/P&L summary). */
+export interface ClosedPosition {
+  id: number;
+  symbol: string;
+  qty: number;
+  product: Product;
+  entryPrice: number | null;
+  exitReason: string | null;
+  pnl: number | null;
+  openedAt: string | null;
+  closedAt: string | null;
+}
+
+function toClosedPosition(row: PositionRow): ClosedPosition {
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    qty: row.qty,
+    product: row.product as Product,
+    entryPrice: row.entry_price,
+    exitReason: row.exit_reason,
+    pnl: row.pnl,
+    openedAt: row.opened_at,
+    closedAt: row.closed_at,
+  };
+}
 
 // ── day_state ──────────────────────────────────────────────────────────────────
 //
@@ -632,5 +681,10 @@ export const auditRepo = {
 
   getAll(db: Database): AuditRow[] {
     return db.query<AuditRow, []>("SELECT * FROM audit_log ORDER BY id").all();
+  },
+
+  /** The N most-recent audit rows, newest first — for the dashboard log panel. */
+  getRecent(db: Database, limit: number): AuditRow[] {
+    return db.query<AuditRow, [number]>("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?").all(limit);
   },
 };

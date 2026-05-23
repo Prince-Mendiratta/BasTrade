@@ -40,6 +40,14 @@ import {
 } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
+import {
+  handleLogin,
+  handleLogout,
+  isAuthenticated,
+  type AuthConfig,
+} from "./auth.ts";
+import { handleDashboardApi } from "./dashboard.ts";
+import { config } from "../config.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -58,6 +66,12 @@ export interface AppDeps {
   sessionRest?: SmartApiRest;
   totpProvider?: () => string;
   sessionCredentials?: { clientCode: string; mpin: string };
+  /**
+   * Dashboard auth (Task 1.9). The password the operator logs in with + the HMAC key that
+   * signs the session cookie. Defaults to config (env) so production wires it automatically;
+   * tests inject explicit values so they don't depend on process env.
+   */
+  auth?: AuthConfig;
 }
 
 export interface App {
@@ -96,6 +110,10 @@ function parseSignal(body: unknown): Signal {
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
   const now = deps.now ?? (() => new Date());
+  const auth: AuthConfig = deps.auth ?? {
+    password: config.dashboardPassword,
+    sessionSecret: config.sessionSecret,
+  };
   const orderManager = new OrderManager(broker, db, now);
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
@@ -199,19 +217,22 @@ export function createApp(deps: AppDeps): App {
     return Response.json({ ok: true, decision: "PLACE", entryOrderId });
   }
 
-  async function fetch(req: Request): Promise<Response> {
-    const { pathname } = new URL(req.url);
-
-    if (pathname === "/health") {
-      return Response.json({ ok: true, service: "bastrade", ts: Date.now() });
+  /** The authenticated portion of the /api/* surface (everything except /api/login). */
+  async function handleApi(req: Request, pathname: string): Promise<Response> {
+    // Auth middleware: a valid signed session cookie is required for ALL /api/* routes below.
+    if (!isAuthenticated(req, auth)) {
+      return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
 
-    if (pathname === "/webhook" && req.method === "POST") {
-      return handleWebhook(req);
+    if (req.method === "POST" && pathname === "/api/logout") {
+      return handleLogout(req);
     }
+
+    // Dashboard JSON API (symbols / settings / kill-switch / status / positions / log).
+    const dash = await handleDashboardApi(req, pathname, { db, broker, now });
+    if (dash) return dash;
 
     if (pathname === "/api/capital" && req.method === "POST") {
-      // /api/* route; the dashboard session guard wraps it in Task 1.9.
       return handleCapital(req, { db, now });
     }
 
@@ -225,6 +246,30 @@ export function createApp(deps: AppDeps): App {
         totpProvider: deps.totpProvider,
         credentials: deps.sessionCredentials,
       });
+    }
+
+    return new Response("Not found", { status: 404 });
+  }
+
+  async function fetch(req: Request): Promise<Response> {
+    const { pathname } = new URL(req.url);
+
+    // ── Public routes (no cookie): /health and the webhook (own shared secret) ──
+    if (pathname === "/health") {
+      return Response.json({ ok: true, service: "bastrade", ts: Date.now() });
+    }
+
+    if (pathname === "/webhook" && req.method === "POST") {
+      return handleWebhook(req);
+    }
+
+    // ── Auth: login is the only UNGATED /api route; everything else is gated ──
+    if (pathname === "/api/login" && req.method === "POST") {
+      return handleLogin(req, auth);
+    }
+
+    if (pathname.startsWith("/api/")) {
+      return handleApi(req, pathname);
     }
 
     return new Response("Not found", { status: 404 });

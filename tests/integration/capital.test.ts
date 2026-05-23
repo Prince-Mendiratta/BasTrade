@@ -21,6 +21,10 @@ import {
 } from "../../src/store/repositories.ts";
 
 const SECRET = "shared-secret";
+// Dashboard auth (Task 1.9): /api/capital is now gated, so the test logs in first and
+// replays the issued session cookie on every /api/capital call.
+const PASSWORD = "dash-pw";
+const SESSION_SECRET = "dash-session-secret";
 // Two consecutive trading days, both at 10:00 IST (04:30 UTC) inside the hours window.
 const DAY1 = new Date("2026-05-22T04:30:00.000Z");
 const DAY1_DATE = "2026-05-22";
@@ -48,14 +52,29 @@ describe("POST /api/capital + day rollover", () => {
   let broker: MockBroker;
   let clock: Date;
   let fetch: (req: Request) => Promise<Response>;
+  let cookie: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = openDb(":memory:");
     broker = new MockBroker();
     seed(db);
     broker.setLtp("RELIANCE", 2500);
     clock = DAY1;
-    fetch = createApp({ broker, db, now: () => clock }).fetch;
+    fetch = createApp({
+      broker,
+      db,
+      now: () => clock,
+      auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
+    }).fetch;
+    // Log in once; the issued cookie authorises the gated /api/capital route below.
+    const login = await fetch(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      }),
+    );
+    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   });
 
   afterEach(() => db.close());
@@ -64,7 +83,7 @@ describe("POST /api/capital + day rollover", () => {
     return fetch(
       new Request("http://localhost/api/capital", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", cookie },
         body: JSON.stringify(body),
       }),
     );
@@ -110,9 +129,14 @@ describe("POST /api/capital + day rollover", () => {
     expect(dayStateRepo.get(db, DAY1_DATE)?.capitalConfirmed ?? false).toBe(false);
   });
 
-  it("is an /api/* route (auth wraps it in Task 1.9)", async () => {
-    // Sanity: the path is under /api/ and POST-only; a GET is not the capital route.
-    const res = await fetch(new Request("http://localhost/api/capital", { method: "GET" }));
+  it("is gated by the dashboard auth middleware (Task 1.9)", async () => {
+    // Without a cookie the auth middleware blocks it BEFORE routing → 401.
+    const unauth = await fetch(new Request("http://localhost/api/capital", { method: "POST" }));
+    expect(unauth.status).toBe(401);
+    // With a cookie, a GET is not the (POST-only) capital route → 404 (auth let it through).
+    const res = await fetch(
+      new Request("http://localhost/api/capital", { method: "GET", headers: { cookie } }),
+    );
     expect(res.status).toBe(404);
   });
 
