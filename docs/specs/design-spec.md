@@ -224,3 +224,4 @@ outweigh free + adequate, and **static IP is now required on both** (SEBI), so t
 - **Symbols:** SmartAPI uses a numeric `symboltoken` + `tradingsymbol` + `exchange` (NSE) — the adapter maps from the published instrument master.
 - **Limits:** ~20 orders/sec; WebSocket ~1000 instruments (far beyond our few symbols).
 - **Isolation:** the broker lives behind `src/broker/`, so it stays swappable (Zerodha also has an official client if we ever want redundancy).
+- **Bun compatibility (verified 2026-05-23):** `smartapi-javascript@1.0.27` imports and constructs cleanly under Bun 1.3.6 with no polyfills needed. The package is CommonJS; Bun's native CJS interop handles it transparently. `new SmartAPI({ api_key: "..." })` succeeds without errors or warnings. No `fetch`/WebSocket fallback is required — proceed with the official client as planned.
