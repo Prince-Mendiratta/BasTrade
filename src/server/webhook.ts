@@ -10,21 +10,14 @@
 // MARKET BUY and — because a market order fills near-instantly — simulate the fill at
 // the warm LTP, then place protective orders and persist the position.
 //
-// Phase-0 persistence note: settings/symbol rows are read via small inline sqlite
-// queries; Task 1.1 refactors these into typed repositories.
+// Persistence + row-mapping go through the typed repositories (Task 1.1).
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
-import type {
-  Signal,
-  SymbolConfig,
-  Settings,
-  MarketContext,
-  DayState,
-  Product,
-} from "../engine/types.ts";
+import { settingsRepo, symbolsRepo, auditRepo } from "../store/repositories.ts";
+import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
   broker: Broker;
@@ -33,56 +26,6 @@ export interface AppDeps {
 
 export interface App {
   fetch: (req: Request) => Promise<Response>;
-}
-
-// ── Row shapes (snake_case from sqlite) ──────────────────────────────────────
-
-interface SettingsRow {
-  kill_switch: number;
-  max_open_positions: number;
-  max_daily_loss: number;
-  total_capital: number;
-  trading_start: string;
-  trading_end: string;
-  webhook_secret: string;
-}
-
-interface SymbolRow {
-  symbol: string;
-  enabled: number;
-  product: string;
-  qty: number;
-  sl_pct: number;
-  target_pct: number;
-  band_lower_pct: number;
-  band_upper_pct: number;
-}
-
-// ── Mappers (snake_case row → camelCase domain type) ─────────────────────────
-
-function toSettings(row: SettingsRow): Settings {
-  return {
-    killSwitch: row.kill_switch === 1,
-    maxOpenPositions: row.max_open_positions,
-    maxDailyLoss: row.max_daily_loss,
-    totalCapital: row.total_capital,
-    tradingStart: row.trading_start,
-    tradingEnd: row.trading_end,
-    webhookSecret: row.webhook_secret,
-  };
-}
-
-function toSymbolConfig(row: SymbolRow): SymbolConfig {
-  return {
-    symbol: row.symbol,
-    enabled: row.enabled === 1,
-    product: row.product as Product,
-    qty: row.qty,
-    slPct: row.sl_pct,
-    targetPct: row.target_pct,
-    bandLowerPct: row.band_lower_pct,
-    bandUpperPct: row.band_upper_pct,
-  };
 }
 
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
@@ -98,18 +41,6 @@ function parseSignal(body: unknown): Signal {
   };
 }
 
-function audit(
-  db: Database,
-  type: "webhook" | "decision" | "order" | "error",
-  payload: string | null,
-  decisionStr: string | null,
-  reason: string | null,
-): void {
-  db.query(
-    "INSERT INTO audit_log (ts, type, payload, decision, reason) VALUES (?, ?, ?, ?, ?)",
-  ).run(new Date().toISOString(), type, payload, decisionStr, reason);
-}
-
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
   const orderManager = new OrderManager(broker, db);
@@ -119,32 +50,26 @@ export function createApp(deps: AppDeps): App {
     try {
       body = await req.json();
     } catch {
-      audit(db, "error", null, null, "invalid_json");
+      auditRepo.append(db, "error", null, null, "invalid_json");
       return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
     }
 
     const signal = parseSignal(body);
-    audit(db, "webhook", JSON.stringify(body), null, null);
+    auditRepo.append(db, "webhook", JSON.stringify(body), null, null);
 
-    // Load config + settings via small inline queries (typed repos arrive in Task 1.1).
-    const settingsRow = db
-      .query<SettingsRow, []>("SELECT * FROM settings WHERE id = 1")
-      .get();
-    if (!settingsRow) {
-      audit(db, "error", null, null, "settings_missing");
+    // Settings (single row id=1). A missing row is a misconfiguration, not a skip.
+    let settings;
+    try {
+      settings = settingsRepo.get(db);
+    } catch {
+      auditRepo.append(db, "error", null, null, "settings_missing");
       return Response.json({ ok: false, error: "settings_missing" }, { status: 500 });
     }
-    const settings = toSettings(settingsRow);
 
-    const symbolRow = db
-      .query<SymbolRow, [string]>("SELECT * FROM symbols WHERE symbol = ?")
-      .get(signal.symbol);
-    const symbolConfig: SymbolConfig | undefined = symbolRow
-      ? toSymbolConfig(symbolRow)
-      : undefined;
+    const symbolConfig = symbolsRepo.get(db, signal.symbol);
 
     // Phase-0 placeholders for inputs the skeleton decide() doesn't yet use.
-    // Phase 1 (Task 1.2) wires these for the full gauntlet.
+    // Task 1.3 wires these (DayState, openPositions, idempotency) for the full gauntlet.
     let ltp = signal.price;
     try {
       ltp = broker.getLtp(signal.symbol);
@@ -163,7 +88,7 @@ export function createApp(deps: AppDeps): App {
     };
 
     const decision = decide(signal, market, symbolConfig, settings, [], day);
-    audit(
+    auditRepo.append(
       db,
       "decision",
       JSON.stringify(body),
@@ -185,7 +110,7 @@ export function createApp(deps: AppDeps): App {
     // fictional price.
     const fillPrice = market.ltp; // skeleton: assume fill at the warm LTP.
     await orderManager.onEntryFilled(context, fillPrice);
-    audit(
+    auditRepo.append(
       db,
       "order",
       JSON.stringify({ ...decision.order, entryOrderId, fillPrice }),

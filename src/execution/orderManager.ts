@@ -11,12 +11,12 @@
 //                                     places both protective orders, and inserts one
 //                                     `open` positions row carrying all three order ids.
 //
-// Phase-0 persistence note: we write to bun:sqlite directly with a small inline INSERT.
-// Task 1.1 refactors this into a typed PositionsRepository.
+// Persistence goes through positionsRepo (Task 1.1) — the one place row-mapping lives.
 
 import type { Database } from "bun:sqlite";
 import type { Broker, OrderId } from "../broker/types.ts";
 import type { OrderIntent, Product } from "../engine/types.ts";
+import { positionsRepo } from "../store/repositories.ts";
 
 /**
  * The snapshot carried from placeEntry → onEntryFilled. It pins down everything the
@@ -88,20 +88,17 @@ export class OrderManager {
       context.product,
     );
 
-    this.db
-      .query(
-        `INSERT INTO positions
-           (symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, status, opened_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`,
-      )
-      .run(
-        context.symbol,
-        context.qty,
-        fillPrice,
-        context.entryOrderId,
-        slOrderId,
-        targetOrderId,
-        new Date().toISOString(),
-      );
+    positionsRepo.insertOpen(this.db, {
+      symbol: context.symbol,
+      qty: context.qty,
+      product: context.product,
+      entryPrice: fillPrice,
+      slPrice,
+      targetPrice,
+      openedAt: new Date(),
+      entryOrderId: context.entryOrderId,
+      slOrderId,
+      targetOrderId,
+    });
   }
 }

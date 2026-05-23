@@ -26,7 +26,10 @@ CREATE TABLE IF NOT EXISTS positions (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   symbol          TEXT NOT NULL,
   qty             INTEGER NOT NULL,
+  product         TEXT NOT NULL DEFAULT 'MIS',      -- MIS (INTRADAY) | CNC (DELIVERY)
   entry_price     REAL,
+  sl_price        REAL,                             -- protective SL trigger (derived from fill)
+  target_price    REAL,                             -- protective target limit (derived from fill)
   entry_order_id  TEXT,
   sl_order_id     TEXT,
   target_order_id TEXT,

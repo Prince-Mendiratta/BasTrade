@@ -1,0 +1,393 @@
+// Typed store repositories — the SINGLE place snake_case↔camelCase mapping lives.
+//
+// Every table gets a small object of pure-ish functions taking the Database as their
+// first argument (so callers share one connection and tests can use ":memory:"). No
+// business logic lives here — repos only read/write/map rows. The decision gauntlet
+// (src/engine/decide.ts) and the webhook (src/server/webhook.ts) consume these.
+//
+// Design note: repos are stateless function bags rather than classes — they hold no
+// state of their own (the Database is the state), so a module-level const object keeps
+// call sites terse (`symbolsRepo.get(db, sym)`) without per-request construction.
+
+import type { Database } from "bun:sqlite";
+import type {
+  SymbolConfig,
+  Settings,
+  OpenPosition,
+  DayState,
+  Product,
+} from "../engine/types.ts";
+
+// ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
+
+interface SymbolRow {
+  symbol: string;
+  enabled: number;
+  product: string;
+  qty: number;
+  sl_pct: number;
+  target_pct: number;
+  band_lower_pct: number;
+  band_upper_pct: number;
+}
+
+interface SettingsRow {
+  kill_switch: number;
+  max_open_positions: number;
+  max_daily_loss: number;
+  total_capital: number;
+  trading_start: string;
+  trading_end: string;
+  webhook_secret: string;
+}
+
+interface PositionRow {
+  id: number;
+  symbol: string;
+  qty: number;
+  entry_price: number | null;
+  sl_price: number | null;
+  target_price: number | null;
+  product: string;
+  status: string;
+  opened_at: string | null;
+}
+
+interface DayStateRow {
+  date: string;
+  realized_pnl: number;
+  deployed_capital: number;
+  trades_count: number;
+  halted: number;
+  capital_confirmed: number;
+}
+
+export interface AuditRow {
+  id: number;
+  ts: string;
+  type: string;
+  payload: string | null;
+  decision: string | null;
+  reason: string | null;
+}
+
+// ── symbols ──────────────────────────────────────────────────────────────────
+
+function toSymbolConfig(row: SymbolRow): SymbolConfig {
+  return {
+    symbol: row.symbol,
+    enabled: row.enabled === 1,
+    product: row.product as Product,
+    qty: row.qty,
+    slPct: row.sl_pct,
+    targetPct: row.target_pct,
+    bandLowerPct: row.band_lower_pct,
+    bandUpperPct: row.band_upper_pct,
+  };
+}
+
+export const symbolsRepo = {
+  get(db: Database, symbol: string): SymbolConfig | undefined {
+    const row = db
+      .query<SymbolRow, [string]>("SELECT * FROM symbols WHERE symbol = ?")
+      .get(symbol);
+    return row ? toSymbolConfig(row) : undefined;
+  },
+
+  list(db: Database): SymbolConfig[] {
+    return db
+      .query<SymbolRow, []>("SELECT * FROM symbols ORDER BY symbol")
+      .all()
+      .map(toSymbolConfig);
+  },
+
+  listEnabled(db: Database): SymbolConfig[] {
+    return db
+      .query<SymbolRow, []>("SELECT * FROM symbols WHERE enabled = 1 ORDER BY symbol")
+      .all()
+      .map(toSymbolConfig);
+  },
+
+  upsert(db: Database, cfg: SymbolConfig): void {
+    db.query(
+      `INSERT INTO symbols
+         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(symbol) DO UPDATE SET
+         enabled        = excluded.enabled,
+         product        = excluded.product,
+         qty            = excluded.qty,
+         sl_pct         = excluded.sl_pct,
+         target_pct     = excluded.target_pct,
+         band_lower_pct = excluded.band_lower_pct,
+         band_upper_pct = excluded.band_upper_pct`,
+    ).run(
+      cfg.symbol,
+      cfg.enabled ? 1 : 0,
+      cfg.product,
+      cfg.qty,
+      cfg.slPct,
+      cfg.targetPct,
+      cfg.bandLowerPct,
+      cfg.bandUpperPct,
+    );
+  },
+
+  setEnabled(db: Database, symbol: string, enabled: boolean): void {
+    db.query("UPDATE symbols SET enabled = ? WHERE symbol = ?").run(enabled ? 1 : 0, symbol);
+  },
+};
+
+// ── settings (single row, id = 1) ─────────────────────────────────────────────
+
+function toSettings(row: SettingsRow): Settings {
+  return {
+    killSwitch: row.kill_switch === 1,
+    maxOpenPositions: row.max_open_positions,
+    maxDailyLoss: row.max_daily_loss,
+    totalCapital: row.total_capital,
+    tradingStart: row.trading_start,
+    tradingEnd: row.trading_end,
+    webhookSecret: row.webhook_secret,
+  };
+}
+
+// Maps camelCase Settings keys → (column, value-coercer) so update() builds a
+// dynamic SET clause from only the keys present in the partial.
+const SETTINGS_COLUMNS: {
+  [K in keyof Settings]: { col: string; toDb: (v: Settings[K]) => unknown };
+} = {
+  killSwitch: { col: "kill_switch", toDb: (v) => (v ? 1 : 0) },
+  maxOpenPositions: { col: "max_open_positions", toDb: (v) => v },
+  maxDailyLoss: { col: "max_daily_loss", toDb: (v) => v },
+  totalCapital: { col: "total_capital", toDb: (v) => v },
+  tradingStart: { col: "trading_start", toDb: (v) => v },
+  tradingEnd: { col: "trading_end", toDb: (v) => v },
+  webhookSecret: { col: "webhook_secret", toDb: (v) => v },
+};
+
+export const settingsRepo = {
+  get(db: Database): Settings {
+    const row = db.query<SettingsRow, []>("SELECT * FROM settings WHERE id = 1").get();
+    if (!row) {
+      throw new Error("settingsRepo.get: settings row (id=1) missing");
+    }
+    return toSettings(row);
+  },
+
+  update(db: Database, partial: Partial<Settings>): void {
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    for (const key of Object.keys(partial) as (keyof Settings)[]) {
+      const value = partial[key];
+      if (value === undefined) continue;
+      const mapping = SETTINGS_COLUMNS[key];
+      sets.push(`${mapping.col} = ?`);
+      // The cast is safe: `key` indexes both `partial` and SETTINGS_COLUMNS in lockstep.
+      values.push((mapping.toDb as (v: unknown) => unknown)(value));
+    }
+    if (sets.length === 0) return; // empty partial → no-op
+    db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...(values as never[]));
+  },
+};
+
+// ── positions ──────────────────────────────────────────────────────────────────
+
+/** Everything needed to persist an `open` positions row (richer than OpenPosition). */
+export interface InsertOpenInput {
+  symbol: string;
+  qty: number;
+  entryPrice: number;
+  slPrice: number;
+  targetPrice: number;
+  product: Product;
+  openedAt: Date;
+  entryOrderId: string;
+  slOrderId: string;
+  targetOrderId: string;
+}
+
+export type ExitReason = "stop_loss" | "target" | "eod" | "manual";
+
+function toOpenPosition(row: PositionRow): OpenPosition {
+  return {
+    symbol: row.symbol,
+    qty: row.qty,
+    entryPrice: row.entry_price ?? 0,
+    slPrice: row.sl_price ?? 0,
+    targetPrice: row.target_price ?? 0,
+    product: row.product as Product,
+    openedAt: new Date(row.opened_at ?? 0),
+  };
+}
+
+export const positionsRepo = {
+  /** Insert one `open` row; returns the autoincrement id. */
+  insertOpen(db: Database, p: InsertOpenInput): number {
+    db.query(
+      `INSERT INTO positions
+         (symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status, opened_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+    ).run(
+      p.symbol,
+      p.qty,
+      p.product,
+      p.entryPrice,
+      p.slPrice,
+      p.targetPrice,
+      p.entryOrderId,
+      p.slOrderId,
+      p.targetOrderId,
+      p.openedAt.toISOString(),
+    );
+    const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
+    return row!.id;
+  },
+
+  getOpen(db: Database): OpenPosition[] {
+    return db
+      .query<PositionRow, []>("SELECT * FROM positions WHERE status = 'open' ORDER BY id")
+      .all()
+      .map(toOpenPosition);
+  },
+
+  getOpenBySymbol(db: Database, symbol: string): OpenPosition | undefined {
+    const row = db
+      .query<PositionRow, [string]>(
+        "SELECT * FROM positions WHERE status = 'open' AND symbol = ? ORDER BY id LIMIT 1",
+      )
+      .get(symbol);
+    return row ? toOpenPosition(row) : undefined;
+  },
+
+  close(db: Database, id: number, exitReason: ExitReason, pnl: number, closedAt: Date): void {
+    db.query(
+      `UPDATE positions
+         SET status = 'closed', exit_reason = ?, pnl = ?, closed_at = ?
+       WHERE id = ?`,
+    ).run(exitReason, pnl, closedAt.toISOString(), id);
+  },
+};
+
+// ── day_state ──────────────────────────────────────────────────────────────────
+//
+// stoppedOutToday is NOT a day_state column — it is assembled from day_lockout
+// (lockoutRepo). So this repo always returns it as `[]`; the webhook merges in the
+// real lockout list before handing the DayState to decide().
+
+function toDayState(row: DayStateRow): DayState {
+  return {
+    date: row.date,
+    realizedPnl: row.realized_pnl,
+    deployedCapital: row.deployed_capital,
+    tradesCount: row.trades_count,
+    halted: row.halted === 1,
+    capitalConfirmed: row.capital_confirmed === 1,
+    stoppedOutToday: [],
+  };
+}
+
+type DayStatePersisted = Omit<DayState, "stoppedOutToday">;
+
+const DAY_STATE_COLUMNS: {
+  [K in keyof DayStatePersisted]: { col: string; toDb: (v: DayStatePersisted[K]) => unknown };
+} = {
+  date: { col: "date", toDb: (v) => v },
+  realizedPnl: { col: "realized_pnl", toDb: (v) => v },
+  deployedCapital: { col: "deployed_capital", toDb: (v) => v },
+  tradesCount: { col: "trades_count", toDb: (v) => v },
+  halted: { col: "halted", toDb: (v) => (v ? 1 : 0) },
+  capitalConfirmed: { col: "capital_confirmed", toDb: (v) => (v ? 1 : 0) },
+};
+
+export const dayStateRepo = {
+  get(db: Database, date: string): DayState | undefined {
+    const row = db
+      .query<DayStateRow, [string]>("SELECT * FROM day_state WHERE date = ?")
+      .get(date);
+    return row ? toDayState(row) : undefined;
+  },
+
+  /** Insert a default row for `date` if absent, then return the (existing or new) state. */
+  ensureToday(db: Database, date: string): DayState {
+    db.query("INSERT OR IGNORE INTO day_state (date) VALUES (?)").run(date);
+    // Guaranteed present after the insert-or-ignore above.
+    return dayStateRepo.get(db, date)!;
+  },
+
+  update(db: Database, date: string, partial: Partial<DayStatePersisted>): void {
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    for (const key of Object.keys(partial) as (keyof DayStatePersisted)[]) {
+      if (key === "date") continue; // never rewrite the PK
+      const value = partial[key];
+      if (value === undefined) continue;
+      const mapping = DAY_STATE_COLUMNS[key];
+      sets.push(`${mapping.col} = ?`);
+      values.push((mapping.toDb as (v: unknown) => unknown)(value));
+    }
+    if (sets.length === 0) return;
+    values.push(date);
+    db.query(`UPDATE day_state SET ${sets.join(", ")} WHERE date = ?`).run(...(values as never[]));
+  },
+};
+
+// ── day_lockout ──────────────────────────────────────────────────────────────────
+
+export const lockoutRepo = {
+  /** Lock `symbol` out of re-entry for `date` (idempotent: PK is (date, symbol)). */
+  add(db: Database, date: string, symbol: string): void {
+    db.query("INSERT OR IGNORE INTO day_lockout (date, symbol) VALUES (?, ?)").run(date, symbol);
+  },
+
+  listSymbols(db: Database, date: string): string[] {
+    return db
+      .query<{ symbol: string }, [string]>(
+        "SELECT symbol FROM day_lockout WHERE date = ? ORDER BY symbol",
+      )
+      .all(date)
+      .map((r) => r.symbol);
+  },
+
+  /** Remove all lockouts for `date` (used at the daily rollover). */
+  clear(db: Database, date: string): void {
+    db.query("DELETE FROM day_lockout WHERE date = ?").run(date);
+  },
+};
+
+// ── idempotency ──────────────────────────────────────────────────────────────────
+
+export const idempotencyRepo = {
+  /**
+   * The dedup gate. Atomically INSERT OR IGNORE the key; returns true iff the row was
+   * NEWLY inserted (changes === 1), false if the key already existed (duplicate).
+   */
+  tryInsert(db: Database, key: string): boolean {
+    const { changes } = db
+      .query("INSERT OR IGNORE INTO idempotency (key, ts) VALUES (?, ?)")
+      .run(key, new Date().toISOString());
+    return changes === 1;
+  },
+};
+
+// ── audit_log ──────────────────────────────────────────────────────────────────
+
+export type AuditType = "webhook" | "decision" | "order" | "error";
+
+export const auditRepo = {
+  append(
+    db: Database,
+    type: AuditType,
+    payload: string | null = null,
+    decision: string | null = null,
+    reason: string | null = null,
+  ): void {
+    db.query(
+      "INSERT INTO audit_log (ts, type, payload, decision, reason) VALUES (?, ?, ?, ?, ?)",
+    ).run(new Date().toISOString(), type, payload, decision, reason);
+  },
+
+  getAll(db: Database): AuditRow[] {
+    return db.query<AuditRow, []>("SELECT * FROM audit_log ORDER BY id").all();
+  },
+};
