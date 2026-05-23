@@ -16,6 +16,7 @@ import {
   lockoutRepo,
   idempotencyRepo,
   auditRepo,
+  angelSessionRepo,
 } from "../../src/store/repositories.ts";
 import type { SymbolConfig } from "../../src/engine/types.ts";
 
@@ -298,5 +299,39 @@ describe("auditRepo", () => {
     expect(rows.length).toBe(1);
     expect(rows[0]!.type).toBe("error");
     expect(rows[0]!.payload).toBeNull();
+  });
+});
+
+describe("angelSessionRepo", () => {
+  let db: Database;
+  beforeEach(() => (db = openDb(":memory:")));
+  afterEach(() => db.close());
+
+  it("returns undefined before any session is set", () => {
+    expect(angelSessionRepo.get(db)).toBeUndefined();
+  });
+
+  it("set then get round-trips jwt + feed + generatedAt", () => {
+    const session = {
+      jwtToken: "jwt-abc",
+      feedToken: "feed-123",
+      generatedAt: "2026-05-23T03:45:00.000Z",
+    };
+    angelSessionRepo.set(db, session);
+    expect(angelSessionRepo.get(db)).toEqual(session);
+  });
+
+  it("set upserts the single row (id=1) with fresh tokens", () => {
+    angelSessionRepo.set(db, { jwtToken: "old", feedToken: "oldf", generatedAt: "t1" });
+    angelSessionRepo.set(db, { jwtToken: "new", feedToken: "newf", generatedAt: "t2" });
+    expect(angelSessionRepo.get(db)).toEqual({ jwtToken: "new", feedToken: "newf", generatedAt: "t2" });
+    const count = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM angel_session").get();
+    expect(count!.n).toBe(1);
+  });
+
+  it("clear removes the session", () => {
+    angelSessionRepo.set(db, { jwtToken: "j", feedToken: "f", generatedAt: "t" });
+    angelSessionRepo.clear(db);
+    expect(angelSessionRepo.get(db)).toBeUndefined();
   });
 });

@@ -21,6 +21,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
+import type { SmartApiRest } from "../broker/smartApiRest.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
 import {
@@ -31,7 +32,9 @@ import {
   dayStateRepo,
   lockoutRepo,
   idempotencyRepo,
+  angelSessionRepo,
 } from "../store/repositories.ts";
+import { handleSession } from "./session.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -42,6 +45,14 @@ export interface AppDeps {
    * IST trading-hours gate (and the dated day_state/lockout lookups) are deterministic.
    */
   now?: () => Date;
+  /**
+   * Session-login wiring (Task 1.5). Optional so existing tests/skeleton can build the
+   * app without it; when omitted, POST /api/session returns 503 (not configured) and the
+   * webhook session gate still applies (refuses if angel_session is empty).
+   */
+  sessionRest?: SmartApiRest;
+  totpProvider?: () => string;
+  sessionCredentials?: { clientCode: string; mpin: string };
 }
 
 export interface App {
@@ -85,6 +96,15 @@ export function createApp(deps: AppDeps): App {
     if (!idempotencyRepo.tryInsert(db, idemKey)) {
       auditRepo.append(db, "decision", JSON.stringify(body), "SKIP", "duplicate");
       return Response.json({ ok: true, decision: "SKIP", reason: "duplicate" });
+    }
+
+    // Session gate (Task 1.5) — a webhook-level gate like idempotency, NOT a pure-engine
+    // SkipReason. Without a valid daily SmartAPI session there is no JWT to authorise an
+    // order and no feed token for LTP, so we refuse BEFORE calling decide(). The morning
+    // POST /api/session establishes it.
+    if (!angelSessionRepo.get(db)) {
+      auditRepo.append(db, "decision", JSON.stringify(body), "SKIP", "no_session");
+      return Response.json({ ok: true, decision: "SKIP", reason: "no_session" });
     }
 
     // Settings (single row id=1). A missing row is a misconfiguration, not a skip.
@@ -161,6 +181,18 @@ export function createApp(deps: AppDeps): App {
 
     if (pathname === "/webhook" && req.method === "POST") {
       return handleWebhook(req);
+    }
+
+    if (pathname === "/api/session" && req.method === "POST") {
+      if (!deps.sessionRest || !deps.totpProvider || !deps.sessionCredentials) {
+        return Response.json({ ok: false, error: "session_not_configured" }, { status: 503 });
+      }
+      return handleSession({
+        db,
+        rest: deps.sessionRest,
+        totpProvider: deps.totpProvider,
+        credentials: deps.sessionCredentials,
+      });
     }
 
     return new Response("Not found", { status: 404 });

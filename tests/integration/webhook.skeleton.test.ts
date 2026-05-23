@@ -12,7 +12,7 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
-import { dayStateRepo } from "../../src/store/repositories.ts";
+import { dayStateRepo, angelSessionRepo } from "../../src/store/repositories.ts";
 
 const SECRET = "shared-secret";
 // Matches the pinned clock below (04:30 UTC = 10:00 IST on 2026-05-23).
@@ -32,6 +32,13 @@ function seed(db: Database): void {
   // The full gauntlet now reads real day_state; confirm today's capital so trading is allowed.
   dayStateRepo.ensureToday(db, TODAY);
   dayStateRepo.update(db, TODAY, { capitalConfirmed: true });
+
+  // A valid daily session must exist for the webhook session gate to allow trading.
+  angelSessionRepo.set(db, {
+    jwtToken: "test-jwt",
+    feedToken: "test-feed",
+    generatedAt: "2026-05-23T04:30:00.000Z",
+  });
 }
 
 describe("POST /webhook (skeleton)", () => {

@@ -71,6 +71,12 @@ export interface AuditRow {
   reason: string | null;
 }
 
+interface AngelSessionRow {
+  jwt_token: string | null;
+  feed_token: string | null;
+  generated_at: string | null;
+}
+
 // ── symbols ──────────────────────────────────────────────────────────────────
 
 function toSymbolConfig(row: SymbolRow): SymbolConfig {
@@ -382,6 +388,53 @@ export const idempotencyRepo = {
       .query("INSERT OR IGNORE INTO idempotency (key, ts) VALUES (?, ?)")
       .run(key, new Date().toISOString());
     return changes === 1;
+  },
+};
+
+// ── angel_session (single row, id = 1) ───────────────────────────────────────────
+//
+// Holds the daily SmartAPI tokens. jwtToken authes REST order calls; feedToken authes
+// the WebSocket LTP feed (research §1). Both are minted by the morning TOTP login
+// (generateSession) and expire per trading day. The webhook's session gate reads this:
+// no token → refuse to trade (decision skip, reason "no_session").
+
+export interface AngelSession {
+  jwtToken: string;
+  feedToken: string;
+  generatedAt: string; // ISO timestamp
+}
+
+export const angelSessionRepo = {
+  /** Return the stored session, or undefined if never set (or rows blank). */
+  get(db: Database): AngelSession | undefined {
+    const row = db
+      .query<AngelSessionRow, []>("SELECT jwt_token, feed_token, generated_at FROM angel_session WHERE id = 1")
+      .get();
+    if (!row || row.jwt_token === null || row.feed_token === null || row.generated_at === null) {
+      return undefined;
+    }
+    return {
+      jwtToken: row.jwt_token,
+      feedToken: row.feed_token,
+      generatedAt: row.generated_at,
+    };
+  },
+
+  /** Upsert the single (id=1) session row with fresh tokens. */
+  set(db: Database, session: AngelSession): void {
+    db.query(
+      `INSERT INTO angel_session (id, jwt_token, feed_token, generated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         jwt_token    = excluded.jwt_token,
+         feed_token   = excluded.feed_token,
+         generated_at = excluded.generated_at`,
+    ).run(session.jwtToken, session.feedToken, session.generatedAt);
+  },
+
+  /** Clear the session (logout / test reset). */
+  clear(db: Database): void {
+    db.query("DELETE FROM angel_session WHERE id = 1").run();
   },
 };
 
