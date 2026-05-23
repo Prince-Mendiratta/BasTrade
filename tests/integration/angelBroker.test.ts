@@ -35,6 +35,17 @@ describe("roundToTick", () => {
     expect(roundToTick(101.13, 0.10)).toBe(101.1);
     expect(roundToTick(101.16, 0.10)).toBe(101.2);
   });
+
+  it("throws a BrokerError on a non-finite price (money-safety guard)", () => {
+    expect(() => roundToTick(NaN)).toThrow(BrokerError);
+    expect(() => roundToTick(Infinity)).toThrow(BrokerError);
+    expect(() => roundToTick(-Infinity)).toThrow(BrokerError);
+  });
+
+  it("throws on a non-positive price", () => {
+    expect(() => roundToTick(0)).toThrow(BrokerError);
+    expect(() => roundToTick(-5)).toThrow(BrokerError);
+  });
 });
 
 // ── Mock SmartAPI HTTP server ────────────────────────────────────────────────

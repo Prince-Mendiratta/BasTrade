@@ -5,16 +5,29 @@
 // (design-spec §16). Raw float math from the SL/target % computation cannot go straight
 // to the broker.
 
+import { BrokerError } from "./smartApiRest.ts";
+
 const DEFAULT_TICK = 0.05;
 
 /**
  * Round `price` to the nearest multiple of `tick` (half-up).
+ *
+ * Money-safety guard: this feeds broker-facing payloads, so a non-finite or non-positive
+ * `price` (NaN/Infinity from upstream float math, a zero/negative level) MUST throw rather
+ * than silently produce `triggerprice:"NaN"` / a bogus order. A throw here surfaces as a
+ * placement failure (caller's BrokerError path) instead of a malformed live order.
  *
  * Floating-point note: we scale by 1/tick using a rounded integer factor, then round the
  * scaled value, to avoid binary-float drift (e.g. 0.1 + 0.2 ≠ 0.3). The result is itself
  * re-rounded to the tick's decimal places so callers get a clean value to String()-ify.
  */
 export function roundToTick(price: number, tick: number = DEFAULT_TICK): number {
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new BrokerError(
+      "INVALID_PRICE",
+      `roundToTick: price must be a finite positive number, got ${price}`,
+    );
+  }
   if (!(tick > 0)) {
     throw new Error(`roundToTick: tick must be positive, got ${tick}`);
   }

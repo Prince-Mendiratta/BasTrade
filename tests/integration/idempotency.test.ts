@@ -104,6 +104,31 @@ describe("POST /webhook — idempotency + real engine inputs", () => {
     expect(countOpenPositions()).toBe(1);
   });
 
+  it("redacts the shared secret in the audit payload (never persists it in plaintext)", async () => {
+    await post(alert);
+    const payloads = db
+      .query<{ payload: string | null }, []>(
+        "SELECT payload FROM audit_log WHERE payload IS NOT NULL",
+      )
+      .all()
+      .map((r) => r.payload ?? "");
+    expect(payloads.length).toBeGreaterThan(0);
+
+    // No audit row anywhere may contain the plaintext secret.
+    for (const p of payloads) {
+      expect(p).not.toContain(SECRET);
+    }
+
+    // The body-derived rows (webhook + decision) carry the redacted secret with other
+    // fields verbatim. (The `order` row stringifies the OrderIntent, which has no secret.)
+    const bodyRows = payloads.filter((p) => p.includes('"secret"'));
+    expect(bodyRows.length).toBeGreaterThan(0);
+    for (const p of bodyRows) {
+      expect(p).toContain('"secret":"***"');
+      expect(p).toContain('"symbol":"RELIANCE"');
+    }
+  });
+
   it("second identical POST is SKIP duplicate: no 2nd order, still one position", async () => {
     await post(alert);
     const res2 = await post(alert);

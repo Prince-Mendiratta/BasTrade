@@ -59,6 +59,22 @@ export interface App {
   fetch: (req: Request) => Promise<Response>;
 }
 
+/**
+ * Serialise the alert body for the audit log with the shared `secret` REDACTED. The audit
+ * trail is a debugging/forensic record, not a credential store — persisting the plaintext
+ * webhook secret on every call (incl. bad-secret attempts) would leak it. We replace only
+ * the `secret` field and keep everything else verbatim.
+ */
+function redactedAuditPayload(body: unknown): string {
+  if (body && typeof body === "object") {
+    const b = body as Record<string, unknown>;
+    if ("secret" in b) {
+      return JSON.stringify({ ...b, secret: "***" });
+    }
+  }
+  return JSON.stringify(body);
+}
+
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
 function parseSignal(body: unknown): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
@@ -87,14 +103,16 @@ export function createApp(deps: AppDeps): App {
     }
 
     const signal = parseSignal(body);
-    auditRepo.append(db, "webhook", JSON.stringify(body), null, null);
+    // Audit payload with the shared secret redacted (computed once, reused below).
+    const auditPayload = redactedAuditPayload(body);
+    auditRepo.append(db, "webhook", auditPayload, null, null);
 
     // Idempotency gate (§7 step 3) — the one STATEFUL step, kept out of the pure engine.
     // Key = symbol+action+barTime. Atomic INSERT OR IGNORE; a duplicate short-circuits
     // here WITHOUT calling decide() or the broker.
     const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
     if (!idempotencyRepo.tryInsert(db, idemKey)) {
-      auditRepo.append(db, "decision", JSON.stringify(body), "SKIP", "duplicate");
+      auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate");
       return Response.json({ ok: true, decision: "SKIP", reason: "duplicate" });
     }
 
@@ -103,7 +121,7 @@ export function createApp(deps: AppDeps): App {
     // order and no feed token for LTP, so we refuse BEFORE calling decide(). The morning
     // POST /api/session establishes it.
     if (!angelSessionRepo.get(db)) {
-      auditRepo.append(db, "decision", JSON.stringify(body), "SKIP", "no_session");
+      auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session");
       return Response.json({ ok: true, decision: "SKIP", reason: "no_session" });
     }
 
@@ -146,7 +164,7 @@ export function createApp(deps: AppDeps): App {
     auditRepo.append(
       db,
       "decision",
-      JSON.stringify(body),
+      auditPayload,
       decision.type,
       decision.type === "SKIP" ? decision.reason : null,
     );
