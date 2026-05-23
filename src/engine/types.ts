@@ -33,7 +33,7 @@ export interface Settings {
   totalCapital: number; // rupees; caps total deployment
   tradingStart: string; // "09:15"
   tradingEnd: string; // "15:15"
-  dedupeWindowSec: number;
+  webhookSecret: string; // shared secret the alert must carry (compared to signal.secret)
 }
 
 /** Market snapshot the engine needs. Kept as data so the engine stays pure. */
