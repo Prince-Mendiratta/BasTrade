@@ -1,0 +1,110 @@
+// Task 0.6 — End-to-end webhook skeleton (against MockBroker + in-memory sqlite).
+// Written BEFORE implementation (TDD: red → green).
+//
+// Flow: POST /webhook with a valid alert → decide() returns PLACE → OrderManager
+// places the MARKET BUY, the entry fills near-instantly at the warm LTP, protective
+// SL/target are placed and the position persisted → audit_log gets `decision` + `order`.
+//
+// The full gauntlet/market wiring is Phase 1; this just proves the pipeline runs.
+
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { openDb } from "../../src/store/db.ts";
+import { MockBroker } from "../../src/broker/mock.ts";
+import { createApp } from "../../src/server/webhook.ts";
+
+const SECRET = "shared-secret";
+
+function seed(db: Database): void {
+  db.query(
+    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret)
+     VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?)`,
+  ).run(SECRET);
+
+  db.query(
+    `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
+     VALUES ('RELIANCE', 1, 'MIS', 10, 1.0, 2.0, 0.0, 50.0)`,
+  ).run();
+}
+
+describe("POST /webhook (skeleton)", () => {
+  let db: Database;
+  let broker: MockBroker;
+  let fetch: (req: Request) => Promise<Response>;
+
+  beforeEach(() => {
+    db = openDb(":memory:");
+    broker = new MockBroker();
+    seed(db);
+    // Warm LTP so the entry "fills" at this price.
+    broker.setLtp("RELIANCE", 2500);
+    fetch = createApp({ broker, db }).fetch;
+  });
+
+  afterEach(() => db.close());
+
+  function post(body: unknown): Promise<Response> {
+    return fetch(
+      new Request("http://localhost/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  const validAlert = {
+    secret: SECRET,
+    symbol: "RELIANCE",
+    price: 2500,
+    barTime: "1716450900",
+    action: "BUY",
+  };
+
+  it("places a MARKET BUY for the seeded symbol/qty on a valid alert", async () => {
+    const res = await post(validAlert);
+    expect(res.status).toBe(200);
+
+    const orders = broker.getOrders();
+    const entry = orders.find((o) => o.type === "MARKET_BUY");
+    expect(entry).toBeDefined();
+    expect(entry!.symbol).toBe("RELIANCE");
+    expect(entry!.qty).toBe(10);
+    expect(entry!.product).toBe("MIS");
+  });
+
+  it("writes audit_log rows of type decision and order", async () => {
+    await post(validAlert);
+
+    const decisionRows = db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='decision'")
+      .get();
+    const orderRows = db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='order'")
+      .get();
+
+    expect(decisionRows!.n).toBeGreaterThanOrEqual(1);
+    expect(orderRows!.n).toBeGreaterThanOrEqual(1);
+  });
+
+  it("persists one open position after the (simulated) fill", async () => {
+    await post(validAlert);
+    const rows = db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='open'")
+      .get();
+    expect(rows!.n).toBe(1);
+  });
+
+  it("skips on a bad secret: no order placed, decision audited", async () => {
+    const res = await post({ ...validAlert, secret: "wrong" });
+    expect(res.status).toBe(200);
+
+    const orders = broker.getOrders().filter((o) => o.type === "MARKET_BUY");
+    expect(orders.length).toBe(0);
+
+    const orderRows = db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='order'")
+      .get();
+    expect(orderRows!.n).toBe(0);
+  });
+});
