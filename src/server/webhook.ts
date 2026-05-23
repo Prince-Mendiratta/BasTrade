@@ -177,6 +177,12 @@ export function createApp(deps: AppDeps): App {
 
     // PLACE: market order fills near-instantly → place protective OCO + persist.
     const { entryOrderId, context } = await orderManager.placeEntry(decision.order);
+    // TODO(Task 1.x): SKELETON PLACEHOLDER — a MARKET order's real fill price is NOT the
+    // LTP. The gap between the warm LTP and the actual execution price is slippage
+    // (see design-spec §11 backtesting, §15 risks). When the real async fill confirmation
+    // arrives from the broker, onEntryFilled MUST be driven by the broker's actual fill
+    // price, not market.ltp — otherwise SL/target levels (and PnL) are computed off a
+    // fictional price.
     const fillPrice = market.ltp; // skeleton: assume fill at the warm LTP.
     await orderManager.onEntryFilled(context, fillPrice);
     audit(

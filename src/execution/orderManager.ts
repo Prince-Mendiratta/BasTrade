@@ -68,6 +68,10 @@ export class OrderManager {
    * price, then persist one `open` positions row with all three order ids.
    */
   async onEntryFilled(context: EntryContext, fillPrice: number): Promise<void> {
+    // TODO(Task 1.4): these prices MUST be rounded to the ₹0.05 NSE/BSE equity tick
+    // before being sent to a real broker — Angel One will reject or silently round
+    // off-tick prices. The raw float math below is fine for the mock but NOT live;
+    // route both through a `roundToTick` helper when the Angel adapter lands.
     const slPrice = fillPrice * (1 - context.slPct / 100);
     const targetPrice = fillPrice * (1 + context.targetPct / 100);
 
