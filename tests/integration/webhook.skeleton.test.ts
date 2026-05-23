@@ -38,7 +38,9 @@ describe("POST /webhook (skeleton)", () => {
     seed(db);
     // Warm LTP so the entry "fills" at this price.
     broker.setLtp("RELIANCE", 2500);
-    fetch = createApp({ broker, db }).fetch;
+    // Pin the clock inside IST trading hours (04:30 UTC = 10:00 IST) so the gauntlet's
+    // trading-hours gate is deterministic regardless of when the suite runs.
+    fetch = createApp({ broker, db, now: () => new Date("2026-05-23T04:30:00.000Z") }).fetch;
   });
 
   afterEach(() => db.close());

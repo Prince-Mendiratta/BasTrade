@@ -2,24 +2,38 @@
 // (see docs/specs/design-spec.md §3, §7). Live trading and backtest replay are two
 // adapters around this same function.
 //
-// SKELETON (Task 0.4): only the first gates of the §7 gauntlet are implemented here —
-//   1. secret valid?      → else SKIP bad_secret
-//   2. action == BUY?     → else SKIP bad_action
-//   4. symbol allowed?    → else SKIP symbol_not_allowed
-// The remaining gauntlet steps (idempotency, lockout, capital-confirmed, kill-switch,
-// trading hours, existing position, max-positions, daily-loss halt, price-band guard,
-// capital fit) are TODO(Task 1.2). Until then this is the "walking skeleton" path.
+// This implements the COMPLETE §7 gauntlet EXCEPT step 3 (idempotency), which is a
+// stateful DB insert and lives in the webhook (Task 1.3). Every other step is here, in
+// order — and the ordering matters: a SKIP returns immediately, so an earlier gate
+// shadows every later one.
 
 import type { DecideFn } from "./types.ts";
 
-export const decide: DecideFn = (
-  signal,
-  _market,
-  symbolConfig,
-  settings,
-  _openPositions,
-  _day,
-) => {
+/**
+ * Time-of-day in the Asia/Kolkata (IST) timezone, as minutes since midnight.
+ * We must NOT assume the server runs in IST, so we project the injected Date into IST
+ * explicitly via Intl. This stays deterministic: given the same Date, same result.
+ */
+function istMinutesOfDay(now: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(now);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+  // Intl can emit "24" for midnight in hour12:false; normalize to 0.
+  return (hour % 24) * 60 + minute;
+}
+
+/** Parse "HH:MM" into minutes since midnight. */
+function hhmmToMinutes(hhmm: string): number {
+  const [h = "0", m = "0"] = hhmm.split(":");
+  return Number(h) * 60 + Number(m);
+}
+
+export const decide: DecideFn = (signal, market, symbolConfig, settings, openPositions, day) => {
   // 1. Shared-secret check — proves the alert is ours.
   if (signal.secret !== settings.webhookSecret) {
     return { type: "SKIP", reason: "bad_secret" };
@@ -30,12 +44,67 @@ export const decide: DecideFn = (
     return { type: "SKIP", reason: "bad_action" };
   }
 
+  // 3. Idempotency — handled statefully in the webhook (Task 1.3), not in the pure engine.
+
   // 4. Symbol gate — must be on the approved list AND enabled.
   if (symbolConfig === undefined || !symbolConfig.enabled) {
     return { type: "SKIP", reason: "symbol_not_allowed" };
   }
 
-  // TODO(Task 1.2): steps 3, 5–13 of the gauntlet go here, in order.
+  // 5. Re-entry lock — a stop-loss exit today bars re-entry (target exits do not).
+  if (day.stoppedOutToday.includes(symbolConfig.symbol)) {
+    return { type: "SKIP", reason: "stopped_out_today" };
+  }
+
+  // 6. Morning capital re-confirmation — no trading until the trader confirms today's capital.
+  if (!day.capitalConfirmed) {
+    return { type: "SKIP", reason: "capital_not_confirmed" };
+  }
+
+  // 7. Kill-switch — killSwitch true = ARMED = trading allowed; false = disarmed.
+  if (!settings.killSwitch) {
+    return { type: "SKIP", reason: "kill_switch_off" };
+  }
+
+  // 8. Trading-hours window (IST). Bounds are inclusive on both ends.
+  const nowMin = istMinutesOfDay(market.now);
+  const startMin = hhmmToMinutes(settings.tradingStart);
+  const endMin = hhmmToMinutes(settings.tradingEnd);
+  if (nowMin < startMin || nowMin > endMin) {
+    return { type: "SKIP", reason: "outside_hours" };
+  }
+
+  // 9. One position per symbol — never stack into an existing open position.
+  if (openPositions.some((p) => p.symbol === symbolConfig.symbol)) {
+    return { type: "SKIP", reason: "position_exists" };
+  }
+
+  // 10. Global max-open cap.
+  if (openPositions.length >= settings.maxOpenPositions) {
+    return { type: "SKIP", reason: "max_positions" };
+  }
+
+  // 11. Daily max-loss halt — tripped upstream once realizedPnl breaches maxDailyLoss.
+  if (day.halted) {
+    return { type: "SKIP", reason: "daily_loss_halt" };
+  }
+
+  // 12. Price-band guard. Fail-safe: a non-finite reference price or LTP can NEVER trade.
+  if (!Number.isFinite(signal.price) || !Number.isFinite(market.ltp)) {
+    return { type: "SKIP", reason: "outside_price_band" };
+  }
+  const floor = signal.price * (1 - symbolConfig.bandLowerPct / 100);
+  const ceil = signal.price * (1 + symbolConfig.bandUpperPct / 100);
+  if (market.ltp < floor || market.ltp > ceil) {
+    return { type: "SKIP", reason: "outside_price_band" };
+  }
+
+  // 13. Capital fit — qty × LTP must fit the remaining (un-deployed) capital.
+  const cost = symbolConfig.qty * market.ltp;
+  const remaining = settings.totalCapital - day.deployedCapital;
+  if (cost > remaining) {
+    return { type: "SKIP", reason: "insufficient_capital" };
+  }
 
   // 14. PLACE — protective levels are derived from the ACTUAL fill price downstream,
   // so the intent only carries the configured percentages.

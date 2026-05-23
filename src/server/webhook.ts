@@ -22,6 +22,11 @@ import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 export interface AppDeps {
   broker: Broker;
   db: Database;
+  /**
+   * Injected clock. Defaults to `() => new Date()` in production; tests pin it so the
+   * IST trading-hours gate (and the dated day_state/lockout lookups) are deterministic.
+   */
+  now?: () => Date;
 }
 
 export interface App {
@@ -43,6 +48,7 @@ function parseSignal(body: unknown): Signal {
 
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
+  const now = deps.now ?? (() => new Date());
   const orderManager = new OrderManager(broker, db);
 
   async function handleWebhook(req: Request): Promise<Response> {
@@ -76,9 +82,10 @@ export function createApp(deps: AppDeps): App {
     } catch {
       // Unknown symbol in the warm feed — fall back to the signal's reference price.
     }
-    const market: MarketContext = { ltp, now: new Date() };
+    const nowDate = now();
+    const market: MarketContext = { ltp, now: nowDate };
     const day: DayState = {
-      date: new Date().toISOString().slice(0, 10),
+      date: nowDate.toISOString().slice(0, 10),
       realizedPnl: 0,
       deployedCapital: 0,
       tradesCount: 0,
