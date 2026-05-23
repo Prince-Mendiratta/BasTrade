@@ -7,9 +7,10 @@ export const config = {
   webhookSecret: process.env.WEBHOOK_SECRET ?? "",
   dashboardPassword: process.env.DASHBOARD_PASSWORD ?? "",
   sessionSecret: process.env.SESSION_SECRET ?? "",
-  kite: {
-    apiKey: process.env.KITE_API_KEY ?? "",
-    apiSecret: process.env.KITE_API_SECRET ?? "",
-    redirectUrl: process.env.KITE_REDIRECT_URL ?? "",
+  angel: {
+    apiKey: process.env.ANGEL_API_KEY ?? "",
+    clientCode: process.env.ANGEL_CLIENT_CODE ?? "",
+    mpin: process.env.ANGEL_MPIN ?? "",
+    totpSecret: process.env.ANGEL_TOTP_SECRET ?? "", // used to derive the daily TOTP
   },
 } as const;

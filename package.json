@@ -2,7 +2,7 @@
   "name": "bastrade",
   "version": "0.1.0",
   "private": true,
-  "description": "Automated order bridge: TradingView alerts -> Zerodha (Kite Connect). Bun server + dashboard.",
+  "description": "Automated order bridge: TradingView alerts -> Angel One (SmartAPI). Bun server + dashboard.",
   "type": "module",
   "scripts": {
     "dev": "bun --watch run src/index.ts",
@@ -14,7 +14,7 @@
     "test:e2e": "bun test tests/e2e"
   },
   "dependencies": {
-    "kiteconnect": "^4.1.0"
+    "smartapi-javascript": "^1.0.0"
   },
   "devDependencies": {
     "@types/bun": "latest",

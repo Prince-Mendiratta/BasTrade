@@ -9,6 +9,7 @@ export interface Signal {
   secret: string;
   symbol: string; // TradingView ticker, e.g. "RELIANCE"
   price: number; // reference price at signal time (for the band guard)
+  barTime: string; // {{time}} — signal bar time; part of the idempotency key
   action: "BUY"; // only BUY accepted in v1
 }
 
@@ -56,16 +57,20 @@ export interface DayState {
   realizedPnl: number;
   deployedCapital: number;
   tradesCount: number;
-  halted: boolean;
+  halted: boolean; // tripped by maxDailyLoss
+  capitalConfirmed: boolean; // today's total capital confirmed by the user
+  stoppedOutToday: readonly string[]; // symbols locked from re-entry after a stop-loss
 }
 
 export type SkipReason =
   | "bad_secret"
   | "bad_action"
+  | "duplicate" // idempotency key already seen
   | "symbol_not_allowed"
+  | "stopped_out_today" // re-entry locked after a stop-loss exit
+  | "capital_not_confirmed" // today's capital not yet confirmed
   | "kill_switch_off"
   | "outside_hours"
-  | "duplicate"
   | "position_exists"
   | "max_positions"
   | "daily_loss_halt"

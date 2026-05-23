@@ -8,3 +8,6 @@ data/
 *.log
 dist/
 .DS_Store
+
+# Stray script containing a live secret — do not commit (flagged to Prince; relocate/rotate)
+test.sh

@@ -1,7 +1,7 @@
 import { config } from "./config.ts";
 
 // Minimal runnable foundation. The real route handlers (POST /webhook,
-// dashboard /api/*, /kite/callback) are implemented during the build phase
+// dashboard /api/*, /api/session) are implemented during the build phase
 // — see docs/specs/design-spec.md. For now this just proves the server runs.
 
 const server = Bun.serve({
@@ -15,7 +15,7 @@ const server = Bun.serve({
 
     // TODO(build): POST /webhook   — the hot path (alert -> decision -> order)
     // TODO(build): /api/*          — password-gated dashboard
-    // TODO(build): GET /kite/callback — daily Zerodha auth redirect
+    // TODO(build): POST /api/session — mint today's SmartAPI session (TOTP)
     return new Response("Not found", { status: 404 });
   },
 });
