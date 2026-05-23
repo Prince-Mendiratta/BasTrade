@@ -1,8 +1,9 @@
 // POST /api/capital — the morning capital confirmation route (design-spec §6, §9, §10).
 //
 // Each trading morning the trader re-confirms today's total capital before trading is
-// allowed. This route does two things atomically-enough for v1 (single sqlite connection,
-// synchronous writes):
+// allowed. This route does two things, wrapped in ONE transaction (review item M7) so the
+// cap and the confirmation flag can never disagree (e.g. capital_confirmed=true with a
+// stale/zero total_capital, which would let the gauntlet trade against the wrong cap):
 //   1. settings.total_capital = amount    (the deployment cap the gauntlet's capital check
 //                                           reads — qty×LTP must fit total_capital − deployed)
 //   2. day_state(today).capital_confirmed = true   (the §7 step-6 gate; until set, every
@@ -40,10 +41,12 @@ export async function handleCapital(req: Request, deps: CapitalDeps): Promise<Re
   }
 
   const today = now().toISOString().slice(0, 10);
-  // Ensure today's row exists, then set the cap + confirm.
-  dayStateRepo.ensureToday(db, today);
-  settingsRepo.update(db, { totalCapital: amount });
-  dayStateRepo.update(db, today, { capitalConfirmed: true });
+  // Atomic (M7): set the cap + confirm today in one transaction so they can't diverge.
+  db.transaction(() => {
+    dayStateRepo.ensureToday(db, today);
+    settingsRepo.update(db, { totalCapital: amount });
+    dayStateRepo.update(db, today, { capitalConfirmed: true });
+  })();
 
   auditRepo.append(db, "order", JSON.stringify({ amount, date: today }), "CAPITAL", null);
 

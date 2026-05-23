@@ -62,7 +62,7 @@ describe("openDb — additive column migration on an existing on-disk DB", () =>
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("adds product/sl_price/target_price to an OLD positions table, and insertOpen works", () => {
+  it("adds product/sl_price/target_price/sl_pct/target_pct to an OLD positions table, and insertOpen works", () => {
     // 1. Simulate a pre-migration DB: a positions table WITHOUT the new columns.
     const old = new Database(dbPath);
     old.exec(
@@ -99,6 +99,15 @@ describe("openDb — additive column migration on an existing on-disk DB", () =>
     expect(after).toContain("product");
     expect(after).toContain("sl_price");
     expect(after).toContain("target_price");
+    expect(after).toContain("sl_pct");
+    expect(after).toContain("target_pct");
+
+    // The order-id uniqueness indexes were (re)created after the columns were ensured.
+    const indexes = db
+      .query<{ name: string }, []>("PRAGMA index_list(positions)")
+      .all()
+      .map((r) => r.name);
+    expect(indexes).toContain("idx_positions_entry_order_id");
 
     // 3. The real regression: insertOpen (the live order path) must now succeed.
     const id = positionsRepo.insertOpen(db, {
@@ -115,5 +124,35 @@ describe("openDb — additive column migration on an existing on-disk DB", () =>
     });
     expect(id).toBeGreaterThan(0);
     expect(positionsRepo.getOpen(db).length).toBe(1);
+  });
+});
+
+describe("positions order-id uniqueness (M5)", () => {
+  let db: Database | undefined;
+  afterEach(() => db?.close());
+
+  it("a duplicate entry_order_id is rejected loudly by the unique index", () => {
+    db = openDb(":memory:");
+    db.query(
+      "INSERT INTO positions (symbol, qty, product, entry_order_id, status) VALUES ('RELIANCE', 10, 'MIS', 'broker-1', 'pending')",
+    ).run();
+    // Same entry_order_id again → unique-index violation (a hypothetical dupe becomes a loud failure).
+    expect(() =>
+      db!
+        .query(
+          "INSERT INTO positions (symbol, qty, product, entry_order_id, status) VALUES ('RELIANCE', 10, 'MIS', 'broker-1', 'pending')",
+        )
+        .run(),
+    ).toThrow();
+  });
+
+  it("multiple NULL order ids are allowed (partial index): closed rows without ids coexist", () => {
+    db = openDb(":memory:");
+    // Two rows with NULL sl_order_id must NOT collide (the index is WHERE ... NOT NULL).
+    db.query("INSERT INTO positions (symbol, qty, product, status) VALUES ('A', 1, 'MIS', 'closed')").run();
+    db.query("INSERT INTO positions (symbol, qty, product, status) VALUES ('B', 1, 'MIS', 'closed')").run();
+    expect(
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions").get()!.n,
+    ).toBe(2);
   });
 });

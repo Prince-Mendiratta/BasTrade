@@ -33,7 +33,7 @@ import type {
 } from "./types.ts";
 import type { Product } from "../engine/types.ts";
 
-export type OrderType = "MARKET_BUY" | "STOP_LOSS" | "TARGET";
+export type OrderType = "MARKET_BUY" | "MARKET_SELL" | "STOP_LOSS" | "TARGET";
 export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED";
 
 /** Full internal order record, including mock-specific fields. */
@@ -57,6 +57,11 @@ export class MockBroker implements Broker {
   private orders: MockOrder[] = [];
   private ltpMap: Map<string, number> = new Map();
   private orderUpdateHandlers: OrderUpdateHandler[] = [];
+  // Failure-injection flags (test-only): when set, the NEXT call to the matching method
+  // rejects (one-shot). Lets tests exercise the no-naked-position protection paths (C1).
+  private failNextStopLossError: Error | null = null;
+  private failNextTargetError: Error | null = null;
+  private failNextMarketSellError: Error | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
 
@@ -66,12 +71,30 @@ export class MockBroker implements Broker {
     return id;
   }
 
+  async placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    if (this.failNextMarketSellError) {
+      const err = this.failNextMarketSellError;
+      this.failNextMarketSellError = null;
+      throw err;
+    }
+    const id = this.allocateId();
+    // A flatten/square-off sell fills immediately in the mock (status FILLED). It is a
+    // realised exit, not a working order, so it never contributes to listOpenPositions.
+    this.orders.push({ id, type: "MARKET_SELL", symbol, qty, product, status: "FILLED" });
+    return id;
+  }
+
   async placeStopLoss(
     symbol: string,
     qty: number,
     triggerPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
+    if (this.failNextStopLossError) {
+      const err = this.failNextStopLossError;
+      this.failNextStopLossError = null;
+      throw err;
+    }
     const id = this.allocateId();
     this.orders.push({
       id,
@@ -93,6 +116,11 @@ export class MockBroker implements Broker {
     limitPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
+    if (this.failNextTargetError) {
+      const err = this.failNextTargetError;
+      this.failNextTargetError = null;
+      throw err;
+    }
     const id = this.allocateId();
     this.orders.push({ id, type: "TARGET", symbol, qty, product, status: "OPEN", limitPrice });
     return { orderId: id, price: limitPrice };
@@ -144,6 +172,21 @@ export class MockBroker implements Broker {
    */
   setLtp(symbol: string, price: number): void {
     this.ltpMap.set(symbol, price);
+  }
+
+  /** Make the NEXT placeStopLoss reject (one-shot) — to test the no-naked-position path. */
+  failNextStopLoss(error: Error = new Error("MockBroker: placeStopLoss failed")): void {
+    this.failNextStopLossError = error;
+  }
+
+  /** Make the NEXT placeTarget reject (one-shot). */
+  failNextTarget(error: Error = new Error("MockBroker: placeTarget failed")): void {
+    this.failNextTargetError = error;
+  }
+
+  /** Make the NEXT placeMarketSell reject (one-shot) — to test a failed flatten. */
+  failNextMarketSell(error: Error = new Error("MockBroker: placeMarketSell failed")): void {
+    this.failNextMarketSellError = error;
   }
 
   /**

@@ -30,15 +30,24 @@ CREATE TABLE IF NOT EXISTS positions (
   entry_price     REAL,
   sl_price        REAL,                             -- protective SL trigger (derived from fill)
   target_price    REAL,                             -- protective target limit (derived from fill)
+  sl_pct          REAL,                             -- SL % carried from the intent (restart-recoverable derivation)
+  target_pct      REAL,                             -- target % carried from the intent
   entry_order_id  TEXT,
   sl_order_id     TEXT,
   target_order_id TEXT,
   status          TEXT NOT NULL DEFAULT 'open',     -- pending (entry placed, awaiting fill) | open | closed
   opened_at       TEXT,
   closed_at       TEXT,
-  exit_reason     TEXT,                             -- stop_loss | target | eod | manual
+  exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed
   pnl             REAL
 );
+
+-- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
+-- hypothetical duplicate into a loud failure and make the hot-path lookups index-backed
+-- (getByEntryOrderId / getOpenByProtectiveOrderId) instead of full scans.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS day_state (
   date              TEXT PRIMARY KEY,               -- YYYY-MM-DD

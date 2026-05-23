@@ -37,6 +37,35 @@ describe("MockBroker", () => {
     expect(order.status).toBe("OPEN");
   });
 
+  // ── placeMarketSell (flatten / square-off) ──────────────────────────────────
+
+  it("placeMarketSell records a FILLED MARKET_SELL for the qty", async () => {
+    const id = await broker.placeMarketSell("RELIANCE", 10, "MIS");
+    expect(typeof id).toBe("string");
+    const order = broker.getOrders().find((o) => o.id === id)!;
+    expect(order.type).toBe("MARKET_SELL");
+    expect(order.qty).toBe(10);
+    // A flatten sell is a realised exit, not a working order → does not appear as a position.
+    expect(await broker.listOpenPositions()).toEqual([]);
+  });
+
+  it("failNextMarketSell makes the next placeMarketSell reject (one-shot)", async () => {
+    broker.failNextMarketSell();
+    await expect(broker.placeMarketSell("RELIANCE", 10, "MIS")).rejects.toThrow();
+    // One-shot: the following call succeeds.
+    await expect(broker.placeMarketSell("RELIANCE", 10, "MIS")).resolves.toBeDefined();
+  });
+
+  it("failNextStopLoss / failNextTarget make the next protective placement reject (one-shot)", async () => {
+    broker.failNextStopLoss();
+    await expect(broker.placeStopLoss("RELIANCE", 10, 2475, "MIS")).rejects.toThrow();
+    await expect(broker.placeStopLoss("RELIANCE", 10, 2475, "MIS")).resolves.toBeDefined();
+
+    broker.failNextTarget();
+    await expect(broker.placeTarget("RELIANCE", 10, 2550, "MIS")).rejects.toThrow();
+    await expect(broker.placeTarget("RELIANCE", 10, 2550, "MIS")).resolves.toBeDefined();
+  });
+
   // ── placeStopLoss ──────────────────────────────────────────────────────────
 
   it("placeStopLoss records correct fields and echoes the price (no tick in the mock)", async () => {

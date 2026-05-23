@@ -48,6 +48,8 @@ interface PositionRow {
   entry_price: number | null;
   sl_price: number | null;
   target_price: number | null;
+  sl_pct: number | null;
+  target_pct: number | null;
   product: string;
   status: string;
   opened_at: string | null;
@@ -220,27 +222,38 @@ export interface InsertOpenInput {
  * A `pending` row: the entry MARKET order is placed but not yet filled. Persisted on the
  * hot path BEFORE the fill so a crash/restart can reconcile it (Task 1.11) against the
  * broker order book via entryOrderId. Promoted to `open` once the fill arrives.
+ *
+ * slPct/targetPct are persisted so the protective levels are restart-recoverable: the
+ * fill handler derives SL/target from these (× the real fill price), not from an in-memory
+ * stash that is lost on restart (review item I3).
  */
 export interface InsertPendingInput {
   symbol: string;
   qty: number;
   product: Product;
   entryOrderId: string;
+  slPct: number;
+  targetPct: number;
 }
 
-/** The fields written when a pending entry fills and becomes a live, protected position. */
+/**
+ * The fields written when a pending entry fills and becomes a live, protected position.
+ * target* are nullable: if placeTarget failed but the SL succeeded, the position is opened
+ * WITH its (mandatory) stop-loss and no target (review item C1) — sl* are therefore always set.
+ */
 export interface PromoteToOpenInput {
   entryPrice: number;
   slPrice: number;
-  targetPrice: number;
+  targetPrice: number | null;
   slOrderId: string;
-  targetOrderId: string;
+  targetOrderId: string | null;
   openedAt: Date;
 }
 
 /**
  * A persisted position record with the fields the exit/OCO lifecycle needs: the id, qty,
- * entry price and BOTH protective order ids (to compute P&L and cancel the OCO sibling).
+ * entry price, the protective percentages (to derive SL/target on fill — restart-safe),
+ * and BOTH protective order ids (to compute P&L and cancel the OCO sibling).
  */
 export interface PositionRecord {
   id: number;
@@ -249,6 +262,8 @@ export interface PositionRecord {
   product: Product;
   status: string;
   entryPrice: number | null;
+  slPct: number | null;
+  targetPct: number | null;
   slOrderId: string | null;
   targetOrderId: string | null;
 }
@@ -261,12 +276,14 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     product: row.product as Product,
     status: row.status,
     entryPrice: row.entry_price,
+    slPct: row.sl_pct,
+    targetPct: row.target_pct,
     slOrderId: row.sl_order_id,
     targetOrderId: row.target_order_id,
   };
 }
 
-export type ExitReason = "stop_loss" | "target" | "eod" | "manual";
+export type ExitReason = "stop_loss" | "target" | "eod" | "manual" | "protect_failed";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
@@ -325,9 +342,9 @@ export const positionsRepo = {
    */
   insertPending(db: Database, p: InsertPendingInput): number {
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, status)
-       VALUES (?, ?, ?, ?, 'pending')`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct);
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -429,6 +446,22 @@ export const positionsRepo = {
          SET status = 'closed', exit_reason = ?, pnl = ?, closed_at = ?
        WHERE id = ?`,
     ).run(exitReason, pnl, closedAt.toISOString(), id);
+  },
+
+  /**
+   * Close a still-`pending` position that was flattened because its mandatory stop-loss
+   * could not be placed (review item C1: never sit naked-and-unprotected). Records the
+   * known entry price + `protect_failed` reason; pnl is left null (the flatten SELL fill
+   * price is not known synchronously — slippage is reconciled later). Only touches a row
+   * still `pending` so a racing real fill cannot be clobbered.
+   */
+  closeUnprotected(db: Database, id: number, entryPrice: number, closedAt: Date): void {
+    db.query(
+      `UPDATE positions
+         SET status = 'closed', exit_reason = 'protect_failed', entry_price = ?,
+             opened_at = COALESCE(opened_at, ?), closed_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), id);
   },
 };
 

@@ -102,6 +102,27 @@ export class AngelBroker implements Broker {
     return id;
   }
 
+  async placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    const inst = this.resolver.resolve(symbol);
+    const id = await this.place({
+      variety: "NORMAL",
+      ordertype: "MARKET",
+      transactiontype: "SELL",
+      producttype: productType(product),
+      duration: "DAY",
+      price: "0",
+      triggerprice: "0",
+      squareoff: "0",
+      stoploss: "0",
+      quantity: String(qty),
+      tradingsymbol: inst.tradingsymbol,
+      symboltoken: inst.symboltoken,
+      exchange: inst.exchange,
+    });
+    this.varietyByOrderId.set(id, "NORMAL");
+    return id;
+  }
+
   async placeStopLoss(
     symbol: string,
     qty: number,

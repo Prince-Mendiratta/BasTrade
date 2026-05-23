@@ -82,6 +82,14 @@ export interface Broker {
   placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId>;
 
   /**
+   * Place a market SELL order for `qty` shares of `symbol` — the FLATTEN path. Used to
+   * close out a just-filled long when its mandatory stop-loss could not be placed (so we
+   * never sit naked-and-unprotected), and later for the EOD square-off. `qty` must be a
+   * positive integer. Returns the broker-assigned order id.
+   */
+  placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId>;
+
+  /**
    * Place a stop-loss (STOPLOSS_MARKET) order.
    * Triggers when the price touches `triggerPrice`.
    * `qty` must be a positive integer.

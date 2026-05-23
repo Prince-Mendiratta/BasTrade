@@ -31,6 +31,23 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "entry_order_id", def: "TEXT" },
   { table: "positions", column: "sl_order_id", def: "TEXT" },
   { table: "positions", column: "target_order_id", def: "TEXT" },
+  // SL/target % carried onto the pending row so protective levels are restart-recoverable
+  // (derived from persisted pcts on fill, not only an in-memory stash) — review item I3.
+  { table: "positions", column: "sl_pct", def: "REAL" },
+  { table: "positions", column: "target_pct", def: "REAL" },
+];
+
+/**
+ * Index migrations. schema.sql's CREATE INDEX IF NOT EXISTS already runs on every openDb
+ * (so a fresh DB is covered), but it executes BEFORE the column migrations above. On an old
+ * on-disk DB missing a column, an index referencing that column would have been skipped or
+ * errored, so we (re)create the order-id uniqueness indexes here, AFTER columns are ensured.
+ * CREATE ... IF NOT EXISTS makes this idempotent.
+ */
+const INDEX_MIGRATIONS: string[] = [
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
 ];
 
 function migrate(db: Database): void {
@@ -44,6 +61,10 @@ function migrate(db: Database): void {
       // hardcoded list above (no user input), so string interpolation is safe here.
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
     }
+  }
+  // Indexes after columns: they may reference columns the loop above just added.
+  for (const ddl of INDEX_MIGRATIONS) {
+    db.exec(ddl);
   }
 }
 

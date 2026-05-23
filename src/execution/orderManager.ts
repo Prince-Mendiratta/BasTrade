@@ -4,12 +4,13 @@
 // SL-M at F·(1−sl%) and LIMIT target at F·(1+target%) as an OCO pair; on a stop-loss exit
 // lock the symbol out for the day, a target exit does not; track day P&L + deployed capital.)
 //
-// ── Event-driven fills (Task 1.7) ────────────────────────────────────────────────────
+// ── Event-driven fills ───────────────────────────────────────────────────────────────
 // The old design faked the fill synchronously at the warm LTP. That is gone. Now:
 //
 //   placeEntry(intent)          → places the MARKET BUY and persists a `pending` position
-//                                 row (crash-safe: carries the entry order id so a restart
-//                                 can reconcile — Task 1.11). Returns the entry order id.
+//                                 row carrying the entry order id AND the protective
+//                                 percentages, so the protective levels are derivable on
+//                                 fill even after a restart (no reliance on in-memory state).
 //   handleOrderUpdate(update)   → the SINGLE event sink. The broker pushes order updates
 //                                 (MockBroker.markFilled in tests; the WSOrderUpdates feed
 //                                 in production — Task 1.12) via Broker.onOrderUpdate, which
@@ -22,8 +23,19 @@
 //                                     sibling, realise P&L, (SL only) add the day-lockout,
 //                                     decrement deployedCapital, add P&L, maybe halt the day.
 //
-// Money-critical paths (P&L, lockout, halt, deployedCapital) all live here and are
-// well-tested in tests/integration/exitLifecycle.test.ts.
+// ── Money-safety policies (review items C1 + C2 + I4) ──────────────────────────────────
+// C1 — never leave a naked filled position. On an entry fill we place protective orders
+//      BEFORE committing the open. The stop-loss is MANDATORY: if placeStopLoss throws, we
+//      FLATTEN the just-filled long (market SELL) and record it closed (protect_failed) +
+//      a loud audit error — we do NOT leave it open and unprotected. If the SL succeeds but
+//      placeTarget throws, the position IS protected (it has its SL), so we keep it open and
+//      write a loud audit error (target missing) — no flatten.
+// C2 — money DB writes are atomic. The multi-table mutations (promote+day_state on a fill,
+//      and close+day_state+lockout on an exit) run inside a single db.transaction so a crash
+//      mid-way cannot leak capital or drop a lockout. Broker network calls (cancelOrder,
+//      placeMarketSell) stay OUTSIDE the transaction — they are best-effort + idempotent.
+// I4 — a FILLED entry update with no usable avgPrice cannot be priced/protected, so we
+//      flatten it and write a loud audit error rather than silently leaving it naked.
 //
 // Persistence + snake_case mapping go through the repositories (the one place row-mapping
 // lives). The pure decision engine (decide) is untouched.
@@ -31,11 +43,13 @@
 import type { Database } from "bun:sqlite";
 import type { Broker, OrderId, OrderUpdate } from "../broker/types.ts";
 import type { OrderIntent } from "../engine/types.ts";
+import type { PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
   dayStateRepo,
   lockoutRepo,
   settingsRepo,
+  auditRepo,
 } from "../store/repositories.ts";
 
 export interface PlaceEntryResult {
@@ -53,9 +67,9 @@ export class OrderManager {
   ) {}
 
   /**
-   * Place the MARKET BUY entry and persist a `pending` position row. The actual fill (and
-   * the protective-order placement that depends on the fill price) arrives later via
-   * handleOrderUpdate. Returns the entry order id + the pending row id.
+   * Place the MARKET BUY entry and persist a `pending` position row (carrying the entry
+   * order id + the protective percentages, so the fill handler can derive SL/target from
+   * the real fill price even after a restart). The fill arrives later via handleOrderUpdate.
    */
   async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
     const entryOrderId = await this.broker.placeMarketBuy(
@@ -65,32 +79,19 @@ export class OrderManager {
     );
 
     // Persist the pending position FIRST so a crash between here and the fill leaves a
-    // reconcilable record (entry order id + status=pending). The row only needs identity
-    // now; SL/target are computed from the REAL fill price in onEntryFilled, using the
-    // protective percentages stashed in-memory below (keyed by entry order id).
+    // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
+    // computed from the REAL fill price in onEntryFilled, using the persisted percentages.
     const positionId = positionsRepo.insertPending(this.db, {
       symbol: intent.symbol,
       qty: intent.qty,
       product: intent.product,
       entryOrderId,
-    });
-
-    // Stash the protective percentages for this entry so the fill handler (which only sees
-    // an order id) can derive SL/target from the actual fill price. Kept in-memory keyed by
-    // order id; on a restart the reconciler re-derives from symbol config (Task 1.11).
-    this.pendingPctByEntryOrderId.set(entryOrderId, {
       slPct: intent.slPct,
       targetPct: intent.targetPct,
     });
 
     return { entryOrderId, positionId };
   }
-
-  /** slPct/targetPct carried from placeEntry → the entry-fill handler (in-memory only). */
-  private readonly pendingPctByEntryOrderId = new Map<
-    OrderId,
-    { slPct: number; targetPct: number }
-  >();
 
   /**
    * The single order-update sink (wire to Broker.onOrderUpdate). Only FILLED updates do
@@ -100,23 +101,38 @@ export class OrderManager {
    */
   async handleOrderUpdate(update: OrderUpdate): Promise<void> {
     if (update.status !== "FILLED") return;
-    const fillPrice = update.avgPrice;
-    if (fillPrice === undefined || !Number.isFinite(fillPrice)) {
-      // A FILLED with no usable price is unactionable; reconciliation handles it (1.11).
-      return;
-    }
 
     // Is this the fill of a pending ENTRY order?
     const byEntry = positionsRepo.getByEntryOrderId(this.db, update.orderId);
     if (byEntry && byEntry.status === "pending") {
-      await this.onEntryFilled(byEntry.id, update.orderId, fillPrice);
+      const fillPrice = update.avgPrice;
+      if (fillPrice === undefined || !Number.isFinite(fillPrice)) {
+        // I4: a filled entry we cannot price → cannot protect. Flatten it and shout, rather
+        // than silently leaving a naked, unpriced position on the books.
+        await this.flattenUnpriceableEntry(byEntry);
+        return;
+      }
+      await this.onEntryFilled(byEntry, fillPrice);
       return;
     }
 
     // Otherwise it may be a protective (SL/target) fill on an OPEN position.
     const byProtective = positionsRepo.getOpenByProtectiveOrderId(this.db, update.orderId);
     if (byProtective) {
-      await this.onProtectiveFilled(byProtective, update.orderId, fillPrice);
+      const exitFill = update.avgPrice;
+      if (exitFill === undefined || !Number.isFinite(exitFill)) {
+        // An unpriceable protective fill cannot yield a P&L; record loudly and bail (the
+        // reconciler squares the books). Leaving it un-closed is safer than booking a wrong P&L.
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ orderId: update.orderId, positionId: byProtective.id }),
+          null,
+          "protective_fill_no_price",
+        );
+        return;
+      }
+      await this.onProtectiveFilled(byProtective, update.orderId, exitFill);
       return;
     }
 
@@ -124,118 +140,206 @@ export class OrderManager {
   }
 
   /**
-   * Entry fill: place protective SL + target derived from the ACTUAL fill price, promote the
-   * pending row to `open` with the broker-submitted (tick-rounded) protective prices, and
-   * bump today's deployedCapital + tradesCount.
+   * Entry fill: place protective orders, then atomically open the position + bump day state.
+   *
+   * Order is deliberate (C1): place the MANDATORY stop-loss FIRST. Only once a position is
+   * protected (or flattened) do we commit anything. The DB mutations (promote + day_state)
+   * run in one transaction (C2).
    */
-  private async onEntryFilled(
-    positionId: number,
-    entryOrderId: OrderId,
-    fillPrice: number,
-  ): Promise<void> {
-    const pos = positionsRepo.getByEntryOrderId(this.db, entryOrderId);
-    if (!pos || pos.status !== "pending") return; // double-fire guard
-
-    const pct = this.pendingPctByEntryOrderId.get(entryOrderId);
-    if (!pct) {
-      // Should not happen within a process lifetime; without the percentages we cannot
-      // derive protective levels here. Reconciliation (1.11) recovers from symbol config.
+  private async onEntryFilled(pos: PositionRecord, fillPrice: number): Promise<void> {
+    // Derive protective levels from the PERSISTED pcts (restart-safe). A pending row always
+    // has them (insertPending writes them); a null means a corrupt row → flatten + shout.
+    if (pos.slPct === null || pos.targetPct === null) {
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, symbol: pos.symbol }),
+        null,
+        "pending_missing_pcts",
+      );
+      await this.flatten(pos, fillPrice, "pending_missing_pcts");
       return;
     }
 
-    const slLevel = fillPrice * (1 - pct.slPct / 100);
-    const targetLevel = fillPrice * (1 + pct.targetPct / 100);
+    const slLevel = fillPrice * (1 - pos.slPct / 100);
+    const targetLevel = fillPrice * (1 + pos.targetPct / 100);
 
-    // The broker rounds to the symbol's tick before submission and tells us the price it
-    // actually holds. Persist THAT (not the raw level) so the DB matches the live order.
-    const sl = await this.broker.placeStopLoss(pos.symbol, pos.qty, slLevel, pos.product);
-    const target = await this.broker.placeTarget(
-      pos.symbol,
-      pos.qty,
-      targetLevel,
-      pos.product,
-    );
+    // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked long → flatten.
+    let sl;
+    try {
+      sl = await this.broker.placeStopLoss(pos.symbol, pos.qty, slLevel, pos.product);
+    } catch (e) {
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, fillPrice }),
+        null,
+        `stop_loss_place_failed: ${errMsg(e)}`,
+      );
+      await this.flatten(pos, fillPrice, "stop_loss_place_failed");
+      return;
+    }
 
-    positionsRepo.promoteToOpen(this.db, positionId, {
-      entryPrice: fillPrice,
-      slPrice: sl.price,
-      targetPrice: target.price,
-      slOrderId: sl.orderId,
-      targetOrderId: target.orderId,
-      openedAt: this.now(),
-    });
+    // 2. Target. If it fails, the position is STILL protected by its SL → keep it open and
+    //    shout (do not flatten). We persist with the target order id/price absent.
+    let target: { orderId: OrderId; price: number } | null = null;
+    try {
+      target = await this.broker.placeTarget(pos.symbol, pos.qty, targetLevel, pos.product);
+    } catch (e) {
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, symbol: pos.symbol, slOrderId: sl.orderId }),
+        null,
+        `target_place_failed: ${errMsg(e)}`,
+      );
+      // target stays null → open WITH sl, no target.
+    }
 
-    // Capital deployed = qty × actual entry price; one more trade taken today.
+    // 3. Atomic DB commit (C2): promote pending → open + bump deployedCapital/tradesCount.
+    const openedAt = this.now();
     const today = this.today();
-    const day = dayStateRepo.ensureToday(this.db, today);
-    dayStateRepo.update(this.db, today, {
-      deployedCapital: day.deployedCapital + pos.qty * fillPrice,
-      tradesCount: day.tradesCount + 1,
-    });
+    const slPrice = sl.price;
+    const slOrderId = sl.orderId;
+    const targetPrice = target?.price ?? null;
+    const targetOrderId = target?.orderId ?? null;
+    const qty = pos.qty;
+    const positionId = pos.id;
 
-    this.pendingPctByEntryOrderId.delete(entryOrderId);
+    this.db.transaction(() => {
+      positionsRepo.promoteToOpen(this.db, positionId, {
+        entryPrice: fillPrice,
+        slPrice,
+        targetPrice,
+        slOrderId,
+        targetOrderId,
+        openedAt,
+      });
+      const day = dayStateRepo.ensureToday(this.db, today);
+      dayStateRepo.update(this.db, today, {
+        deployedCapital: day.deployedCapital + qty * fillPrice,
+        tradesCount: day.tradesCount + 1,
+      });
+    })();
   }
 
   /**
-   * Protective (SL or target) fill: close the position, cancel the OCO sibling exactly once,
-   * realise P&L = (exitFill − entry)·qty, free the deployed capital, add the P&L to the day,
-   * lock the symbol out for the day on a STOP-LOSS exit only, and halt the day if the
-   * realised loss breaches maxDailyLoss.
+   * Protective (SL or target) fill: cancel the OCO sibling (network, outside the tx), then
+   * atomically close the position + apply the day-state money math + (SL only) the lockout.
    */
   private async onProtectiveFilled(
-    pos: ReturnType<typeof positionsRepo.getOpenByProtectiveOrderId>,
+    pos: PositionRecord,
     filledOrderId: OrderId,
     exitFill: number,
   ): Promise<void> {
-    if (!pos) return;
-    if (pos.entryPrice === null) return; // an open row must have an entry price; corrupt → bail
+    if (pos.entryPrice === null) {
+      // An open row must have an entry price; a null is a corrupt row → shout, do not book.
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, filledOrderId }),
+        null,
+        "open_position_null_entry",
+      );
+      return;
+    }
 
     const isStopLoss = filledOrderId === pos.slOrderId;
     const exitReason = isStopLoss ? "stop_loss" : "target";
     const siblingOrderId = isStopLoss ? pos.targetOrderId : pos.slOrderId;
 
     const pnl = (exitFill - pos.entryPrice) * pos.qty;
+    const cost = pos.entryPrice * pos.qty;
     const closedAt = this.now();
+    const today = this.today();
 
-    // 1. Close the position row (status → closed, exit_reason, pnl, closed_at).
-    positionsRepo.close(this.db, pos.id, exitReason, pnl, closedAt);
-
-    // 2. OCO: cancel the sibling protective order. Guard against the rare race where the
-    //    sibling is already gone (also-filled / already-cancelled) — MockBroker throws on a
-    //    non-OPEN cancel, the live adapter may too, so swallow it. The position is already
-    //    closed, so a failed cancel cannot corrupt our state.
+    // 1. OCO: cancel the sibling protective order (NETWORK — kept OUTSIDE the tx; idempotent,
+    //    best-effort). Guard the race where the sibling is already gone (also-filled/cancelled).
     if (siblingOrderId) {
       try {
         await this.broker.cancelOrder(siblingOrderId);
       } catch {
-        // sibling already terminal — nothing to do.
+        // sibling already terminal — nothing to do; the DB close below is the source of truth.
       }
     }
 
-    // 3. Day-state: free the capital this position had deployed, add the realised P&L.
-    const today = this.today();
-    const day = dayStateRepo.ensureToday(this.db, today);
-    const cost = pos.entryPrice * pos.qty;
-    const newRealizedPnl = day.realizedPnl + pnl;
-    // maxDailyLoss>0 and the cumulative loss reaching/breaching it halts new entries.
+    // 2. Atomic DB commit (C2): close + free capital + add P&L + maybe halt + (SL) lockout.
     const settings = settingsRepo.get(this.db);
-    const halted =
-      day.halted ||
-      (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
-    dayStateRepo.update(this.db, today, {
-      deployedCapital: day.deployedCapital - cost,
-      realizedPnl: newRealizedPnl,
-      halted,
-    });
+    const positionId = pos.id;
+    const symbol = pos.symbol;
+    this.db.transaction(() => {
+      positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
+      const day = dayStateRepo.ensureToday(this.db, today);
+      const newRealizedPnl = day.realizedPnl + pnl;
+      const halted =
+        day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
+      dayStateRepo.update(this.db, today, {
+        deployedCapital: day.deployedCapital - cost,
+        realizedPnl: newRealizedPnl,
+        halted,
+      });
+      // Re-entry lockout — stop-loss exits only (a target exit may re-enter, §6).
+      if (isStopLoss) {
+        lockoutRepo.add(this.db, today, symbol);
+      }
+    })();
+  }
 
-    // 4. Re-entry lockout — stop-loss exits only (a target exit may re-enter, §6).
-    if (isStopLoss) {
-      lockoutRepo.add(this.db, today, pos.symbol);
+  /**
+   * Flatten a just-filled (priced) entry that we could not protect: market-SELL the qty,
+   * then atomically close the row `protect_failed`. The flatten SELL is a network call kept
+   * outside the close tx; if it ALSO fails we still mark the row closed protect_failed (the
+   * reconciler is the backstop) and shout extra-loudly — the worst outcome is a flat-but-
+   * recorded position, never a silently-naked one.
+   */
+  private async flatten(pos: PositionRecord, fillPrice: number, why: string): Promise<void> {
+    const closedAt = this.now();
+    try {
+      await this.broker.placeMarketSell(pos.symbol, pos.qty, pos.product);
+    } catch (e) {
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, why }),
+        null,
+        `flatten_sell_failed: ${errMsg(e)}`,
+      );
     }
+    // Record the position closed (protect_failed) regardless of the SELL outcome so it never
+    // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
+    positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt);
+    auditRepo.append(
+      this.db,
+      "order",
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, fillPrice, why }),
+      "FLATTEN",
+      "protect_failed",
+    );
+  }
+
+  /**
+   * I4: a filled entry with no usable avgPrice. We cannot price it (so cannot set a stop),
+   * cannot book P&L. Flatten on a best-effort basis and shout. We pass entry_price = 0 to the
+   * close (price unknown); the reconciler corrects it from the broker trade book later.
+   */
+  private async flattenUnpriceableEntry(pos: PositionRecord): Promise<void> {
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty }),
+      null,
+      "entry_fill_no_price",
+    );
+    await this.flatten(pos, 0, "entry_fill_no_price");
   }
 
   /** Today's date (YYYY-MM-DD) from the injected clock. */
   private today(): string {
     return this.now().toISOString().slice(0, 10);
   }
+}
+
+/** Compact error message for an audit reason string. */
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }

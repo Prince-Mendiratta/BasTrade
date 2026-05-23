@@ -171,6 +171,20 @@ describe("AngelBroker", () => {
     expect(captured[0]!.body.quantity).toBe("5");
   });
 
+  it("placeMarketSell sends a NORMAL MARKET SELL (flatten / square-off path) and returns the orderid", async () => {
+    const broker = makeBroker();
+    const id = await broker.placeMarketSell("RELIANCE", 10, "MIS");
+    expect(id).toBe("201020000000080");
+    const { body } = captured[0]!;
+    expect(body.variety).toBe("NORMAL");
+    expect(body.ordertype).toBe("MARKET");
+    expect(body.transactiontype).toBe("SELL");
+    expect(body.producttype).toBe("INTRADAY");
+    expect(body.quantity).toBe("10");
+    expect(body.price).toBe("0");
+    expect(body.triggerprice).toBe("0");
+  });
+
   it("placeStopLoss sends STOPLOSS / STOPLOSS_MARKET / SELL with rounded triggerprice and returns the rounded price", async () => {
     const broker = makeBroker();
     const result = await broker.placeStopLoss("RELIANCE", 10, 2478.267, "MIS");
