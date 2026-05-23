@@ -1,0 +1,178 @@
+// AngelBroker — the live Angel One (SmartAPI) implementation of the Broker port.
+//
+// Maps broker-neutral intent to the exact SmartAPI payloads/enums from research §2/§10:
+//   placeMarketBuy → variety NORMAL, ordertype MARKET, BUY, product MIS→INTRADAY/CNC→DELIVERY
+//   placeStopLoss  → variety STOPLOSS, ordertype STOPLOSS_MARKET, SELL, rounded triggerprice
+//   placeTarget    → variety NORMAL, ordertype LIMIT, SELL, rounded price
+//   cancelOrder    → variety MUST match the live order (STOPLOSS to cancel an SL order)
+//
+// Tick rounding (design-spec §16): SL triggerprice and target price are snapped to the
+// symbol's tick (from the resolver) before submission — Angel One rejects off-tick prices.
+//
+// getLtp delegates to an injected LtpSource (the WebSocket warm cache in production, a
+// stub in tests); the REST path here never fetches LTP on the hot path.
+
+import type { Broker, OrderId, BrokerPosition, LtpSource } from "./types.ts";
+import type { Product } from "../engine/types.ts";
+import type { SmartApiRest } from "./smartApiRest.ts";
+import type { InstrumentResolver } from "./instruments.ts";
+import { roundToTick } from "./tick.ts";
+
+// SmartAPI REST endpoints (research §2/§10).
+const PLACE_ORDER = "/rest/secure/angelbroking/order/v1/placeOrder";
+const CANCEL_ORDER = "/rest/secure/angelbroking/order/v1/cancelOrder";
+const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
+
+type Variety = "NORMAL" | "STOPLOSS";
+
+/** SmartAPI producttype enum for our two supported products. */
+function productType(product: Product): "INTRADAY" | "DELIVERY" {
+  return product === "MIS" ? "INTRADAY" : "DELIVERY";
+}
+
+/** Inverse mapping: SmartAPI producttype → our Product (for getPosition rows). */
+function toProduct(producttype: string): Product {
+  return producttype === "DELIVERY" || producttype === "CNC" ? "CNC" : "MIS";
+}
+
+interface PlaceOrderResponse {
+  orderid: string;
+  uniqueorderid?: string;
+  script?: string;
+}
+
+interface PositionRow {
+  tradingsymbol: string;
+  symbolname?: string;
+  netqty: string;
+  producttype: string;
+}
+
+export interface AngelBrokerDeps {
+  rest: SmartApiRest;
+  resolver: InstrumentResolver;
+  ltpSource: LtpSource;
+}
+
+export class AngelBroker implements Broker {
+  private readonly rest: SmartApiRest;
+  private readonly resolver: InstrumentResolver;
+  private readonly ltpSource: LtpSource;
+  /**
+   * orderid → the variety it was placed with. cancelOrder MUST send the matching variety
+   * (research §2), so we remember it. (Lost on restart; recovery from the order book is a
+   * later task — entry-only v1 cancels within the same process lifetime.)
+   */
+  private readonly varietyByOrderId = new Map<OrderId, Variety>();
+
+  constructor(deps: AngelBrokerDeps) {
+    this.rest = deps.rest;
+    this.resolver = deps.resolver;
+    this.ltpSource = deps.ltpSource;
+  }
+
+  async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    const inst = this.resolver.resolve(symbol);
+    const id = await this.place({
+      variety: "NORMAL",
+      ordertype: "MARKET",
+      transactiontype: "BUY",
+      producttype: productType(product),
+      duration: "DAY",
+      price: "0",
+      triggerprice: "0",
+      squareoff: "0",
+      stoploss: "0",
+      quantity: String(qty),
+      tradingsymbol: inst.tradingsymbol,
+      symboltoken: inst.symboltoken,
+      exchange: inst.exchange,
+    });
+    this.varietyByOrderId.set(id, "NORMAL");
+    return id;
+  }
+
+  async placeStopLoss(
+    symbol: string,
+    qty: number,
+    triggerPrice: number,
+    product: Product,
+  ): Promise<OrderId> {
+    const inst = this.resolver.resolve(symbol);
+    const trigger = roundToTick(triggerPrice, inst.tickSize);
+    const id = await this.place({
+      variety: "STOPLOSS",
+      ordertype: "STOPLOSS_MARKET",
+      transactiontype: "SELL",
+      producttype: productType(product),
+      duration: "DAY",
+      price: "0",
+      triggerprice: String(trigger),
+      squareoff: "0",
+      stoploss: "0",
+      quantity: String(qty),
+      tradingsymbol: inst.tradingsymbol,
+      symboltoken: inst.symboltoken,
+      exchange: inst.exchange,
+    });
+    this.varietyByOrderId.set(id, "STOPLOSS");
+    return id;
+  }
+
+  async placeTarget(
+    symbol: string,
+    qty: number,
+    limitPrice: number,
+    product: Product,
+  ): Promise<OrderId> {
+    const inst = this.resolver.resolve(symbol);
+    const price = roundToTick(limitPrice, inst.tickSize);
+    const id = await this.place({
+      variety: "NORMAL",
+      ordertype: "LIMIT",
+      transactiontype: "SELL",
+      producttype: productType(product),
+      duration: "DAY",
+      price: String(price),
+      triggerprice: "0",
+      squareoff: "0",
+      stoploss: "0",
+      quantity: String(qty),
+      tradingsymbol: inst.tradingsymbol,
+      symboltoken: inst.symboltoken,
+      exchange: inst.exchange,
+    });
+    this.varietyByOrderId.set(id, "NORMAL");
+    return id;
+  }
+
+  async cancelOrder(orderId: OrderId): Promise<void> {
+    // variety MUST match the live order; default to NORMAL if we didn't place it.
+    const variety = this.varietyByOrderId.get(orderId) ?? "NORMAL";
+    await this.rest.post<PlaceOrderResponse>(CANCEL_ORDER, { variety, orderid: orderId });
+    this.varietyByOrderId.delete(orderId);
+  }
+
+  getLtp(symbol: string): number {
+    return this.ltpSource.getLtp(symbol);
+  }
+
+  async listOpenPositions(): Promise<BrokerPosition[]> {
+    const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {});
+    if (!rows) return [];
+    return rows
+      .map((r) => ({
+        symbol: r.symbolname ?? r.tradingsymbol,
+        qty: Number(r.netqty),
+        product: toProduct(r.producttype),
+      }))
+      // Only net-long exposure counts as an open position (entry-only, long-only v1).
+      .filter((p) => p.qty > 0);
+  }
+
+  /** POST placeOrder and return the broker order id (research §2). */
+  private async place(payload: Record<string, string>): Promise<OrderId> {
+    const data = await this.rest.post<PlaceOrderResponse>(PLACE_ORDER, payload);
+    return data.orderid;
+  }
+}

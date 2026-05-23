@@ -1,7 +1,7 @@
 /**
  * Broker port — broker-neutral interface for placing and managing orders.
  *
- * Both MockBroker (tests) and AngelBroker (live, via smartapi-javascript) implement
+ * Both MockBroker (tests) and AngelBroker (live, lean fetch + ws path) implement
  * this interface. No Angel-specific concepts (symboltoken, jwt, etc.) appear here —
  * only trading intent.
  */
@@ -19,6 +19,20 @@ export interface BrokerPosition {
   symbol: string;
   qty: number;
   product: Product;
+}
+
+/**
+ * Source of last-traded prices — the warm in-memory feed.
+ *
+ * The Broker's synchronous `getLtp` delegates to an LtpSource so the price feed
+ * (WebSocket cache in production, a stub in tests) is injectable and swappable
+ * independently of the order-placing REST path.
+ *
+ * Contract: `getLtp` throws `Error` if `symbol` has no fresh LTP (unknown symbol,
+ * cold feed, or a stale tick). Callers treat a throw as "no price → skip the trade".
+ */
+export interface LtpSource {
+  getLtp(symbol: string): number;
 }
 
 /**

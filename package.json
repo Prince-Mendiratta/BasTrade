@@ -14,10 +14,12 @@
     "test:e2e": "bun test tests/e2e"
   },
   "dependencies": {
-    "smartapi-javascript": "^1.0.0"
+    "binary-parser": "^2.2.1",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "@types/ws": "^8.5.10",
     "typescript": "^5"
   }
 }
