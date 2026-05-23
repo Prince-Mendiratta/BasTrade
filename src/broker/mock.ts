@@ -90,6 +90,11 @@ export class MockBroker implements Broker {
 
   async cancelOrder(orderId: OrderId): Promise<void> {
     const order = this.findOrder(orderId);
+    if (order.status !== "OPEN") {
+      throw new Error(
+        `MockBroker: cannot cancel order "${orderId}" with status "${order.status}" (only OPEN orders are cancellable)`,
+      );
+    }
     order.status = "CANCELLED";
   }
 

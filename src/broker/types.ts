@@ -28,6 +28,7 @@ export interface BrokerPosition {
 export interface Broker {
   /**
    * Place a market buy order for `qty` shares of `symbol`.
+   * `qty` must be a positive integer.
    * Returns the broker-assigned order id.
    */
   placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId>;
@@ -35,6 +36,7 @@ export interface Broker {
   /**
    * Place a stop-loss (STOPLOSS_MARKET) order.
    * Triggers when the price touches `triggerPrice`.
+   * `qty` must be a positive integer.
    * Returns the broker-assigned order id.
    */
   placeStopLoss(
@@ -46,6 +48,7 @@ export interface Broker {
 
   /**
    * Place a limit sell (target) order at `limitPrice`.
+   * `qty` must be a positive integer.
    * Returns the broker-assigned order id.
    */
   placeTarget(
@@ -72,6 +75,8 @@ export interface Broker {
 
   /**
    * Return all currently open positions held via this broker session.
+   * Implementations must reflect actual net long exposure (real positions held),
+   * not merely pending/unfilled orders.
    */
   listOpenPositions(): Promise<BrokerPosition[]>;
 }

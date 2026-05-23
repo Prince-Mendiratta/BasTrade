@@ -29,7 +29,7 @@ describe("MockBroker", () => {
     await broker.placeMarketBuy("RELIANCE", 10, "MIS");
     const orders = broker.getOrders();
     expect(orders.length).toBe(1);
-    const [order] = orders;
+    const order = orders[0]!;
     expect(order.symbol).toBe("RELIANCE");
     expect(order.qty).toBe(10);
     expect(order.product).toBe("MIS");
@@ -103,9 +103,17 @@ describe("MockBroker", () => {
     await broker.placeMarketBuy("RELIANCE", 10, "MIS");
     const positions = await broker.listOpenPositions();
     expect(positions.length).toBe(1);
-    expect(positions[0].symbol).toBe("RELIANCE");
-    expect(positions[0].qty).toBe(10);
-    expect(positions[0].product).toBe("MIS");
+    const position = positions[0]!;
+    expect(position.symbol).toBe("RELIANCE");
+    expect(position.qty).toBe(10);
+    expect(position.product).toBe("MIS");
+  });
+
+  it("listOpenPositions is empty after cancelling the only open MARKET_BUY", async () => {
+    const id = await broker.placeMarketBuy("RELIANCE", 10, "MIS");
+    await broker.cancelOrder(id);
+    const positions = await broker.listOpenPositions();
+    expect(positions).toEqual([]);
   });
 
   // ── markFilled (test hook) ────────────────────────────────────────────────
