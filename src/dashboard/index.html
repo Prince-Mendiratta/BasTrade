@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BasTrade Control Panel</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Login screen: shown until a valid session cookie is established. -->
+    <main id="login-section" class="login hidden">
+      <form id="login-form" class="card login-card" autocomplete="off">
+        <h1>BasTrade</h1>
+        <p class="muted">Control panel — enter the dashboard password.</p>
+        <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
+        <button type="submit" class="btn primary">Sign in</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </main>
+
+    <!-- Dashboard: shown once authenticated. -->
+    <div id="dashboard" class="hidden">
+      <header class="topbar">
+        <span class="brand">BasTrade</span>
+        <nav class="tabs">
+          <button class="tab active" data-tab="home">Home</button>
+          <button class="tab" data-tab="symbols">Symbols</button>
+          <button class="tab" data-tab="positions">Positions &amp; Log</button>
+          <button class="tab" data-tab="settings">Settings</button>
+          <button class="tab" data-tab="setup">Setup</button>
+          <button class="tab" data-tab="backtest">Backtest</button>
+        </nav>
+        <button id="logout" class="btn ghost">Log out</button>
+      </header>
+
+      <main class="content">
+        <!-- 1. Home / Status -->
+        <section id="section-home" class="tab-panel" data-panel="home">
+          <h2>Status</h2>
+          <div id="status-error" class="error" role="alert"></div>
+          <div class="grid">
+            <div class="card">
+              <h3>Session</h3>
+              <p>SmartAPI session: <span id="status-session" class="badge">—</span></p>
+              <button id="generate-session" class="btn">Generate session</button>
+              <p id="session-result" class="muted small"></p>
+            </div>
+            <div class="card">
+              <h3>Today's capital</h3>
+              <p>Confirmed: <span id="status-capital" class="badge">—</span></p>
+              <input id="capital-amount" type="number" min="1" step="1" placeholder="Total capital (₹)" />
+              <button id="confirm-capital" class="btn">Confirm capital</button>
+              <p id="capital-result" class="muted small"></p>
+            </div>
+            <div class="card">
+              <h3>Kill switch</h3>
+              <p>Trading: <span id="kill-switch-state" class="badge">—</span></p>
+              <button id="kill-switch-toggle" class="btn">Toggle</button>
+              <p class="muted small">Armed = trading allowed. Disarmed = no new entries.</p>
+            </div>
+            <div class="card">
+              <h3>Today</h3>
+              <ul class="kv">
+                <li>Open positions <span id="status-open">—</span></li>
+                <li>Trades <span id="status-trades">—</span></li>
+                <li>Realized P&amp;L <span id="status-pnl">—</span></li>
+                <li>Daily-loss cap <span id="status-maxloss">—</span></li>
+                <li>Halted <span id="status-halted">—</span></li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>Market clock (IST)</h3>
+              <p class="big" id="status-clock">—</p>
+              <p>Market: <span id="status-market" class="badge">—</span></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Symbols -->
+        <section id="section-symbols" class="tab-panel hidden" data-panel="symbols">
+          <h2>Symbols</h2>
+          <div id="symbols-error" class="error" role="alert"></div>
+          <table id="symbols-table" class="data">
+            <thead>
+              <tr>
+                <th>Symbol</th><th>Enabled</th><th>Product</th><th>Qty</th>
+                <th>SL %</th><th>Target %</th><th>Band −%</th><th>Band +%</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="symbols-body"></tbody>
+          </table>
+          <h3>Add / update symbol</h3>
+          <form id="add-symbol" class="form-row">
+            <input name="symbol" placeholder="SYMBOL" />
+            <select name="product"><option value="MIS">MIS</option><option value="CNC">CNC</option></select>
+            <input name="qty" type="number" min="1" step="1" placeholder="Qty" />
+            <input name="slPct" type="number" min="0" step="0.1" placeholder="SL %" value="1" />
+            <input name="targetPct" type="number" min="0" step="0.1" placeholder="Target %" value="2" />
+            <input name="bandLowerPct" type="number" min="0" step="0.1" placeholder="Band −%" value="0" />
+            <input name="bandUpperPct" type="number" min="0" step="0.1" placeholder="Band +%" value="50" />
+            <button type="submit" class="btn primary">Save</button>
+          </form>
+        </section>
+
+        <!-- 3. Positions & Log -->
+        <section id="section-positions" class="tab-panel hidden" data-panel="positions">
+          <h2>Positions &amp; Log</h2>
+          <h3>Active positions</h3>
+          <table class="data">
+            <thead><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>SL</th><th>Target</th><th>Product</th></tr></thead>
+            <tbody id="active-body"></tbody>
+          </table>
+          <h3>Recently closed</h3>
+          <table class="data">
+            <thead><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Exit reason</th><th>P&amp;L</th><th>Closed</th></tr></thead>
+            <tbody id="closed-body"></tbody>
+          </table>
+          <h3>Audit log</h3>
+          <table class="data">
+            <thead><tr><th>Time</th><th>Type</th><th>Decision</th><th>Reason</th></tr></thead>
+            <tbody id="log-body"></tbody>
+          </table>
+        </section>
+
+        <!-- 4. Settings -->
+        <section id="section-settings" class="tab-panel hidden" data-panel="settings">
+          <h2>Settings</h2>
+          <div id="settings-error" class="error" role="alert"></div>
+          <form id="settings-form" class="form-grid">
+            <label>Max open positions <input name="maxOpenPositions" type="number" min="1" step="1" /></label>
+            <label>Max daily loss (₹) <input name="maxDailyLoss" type="number" min="0" step="1" /></label>
+            <label>Trading start <input name="tradingStart" type="text" placeholder="09:15" /></label>
+            <label>Trading end <input name="tradingEnd" type="text" placeholder="15:15" /></label>
+            <label>Webhook secret <input name="webhookSecret" type="text" /></label>
+            <button type="submit" class="btn primary">Save settings</button>
+          </form>
+          <p id="settings-result" class="muted small"></p>
+          <div class="card note">
+            <h3>Change password</h3>
+            <p class="muted">The dashboard password is set via the <code>DASHBOARD_PASSWORD</code> environment variable. To change it, update the server's <code>.env</code> and restart.</p>
+          </div>
+          <div class="card note">
+            <h3>SmartAPI credentials</h3>
+            <p class="muted">Angel One credentials (<code>ANGEL_API_KEY</code>, <code>ANGEL_CLIENT_CODE</code>, <code>ANGEL_MPIN</code>, <code>ANGEL_TOTP_SECRET</code>) are read from the server environment and never displayed here.</p>
+          </div>
+        </section>
+
+        <!-- 5. Setup helper -->
+        <section id="section-setup" class="tab-panel hidden" data-panel="setup">
+          <h2>Setup helper</h2>
+          <h3>Webhook URL</h3>
+          <p class="muted">Point your TradingView alert at this endpoint:</p>
+          <div class="copy-row"><code id="webhook-url"></code><button class="btn ghost" data-copy="webhook-url">Copy</button></div>
+          <h3>Alert message (copy-paste JSON)</h3>
+          <p class="muted">Use this as the TradingView alert message. The <code>secret</code> must match your settings' webhook secret.</p>
+          <div class="copy-row"><pre id="alert-json" class="code-block"></pre><button class="btn ghost" data-copy="alert-json">Copy</button></div>
+        </section>
+
+        <!-- 6. Backtest (Phase 2 placeholder) -->
+        <section id="section-backtest" class="tab-panel hidden" data-panel="backtest">
+          <h2>Backtest</h2>
+          <div class="card placeholder">
+            <p class="big">Coming soon</p>
+            <p class="muted">Execution-replay backtesting over a date range (trade log, P&amp;L, stats) lands in Phase 2.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

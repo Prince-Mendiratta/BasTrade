@@ -1,0 +1,336 @@
+// BasTrade dashboard — vanilla JS, no framework, no build step. Talks to the gated JSON API
+// (src/server/dashboard.ts) over fetch. The HttpOnly session cookie is sent automatically on
+// same-origin requests, so we never touch the cookie or password in JS beyond the login POST.
+
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+/** fetch JSON helper; throws on a non-2xx with the server's error string when present. */
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: opts.body ? { "content-type": "application/json" } : undefined,
+    ...opts,
+  });
+  if (res.status === 401) {
+    // Session expired / not logged in → drop back to the login screen.
+    showLogin();
+    throw new Error("unauthorized");
+  }
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* no body */
+  }
+  if (!res.ok) {
+    throw new Error((body && body.error) || `request failed (${res.status})`);
+  }
+  return body;
+}
+
+const get = (p) => api(p);
+const post = (p, body) => api(p, { method: "POST", body: JSON.stringify(body || {}) });
+const put = (p, body) => api(p, { method: "PUT", body: JSON.stringify(body || {}) });
+const del = (p) => api(p, { method: "DELETE" });
+
+// ── view switching ───────────────────────────────────────────────────────────
+
+function showLogin() {
+  $("login-section").classList.remove("hidden");
+  $("dashboard").classList.add("hidden");
+}
+
+function showDashboard() {
+  $("login-section").classList.add("hidden");
+  $("dashboard").classList.remove("hidden");
+  refreshAll();
+}
+
+function selectTab(name) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.dataset.panel !== name));
+}
+
+// ── auth ───────────────────────────────────────────────────────────────────────
+
+async function doLogin(e) {
+  e.preventDefault();
+  $("login-error").textContent = "";
+  try {
+    await post("/api/login", { password: $("password").value });
+    $("password").value = "";
+    showDashboard();
+  } catch (err) {
+    $("login-error").textContent = "Invalid password.";
+  }
+}
+
+async function doLogout() {
+  try {
+    await post("/api/logout");
+  } catch {
+    /* ignore */
+  }
+  showLogin();
+}
+
+// ── home / status ───────────────────────────────────────────────────────────────
+
+function badge(el, ok, okText, badText) {
+  el.textContent = ok ? okText : badText;
+  el.className = "badge " + (ok ? "good" : "bad");
+}
+
+async function refreshStatus() {
+  $("status-error").textContent = "";
+  try {
+    const s = await get("/api/status");
+    badge($("status-session"), s.sessionValid, "valid", "not set");
+    badge($("status-capital"), s.capitalConfirmed, "yes", "no");
+    badge($("kill-switch-state"), s.killSwitch, "ARMED", "DISARMED");
+    badge($("status-market"), s.marketOpen, "open", "closed");
+    $("status-open").textContent = s.openPositions;
+    $("status-trades").textContent = s.tradesCount;
+    $("status-pnl").textContent = `₹${s.realizedPnl}`;
+    $("status-maxloss").textContent = s.maxDailyLoss ? `₹${s.maxDailyLoss}` : "off";
+    const halted = $("status-halted");
+    halted.textContent = s.halted ? "HALTED" : "no";
+    halted.className = "badge " + (s.halted ? "bad" : "good");
+    $("status-clock").textContent = s.nowIst;
+  } catch (err) {
+    if (err.message !== "unauthorized") $("status-error").textContent = err.message;
+  }
+}
+
+async function generateSession() {
+  $("session-result").textContent = "Generating…";
+  try {
+    const r = await post("/api/session");
+    $("session-result").textContent = r.ok ? `Session generated ${r.generatedAt || ""}` : "Failed.";
+  } catch (err) {
+    $("session-result").textContent = err.message;
+  }
+  refreshStatus();
+}
+
+async function confirmCapital() {
+  const amount = Number($("capital-amount").value);
+  $("capital-result").textContent = "";
+  try {
+    await post("/api/capital", { amount });
+    $("capital-result").textContent = `Confirmed ₹${amount}.`;
+  } catch (err) {
+    $("capital-result").textContent = err.message;
+  }
+  refreshStatus();
+}
+
+async function toggleKillSwitch() {
+  try {
+    const s = await get("/api/status");
+    await post("/api/kill-switch", { armed: !s.killSwitch });
+  } catch (err) {
+    if (err.message !== "unauthorized") $("status-error").textContent = err.message;
+  }
+  refreshStatus();
+}
+
+// ── symbols ───────────────────────────────────────────────────────────────────
+
+function cell(text) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  return td;
+}
+
+async function refreshSymbols() {
+  $("symbols-error").textContent = "";
+  try {
+    const { symbols } = await get("/api/symbols");
+    const body = $("symbols-body");
+    body.innerHTML = "";
+    for (const sym of symbols) {
+      const tr = document.createElement("tr");
+      tr.append(
+        cell(sym.symbol),
+        cell(sym.enabled ? "on" : "off"),
+        cell(sym.product),
+        cell(sym.qty),
+        cell(sym.slPct),
+        cell(sym.targetPct),
+        cell(sym.bandLowerPct),
+        cell(sym.bandUpperPct),
+      );
+      const actions = document.createElement("td");
+      const toggle = document.createElement("button");
+      toggle.className = "btn ghost small";
+      toggle.textContent = sym.enabled ? "Disable" : "Enable";
+      toggle.onclick = async () => {
+        await post(`/api/symbols/${encodeURIComponent(sym.symbol)}/enabled`, { enabled: !sym.enabled });
+        refreshSymbols();
+      };
+      const remove = document.createElement("button");
+      remove.className = "btn danger small";
+      remove.textContent = "Remove";
+      remove.onclick = async () => {
+        if (!confirm(`Remove ${sym.symbol}?`)) return;
+        await del(`/api/symbols/${encodeURIComponent(sym.symbol)}`);
+        refreshSymbols();
+      };
+      actions.append(toggle, remove);
+      tr.append(actions);
+      body.append(tr);
+    }
+  } catch (err) {
+    if (err.message !== "unauthorized") $("symbols-error").textContent = err.message;
+  }
+}
+
+async function addSymbol(e) {
+  e.preventDefault();
+  const f = e.target;
+  const cfg = {
+    symbol: f.symbol.value.trim().toUpperCase(),
+    enabled: true,
+    product: f.product.value,
+    qty: Number(f.qty.value),
+    slPct: Number(f.slPct.value),
+    targetPct: Number(f.targetPct.value),
+    bandLowerPct: Number(f.bandLowerPct.value),
+    bandUpperPct: Number(f.bandUpperPct.value),
+  };
+  try {
+    await post("/api/symbols", cfg);
+    f.symbol.value = "";
+    refreshSymbols();
+  } catch (err) {
+    $("symbols-error").textContent = err.message;
+  }
+}
+
+// ── positions & log ─────────────────────────────────────────────────────────────
+
+async function refreshPositions() {
+  try {
+    const { active, closed } = await get("/api/positions");
+    const ab = $("active-body");
+    ab.innerHTML = "";
+    for (const p of active) {
+      const tr = document.createElement("tr");
+      tr.append(cell(p.symbol), cell(p.qty), cell(p.entryPrice), cell(p.slPrice), cell(p.targetPrice), cell(p.product));
+      ab.append(tr);
+    }
+    const cb = $("closed-body");
+    cb.innerHTML = "";
+    for (const p of closed) {
+      const tr = document.createElement("tr");
+      tr.append(cell(p.symbol), cell(p.qty), cell(p.entryPrice), cell(p.exitReason), cell(p.pnl), cell(p.closedAt));
+      cb.append(tr);
+    }
+  } catch (err) {
+    if (err.message === "unauthorized") return;
+  }
+}
+
+async function refreshLog() {
+  try {
+    const { entries } = await get("/api/log?limit=100");
+    const lb = $("log-body");
+    lb.innerHTML = "";
+    for (const e of entries) {
+      const tr = document.createElement("tr");
+      tr.append(cell(e.ts), cell(e.type), cell(e.decision || ""), cell(e.reason || ""));
+      lb.append(tr);
+    }
+  } catch (err) {
+    if (err.message === "unauthorized") return;
+  }
+}
+
+// ── settings ─────────────────────────────────────────────────────────────────
+
+async function refreshSettings() {
+  $("settings-error").textContent = "";
+  try {
+    const { settings } = await get("/api/settings");
+    const f = $("settings-form");
+    f.maxOpenPositions.value = settings.maxOpenPositions;
+    f.maxDailyLoss.value = settings.maxDailyLoss;
+    f.tradingStart.value = settings.tradingStart;
+    f.tradingEnd.value = settings.tradingEnd;
+    f.webhookSecret.value = settings.webhookSecret;
+    refreshSetupHelper(settings.webhookSecret);
+  } catch (err) {
+    if (err.message !== "unauthorized") $("settings-error").textContent = err.message;
+  }
+}
+
+async function saveSettings(e) {
+  e.preventDefault();
+  const f = e.target;
+  $("settings-result").textContent = "";
+  try {
+    await put("/api/settings", {
+      maxOpenPositions: Number(f.maxOpenPositions.value),
+      maxDailyLoss: Number(f.maxDailyLoss.value),
+      tradingStart: f.tradingStart.value,
+      tradingEnd: f.tradingEnd.value,
+      webhookSecret: f.webhookSecret.value,
+    });
+    $("settings-result").textContent = "Saved.";
+    refreshSetupHelper(f.webhookSecret.value);
+  } catch (err) {
+    $("settings-error").textContent = err.message;
+  }
+}
+
+// ── setup helper ───────────────────────────────────────────────────────────────
+
+function refreshSetupHelper(webhookSecret) {
+  const url = `${location.origin}/webhook`;
+  $("webhook-url").textContent = url;
+  const alert = {
+    secret: webhookSecret || "<your-webhook-secret>",
+    symbol: "{{ticker}}",
+    price: "{{close}}",
+    barTime: "{{timenow}}",
+    action: "BUY",
+  };
+  $("alert-json").textContent = JSON.stringify(alert, null, 2);
+}
+
+function copyTarget(id) {
+  const text = $(id).textContent;
+  navigator.clipboard && navigator.clipboard.writeText(text);
+}
+
+// ── refresh orchestration ─────────────────────────────────────────────────────
+
+function refreshAll() {
+  refreshStatus();
+  refreshSymbols();
+  refreshPositions();
+  refreshLog();
+  refreshSettings();
+}
+
+// ── wiring ───────────────────────────────────────────────────────────────────
+
+function init() {
+  $("login-form").addEventListener("submit", doLogin);
+  $("logout").addEventListener("click", doLogout);
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTab(t.dataset.tab)));
+  $("generate-session").addEventListener("click", generateSession);
+  $("confirm-capital").addEventListener("click", confirmCapital);
+  $("kill-switch-toggle").addEventListener("click", toggleKillSwitch);
+  $("add-symbol").addEventListener("submit", addSymbol);
+  $("settings-form").addEventListener("submit", saveSettings);
+  document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", () => copyTarget(b.dataset.copy)));
+
+  // Probe the session: if /api/status is reachable we're already authed, else show login.
+  get("/api/status").then(showDashboard).catch(() => showLogin());
+}
+
+document.addEventListener("DOMContentLoaded", init);

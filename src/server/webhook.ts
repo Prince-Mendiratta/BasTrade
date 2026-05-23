@@ -47,6 +47,7 @@ import {
   type AuthConfig,
 } from "./auth.ts";
 import { handleDashboardApi } from "./dashboard.ts";
+import { serveStatic } from "./static.ts";
 import { config } from "../config.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
@@ -224,31 +225,38 @@ export function createApp(deps: AppDeps): App {
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
 
-    if (req.method === "POST" && pathname === "/api/logout") {
-      return handleLogout(req);
-    }
-
-    // Dashboard JSON API (symbols / settings / kill-switch / status / positions / log).
-    const dash = await handleDashboardApi(req, pathname, { db, broker, now });
-    if (dash) return dash;
-
-    if (pathname === "/api/capital" && req.method === "POST") {
-      return handleCapital(req, { db, now });
-    }
-
-    if (pathname === "/api/session" && req.method === "POST") {
-      if (!deps.sessionRest || !deps.totpProvider || !deps.sessionCredentials) {
-        return Response.json({ ok: false, error: "session_not_configured" }, { status: 503 });
+    // Any throw in a gated handler (e.g. a missing settings row on a fresh DB) must surface
+    // as clean JSON, not Bun's HTML fallback page — the dashboard JS parses res.json().
+    try {
+      if (req.method === "POST" && pathname === "/api/logout") {
+        return handleLogout(req);
       }
-      return handleSession({
-        db,
-        rest: deps.sessionRest,
-        totpProvider: deps.totpProvider,
-        credentials: deps.sessionCredentials,
-      });
-    }
 
-    return new Response("Not found", { status: 404 });
+      // Dashboard JSON API (symbols / settings / kill-switch / status / positions / log).
+      const dash = await handleDashboardApi(req, pathname, { db, broker, now });
+      if (dash) return dash;
+
+      if (pathname === "/api/capital" && req.method === "POST") {
+        return handleCapital(req, { db, now });
+      }
+
+      if (pathname === "/api/session" && req.method === "POST") {
+        if (!deps.sessionRest || !deps.totpProvider || !deps.sessionCredentials) {
+          return Response.json({ ok: false, error: "session_not_configured" }, { status: 503 });
+        }
+        return handleSession({
+          db,
+          rest: deps.sessionRest,
+          totpProvider: deps.totpProvider,
+          credentials: deps.sessionCredentials,
+        });
+      }
+
+      return new Response("Not found", { status: 404 });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return Response.json({ ok: false, error: message }, { status: 500 });
+    }
   }
 
   async function fetch(req: Request): Promise<Response> {
@@ -271,6 +279,10 @@ export function createApp(deps: AppDeps): App {
     if (pathname.startsWith("/api/")) {
       return handleApi(req, pathname);
     }
+
+    // ── Static dashboard UI (public shell; all data calls it makes are gated) ──
+    const asset = serveStatic(req.method, pathname);
+    if (asset) return asset;
 
     return new Response("Not found", { status: 404 });
   }

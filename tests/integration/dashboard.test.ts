@@ -302,6 +302,18 @@ describe("dashboard auth + JSON API", () => {
     expect(Array.isArray(logBody.entries)).toBe(true);
   });
 
+  it("returns clean JSON (not a crash page) when a gated handler throws", async () => {
+    // Drop the settings row so settingsRepo.get throws inside /api/status; the gated handler
+    // must surface a JSON 500, not Bun's HTML fallback (the dashboard JS parses res.json()).
+    db.query("DELETE FROM settings WHERE id = 1").run();
+    const cookie = (await login())!;
+    const res = await authed(cookie, "/api/status");
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    const body = (await res.json()) as { ok: boolean };
+    expect(body.ok).toBe(false);
+  });
+
   // ── (f) existing routes are now gated ─────────────────────────────────────────
 
   it("gates the existing /api/session and /api/capital behind auth", async () => {
