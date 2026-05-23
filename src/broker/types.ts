@@ -1,0 +1,77 @@
+/**
+ * Broker port — broker-neutral interface for placing and managing orders.
+ *
+ * Both MockBroker (tests) and AngelBroker (live, via smartapi-javascript) implement
+ * this interface. No Angel-specific concepts (symboltoken, jwt, etc.) appear here —
+ * only trading intent.
+ */
+
+import type { Product } from "../engine/types.ts";
+
+/** Opaque string alias for a broker-assigned order id. */
+export type OrderId = string;
+
+/**
+ * Minimal open position shape returned by listOpenPositions().
+ * The real broker adapter maps the SmartAPI response to this shape.
+ */
+export interface BrokerPosition {
+  symbol: string;
+  qty: number;
+  product: Product;
+}
+
+/**
+ * Broker port — all network-bound methods are async.
+ * getLtp is synchronous because it reads from a warm in-memory feed (no I/O on hot path).
+ */
+export interface Broker {
+  /**
+   * Place a market buy order for `qty` shares of `symbol`.
+   * Returns the broker-assigned order id.
+   */
+  placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId>;
+
+  /**
+   * Place a stop-loss (STOPLOSS_MARKET) order.
+   * Triggers when the price touches `triggerPrice`.
+   * Returns the broker-assigned order id.
+   */
+  placeStopLoss(
+    symbol: string,
+    qty: number,
+    triggerPrice: number,
+    product: Product,
+  ): Promise<OrderId>;
+
+  /**
+   * Place a limit sell (target) order at `limitPrice`.
+   * Returns the broker-assigned order id.
+   */
+  placeTarget(
+    symbol: string,
+    qty: number,
+    limitPrice: number,
+    product: Product,
+  ): Promise<OrderId>;
+
+  /**
+   * Cancel an open order by its id.
+   * Resolves when the cancellation request has been acknowledged.
+   */
+  cancelOrder(orderId: OrderId): Promise<void>;
+
+  /**
+   * Return the last traded price for `symbol` from the warm in-memory feed.
+   *
+   * Contract: throws `Error` if `symbol` has never had an LTP set (unknown symbol).
+   * Callers (e.g. the price-band guard) must handle this by treating it as a missing
+   * LTP and skipping the trade rather than crashing the process.
+   */
+  getLtp(symbol: string): number;
+
+  /**
+   * Return all currently open positions held via this broker session.
+   */
+  listOpenPositions(): Promise<BrokerPosition[]>;
+}
