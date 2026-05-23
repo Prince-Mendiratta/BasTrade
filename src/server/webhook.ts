@@ -4,19 +4,34 @@
 // index.ts (production) and tests (MockBroker + in-memory sqlite) construct the app
 // the same way. index.ts stays thin — all routing logic lives here.
 //
-// SKELETON (Task 0.6): only signal + settings + symbolConfig drive the decision today
-// (decide's skeleton path). market/openPositions/day are reasonable placeholders that
-// Phase 1 will fully wire (the full §7 gauntlet is Task 1.2). On a PLACE we place the
-// MARKET BUY and — because a market order fills near-instantly — simulate the fill at
-// the warm LTP, then place protective orders and persist the position.
+// Flow (Task 1.3): parse → audit(webhook) → idempotency gate → assemble REAL engine
+// inputs from the repos → decide() (the full §7 gauntlet) → on PLACE, place the MARKET
+// BUY, simulate the near-instant fill at the warm LTP, place protective orders, persist.
+//
+// Idempotency-gate placement: it sits right after parsing, BEFORE decide() (which is
+// where the secret is validated). So a bad-secret REPLAY consumes the key — explicitly
+// accepted per the build plan: a forged/replayed key being burned is harmless because
+// the secret check still blocks the trade.
 //
 // Persistence + row-mapping go through the typed repositories (Task 1.1).
+//
+// Fill-price note (still a placeholder): a MARKET order's real fill price is NOT the
+// LTP. onEntryFilled is driven by the warm LTP here; the real async fill confirmation
+// from the broker is a later task. The gap is slippage (design-spec §11, §15).
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
-import { settingsRepo, symbolsRepo, auditRepo } from "../store/repositories.ts";
+import {
+  settingsRepo,
+  symbolsRepo,
+  auditRepo,
+  positionsRepo,
+  dayStateRepo,
+  lockoutRepo,
+  idempotencyRepo,
+} from "../store/repositories.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -63,6 +78,15 @@ export function createApp(deps: AppDeps): App {
     const signal = parseSignal(body);
     auditRepo.append(db, "webhook", JSON.stringify(body), null, null);
 
+    // Idempotency gate (§7 step 3) — the one STATEFUL step, kept out of the pure engine.
+    // Key = symbol+action+barTime. Atomic INSERT OR IGNORE; a duplicate short-circuits
+    // here WITHOUT calling decide() or the broker.
+    const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
+    if (!idempotencyRepo.tryInsert(db, idemKey)) {
+      auditRepo.append(db, "decision", JSON.stringify(body), "SKIP", "duplicate");
+      return Response.json({ ok: true, decision: "SKIP", reason: "duplicate" });
+    }
+
     // Settings (single row id=1). A missing row is a misconfiguration, not a skip.
     let settings;
     try {
@@ -73,28 +97,32 @@ export function createApp(deps: AppDeps): App {
     }
 
     const symbolConfig = symbolsRepo.get(db, signal.symbol);
+    const nowDate = now();
 
-    // Phase-0 placeholders for inputs the skeleton decide() doesn't yet use.
-    // Task 1.3 wires these (DayState, openPositions, idempotency) for the full gauntlet.
-    let ltp = signal.price;
+    // LTP from the warm in-memory feed. If the symbol is unknown / the feed is cold,
+    // getLtp throws — we must NOT fabricate a price that could pass the band guard, so
+    // we pass NaN, which makes decide() fail safe to outside_price_band.
+    let ltp: number;
     try {
       ltp = broker.getLtp(signal.symbol);
     } catch {
-      // Unknown symbol in the warm feed — fall back to the signal's reference price.
+      ltp = NaN;
     }
-    const nowDate = now();
     const market: MarketContext = { ltp, now: nowDate };
+
+    // Real DayState: persisted fields from day_state (ensuring today's row exists), with
+    // stoppedOutToday assembled from the day_lockout table.
+    const today = nowDate.toISOString().slice(0, 10);
+    const persistedDay = dayStateRepo.ensureToday(db, today);
     const day: DayState = {
-      date: nowDate.toISOString().slice(0, 10),
-      realizedPnl: 0,
-      deployedCapital: 0,
-      tradesCount: 0,
-      halted: false,
-      capitalConfirmed: true,
-      stoppedOutToday: [],
+      ...persistedDay,
+      stoppedOutToday: lockoutRepo.listSymbols(db, today),
     };
 
-    const decision = decide(signal, market, symbolConfig, settings, [], day);
+    // Real open positions from the store.
+    const openPositions = positionsRepo.getOpen(db);
+
+    const decision = decide(signal, market, symbolConfig, settings, openPositions, day);
     auditRepo.append(
       db,
       "decision",
@@ -109,13 +137,9 @@ export function createApp(deps: AppDeps): App {
 
     // PLACE: market order fills near-instantly → place protective OCO + persist.
     const { entryOrderId, context } = await orderManager.placeEntry(decision.order);
-    // TODO(Task 1.x): SKELETON PLACEHOLDER — a MARKET order's real fill price is NOT the
-    // LTP. The gap between the warm LTP and the actual execution price is slippage
-    // (see design-spec §11 backtesting, §15 risks). When the real async fill confirmation
-    // arrives from the broker, onEntryFilled MUST be driven by the broker's actual fill
-    // price, not market.ltp — otherwise SL/target levels (and PnL) are computed off a
-    // fictional price.
-    const fillPrice = market.ltp; // skeleton: assume fill at the warm LTP.
+    // TODO(later task): drive onEntryFilled from the broker's ACTUAL async fill price,
+    // not the warm LTP (see the fill-price note at the top of this file).
+    const fillPrice = market.ltp; // placeholder: assume fill at the warm LTP.
     await orderManager.onEntryFilled(context, fillPrice);
     auditRepo.append(
       db,

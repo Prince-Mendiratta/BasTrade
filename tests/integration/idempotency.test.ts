@@ -1,0 +1,191 @@
+// Task 1.3 — Idempotency gate + real engine inputs (webhook integration).
+// Written BEFORE implementation (TDD: red → green).
+//
+// Covers:
+//   1. The dedup gate: posting the SAME alert (symbol+action+barTime) twice places
+//      exactly one order + persists exactly one position; the second is SKIP `duplicate`.
+//   2. A different barTime is NOT a duplicate (the key includes barTime).
+//   3. End-to-end gauntlet skips wired from REAL repo state (kill_switch_off,
+//      stopped_out_today) prevent an order via the webhook.
+//   4. Real openPositions are assembled from positionsRepo (a 2nd symbol after one
+//      open position respects max_open_positions).
+//   5. Unknown symbol (no warm LTP) fails safe to outside_price_band — never trades.
+
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { openDb } from "../../src/store/db.ts";
+import { MockBroker } from "../../src/broker/mock.ts";
+import { createApp } from "../../src/server/webhook.ts";
+import { settingsRepo, lockoutRepo, dayStateRepo } from "../../src/store/repositories.ts";
+
+const SECRET = "shared-secret";
+// 04:30 UTC = 10:00 IST — inside trading hours; same calendar day as the lockout dates.
+const NOW = new Date("2026-05-23T04:30:00.000Z");
+const TODAY = "2026-05-23";
+
+function seed(db: Database): void {
+  db.query(
+    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret)
+     VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?)`,
+  ).run(SECRET);
+  db.query(
+    `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
+     VALUES ('RELIANCE', 1, 'MIS', 10, 1.0, 2.0, 0.0, 50.0)`,
+  ).run();
+  db.query(
+    `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
+     VALUES ('TCS', 1, 'MIS', 10, 1.0, 2.0, 0.0, 50.0)`,
+  ).run();
+  // Today's capital must be confirmed for the gauntlet to allow trading.
+  dayStateRepo.ensureToday(db, TODAY);
+  dayStateRepo.update(db, TODAY, { capitalConfirmed: true });
+}
+
+describe("POST /webhook — idempotency + real engine inputs", () => {
+  let db: Database;
+  let broker: MockBroker;
+  let fetch: (req: Request) => Promise<Response>;
+
+  beforeEach(() => {
+    db = openDb(":memory:");
+    broker = new MockBroker();
+    seed(db);
+    broker.setLtp("RELIANCE", 2500);
+    broker.setLtp("TCS", 3500);
+    fetch = createApp({ broker, db, now: () => NOW }).fetch;
+  });
+
+  afterEach(() => db.close());
+
+  function post(body: unknown): Promise<Response> {
+    return fetch(
+      new Request("http://localhost/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  const alert = {
+    secret: SECRET,
+    symbol: "RELIANCE",
+    price: 2500,
+    barTime: "1716450900",
+    action: "BUY",
+  };
+
+  function countMarketBuys(): number {
+    return broker.getOrders().filter((o) => o.type === "MARKET_BUY").length;
+  }
+
+  function countOpenPositions(): number {
+    return db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='open'")
+      .get()!.n;
+  }
+
+  it("first POST places an order + persists one position", async () => {
+    const res = await post(alert);
+    const body = (await res.json()) as { decision: string };
+    expect(body.decision).toBe("PLACE");
+    expect(countMarketBuys()).toBe(1);
+    expect(countOpenPositions()).toBe(1);
+  });
+
+  it("second identical POST is SKIP duplicate: no 2nd order, still one position", async () => {
+    await post(alert);
+    const res2 = await post(alert);
+    const body2 = (await res2.json()) as { decision: string; reason?: string };
+
+    expect(body2.decision).toBe("SKIP");
+    expect(body2.reason).toBe("duplicate");
+    expect(countMarketBuys()).toBe(1); // no second order
+    expect(countOpenPositions()).toBe(1); // only one position
+
+    // An audit row recorded the duplicate skip.
+    const dupRows = db
+      .query<{ n: number }, []>(
+        "SELECT COUNT(*) AS n FROM audit_log WHERE reason='duplicate'",
+      )
+      .get()!.n;
+    expect(dupRows).toBeGreaterThanOrEqual(1);
+  });
+
+  it("the idempotency key includes barTime: a different bar is NOT a duplicate", async () => {
+    await post(alert);
+    // Same symbol+action, different barTime → new key → not deduped. But RELIANCE now
+    // has an open position, so this is SKIP position_exists (NOT duplicate) — proving
+    // the gate let it past the dedup check.
+    const res2 = await post({ ...alert, barTime: "1716450960" });
+    const body2 = (await res2.json()) as { decision: string; reason?: string };
+    expect(body2.decision).toBe("SKIP");
+    expect(body2.reason).toBe("position_exists");
+  });
+
+  it("kill_switch_off (real settings) prevents an order end-to-end", async () => {
+    settingsRepo.update(db, { killSwitch: false });
+    const res = await post(alert);
+    const body = (await res.json()) as { decision: string; reason?: string };
+    expect(body.decision).toBe("SKIP");
+    expect(body.reason).toBe("kill_switch_off");
+    expect(countMarketBuys()).toBe(0);
+  });
+
+  it("stopped_out_today (real lockout repo) prevents an order end-to-end", async () => {
+    lockoutRepo.add(db, TODAY, "RELIANCE");
+    const res = await post(alert);
+    const body = (await res.json()) as { decision: string; reason?: string };
+    expect(body.decision).toBe("SKIP");
+    expect(body.reason).toBe("stopped_out_today");
+    expect(countMarketBuys()).toBe(0);
+  });
+
+  it("capital_not_confirmed (real day_state) prevents an order end-to-end", async () => {
+    dayStateRepo.update(db, TODAY, { capitalConfirmed: false });
+    const res = await post(alert);
+    const body = (await res.json()) as { decision: string; reason?: string };
+    expect(body.decision).toBe("SKIP");
+    expect(body.reason).toBe("capital_not_confirmed");
+    expect(countMarketBuys()).toBe(0);
+  });
+
+  it("real openPositions feed max_positions: 2nd symbol blocked at the cap", async () => {
+    settingsRepo.update(db, { maxOpenPositions: 1 });
+    // First fills RELIANCE → 1 open position.
+    await post(alert);
+    expect(countOpenPositions()).toBe(1);
+    // TCS now hits the cap (1 open >= max 1).
+    const res = await post({
+      secret: SECRET,
+      symbol: "TCS",
+      price: 3500,
+      barTime: "1716450900",
+      action: "BUY",
+    });
+    const body = (await res.json()) as { decision: string; reason?: string };
+    expect(body.decision).toBe("SKIP");
+    expect(body.reason).toBe("max_positions");
+  });
+
+  it("unknown symbol (no warm LTP) fails safe to outside_price_band, never trades", async () => {
+    // INFY has no symbol config — but symbol_not_allowed would fire first. Use a
+    // configured symbol with no LTP set: getLtp throws → ltp NaN → band fail-safe.
+    db.query(
+      `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
+       VALUES ('WIPRO', 1, 'MIS', 10, 1.0, 2.0, 0.0, 50.0)`,
+    ).run();
+    // No broker.setLtp("WIPRO", ...) — feed is cold for it.
+    const res = await post({
+      secret: SECRET,
+      symbol: "WIPRO",
+      price: 500,
+      barTime: "1716450900",
+      action: "BUY",
+    });
+    const body = (await res.json()) as { decision: string; reason?: string };
+    expect(body.decision).toBe("SKIP");
+    expect(body.reason).toBe("outside_price_band");
+    expect(countMarketBuys()).toBe(0);
+  });
+});

@@ -12,8 +12,11 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
+import { dayStateRepo } from "../../src/store/repositories.ts";
 
 const SECRET = "shared-secret";
+// Matches the pinned clock below (04:30 UTC = 10:00 IST on 2026-05-23).
+const TODAY = "2026-05-23";
 
 function seed(db: Database): void {
   db.query(
@@ -25,6 +28,10 @@ function seed(db: Database): void {
     `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
      VALUES ('RELIANCE', 1, 'MIS', 10, 1.0, 2.0, 0.0, 50.0)`,
   ).run();
+
+  // The full gauntlet now reads real day_state; confirm today's capital so trading is allowed.
+  dayStateRepo.ensureToday(db, TODAY);
+  dayStateRepo.update(db, TODAY, { capitalConfirmed: true });
 }
 
 describe("POST /webhook (skeleton)", () => {
