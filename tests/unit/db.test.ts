@@ -1,7 +1,8 @@
 // Task 0.2 — SQLite store initialization test
 // Verifies that openDb() creates an in-memory DB with all 8 schema tables applied.
 
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, afterEach } from "bun:test";
+import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 
 const EXPECTED_TABLES = [
@@ -16,8 +17,12 @@ const EXPECTED_TABLES = [
 ];
 
 describe("openDb", () => {
+  let db: Database | undefined;
+
+  afterEach(() => db?.close());
+
   it("creates all 8 schema tables in an in-memory database", () => {
-    const db = openDb(":memory:");
+    db = openDb(":memory:");
 
     // Exclude internal SQLite tables (e.g. sqlite_sequence created by AUTOINCREMENT).
     const rows = db

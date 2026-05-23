@@ -5,11 +5,12 @@ import { Database } from "bun:sqlite";
 import { readFileSync } from "fs";
 import { join } from "path";
 
-const SCHEMA_PATH = join(import.meta.dir, "schema.sql");
+// Read the schema once at module load rather than on every openDb call.
+const SCHEMA_SQL = readFileSync(join(import.meta.dir, "schema.sql"), "utf-8");
 
 export function openDb(path: string): Database {
   const db = new Database(path);
-  const sql = readFileSync(SCHEMA_PATH, "utf-8");
-  db.exec(sql);
+  // Safe on an existing DB: schema.sql uses CREATE TABLE IF NOT EXISTS (idempotent).
+  db.exec(SCHEMA_SQL);
   return db;
 }
