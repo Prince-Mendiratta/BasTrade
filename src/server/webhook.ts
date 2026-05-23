@@ -39,6 +39,7 @@ import {
   angelSessionRepo,
 } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
+import { handleCapital } from "./capital.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -207,6 +208,11 @@ export function createApp(deps: AppDeps): App {
 
     if (pathname === "/webhook" && req.method === "POST") {
       return handleWebhook(req);
+    }
+
+    if (pathname === "/api/capital" && req.method === "POST") {
+      // /api/* route; the dashboard session guard wraps it in Task 1.9.
+      return handleCapital(req, { db, now });
     }
 
     if (pathname === "/api/session" && req.method === "POST") {
