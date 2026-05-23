@@ -210,14 +210,29 @@ export interface InsertOpenInput {
 export type ExitReason = "stop_loss" | "target" | "eod" | "manual";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
+  // An `open` row must have these set (insertOpen always writes them). A null here means
+  // a corrupt/partial row — fail LOUDLY rather than masking it with 0/epoch, since
+  // entryPrice feeds capital math and openedAt feeds EOD logic downstream.
+  if (row.entry_price === null) {
+    throw new Error(`positionsRepo: open position id=${row.id} has null entry_price (corrupt row)`);
+  }
+  if (row.sl_price === null) {
+    throw new Error(`positionsRepo: open position id=${row.id} has null sl_price (corrupt row)`);
+  }
+  if (row.target_price === null) {
+    throw new Error(`positionsRepo: open position id=${row.id} has null target_price (corrupt row)`);
+  }
+  if (row.opened_at === null) {
+    throw new Error(`positionsRepo: open position id=${row.id} has null opened_at (corrupt row)`);
+  }
   return {
     symbol: row.symbol,
     qty: row.qty,
-    entryPrice: row.entry_price ?? 0,
-    slPrice: row.sl_price ?? 0,
-    targetPrice: row.target_price ?? 0,
+    entryPrice: row.entry_price,
+    slPrice: row.sl_price,
+    targetPrice: row.target_price,
     product: row.product as Product,
-    openedAt: new Date(row.opened_at ?? 0),
+    openedAt: new Date(row.opened_at),
   };
 }
 

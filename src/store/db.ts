@@ -8,9 +8,44 @@ import { join } from "path";
 // Read the schema once at module load rather than on every openDb call.
 const SCHEMA_SQL = readFileSync(join(import.meta.dir, "schema.sql"), "utf-8");
 
+/**
+ * Additive column migrations. `CREATE TABLE IF NOT EXISTS` only creates MISSING tables —
+ * it never alters an EXISTING table. So when a column is added to schema.sql, an old
+ * on-disk DB silently keeps its old shape and the next INSERT throws "no such column" on
+ * the live order path. (Tests miss this because ":memory:" is always a fresh DB.)
+ *
+ * This list ensures each column exists, adding it with ALTER TABLE if absent. It must be:
+ *   - a no-op on a fresh DB (schema.sql already created the column), and
+ *   - additive-safe on an old DB (only ADDs missing columns; never drops/renames).
+ *
+ * Each entry's `def` is the column definition exactly as it appears in schema.sql. When
+ * you add a column to schema.sql, add a matching row here.
+ */
+const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
+  { table: "positions", column: "product", def: "TEXT NOT NULL DEFAULT 'MIS'" },
+  { table: "positions", column: "sl_price", def: "REAL" },
+  { table: "positions", column: "target_price", def: "REAL" },
+];
+
+function migrate(db: Database): void {
+  for (const { table, column, def } of COLUMN_MIGRATIONS) {
+    const cols = db
+      .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+      .all()
+      .map((r) => r.name);
+    if (!cols.includes(column)) {
+      // ALTER TABLE ADD COLUMN cannot be parameterized; identifiers/def come from the
+      // hardcoded list above (no user input), so string interpolation is safe here.
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+    }
+  }
+}
+
 export function openDb(path: string): Database {
   const db = new Database(path);
   // Safe on an existing DB: schema.sql uses CREATE TABLE IF NOT EXISTS (idempotent).
   db.exec(SCHEMA_SQL);
+  // Then bring any pre-existing tables up to the current column set (additive only).
+  migrate(db);
   return db;
 }
