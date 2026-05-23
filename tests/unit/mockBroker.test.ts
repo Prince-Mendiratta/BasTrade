@@ -39,11 +39,12 @@ describe("MockBroker", () => {
 
   // ── placeStopLoss ──────────────────────────────────────────────────────────
 
-  it("placeStopLoss records correct fields", async () => {
-    const id = await broker.placeStopLoss("RELIANCE", 10, 2400, "MIS");
-    expect(typeof id).toBe("string");
+  it("placeStopLoss records correct fields and echoes the price (no tick in the mock)", async () => {
+    const { orderId, price } = await broker.placeStopLoss("RELIANCE", 10, 2400, "MIS");
+    expect(typeof orderId).toBe("string");
+    expect(price).toBe(2400);
     const orders = broker.getOrders();
-    const order = orders.find((o) => o.id === id);
+    const order = orders.find((o) => o.id === orderId);
     expect(order).toBeDefined();
     expect(order!.type).toBe("STOP_LOSS");
     expect(order!.triggerPrice).toBe(2400);
@@ -51,11 +52,12 @@ describe("MockBroker", () => {
 
   // ── placeTarget ────────────────────────────────────────────────────────────
 
-  it("placeTarget records correct fields", async () => {
-    const id = await broker.placeTarget("RELIANCE", 10, 2500, "MIS");
-    expect(typeof id).toBe("string");
+  it("placeTarget records correct fields and echoes the price", async () => {
+    const { orderId, price } = await broker.placeTarget("RELIANCE", 10, 2500, "MIS");
+    expect(typeof orderId).toBe("string");
+    expect(price).toBe(2500);
     const orders = broker.getOrders();
-    const order = orders.find((o) => o.id === id);
+    const order = orders.find((o) => o.id === orderId);
     expect(order).toBeDefined();
     expect(order!.type).toBe("TARGET");
     expect(order!.limitPrice).toBe(2500);

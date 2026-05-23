@@ -12,7 +12,15 @@
 // getLtp delegates to an injected LtpSource (the WebSocket warm cache in production, a
 // stub in tests); the REST path here never fetches LTP on the hot path.
 
-import type { Broker, OrderId, BrokerPosition, LtpSource } from "./types.ts";
+import type {
+  Broker,
+  OrderId,
+  BrokerPosition,
+  LtpSource,
+  ProtectiveOrderResult,
+  OrderUpdate,
+  OrderUpdateHandler,
+} from "./types.ts";
 import type { Product } from "../engine/types.ts";
 import type { SmartApiRest } from "./smartApiRest.ts";
 import type { InstrumentResolver } from "./instruments.ts";
@@ -64,6 +72,8 @@ export class AngelBroker implements Broker {
    * later task — entry-only v1 cancels within the same process lifetime.)
    */
   private readonly varietyByOrderId = new Map<OrderId, Variety>();
+  /** Order-update subscribers. The live WSOrderUpdates feed (Task 1.12) drives emitOrderUpdate. */
+  private orderUpdateHandlers: OrderUpdateHandler[] = [];
 
   constructor(deps: AngelBrokerDeps) {
     this.rest = deps.rest;
@@ -97,7 +107,7 @@ export class AngelBroker implements Broker {
     qty: number,
     triggerPrice: number,
     product: Product,
-  ): Promise<OrderId> {
+  ): Promise<ProtectiveOrderResult> {
     const inst = this.resolver.resolve(symbol);
     const trigger = roundToTick(triggerPrice, inst.tickSize);
     const id = await this.place({
@@ -116,7 +126,8 @@ export class AngelBroker implements Broker {
       exchange: inst.exchange,
     });
     this.varietyByOrderId.set(id, "STOPLOSS");
-    return id;
+    // Return the tick-rounded trigger the broker actually holds (not the raw level).
+    return { orderId: id, price: trigger };
   }
 
   async placeTarget(
@@ -124,7 +135,7 @@ export class AngelBroker implements Broker {
     qty: number,
     limitPrice: number,
     product: Product,
-  ): Promise<OrderId> {
+  ): Promise<ProtectiveOrderResult> {
     const inst = this.resolver.resolve(symbol);
     const price = roundToTick(limitPrice, inst.tickSize);
     const id = await this.place({
@@ -143,7 +154,8 @@ export class AngelBroker implements Broker {
       exchange: inst.exchange,
     });
     this.varietyByOrderId.set(id, "NORMAL");
-    return id;
+    // Return the tick-rounded limit price the broker actually holds.
+    return { orderId: id, price };
   }
 
   async cancelOrder(orderId: OrderId): Promise<void> {
@@ -168,6 +180,24 @@ export class AngelBroker implements Broker {
       }))
       // Only net-long exposure counts as an open position (entry-only, long-only v1).
       .filter((p) => p.qty > 0);
+  }
+
+  onOrderUpdate(handler: OrderUpdateHandler): () => void {
+    this.orderUpdateHandlers.push(handler);
+    return () => {
+      this.orderUpdateHandlers = this.orderUpdateHandlers.filter((h) => h !== handler);
+    };
+  }
+
+  /**
+   * Feed an order update to subscribers. Task 1.12 wires the SmartAPI WSOrderUpdates feed
+   * (or a REST order-book poller) to call this with normalised updates; here it is the
+   * single fan-out point so the live and mock paths share the same handler contract.
+   */
+  async emitOrderUpdate(update: OrderUpdate): Promise<void> {
+    for (const handler of [...this.orderUpdateHandlers]) {
+      await handler(update);
+    }
   }
 
   /** POST placeOrder and return the broker order id (research §2). */

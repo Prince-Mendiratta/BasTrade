@@ -23,7 +23,14 @@
  *   narrowing the type (const broker = new MockBroker()).
  */
 
-import type { Broker, OrderId, BrokerPosition } from "./types.ts";
+import type {
+  Broker,
+  OrderId,
+  BrokerPosition,
+  ProtectiveOrderResult,
+  OrderUpdate,
+  OrderUpdateHandler,
+} from "./types.ts";
 import type { Product } from "../engine/types.ts";
 
 export type OrderType = "MARKET_BUY" | "STOP_LOSS" | "TARGET";
@@ -49,6 +56,7 @@ export class MockBroker implements Broker {
   private nextId = 1;
   private orders: MockOrder[] = [];
   private ltpMap: Map<string, number> = new Map();
+  private orderUpdateHandlers: OrderUpdateHandler[] = [];
 
   // ── Broker interface implementation ───────────────────────────────────────
 
@@ -63,7 +71,7 @@ export class MockBroker implements Broker {
     qty: number,
     triggerPrice: number,
     product: Product,
-  ): Promise<OrderId> {
+  ): Promise<ProtectiveOrderResult> {
     const id = this.allocateId();
     this.orders.push({
       id,
@@ -74,7 +82,9 @@ export class MockBroker implements Broker {
       status: "OPEN",
       triggerPrice,
     });
-    return id;
+    // The mock has no tick, so it echoes the requested price verbatim. (AngelBroker returns
+    // the tick-rounded price; the order manager persists whatever comes back here.)
+    return { orderId: id, price: triggerPrice };
   }
 
   async placeTarget(
@@ -82,10 +92,10 @@ export class MockBroker implements Broker {
     qty: number,
     limitPrice: number,
     product: Product,
-  ): Promise<OrderId> {
+  ): Promise<ProtectiveOrderResult> {
     const id = this.allocateId();
     this.orders.push({ id, type: "TARGET", symbol, qty, product, status: "OPEN", limitPrice });
-    return id;
+    return { orderId: id, price: limitPrice };
   }
 
   async cancelOrder(orderId: OrderId): Promise<void> {
@@ -96,6 +106,16 @@ export class MockBroker implements Broker {
       );
     }
     order.status = "CANCELLED";
+    // No update is emitted for our OWN cancels: the OCO cancel is a direct consequence of a
+    // fill we already handled. Re-emitting would risk re-entrant handling. (A real broker
+    // does push a cancel event, but our handler ignores non-FILLED statuses anyway.)
+  }
+
+  onOrderUpdate(handler: OrderUpdateHandler): () => void {
+    this.orderUpdateHandlers.push(handler);
+    return () => {
+      this.orderUpdateHandlers = this.orderUpdateHandlers.filter((h) => h !== handler);
+    };
   }
 
   /**
@@ -127,16 +147,28 @@ export class MockBroker implements Broker {
   }
 
   /**
-   * Simulate the broker confirming a fill at `fillPrice`.
-   * Transitions the order's status to FILLED and records the execution price.
+   * Simulate the broker confirming a fill at `fillPrice`: transition the order to FILLED,
+   * record the execution price, and PUSH an order update to subscribers (the event-driven
+   * fill seam). In production the WSOrderUpdates feed plays this role.
    *
-   * A later task's OrderManager will call this to trigger protective-order placement.
+   * Returns the promise that resolves once every subscriber has finished handling the
+   * update, so tests can `await broker.markFilled(...)` and then assert on the resulting
+   * state (position closed, OCO cancel done, etc.).
+   *
    * Throws if `orderId` is not found.
    */
-  markFilled(orderId: OrderId, fillPrice: number): void {
+  markFilled(orderId: OrderId, fillPrice: number): Promise<void> {
     const order = this.findOrder(orderId);
     order.status = "FILLED";
     order.fillPrice = fillPrice;
+    return this.emitUpdate({ orderId, status: "FILLED", avgPrice: fillPrice });
+  }
+
+  /** Fan an order update out to all subscribers, awaiting any async handlers. */
+  private async emitUpdate(update: OrderUpdate): Promise<void> {
+    for (const handler of [...this.orderUpdateHandlers]) {
+      await handler(update);
+    }
   }
 
   /**

@@ -51,6 +51,9 @@ interface PositionRow {
   product: string;
   status: string;
   opened_at: string | null;
+  entry_order_id: string | null;
+  sl_order_id: string | null;
+  target_order_id: string | null;
 }
 
 interface DayStateRow {
@@ -213,6 +216,56 @@ export interface InsertOpenInput {
   targetOrderId: string;
 }
 
+/**
+ * A `pending` row: the entry MARKET order is placed but not yet filled. Persisted on the
+ * hot path BEFORE the fill so a crash/restart can reconcile it (Task 1.11) against the
+ * broker order book via entryOrderId. Promoted to `open` once the fill arrives.
+ */
+export interface InsertPendingInput {
+  symbol: string;
+  qty: number;
+  product: Product;
+  entryOrderId: string;
+}
+
+/** The fields written when a pending entry fills and becomes a live, protected position. */
+export interface PromoteToOpenInput {
+  entryPrice: number;
+  slPrice: number;
+  targetPrice: number;
+  slOrderId: string;
+  targetOrderId: string;
+  openedAt: Date;
+}
+
+/**
+ * A persisted position record with the fields the exit/OCO lifecycle needs: the id, qty,
+ * entry price and BOTH protective order ids (to compute P&L and cancel the OCO sibling).
+ */
+export interface PositionRecord {
+  id: number;
+  symbol: string;
+  qty: number;
+  product: Product;
+  status: string;
+  entryPrice: number | null;
+  slOrderId: string | null;
+  targetOrderId: string | null;
+}
+
+function toPositionRecord(row: PositionRow): PositionRecord {
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    qty: row.qty,
+    product: row.product as Product,
+    status: row.status,
+    entryPrice: row.entry_price,
+    slOrderId: row.sl_order_id,
+    targetOrderId: row.target_order_id,
+  };
+}
+
 export type ExitReason = "stop_loss" | "target" | "eod" | "manual";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
@@ -265,11 +318,100 @@ export const positionsRepo = {
     return row!.id;
   },
 
+  /**
+   * Insert a `pending` row (entry placed, awaiting fill). Carries entryOrderId so a restart
+   * can reconcile against the broker; protective prices/order ids are filled in by
+   * promoteToOpen once the entry fills. Returns the autoincrement id.
+   */
+  insertPending(db: Database, p: InsertPendingInput): number {
+    db.query(
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, status)
+       VALUES (?, ?, ?, ?, 'pending')`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId);
+    const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
+    return row!.id;
+  },
+
+  /**
+   * Promote a `pending` row to `open`: write the real fill-derived entry/SL/target prices
+   * and the protective order ids, and flip status to `open`. Only touches a row still in
+   * `pending` (a guard against double-promotion on a duplicate fill event).
+   */
+  promoteToOpen(db: Database, id: number, p: PromoteToOpenInput): void {
+    db.query(
+      `UPDATE positions
+         SET entry_price = ?, sl_price = ?, target_price = ?,
+             sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open'
+       WHERE id = ? AND status = 'pending'`,
+    ).run(
+      p.entryPrice,
+      p.slPrice,
+      p.targetPrice,
+      p.slOrderId,
+      p.targetOrderId,
+      p.openedAt.toISOString(),
+      id,
+    );
+  },
+
+  /** Find a position by its entry order id (any status). Used by the entry-fill handler. */
+  getByEntryOrderId(db: Database, entryOrderId: string): PositionRecord | undefined {
+    const row = db
+      .query<PositionRow, [string]>("SELECT * FROM positions WHERE entry_order_id = ?")
+      .get(entryOrderId);
+    return row ? toPositionRecord(row) : undefined;
+  },
+
+  /**
+   * Find the OPEN position whose SL or target order id matches `orderId`. Used by the
+   * protective-fill handler to map an SL/target fill back to its position (for P&L + OCO).
+   * Only `open` rows match, so a fill arriving after the position already closed is a no-op.
+   */
+  getOpenByProtectiveOrderId(db: Database, orderId: string): PositionRecord | undefined {
+    const row = db
+      .query<PositionRow, [string, string]>(
+        "SELECT * FROM positions WHERE status = 'open' AND (sl_order_id = ? OR target_order_id = ?) LIMIT 1",
+      )
+      .get(orderId, orderId);
+    return row ? toPositionRecord(row) : undefined;
+  },
+
   getOpen(db: Database): OpenPosition[] {
     return db
       .query<PositionRow, []>("SELECT * FROM positions WHERE status = 'open' ORDER BY id")
       .all()
       .map(toOpenPosition);
+  },
+
+  /**
+   * Active positions for the decision gauntlet's "one-per-symbol" + "max-open" gates:
+   * BOTH `open` AND `pending` rows. A pending entry (placed, not yet filled) MUST still
+   * occupy its symbol and count toward the cap — otherwise a second alert for the same
+   * symbol arriving before the fill would place a duplicate entry.
+   *
+   * decide() only reads `.symbol` and the array length from these, so a pending row's not-
+   * yet-known protective levels are mapped to safe placeholders (0); this view is for the
+   * guard only and is never persisted back.
+   */
+  getActive(db: Database): OpenPosition[] {
+    return db
+      .query<PositionRow, []>(
+        "SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
+      )
+      .all()
+      .map((row) => {
+        if (row.status === "open") return toOpenPosition(row);
+        // pending: identity + qty/product are known; protective levels are not yet.
+        return {
+          symbol: row.symbol,
+          qty: row.qty,
+          entryPrice: row.entry_price ?? 0,
+          slPrice: 0,
+          targetPrice: 0,
+          product: row.product as Product,
+          openedAt: row.opened_at ? new Date(row.opened_at) : new Date(0),
+        };
+      });
   },
 
   getOpenBySymbol(db: Database, symbol: string): OpenPosition | undefined {

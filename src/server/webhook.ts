@@ -15,9 +15,13 @@
 //
 // Persistence + row-mapping go through the typed repositories (Task 1.1).
 //
-// Fill-price note (still a placeholder): a MARKET order's real fill price is NOT the
-// LTP. onEntryFilled is driven by the warm LTP here; the real async fill confirmation
-// from the broker is a later task. The gap is slippage (design-spec §11, §15).
+// Event-driven fills (Task 1.7): the webhook PLACES the entry order and records a `pending`
+// position; it no longer fakes the fill at the warm LTP. The fill arrives asynchronously
+// via the broker's order-update stream — Broker.onOrderUpdate is wired to
+// OrderManager.handleOrderUpdate at app construction, which on the entry fill places the
+// protective OCO pair using the REAL avg fill price, and on a protective fill closes the
+// position (P&L, lockout, halt). In tests MockBroker.markFilled drives this; in production
+// the SmartAPI WSOrderUpdates feed does (Task 1.12).
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
@@ -91,7 +95,11 @@ function parseSignal(body: unknown): Signal {
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
   const now = deps.now ?? (() => new Date());
-  const orderManager = new OrderManager(broker, db);
+  const orderManager = new OrderManager(broker, db, now);
+  // Event-driven fills: route every broker order update to the order manager. This is the
+  // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
+  // drive. handleOrderUpdate decides entry-fill vs protective-fill and acts accordingly.
+  broker.onOrderUpdate((update) => orderManager.handleOrderUpdate(update));
 
   async function handleWebhook(req: Request): Promise<Response> {
     let body: unknown;
@@ -157,8 +165,10 @@ export function createApp(deps: AppDeps): App {
       stoppedOutToday: lockoutRepo.listSymbols(db, today),
     };
 
-    // Real open positions from the store.
-    const openPositions = positionsRepo.getOpen(db);
+    // Active positions for the one-per-symbol + max-open gates: open AND pending. A pending
+    // entry (placed, awaiting fill) must occupy its symbol so a second alert before the fill
+    // cannot place a duplicate entry.
+    const openPositions = positionsRepo.getActive(db);
 
     const decision = decide(signal, market, symbolConfig, settings, openPositions, day);
     auditRepo.append(
@@ -173,16 +183,14 @@ export function createApp(deps: AppDeps): App {
       return Response.json({ ok: true, decision: "SKIP", reason: decision.reason });
     }
 
-    // PLACE: market order fills near-instantly → place protective OCO + persist.
-    const { entryOrderId, context } = await orderManager.placeEntry(decision.order);
-    // TODO(later task): drive onEntryFilled from the broker's ACTUAL async fill price,
-    // not the warm LTP (see the fill-price note at the top of this file).
-    const fillPrice = market.ltp; // placeholder: assume fill at the warm LTP.
-    await orderManager.onEntryFilled(context, fillPrice);
+    // PLACE: place the MARKET BUY and record a `pending` position. The fill (and the
+    // protective OCO placement that depends on its price) arrives later via the broker's
+    // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
+    const { entryOrderId } = await orderManager.placeEntry(decision.order);
     auditRepo.append(
       db,
       "order",
-      JSON.stringify({ ...decision.order, entryOrderId, fillPrice }),
+      JSON.stringify({ ...decision.order, entryOrderId }),
       "PLACE",
       null,
     );

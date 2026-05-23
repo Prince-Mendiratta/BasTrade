@@ -96,12 +96,31 @@ describe("POST /webhook — idempotency + real engine inputs", () => {
       .get()!.n;
   }
 
-  it("first POST places an order + persists one position", async () => {
+  function countPendingPositions(): number {
+    return db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='pending'")
+      .get()!.n;
+  }
+
+  /** Fill the most recent OPEN MARKET_BUY at `price` (drives the event-driven fill). */
+  async function fillLatestEntry(price: number): Promise<void> {
+    const entries = broker.getOrders().filter((o) => o.type === "MARKET_BUY" && o.status === "OPEN");
+    const last = entries[entries.length - 1]!;
+    await broker.markFilled(last.id, price);
+  }
+
+  it("first POST places an order + a pending position; the fill opens it", async () => {
     const res = await post(alert);
     const body = (await res.json()) as { decision: string };
     expect(body.decision).toBe("PLACE");
     expect(countMarketBuys()).toBe(1);
+    // Event-driven: the webhook records a pending position; the fill (below) opens it.
+    expect(countPendingPositions()).toBe(1);
+    expect(countOpenPositions()).toBe(0);
+
+    await fillLatestEntry(2500);
     expect(countOpenPositions()).toBe(1);
+    expect(countPendingPositions()).toBe(0);
   });
 
   it("redacts the shared secret in the audit payload (never persists it in plaintext)", async () => {
@@ -137,7 +156,7 @@ describe("POST /webhook — idempotency + real engine inputs", () => {
     expect(body2.decision).toBe("SKIP");
     expect(body2.reason).toBe("duplicate");
     expect(countMarketBuys()).toBe(1); // no second order
-    expect(countOpenPositions()).toBe(1); // only one position
+    expect(countPendingPositions()).toBe(1); // only one position (pending — never filled here)
 
     // An audit row recorded the duplicate skip.
     const dupRows = db
@@ -188,10 +207,10 @@ describe("POST /webhook — idempotency + real engine inputs", () => {
 
   it("real openPositions feed max_positions: 2nd symbol blocked at the cap", async () => {
     settingsRepo.update(db, { maxOpenPositions: 1 });
-    // First fills RELIANCE → 1 open position.
+    // First places RELIANCE → 1 active (pending) position; a pending entry counts toward the cap.
     await post(alert);
-    expect(countOpenPositions()).toBe(1);
-    // TCS now hits the cap (1 open >= max 1).
+    expect(countPendingPositions()).toBe(1);
+    // TCS now hits the cap (1 active >= max 1).
     const res = await post({
       secret: SECRET,
       symbol: "TCS",

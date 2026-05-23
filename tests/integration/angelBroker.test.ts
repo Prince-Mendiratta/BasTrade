@@ -171,9 +171,9 @@ describe("AngelBroker", () => {
     expect(captured[0]!.body.quantity).toBe("5");
   });
 
-  it("placeStopLoss sends STOPLOSS / STOPLOSS_MARKET / SELL with rounded triggerprice", async () => {
+  it("placeStopLoss sends STOPLOSS / STOPLOSS_MARKET / SELL with rounded triggerprice and returns the rounded price", async () => {
     const broker = makeBroker();
-    await broker.placeStopLoss("RELIANCE", 10, 2478.267, "MIS");
+    const result = await broker.placeStopLoss("RELIANCE", 10, 2478.267, "MIS");
     const { body } = captured[0]!;
     expect(body.variety).toBe("STOPLOSS");
     expect(body.ordertype).toBe("STOPLOSS_MARKET");
@@ -182,11 +182,14 @@ describe("AngelBroker", () => {
     // 2478.267 → rounded to 0.05 tick → 2478.25
     expect(body.triggerprice).toBe("2478.25");
     expect(body.price).toBe("0");
+    // The adapter returns the tick-rounded price it actually submitted (carried-over review item).
+    expect(result.orderId).toBe("201020000000080");
+    expect(result.price).toBe(2478.25);
   });
 
-  it("placeTarget sends LIMIT / SELL with rounded limit price", async () => {
+  it("placeTarget sends LIMIT / SELL with rounded limit price and returns the rounded price", async () => {
     const broker = makeBroker();
-    await broker.placeTarget("RELIANCE", 10, 2552.733, "MIS");
+    const result = await broker.placeTarget("RELIANCE", 10, 2552.733, "MIS");
     const { body } = captured[0]!;
     expect(body.variety).toBe("NORMAL");
     expect(body.ordertype).toBe("LIMIT");
@@ -194,6 +197,8 @@ describe("AngelBroker", () => {
     // 2552.733 → rounded to 0.05 tick → 2552.75
     expect(body.price).toBe("2552.75");
     expect(body.triggerprice).toBe("0");
+    expect(result.orderId).toBe("201020000000080");
+    expect(result.price).toBe(2552.75);
   });
 
   it("throws a typed BrokerError carrying errorcode on a status:false envelope", async () => {
@@ -219,11 +224,11 @@ describe("AngelBroker", () => {
     const broker = makeBroker();
     // Place a stop-loss (variety STOPLOSS), then cancel it — cancel payload must carry STOPLOSS.
     responder = () => orderSuccess;
-    const slId = await broker.placeStopLoss("RELIANCE", 10, 2478.25, "MIS");
+    const sl = await broker.placeStopLoss("RELIANCE", 10, 2478.25, "MIS");
     captured.length = 0;
-    await broker.cancelOrder(slId);
+    await broker.cancelOrder(sl.orderId);
     const { body } = captured[0]!;
-    expect(body.orderid).toBe(slId);
+    expect(body.orderid).toBe(sl.orderId);
     expect(body.variety).toBe("STOPLOSS");
   });
 

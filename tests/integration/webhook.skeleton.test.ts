@@ -1,9 +1,10 @@
 // Task 0.6 — End-to-end webhook skeleton (against MockBroker + in-memory sqlite).
 // Written BEFORE implementation (TDD: red → green).
 //
-// Flow: POST /webhook with a valid alert → decide() returns PLACE → OrderManager
-// places the MARKET BUY, the entry fills near-instantly at the warm LTP, protective
-// SL/target are placed and the position persisted → audit_log gets `decision` + `order`.
+// Flow: POST /webhook with a valid alert → decide() returns PLACE → OrderManager places
+// the MARKET BUY and records a `pending` position. The fill arrives via the broker's
+// order-update stream (driven here by MockBroker.markFilled), which places the protective
+// SL/target and promotes the position to `open` → audit_log gets `decision` + `order`.
 //
 // The full gauntlet/market wiring is Phase 1; this just proves the pipeline runs.
 
@@ -103,12 +104,23 @@ describe("POST /webhook (skeleton)", () => {
     expect(orderRows!.n).toBeGreaterThanOrEqual(1);
   });
 
-  it("persists one open position after the (simulated) fill", async () => {
+  it("records a pending position on PLACE, then opens it after the fill arrives", async () => {
     await post(validAlert);
-    const rows = db
-      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='open'")
-      .get();
-    expect(rows!.n).toBe(1);
+    // Event-driven: the webhook records a pending position; no open one yet.
+    expect(
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='pending'").get()!.n,
+    ).toBe(1);
+    expect(
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='open'").get()!.n,
+    ).toBe(0);
+
+    // The broker confirms the entry fill at 2500 → protective OCO placed, position opened.
+    const entry = broker.getOrders().find((o) => o.type === "MARKET_BUY")!;
+    await broker.markFilled(entry.id, 2500);
+
+    expect(
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status='open'").get()!.n,
+    ).toBe(1);
   });
 
   it("skips on a bad secret: no order placed, decision audited", async () => {

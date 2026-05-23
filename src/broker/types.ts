@@ -12,6 +12,40 @@ import type { Product } from "../engine/types.ts";
 export type OrderId = string;
 
 /**
+ * Result of placing a protective order. We return the price the broker actually HOLDS,
+ * not the raw level we asked for: the live adapter rounds to the symbol's tick before
+ * submission (Angel One rejects off-tick prices), so the persisted DB price must reflect
+ * what the broker accepted — otherwise our records drift from reality by up to half a tick.
+ */
+export interface ProtectiveOrderResult {
+  orderId: OrderId;
+  /** The price the broker holds after any tick-rounding (trigger for SL, limit for target). */
+  price: number;
+}
+
+/**
+ * Lifecycle status of a broker order, normalised across brokers. The order-update stream
+ * carries these. We only act on terminal-ish transitions we care about (FILLED), but the
+ * full set lets a handler ignore intermediate/cancel events without crashing.
+ */
+export type OrderUpdateStatus = "FILLED" | "CANCELLED" | "REJECTED" | "OPEN";
+
+/**
+ * A single order-state change pushed by the broker. In production the Angel One
+ * WSOrderUpdates feed (or a REST poller) translates raw events into these; in tests
+ * MockBroker.markFilled emits one. The order manager's handleOrderUpdate consumes them.
+ */
+export interface OrderUpdate {
+  orderId: OrderId;
+  status: OrderUpdateStatus;
+  /** Average traded price on a FILLED update; absent/0 otherwise. */
+  avgPrice?: number;
+}
+
+/** A subscriber invoked for every order update. */
+export type OrderUpdateHandler = (update: OrderUpdate) => void | Promise<void>;
+
+/**
  * Minimal open position shape returned by listOpenPositions().
  * The real broker adapter maps the SmartAPI response to this shape.
  */
@@ -51,26 +85,27 @@ export interface Broker {
    * Place a stop-loss (STOPLOSS_MARKET) order.
    * Triggers when the price touches `triggerPrice`.
    * `qty` must be a positive integer.
-   * Returns the broker-assigned order id.
+   * Returns the order id PLUS the price the broker actually holds (tick-rounded in the
+   * live adapter) so callers persist what the broker accepted, not the raw level.
    */
   placeStopLoss(
     symbol: string,
     qty: number,
     triggerPrice: number,
     product: Product,
-  ): Promise<OrderId>;
+  ): Promise<ProtectiveOrderResult>;
 
   /**
    * Place a limit sell (target) order at `limitPrice`.
    * `qty` must be a positive integer.
-   * Returns the broker-assigned order id.
+   * Returns the order id PLUS the broker-held (tick-rounded) limit price.
    */
   placeTarget(
     symbol: string,
     qty: number,
     limitPrice: number,
     product: Product,
-  ): Promise<OrderId>;
+  ): Promise<ProtectiveOrderResult>;
 
   /**
    * Cancel an open order by its id.
@@ -93,4 +128,14 @@ export interface Broker {
    * not merely pending/unfilled orders.
    */
   listOpenPositions(): Promise<BrokerPosition[]>;
+
+  /**
+   * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.
+   *
+   * This is the event-driven seam that replaces the old "fill = LTP" synchronous hack:
+   * the order manager registers handleOrderUpdate here, and the broker drives it when an
+   * order's state changes. In production the Angel One WSOrderUpdates feed (or a REST
+   * poller) emits these (Task 1.12); MockBroker.markFilled emits them in tests.
+   */
+  onOrderUpdate(handler: OrderUpdateHandler): () => void;
 }

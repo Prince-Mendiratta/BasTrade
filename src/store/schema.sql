@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS positions (
   entry_order_id  TEXT,
   sl_order_id     TEXT,
   target_order_id TEXT,
-  status          TEXT NOT NULL DEFAULT 'open',     -- open | closed
+  status          TEXT NOT NULL DEFAULT 'open',     -- pending (entry placed, awaiting fill) | open | closed
   opened_at       TEXT,
   closed_at       TEXT,
   exit_reason     TEXT,                             -- stop_loss | target | eod | manual

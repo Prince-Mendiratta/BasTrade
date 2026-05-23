@@ -25,6 +25,12 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "product", def: "TEXT NOT NULL DEFAULT 'MIS'" },
   { table: "positions", column: "sl_price", def: "REAL" },
   { table: "positions", column: "target_price", def: "REAL" },
+  // Order ids back the event-driven fill + reconcile flow (Task 1.7): a `pending` row is
+  // matched to its fill by entry_order_id, and a protective fill to its position by
+  // sl_order_id/target_order_id. Ensure they exist on an old on-disk DB.
+  { table: "positions", column: "entry_order_id", def: "TEXT" },
+  { table: "positions", column: "sl_order_id", def: "TEXT" },
+  { table: "positions", column: "target_order_id", def: "TEXT" },
 ];
 
 function migrate(db: Database): void {
