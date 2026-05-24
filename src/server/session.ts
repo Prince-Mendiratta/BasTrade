@@ -7,16 +7,21 @@
 //
 // G.1 — After persisting tokens we also kick off the LTP feed connect for every enabled
 // symbol. Best-effort and non-blocking: a feed failure must NOT fail the route (the engine
-// fails safe to outside_price_band without LTP). We `await` the connect briefly with a
-// race so the audit row lands deterministically; on either outcome the audit row makes
-// the result observable. Token-shaped strings are redacted from any error string before
-// it is persisted.
+// fails safe to outside_price_band without LTP). We `await` the connect so the audit row
+// lands deterministically; on either outcome the audit row makes the result observable.
+//
+// G.1-followup — Symmetry with the LTP feed: the WSOrderUpdates push client must also come
+// up on a fresh-day login (server up → first POST /api/session). Same best-effort + audit
+// pattern; mirrors `decision/order_updates_connected` / `decision/order_updates_failed`.
+//
+// Token-shaped strings (jwt, feedToken) are redacted from any error string before persistence.
 
 import type { Database } from "bun:sqlite";
 import type { SmartApiRest } from "../broker/smartApiRest.ts";
 import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { generateSession } from "../broker/session.ts";
 import { angelSessionRepo, auditRepo, type AngelSession } from "../store/repositories.ts";
+import { redactTokens } from "../util/redact.ts";
 
 export interface SessionDeps {
   db: Database;
@@ -31,9 +36,16 @@ export interface SessionDeps {
    */
   connectLtpFeed?: (subscriptions: readonly FeedSubscription[]) => Promise<LtpFeed>;
   enabledSubscriptions?: () => readonly FeedSubscription[];
+  /**
+   * G.1-followup — optional WSOrderUpdates auto-start hook. Mirrors the LTP feed pattern:
+   * when supplied, the route also kicks off the order-update push client after a successful
+   * login (audited; failures are non-fatal). Bootstrap wires this only when the env-toggle
+   * has NOT selected the poller fallback.
+   */
+  startOrderUpdates?: () => Promise<unknown>;
 }
 
-/** Handle POST /api/session: login → persist tokens → kick off LTP feed → JSON result. */
+/** Handle POST /api/session: login → persist tokens → kick off feeds → JSON result. */
 export async function handleSession(deps: SessionDeps): Promise<Response> {
   const { db, rest, totpProvider, credentials } = deps;
   let session: AngelSession;
@@ -50,6 +62,11 @@ export async function handleSession(deps: SessionDeps): Promise<Response> {
   // G.1 — auto-connect the LTP feed (best-effort, non-blocking).
   if (deps.connectLtpFeed && deps.enabledSubscriptions) {
     await connectFeedBestEffort(deps, session);
+  }
+
+  // G.1-followup — auto-start the order-update push client (best-effort, non-blocking).
+  if (deps.startOrderUpdates) {
+    await startOrderUpdatesBestEffort(deps, session);
   }
 
   return Response.json({ ok: true, generatedAt: session.generatedAt });
@@ -82,17 +99,21 @@ async function connectFeedBestEffort(deps: SessionDeps, session: AngelSession): 
 }
 
 /**
- * Scrub any jwt/feed-token substrings from an error message before persisting. Belt-and-
- * braces: the LtpFeed error strings we've seen do not include tokens, but a future change
- * (e.g. a more verbose error wrapper) must not be allowed to leak credentials into the
- * audit log.
+ * Same pattern as connectFeedBestEffort, for the WSOrderUpdates push client. A failure here
+ * (ws handshake refused, network unreachable) leaves the order-update stream cold — the
+ * periodic reconciler is the long-tail safety net; the route still returns 200/ok.
  */
-function redactTokens(message: string, session: AngelSession): string {
-  let out = message;
-  for (const token of [session.jwtToken, session.feedToken]) {
-    if (token && token.length > 0) {
-      out = out.split(token).join("***");
-    }
+async function startOrderUpdatesBestEffort(
+  deps: SessionDeps,
+  session: AngelSession,
+): Promise<void> {
+  const { db } = deps;
+  try {
+    await deps.startOrderUpdates!();
+    auditRepo.append(db, "decision", null, null, "order_updates_connected");
+  } catch (e) {
+    const raw = e instanceof Error ? e.message : String(e);
+    const safe = redactTokens(raw, session);
+    auditRepo.append(db, "decision", null, null, `order_updates_failed: ${safe}`);
   }
-  return out;
 }

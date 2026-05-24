@@ -19,8 +19,8 @@ import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
-import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
+import { redactTokens } from "./util/redact.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -42,7 +42,17 @@ const wired = wireApp({
     wsUrl: config.angel.wsUrl,
   },
   resolver,
+  orderUpdates: {
+    url: config.angel.orderUpdateUrl,
+    useOrderPoller: config.useOrderPoller,
+  },
 });
+
+/** Strip any current jwt/feedToken from a log string before printing (defence in depth). */
+function safeMsg(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e);
+  return redactTokens(raw, angelSessionRepo.get(wired.db));
+}
 
 // Bring the DB view in line with the broker before serving traffic. Best-effort: if the broker
 // isn't reachable yet (no session), this throws and we log; the operator then logs in and the
@@ -50,7 +60,7 @@ const wired = wireApp({
 try {
   await wired.reconcileOnce();
 } catch (e) {
-  console.warn("[boot] startup reconciler skipped:", e instanceof Error ? e.message : e);
+  console.warn("[boot] startup reconciler skipped:", safeMsg(e));
 }
 
 // If a session was minted on a previous run (persisted in DB), bring the LTP feed up now using
@@ -60,7 +70,7 @@ if (angelSessionRepo.get(wired.db)) {
   const subs = enabledSubscriptions(wired.db, resolver);
   if (subs.length > 0) {
     wired.connectLtpFeed(subs).catch((e) =>
-      console.warn("[boot] LTP feed not connected:", e instanceof Error ? e.message : e),
+      console.warn("[boot] LTP feed not connected:", safeMsg(e)),
     );
   }
 }
@@ -70,31 +80,22 @@ if (angelSessionRepo.get(wired.db)) {
 //
 //   • Default (preferred): WSOrderUpdates — SmartAPI's push feed. Lower latency, no
 //     1-req/s rate limit. Requires a live session (jwt+feedToken) so we only start it
-//     once a session exists in the DB.
+//     once a session exists in the DB. On a fresh-day workflow (no session at boot)
+//     the session route auto-starts it post-login (symmetry with the LTP feed).
 //   • Fallback (ANGEL_USE_ORDER_POLLER=1): OrderPoller — REST poll of getOrderBook.
 //     Day-one rollback hatch if the push feed misbehaves.
 //
 // Both have a one-way state guard, so they are interchangeable from the OrderManager's
 // point of view.
 const poller = config.useOrderPoller ? new OrderPoller({ broker: wired.broker }) : null;
-let pushUpdates: WSOrderUpdates | null = null;
 if (poller) {
   poller.start();
-} else {
-  const session = angelSessionRepo.get(wired.db);
-  if (session) {
-    pushUpdates = new WSOrderUpdates({
-      broker: wired.broker,
-      jwtToken: session.jwtToken,
-      apiKey: config.angel.apiKey,
-      clientCode: config.angel.clientCode,
-      feedToken: session.feedToken,
-      url: config.angel.orderUpdateUrl,
-    });
-    pushUpdates.start().catch((e) =>
-      console.warn("[boot] WSOrderUpdates not connected:", e instanceof Error ? e.message : e),
-    );
-  }
+} else if (angelSessionRepo.get(wired.db)) {
+  // Restart path: a session already exists → start the push client now. The fresh-day path
+  // (no session at boot) is handled by the session route post-login.
+  wired.startOrderUpdates().catch((e) =>
+    console.warn("[boot] WSOrderUpdates not connected:", safeMsg(e)),
+  );
 }
 
 const server = Bun.serve({
@@ -116,7 +117,7 @@ reconcilerLoop.start();
 // Bun.serve auto-cleans.
 function shutdown(): void {
   poller?.stop();
-  pushUpdates?.stop();
+  wired.shutdownOrderUpdates();
   reconcilerLoop.stop();
   process.exit(0);
 }

@@ -19,6 +19,7 @@ import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
 import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
+import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
@@ -49,6 +50,21 @@ export interface WireConfig {
   resolver: InstrumentResolver;
   /** Injected clock. Defaults to () => new Date(). */
   now?: () => Date;
+  /**
+   * Optional order-update push feed wiring. When supplied AND `useOrderPoller` is false, a
+   * successful /api/session call also kicks off the WSOrderUpdates push client (symmetry with
+   * the LTP feed auto-connect). When omitted (e.g. tests that don't care), the route still
+   * succeeds — it just doesn't start the push client.
+   *
+   * `useOrderPoller=true` mirrors the env-toggle rollback hatch: when set, the session route
+   * skips the push-client start and the boot-time poller path in src/index.ts handles updates.
+   */
+  orderUpdates?: {
+    /** WS URL. Defaults to wss://tns.angelone.in/smart-order-update (research §3). */
+    url?: string;
+    /** When true, the session route does NOT start the push client (poller fallback active). */
+    useOrderPoller?: boolean;
+  };
 }
 
 export interface WiredApp {
@@ -65,6 +81,15 @@ export interface WiredApp {
    * test calls it after seeding angel_session via a real session login against the mock.
    */
   connectLtpFeed: (subscriptions: readonly FeedSubscription[]) => Promise<LtpFeed>;
+  /**
+   * Start the WSOrderUpdates push client using the session tokens currently in the DB. Throws
+   * if `orderUpdates` was not configured on wireApp() OR `useOrderPoller` is true (poller
+   * fallback active). The session route + index.ts call this; tests can call it directly.
+   * The returned client is tracked internally so shutdownOrderUpdates() can stop it.
+   */
+  startOrderUpdates: () => Promise<WSOrderUpdates>;
+  /** Stop the currently-running push client (idempotent; no-op if not started). */
+  shutdownOrderUpdates: () => void;
   /**
    * Run the startup reconciler (Task 1.11). Production calls this before serving traffic.
    * Tests can omit it.
@@ -123,6 +148,51 @@ export function wireApp(cfg: WireConfig): WiredApp {
     return feed;
   }
 
+  // Track the active push client so shutdown can stop it. A subsequent startOrderUpdates()
+  // (e.g. operator triggers a second /api/session of the day) stops the previous one first.
+  let activeOrderUpdates: WSOrderUpdates | null = null;
+
+  async function startOrderUpdates(): Promise<WSOrderUpdates> {
+    if (!cfg.orderUpdates) {
+      throw new Error("startOrderUpdates: order-update wiring not configured on wireApp()");
+    }
+    if (cfg.orderUpdates.useOrderPoller) {
+      throw new Error("startOrderUpdates: poller fallback is active (useOrderPoller=true)");
+    }
+    const session = angelSessionRepo.get(db);
+    if (!session) {
+      throw new Error("startOrderUpdates: no angel_session — POST /api/session first.");
+    }
+    if (activeOrderUpdates) {
+      activeOrderUpdates.stop();
+      activeOrderUpdates = null;
+    }
+    const client = new WSOrderUpdates({
+      broker,
+      jwtToken: session.jwtToken,
+      apiKey: cfg.angel.apiKey,
+      clientCode: cfg.angel.clientCode,
+      feedToken: session.feedToken,
+      ...(cfg.orderUpdates.url !== undefined ? { url: cfg.orderUpdates.url } : {}),
+    });
+    await client.start();
+    activeOrderUpdates = client;
+    return client;
+  }
+
+  function shutdownOrderUpdates(): void {
+    if (activeOrderUpdates) {
+      activeOrderUpdates.stop();
+      activeOrderUpdates = null;
+    }
+  }
+
+  // Whether to offer the auto-start to the session route. Tied to the env-toggle: when the
+  // poller fallback is active, the route MUST NOT start the push client (a single source of
+  // truth feeds OrderManager). When orderUpdates is omitted entirely, the route also skips.
+  const pushClientEnabled =
+    cfg.orderUpdates !== undefined && cfg.orderUpdates.useOrderPoller !== true;
+
   const app = createApp({
     broker,
     db,
@@ -136,6 +206,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
     connectLtpFeed,
     enabledSubscriptions: () => enabledSubscriptions(db, cfg.resolver),
+    // Symmetry with G.1 — start the order-update push client on /api/session success too,
+    // so a fresh-day workflow (server up → first login) brings BOTH feeds online without
+    // a restart. Only wired when the poller fallback is NOT active.
+    ...(pushClientEnabled ? { startOrderUpdates } : {}),
   });
 
   return {
@@ -143,6 +217,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     db,
     broker,
     connectLtpFeed,
+    startOrderUpdates,
+    shutdownOrderUpdates,
     reconcileOnce: () => reconcile({ broker, db, now }),
   };
 }

@@ -81,6 +81,13 @@ export interface AppDeps {
    */
   connectLtpFeed?: (subscriptions: readonly FeedSubscription[]) => Promise<LtpFeed>;
   enabledSubscriptions?: () => readonly FeedSubscription[];
+  /**
+   * Symmetry with the LTP feed auto-connect: when supplied, the session route also kicks
+   * off the WSOrderUpdates push client after a successful login. Best-effort and non-blocking:
+   * a failure must not fail the route. Wired by bootstrap.ts when the env-toggle has NOT
+   * selected the poller fallback. Tests omit this when they don't care about the push feed.
+   */
+  startOrderUpdates?: () => Promise<unknown>;
 }
 
 export interface App {
@@ -259,6 +266,7 @@ export function createApp(deps: AppDeps): App {
           credentials: deps.sessionCredentials,
           connectLtpFeed: deps.connectLtpFeed,
           enabledSubscriptions: deps.enabledSubscriptions,
+          startOrderUpdates: deps.startOrderUpdates,
         });
       }
 
