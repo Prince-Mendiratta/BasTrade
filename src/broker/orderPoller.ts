@@ -11,13 +11,23 @@
 // small, dependency-free, and easy to swap for WSOrderUpdates later.
 
 import type { AngelBroker } from "./angel.ts";
-import type { BrokerOrderStatus, OrderUpdate, OrderUpdateStatus } from "./types.ts";
+import type { BrokerOrder, BrokerOrderStatus, OrderUpdate, OrderUpdateStatus } from "./types.ts";
 
 /** SmartAPI getOrderBook is rate-limited at 1 req/s — poll a touch slower. */
 const DEFAULT_INTERVAL_MS = 2000;
 
+/**
+ * Structural broker type the poller needs — narrows AngelBroker to the two methods this
+ * module actually calls, so a unit test can drop in a tiny fake without constructing the
+ * full Angel adapter. Production passes a real `AngelBroker`, which satisfies this shape.
+ */
+export interface PollableBroker {
+  listOrders(): Promise<readonly BrokerOrder[]>;
+  emitOrderUpdate(update: OrderUpdate): void;
+}
+
 export interface OrderPollerDeps {
-  broker: AngelBroker;
+  broker: PollableBroker;
   intervalMs?: number;
   /** Test hook: called whenever the poller catches an exception (logs only in prod). */
   onError?: (e: unknown) => void;
@@ -29,7 +39,7 @@ export interface OrderPollerDeps {
  * already emitted for a given orderId will not be re-emitted.
  */
 export class OrderPoller {
-  private readonly broker: AngelBroker;
+  private readonly broker: PollableBroker;
   private readonly intervalMs: number;
   private readonly onError: (e: unknown) => void;
   private readonly emitted = new Map<string, BrokerOrderStatus>();
@@ -68,6 +78,12 @@ export class OrderPoller {
     const orders = await this.broker.listOrders();
     for (const o of orders) {
       const last = this.emitted.get(o.orderId);
+      // One-way state machine: an order that already reached a terminal status never goes
+      // back. If the broker briefly returns a stale "open" (replica lag, CDN cache) after
+      // we've already emitted a terminal, ignore it — re-emitting on the next "complete"
+      // would cause a double-FILLED. Downstream is already idempotent (handleOrderUpdate
+      // guards by row status), but stopping it here keeps the audit log clean too.
+      if (last === "complete" || last === "cancelled" || last === "rejected") continue;
       if (last === o.status) continue;
       // We only forward transitions to terminal statuses; intermediate "open" → "open" is a no-op.
       const wireStatus = toWireStatus(o.status);

@@ -111,6 +111,15 @@ describe("decide gauntlet — happy path", () => {
 });
 
 describe("decide gauntlet — each SKIP reason in isolation (in §7 order)", () => {
+  it("1. bad_secret — empty configured secret fails closed even on empty signal.secret", () => {
+    // Config drift / fresh DB / restored backup: settings.webhookSecret = "" must not
+    // authenticate ANYTHING, including an empty signal.secret (would otherwise be "" === "").
+    expect(run({ signal: { secret: "" }, settings: { webhookSecret: "" } })).toEqual({
+      type: "SKIP",
+      reason: "bad_secret",
+    });
+  });
+
   it("1. bad_secret", () => {
     expect(run({ signal: { secret: "nope" } })).toEqual({ type: "SKIP", reason: "bad_secret" });
   });

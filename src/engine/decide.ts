@@ -34,8 +34,12 @@ function hhmmToMinutes(hhmm: string): number {
 }
 
 export const decide: DecideFn = (signal, market, symbolConfig, settings, openPositions, day) => {
-  // 1. Shared-secret check — proves the alert is ours.
-  if (signal.secret !== settings.webhookSecret) {
+  // 1. Shared-secret check — proves the alert is ours. Fail-closed if no secret is
+  //    configured: an empty `settings.webhookSecret` would otherwise let an empty/missing
+  //    signal.secret through ("" === "" passes). Guards against config drift on a fresh DB
+  //    or a restored backup where the secret was lost. Defense in depth — the dashboard PUT
+  //    also rejects an empty webhookSecret.
+  if (settings.webhookSecret.length === 0 || signal.secret !== settings.webhookSecret) {
     return { type: "SKIP", reason: "bad_secret" };
   }
 
