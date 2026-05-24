@@ -11,6 +11,8 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test"
 import { SmartApiRest, BrokerError } from "../../src/broker/smartApiRest.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
 import { roundToTick } from "../../src/broker/tick.ts";
+import { openDb } from "../../src/store/db.ts";
+import { positionsRepo } from "../../src/store/repositories.ts";
 import type { Instrument, InstrumentResolver } from "../../src/broker/instruments.ts";
 import type { LtpSource } from "../../src/broker/types.ts";
 
@@ -113,7 +115,11 @@ function makeBroker(): AngelBroker {
     apiKey: "test-api-key",
     getJwt: () => "test-jwt",
   });
-  return new AngelBroker({ rest, resolver, ltpSource: ltpStub });
+  // Each broker gets its own in-memory DB so its place→cancel happy-path tests are
+  // self-contained. (The variety-durability tests in angelBroker.varietyDurability.test.ts
+  // exercise restart-derived cancel against a pre-seeded DB.)
+  const db = openDb(":memory:");
+  return new AngelBroker({ rest, resolver, ltpSource: ltpStub, db });
 }
 
 const orderSuccess = {
@@ -234,25 +240,48 @@ describe("AngelBroker", () => {
     expect((caught as BrokerError).message).toContain("Invalid order quantity");
   });
 
-  it("cancelOrder must record the order's variety so it can be cancelled with a matching variety", async () => {
-    const broker = makeBroker();
-    // Place a stop-loss (variety STOPLOSS), then cancel it — cancel payload must carry STOPLOSS.
-    responder = () => orderSuccess;
-    const sl = await broker.placeStopLoss("RELIANCE", 10, 2478.25, "MIS");
-    captured.length = 0;
-    await broker.cancelOrder(sl.orderId);
+  it("cancelOrder uses variety=STOPLOSS when the order id matches a persisted sl_order_id (H.1)", async () => {
+    // The broker derives variety from the positions table (restart-durable), not from
+    // an in-memory map. Seed a row whose sl_order_id is the order to cancel.
+    const db = openDb(":memory:");
+    const rest = new SmartApiRest({ baseUrl, apiKey: "test-api-key", getJwt: () => "test-jwt" });
+    const broker = new AngelBroker({ rest, resolver, ltpSource: ltpStub, db });
+    positionsRepo.insertOpen(db, {
+      symbol: "RELIANCE",
+      qty: 10,
+      product: "MIS",
+      entryPrice: 2500,
+      slPrice: 2475,
+      targetPrice: 2550,
+      openedAt: new Date(),
+      entryOrderId: "e-1",
+      slOrderId: "sl-1",
+      targetOrderId: "t-1",
+    });
+    await broker.cancelOrder("sl-1");
     const { body } = captured[0]!;
-    expect(body.orderid).toBe(sl.orderId);
+    expect(body.orderid).toBe("sl-1");
     expect(body.variety).toBe("STOPLOSS");
+    db.close();
   });
 
   it("cancelOrder defaults variety to NORMAL for a market/target order", async () => {
-    const broker = makeBroker();
-    const id = await broker.placeMarketBuy("RELIANCE", 10, "MIS");
-    captured.length = 0;
-    await broker.cancelOrder(id);
+    const db = openDb(":memory:");
+    const rest = new SmartApiRest({ baseUrl, apiKey: "test-api-key", getJwt: () => "test-jwt" });
+    const broker = new AngelBroker({ rest, resolver, ltpSource: ltpStub, db });
+    // Seed a pending row so the entry order id is known → NORMAL variety, no warn log.
+    positionsRepo.insertPending(db, {
+      symbol: "RELIANCE",
+      qty: 10,
+      product: "MIS",
+      entryOrderId: "e-1",
+      slPct: 1,
+      targetPct: 2,
+    });
+    await broker.cancelOrder("e-1");
     expect(captured[0]!.body.variety).toBe("NORMAL");
-    expect(captured[0]!.body.orderid).toBe(id);
+    expect(captured[0]!.body.orderid).toBe("e-1");
+    db.close();
   });
 
   it("listOpenPositions maps getPosition rows to BrokerPosition (net long only)", async () => {

@@ -399,6 +399,23 @@ export const positionsRepo = {
   },
 
   /**
+   * Restart-durable variety lookup (Task H.1). Returns "STOPLOSS" iff `orderId` matches a
+   * stored `sl_order_id` (any status) — entry/target order ids and unknown ids both fall
+   * back to "NORMAL", which is the SmartAPI variety they were placed under. Used by
+   * AngelBroker.cancelOrder so a process restart between place + cancel does not break
+   * the variety contract (research §2: cancel must match the live order's variety).
+   */
+  findVarietyForOrderId(db: Database, orderId: string): "STOPLOSS" | "NORMAL" {
+    const slMatch = db
+      .query<{ id: number }, [string]>(
+        "SELECT id FROM positions WHERE sl_order_id = ? LIMIT 1",
+      )
+      .get(orderId);
+    if (slMatch) return "STOPLOSS";
+    return "NORMAL";
+  },
+
+  /**
    * Find the OPEN position whose SL or target order id matches `orderId`. Used by the
    * protective-fill handler to map an SL/target fill back to its position (for P&L + OCO).
    * Only `open` rows match, so a fill arriving after the position already closed is a no-op.

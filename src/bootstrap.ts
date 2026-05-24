@@ -128,6 +128,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     rest,
     resolver: cfg.resolver,
     ltpSource: NULL_LTP_SOURCE,
+    db,
   });
 
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
