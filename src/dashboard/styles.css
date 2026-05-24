@@ -111,3 +111,57 @@ table.data th { color: var(--muted); font-weight: 600; }
   padding: 8px 10px; font-family: ui-monospace, Menlo, monospace; font-size: 13px;
   flex: 1; white-space: pre-wrap; word-break: break-all; margin: 0;
 }
+
+/* ── Phase 4 / Batch J.4 — Reports tab, mode pill, paper banner, mode-change modal ── */
+
+/* Global paper / live banner — strapped across the top of the dashboard. */
+.global-paper-banner {
+  padding: 8px 18px; font-weight: 600; font-size: 13px; text-align: center;
+  border-bottom: 1px solid var(--border);
+}
+.global-paper-banner.paper {
+  background: rgba(34,197,94,.14); color: var(--good);
+}
+.global-paper-banner.live {
+  background: rgba(239,68,68,.16); color: var(--bad);
+  /* Loud-yellow strapline reading the same as the spec copy when LIVE is armed. */
+  border-bottom-color: var(--bad);
+}
+
+/* Symbols-tab mode pill */
+.mode-pill {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px;
+  font-weight: 600; letter-spacing: 0.4px;
+}
+.mode-pill.paper { background: rgba(34,197,94,.18); color: var(--good); }
+.mode-pill.live { background: rgba(239,68,68,.18); color: var(--bad); }
+
+/* Reports controls / sub-tabs */
+.reports-controls {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: end;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px; margin-bottom: 12px;
+}
+.reports-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.reports-tabs { display: flex; gap: 4px; margin: 8px 0; }
+.reports-subtab {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.reports-subtab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.reports-toolbar { display: flex; justify-content: flex-end; margin: 6px 0; }
+
+/* Mode-confirm modal */
+.mode-confirm-modal {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.6);
+  display: flex; align-items: center; justify-content: center; z-index: 100;
+}
+.mode-confirm-card {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 20px; max-width: 480px; width: 90%;
+}
+.mode-confirm-card h3 { margin-top: 0; }
+.mode-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+
+/* Settings: the global-paper checkbox row is a horizontal label so it stands out. */
+.checkbox-row { flex-direction: row !important; align-items: center; gap: 8px; }

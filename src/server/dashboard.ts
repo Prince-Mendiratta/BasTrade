@@ -28,6 +28,7 @@ import {
   angelSessionRepo,
 } from "../store/repositories.ts";
 import { getMetrics } from "../observability/metrics.ts";
+import { resolveMode } from "../broker/routing.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -109,6 +110,14 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
       return { error: "webhookSecret must be a non-empty string" };
     }
     partial.webhookSecret = raw.webhookSecret;
+  }
+  // J.4 — globalPaperMode toggle. Boolean only; the broker-routing rule reads it on every
+  // call so a flip takes effect on the next webhook.
+  if (raw.globalPaperMode !== undefined) {
+    if (typeof raw.globalPaperMode !== "boolean") {
+      return { error: "globalPaperMode must be a boolean" };
+    }
+    partial.globalPaperMode = raw.globalPaperMode;
   }
   return { partial };
 }
@@ -212,6 +221,63 @@ export async function handleDashboardApi(
     const symbol = decodeURIComponent(symbolMatch[1]!);
     symbolsRepo.remove(db, symbol);
     return Response.json({ ok: true, symbol });
+  }
+
+  // ── per-symbol mode toggle (J.4: paper ↔ live, with the canChangeMode guard) ──
+  //
+  // POST /api/symbols/:symbol/mode { mode: 'paper' | 'live' }
+  //   200 → mode flipped + audit row 'mode_changed:<from>-><to>'
+  //   409 → blocked by an active position; audit row 'mode_change_rejected:<reason>'
+  //   400 → invalid body / mode
+  //   404 → unknown symbol
+  //
+  // The current routing rule (settings.global_paper_mode override) is NOT touched here —
+  // this only flips the per-symbol flag. Operators flip the global toggle via PUT /api/settings.
+  const modeMatch = pathname.match(/^\/api\/symbols\/([^/]+)\/mode$/);
+  if (modeMatch && method === "POST") {
+    const symbol = decodeURIComponent(modeMatch[1]!);
+    const raw = await readJson(req);
+    if (!raw || (raw.mode !== "paper" && raw.mode !== "live")) {
+      return Response.json({ ok: false, error: "invalid_mode" }, { status: 400 });
+    }
+    const cfg = symbolsRepo.get(db, symbol);
+    if (!cfg) {
+      return Response.json({ ok: false, error: "unknown_symbol" }, { status: 404 });
+    }
+    const newMode = raw.mode as "paper" | "live";
+    // The current EFFECTIVE per-symbol flag (resolveMode would also factor the global override,
+    // but the audit row records the per-symbol transition the operator is making).
+    const fromMode: "paper" | "live" = cfg.paperMode === true ? "paper" : "live";
+    if (fromMode === newMode) {
+      // No-op (same mode requested). Return success without auditing — avoids spamming the
+      // log on accidental double-clicks. The dashboard's UI also short-circuits this.
+      return Response.json({ ok: true, symbol, mode: newMode });
+    }
+    // The mode-change guard (RoutingBroker.canChangeMode, mirrored here): refuse if ANY
+    // active (open or pending) position exists for the symbol — paper protective fills must
+    // never re-route to live mid-position, and vice versa.
+    if (positionsRepo.hasActiveBySymbol(db, symbol)) {
+      auditRepo.append(
+        db,
+        "decision",
+        JSON.stringify({ symbol, requestedMode: newMode }),
+        "REJECT",
+        "mode_change_rejected:open_position",
+      );
+      return Response.json({ ok: false, reason: "open_position" }, { status: 409 });
+    }
+    symbolsRepo.setPaperMode(db, symbol, newMode === "paper");
+    auditRepo.append(
+      db,
+      "decision",
+      JSON.stringify({ symbol, from: fromMode, to: newMode }),
+      "MODE_CHANGE",
+      `mode_changed:${fromMode}->${newMode}`,
+    );
+    // resolveMode call kept for the live broker's symmetry — also gives us a sanity check
+    // that the symbol is now reachable. Void so it doesn't perturb the response.
+    void resolveMode(db, symbol);
+    return Response.json({ ok: true, symbol, mode: newMode });
   }
 
   // ── settings (webhook secret REDACTED — I2) ───────────────────────────────

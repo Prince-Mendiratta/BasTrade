@@ -104,6 +104,25 @@ async function refreshStatus() {
   }
 }
 
+// J.4 — Global paper/live banner. Pulled out of refreshStatus so it stays accurate on
+// settings changes (the settings save triggers a banner refresh).
+async function refreshGlobalPaperBanner() {
+  try {
+    const { settings } = await get("/api/settings");
+    const banner = $("global-paper-banner");
+    if (settings.globalPaperMode) {
+      banner.textContent = "PAPER mode global — no real orders placed.";
+      banner.className = "global-paper-banner paper";
+    } else {
+      banner.textContent = "LIVE mode armed — any symbol not flagged paper will trade real money.";
+      banner.className = "global-paper-banner live";
+    }
+    banner.classList.remove("hidden");
+  } catch {
+    // unauthenticated etc — keep the banner hidden.
+  }
+}
+
 async function generateSession() {
   $("session-result").textContent = "Generating…";
   try {
@@ -153,9 +172,18 @@ async function refreshSymbols() {
     body.innerHTML = "";
     for (const sym of symbols) {
       const tr = document.createElement("tr");
+      // J.4 — render the mode as a coloured pill (paper/live) immediately after the
+      // enabled column, so the operator can scan which symbols would route real money.
+      const isPaper = sym.paperMode === true;
+      const pillTd = document.createElement("td");
+      const pill = document.createElement("span");
+      pill.className = "mode-pill " + (isPaper ? "paper" : "live");
+      pill.textContent = isPaper ? "PAPER" : "LIVE";
+      pillTd.append(pill);
       tr.append(
         cell(sym.symbol),
         cell(sym.enabled ? "on" : "off"),
+        pillTd,
         cell(sym.product),
         cell(sym.qty),
         cell(sym.slPct),
@@ -171,6 +199,13 @@ async function refreshSymbols() {
         await post(`/api/symbols/${encodeURIComponent(sym.symbol)}/enabled`, { enabled: !sym.enabled });
         refreshSymbols();
       };
+      // Promote-to-live / Switch-to-paper button (J.4). Switching paper→live is the loud
+      // path: opens a confirm modal because the NEXT entry signal will route real money.
+      // Switching live→paper is a less-loud path but still confirmed for symmetry.
+      const modeBtn = document.createElement("button");
+      modeBtn.className = "btn small";
+      modeBtn.textContent = isPaper ? "Promote to Live" : "Switch to Paper";
+      modeBtn.onclick = () => openModeConfirm(sym.symbol, isPaper ? "live" : "paper");
       const remove = document.createElement("button");
       remove.className = "btn danger small";
       remove.textContent = "Remove";
@@ -179,12 +214,62 @@ async function refreshSymbols() {
         await del(`/api/symbols/${encodeURIComponent(sym.symbol)}`);
         refreshSymbols();
       };
-      actions.append(toggle, remove);
+      actions.append(toggle, modeBtn, remove);
       tr.append(actions);
       body.append(tr);
     }
   } catch (err) {
     if (err.message !== "unauthorized") $("symbols-error").textContent = err.message;
+  }
+}
+
+// ── J.4 — Mode-change confirm modal ─────────────────────────────────────────────
+
+let pendingModeChange = null;
+
+function openModeConfirm(symbol, targetMode) {
+  pendingModeChange = { symbol, mode: targetMode };
+  const isLive = targetMode === "live";
+  $("mode-confirm-title").textContent = isLive ? "Promote to LIVE" : "Switch to PAPER";
+  $("mode-confirm-message").textContent = isLive
+    ? `Switching ${symbol} to LIVE will route the next entry signal to your REAL broker account. Proceed?`
+    : `Switching ${symbol} back to PAPER. The next entry signal will be simulated only.`;
+  $("mode-confirm-error").textContent = "";
+  $("mode-confirm-modal").classList.remove("hidden");
+}
+
+function closeModeConfirm() {
+  pendingModeChange = null;
+  $("mode-confirm-modal").classList.add("hidden");
+}
+
+async function submitModeChange() {
+  if (!pendingModeChange) return;
+  const { symbol, mode } = pendingModeChange;
+  try {
+    const res = await fetch(`/api/symbols/${encodeURIComponent(symbol)}/mode`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const body = await res.json();
+    if (res.status === 409) {
+      // Blocked by the open-position guard — surface the reason in the modal, keep it open.
+      $("mode-confirm-error").textContent =
+        body.reason === "open_position"
+          ? "Open position exists — close it first."
+          : "Mode change blocked: " + (body.reason || "unknown");
+      return;
+    }
+    if (!res.ok) {
+      $("mode-confirm-error").textContent = body.error || `request failed (${res.status})`;
+      return;
+    }
+    closeModeConfirm();
+    refreshSymbols();
+  } catch (err) {
+    $("mode-confirm-error").textContent = err.message;
   }
 }
 
@@ -265,6 +350,10 @@ async function refreshSettings() {
     // means "unchanged" — we only PUT the secret if they typed a new one.
     f.webhookSecret.value = "";
     f.webhookSecret.placeholder = settings.webhookSecretSet ? "(set — hidden)" : "(not set)";
+    // J.4 — the global paper toggle. checked = on (paper everywhere).
+    if ($("settings-global-paper")) {
+      $("settings-global-paper").checked = settings.globalPaperMode === true;
+    }
     refreshSetupHelper(null);
   } catch (err) {
     if (err.message !== "unauthorized") $("settings-error").textContent = err.message;
@@ -284,10 +373,15 @@ async function saveSettings(e) {
   // Only send the secret if the operator actually typed one (empty = leave unchanged), so a
   // normal save doesn't blank an existing secret and the redacted GET stays consistent.
   if (f.webhookSecret.value.length > 0) body.webhookSecret = f.webhookSecret.value;
+  // J.4 — global paper mode toggle. Sent as a boolean.
+  if ($("settings-global-paper")) {
+    body.globalPaperMode = $("settings-global-paper").checked;
+  }
   try {
     await put("/api/settings", body);
     $("settings-result").textContent = "Saved.";
     f.webhookSecret.value = "";
+    refreshGlobalPaperBanner();
   } catch (err) {
     $("settings-error").textContent = err.message;
   }
@@ -342,6 +436,113 @@ function copyTarget(id) {
   navigator.clipboard && navigator.clipboard.writeText(text);
 }
 
+// ── J.4 — Reports tab ────────────────────────────────────────────────────────
+
+let currentReportView = "system";
+
+function reportsQueryString() {
+  const params = new URLSearchParams();
+  const from = $("reports-from").value;
+  const to = $("reports-to").value;
+  const mode = $("reports-mode").value;
+  const symbol = $("reports-symbol").value;
+  const strategyId = $("reports-strategy-id").value;
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  if (mode && mode !== "all") params.set("mode", mode);
+  if (symbol) params.set("symbol", symbol);
+  if (strategyId) params.set("strategyId", strategyId);
+  return params.toString();
+}
+
+async function refreshSystemReport() {
+  $("reports-error").textContent = "";
+  try {
+    const qs = reportsQueryString();
+    const report = await get(`/api/reports/system${qs ? `?${qs}` : ""}`);
+    const body = $("reports-system-body");
+    body.innerHTML = "";
+    const rows = [
+      ["Range", `${report.range.from} → ${report.range.to}`],
+      ["Webhooks total", report.webhooks.total],
+      ["Orders placed (paper)", report.orders.placed.paper],
+      ["Orders placed (live)", report.orders.placed.live],
+      ["Order errors", report.orders.errors],
+      ["Latency p50 ms", report.latency.p50 ?? "—"],
+      ["Latency p95 ms", report.latency.p95 ?? "—"],
+      ["Open positions (paper)", report.openPositionsSnapshot.paper],
+      ["Open positions (live)", report.openPositionsSnapshot.live],
+    ];
+    for (const [reason, n] of Object.entries(report.webhooks.byReason || {})) {
+      rows.push([`Skip: ${reason}`, n]);
+    }
+    for (const [k, v] of rows) {
+      const tr = document.createElement("tr");
+      tr.append(cell(k), cell(v));
+      body.append(tr);
+    }
+  } catch (err) {
+    if (err.message !== "unauthorized") $("reports-error").textContent = err.message;
+  }
+}
+
+async function refreshStrategyReport() {
+  $("reports-error").textContent = "";
+  try {
+    const qs = reportsQueryString();
+    const { rows } = await get(`/api/reports/strategy${qs ? `?${qs}` : ""}`);
+    const body = $("reports-strategy-body");
+    body.innerHTML = "";
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      tr.append(
+        cell(r.symbol),
+        cell(r.strategyId || "default"),
+        cell(r.mode),
+        cell(r.trades),
+        cell(`${(r.winRate * 100).toFixed(1)}%`),
+        cell(`₹${r.grossPnl}`),
+        cell(`₹${r.netPnl}`),
+        cell(`₹${r.avgWin.toFixed(2)}`),
+        cell(`₹${r.avgLoss.toFixed(2)}`),
+        cell(`₹${r.maxDrawdown.toFixed(2)}`),
+      );
+      body.append(tr);
+    }
+  } catch (err) {
+    if (err.message !== "unauthorized") $("reports-error").textContent = err.message;
+  }
+}
+
+function selectReportView(view) {
+  currentReportView = view;
+  document.querySelectorAll(".reports-subtab").forEach((t) =>
+    t.classList.toggle("active", t.dataset.reportView === view),
+  );
+  $("reports-view-system").classList.toggle("hidden", view !== "system");
+  $("reports-view-strategy").classList.toggle("hidden", view !== "strategy");
+  if (view === "system") refreshSystemReport();
+  else refreshStrategyReport();
+}
+
+function applyReports() {
+  if (currentReportView === "system") refreshSystemReport();
+  else refreshStrategyReport();
+}
+
+function downloadCsv(path) {
+  // Browser downloads via a temporary <a> element. Same-origin → cookie is sent.
+  const qs = reportsQueryString();
+  const url = `${path}${qs ? `?${qs}&` : "?"}format=csv`;
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  a.style.display = "none";
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
 // ── refresh orchestration ─────────────────────────────────────────────────────
 
 function refreshAll() {
@@ -350,6 +551,7 @@ function refreshAll() {
   refreshPositions();
   refreshLog();
   refreshSettings();
+  refreshGlobalPaperBanner();
 }
 
 // ── wiring ───────────────────────────────────────────────────────────────────
@@ -366,6 +568,18 @@ function init() {
   $("reveal-secret").addEventListener("click", revealSettingsSecret);
   $("reveal-alert-secret").addEventListener("click", revealAlertSecret);
   document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", () => copyTarget(b.dataset.copy)));
+
+  // J.4 — Reports tab wiring.
+  document.querySelectorAll(".reports-subtab").forEach((b) =>
+    b.addEventListener("click", () => selectReportView(b.dataset.reportView)),
+  );
+  if ($("reports-apply")) $("reports-apply").addEventListener("click", applyReports);
+  if ($("reports-csv-system")) $("reports-csv-system").addEventListener("click", () => downloadCsv("/api/reports/system"));
+  if ($("reports-csv-strategy")) $("reports-csv-strategy").addEventListener("click", () => downloadCsv("/api/reports/strategy"));
+
+  // J.4 — Mode-change modal wiring.
+  if ($("mode-confirm-cancel")) $("mode-confirm-cancel").addEventListener("click", closeModeConfirm);
+  if ($("mode-confirm-ok")) $("mode-confirm-ok").addEventListener("click", submitModeChange);
 
   // Probe the session: if /api/status is reachable we're already authed, else show login.
   get("/api/status").then(showDashboard).catch(() => showLogin());

@@ -26,12 +26,17 @@
           <button class="tab active" data-tab="home">Home</button>
           <button class="tab" data-tab="symbols">Symbols</button>
           <button class="tab" data-tab="positions">Positions &amp; Log</button>
+          <button class="tab" data-tab="reports">Reports</button>
           <button class="tab" data-tab="settings">Settings</button>
           <button class="tab" data-tab="setup">Setup</button>
           <button class="tab" data-tab="backtest">Backtest</button>
         </nav>
         <button id="logout" class="btn ghost">Log out</button>
       </header>
+
+      <!-- Global paper / live banner. Visibility + style flips with settings.globalPaperMode.
+           Hidden by default; the app populates + reveals it on every status refresh. -->
+      <div id="global-paper-banner" class="global-paper-banner hidden" role="status"></div>
 
       <main class="content">
         <!-- 1. Home / Status -->
@@ -83,7 +88,7 @@
           <table id="symbols-table" class="data">
             <thead>
               <tr>
-                <th>Symbol</th><th>Enabled</th><th>Product</th><th>Qty</th>
+                <th>Symbol</th><th>Enabled</th><th>Mode</th><th>Product</th><th>Qty</th>
                 <th>SL %</th><th>Target %</th><th>Band −%</th><th>Band +%</th><th></th>
               </tr>
             </thead>
@@ -122,7 +127,59 @@
           </table>
         </section>
 
-        <!-- 4. Settings -->
+        <!-- 4. Reports (Phase 4 / Batch J.4) -->
+        <section id="section-reports" class="tab-panel hidden" data-panel="reports">
+          <h2>Reports</h2>
+          <div id="reports-error" class="error" role="alert"></div>
+          <div class="reports-controls">
+            <label>From <input id="reports-from" type="date" /></label>
+            <label>To <input id="reports-to" type="date" /></label>
+            <label>Mode
+              <select id="reports-mode">
+                <option value="all">All</option>
+                <option value="paper">Paper</option>
+                <option value="live">Live</option>
+              </select>
+            </label>
+            <label>Symbol <input id="reports-symbol" type="text" placeholder="(any)" /></label>
+            <label>Strategy ID <input id="reports-strategy-id" type="text" placeholder="(any)" /></label>
+            <button id="reports-apply" class="btn primary" type="button">Apply</button>
+          </div>
+          <nav class="reports-tabs">
+            <button class="reports-subtab active" data-report-view="system" type="button">System</button>
+            <button class="reports-subtab" data-report-view="strategy" type="button">Strategy</button>
+          </nav>
+
+          <!-- System sub-view -->
+          <div id="reports-view-system" class="reports-view">
+            <div class="reports-toolbar">
+              <button id="reports-csv-system" class="btn ghost small" type="button">Download CSV</button>
+            </div>
+            <table class="data">
+              <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+              <tbody id="reports-system-body"></tbody>
+            </table>
+          </div>
+
+          <!-- Strategy sub-view -->
+          <div id="reports-view-strategy" class="reports-view hidden">
+            <div class="reports-toolbar">
+              <button id="reports-csv-strategy" class="btn ghost small" type="button">Download CSV</button>
+            </div>
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Symbol</th><th>Strategy</th><th>Mode</th><th>Trades</th>
+                  <th>Win %</th><th>Gross ₹</th><th>Net ₹</th>
+                  <th>Avg win</th><th>Avg loss</th><th>Drawdown</th>
+                </tr>
+              </thead>
+              <tbody id="reports-strategy-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 5. Settings -->
         <section id="section-settings" class="tab-panel hidden" data-panel="settings">
           <h2>Settings</h2>
           <div id="settings-error" class="error" role="alert"></div>
@@ -136,6 +193,11 @@
                 <input name="webhookSecret" type="password" placeholder="(set — hidden)" autocomplete="off" />
                 <button type="button" id="reveal-secret" class="btn ghost small">Reveal</button>
               </span>
+            </label>
+            <label class="checkbox-row">
+              <span>Global paper mode</span>
+              <input id="settings-global-paper" name="globalPaperMode" type="checkbox" />
+              <span class="muted small">When ON, every symbol routes to paper regardless of its own flag.</span>
             </label>
             <button type="submit" class="btn primary">Save settings</button>
           </form>
@@ -173,6 +235,19 @@
           </div>
         </section>
       </main>
+
+      <!-- Promote-to-live confirm modal (J.4). Hidden by default; app.js shows + populates. -->
+      <div id="mode-confirm-modal" class="mode-confirm-modal hidden" role="dialog" aria-modal="true">
+        <div class="mode-confirm-card">
+          <h3 id="mode-confirm-title">Switch mode</h3>
+          <p id="mode-confirm-message" class="muted"></p>
+          <p id="mode-confirm-error" class="error" role="alert"></p>
+          <div class="mode-confirm-actions">
+            <button id="mode-confirm-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="mode-confirm-ok" type="button" class="btn danger">Confirm</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <script src="/app.js"></script>
