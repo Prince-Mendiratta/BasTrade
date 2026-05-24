@@ -41,6 +41,7 @@ import {
 } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
+import { handleReportsApi } from "./reports.ts";
 import { resolveMode } from "../broker/routing.ts";
 import {
   handleLogin,
@@ -350,6 +351,12 @@ export function createApp(deps: AppDeps): App {
 
       if (pathname === "/api/capital" && req.method === "POST") {
         return handleCapital(req, { db, now });
+      }
+
+      // J.3 — reports (read-only system + strategy summaries, JSON or CSV).
+      if (pathname.startsWith("/api/reports/")) {
+        const r = handleReportsApi(req, { db, now });
+        if (r) return r;
       }
 
       if (pathname === "/api/session" && req.method === "POST") {

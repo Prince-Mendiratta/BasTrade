@@ -583,7 +583,212 @@ export const positionsRepo = {
       .all(limit)
       .map(toClosedPosition);
   },
+
+  /**
+   * Reports aggregation (J.3). Groups CLOSED positions by (symbol, strategy_id, mode) over
+   * the given closed_at date range and computes the per-group P&L stats consumed by the
+   * Strategy report (JSON + CSV).
+   *
+   * Filters:
+   *   • from / to — YYYY-MM-DD, inclusive on the closed_at timestamp.
+   *   • mode      — restricts to one lane (paper or live); omitted = both.
+   *   • symbol    — restricts to one symbol.
+   *   • strategyId — restricts to one bucket (use the literal "default" to filter the
+   *                  null-strategy bucket; otherwise the exact strategy_id string).
+   *
+   * Drawdown is computed in JS over the chronologically-ordered pnl sequence per group
+   * (max peak-to-trough decline of the cumulative-P&L curve). Open positions are excluded
+   * (no realised P&L yet) — the system report carries the open-positions snapshot separately.
+   */
+  summarizeStrategy(db: Database, opts: StrategySummaryOpts): StrategySummaryRow[] {
+    const tsFrom = `${opts.from}T00:00:00.000Z`;
+    const tsTo = `${opts.to}T23:59:59.999Z`;
+
+    // Build the WHERE clause incrementally so we can pass parameters in order. SQLite's
+    // bound-parameter API takes positional args; we accumulate (clause, value) pairs.
+    const wheres: string[] = [
+      "status = 'closed'",
+      "closed_at IS NOT NULL",
+      "closed_at BETWEEN ? AND ?",
+    ];
+    const params: (string | number | null)[] = [tsFrom, tsTo];
+    if (opts.mode) {
+      wheres.push("mode = ?");
+      params.push(opts.mode);
+    }
+    if (opts.symbol) {
+      wheres.push("symbol = ?");
+      params.push(opts.symbol);
+    }
+    if (opts.strategyId) {
+      // "default" → null bucket; otherwise exact match.
+      if (opts.strategyId === "default") {
+        wheres.push("strategy_id IS NULL");
+      } else {
+        wheres.push("strategy_id = ?");
+        params.push(opts.strategyId);
+      }
+    }
+
+    interface ClosedRow {
+      symbol: string;
+      strategy_id: string | null;
+      mode: string;
+      pnl: number | null;
+      entry_price: number | null;
+      qty: number;
+      opened_at: string | null;
+      closed_at: string | null;
+    }
+
+    // Order by closed_at so the per-group drawdown loop sees rows in chronological order.
+    const rows = db
+      .query<ClosedRow, (string | number | null)[]>(
+        `SELECT symbol, strategy_id, mode, pnl, entry_price, qty, opened_at, closed_at
+         FROM positions WHERE ${wheres.join(" AND ")}
+         ORDER BY closed_at ASC, id ASC`,
+      )
+      .all(...(params as (string | number | null)[]));
+
+    interface GroupAcc {
+      symbol: string;
+      strategyId: string | null;
+      mode: "paper" | "live";
+      trades: number;
+      wins: number;
+      losses: number;
+      sumWinPnl: number;
+      sumLossPnl: number;
+      grossPnl: number;
+      cumulativePnl: number;
+      peakPnl: number;
+      maxDrawdown: number;
+      totalTradeSec: number;
+      exposureRupees: number;
+    }
+
+    const groups = new Map<string, GroupAcc>();
+    for (const r of rows) {
+      const key = `${r.symbol}|${r.strategy_id ?? ""}|${r.mode}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          symbol: r.symbol,
+          strategyId: r.strategy_id,
+          mode: r.mode === "paper" ? "paper" : "live",
+          trades: 0,
+          wins: 0,
+          losses: 0,
+          sumWinPnl: 0,
+          sumLossPnl: 0,
+          grossPnl: 0,
+          cumulativePnl: 0,
+          peakPnl: 0,
+          maxDrawdown: 0,
+          totalTradeSec: 0,
+          exposureRupees: 0,
+        };
+        groups.set(key, g);
+      }
+      const pnl = r.pnl ?? 0;
+      g.trades += 1;
+      g.grossPnl += pnl;
+      if (pnl > 0) {
+        g.wins += 1;
+        g.sumWinPnl += pnl;
+      } else if (pnl < 0) {
+        g.losses += 1;
+        g.sumLossPnl += pnl;
+      }
+      // Drawdown: track the rolling max of cumulative-P&L (peak), then the max gap below it.
+      g.cumulativePnl += pnl;
+      if (g.cumulativePnl > g.peakPnl) g.peakPnl = g.cumulativePnl;
+      const drawdown = g.peakPnl - g.cumulativePnl;
+      if (drawdown > g.maxDrawdown) g.maxDrawdown = drawdown;
+
+      if (r.opened_at && r.closed_at) {
+        const ms = new Date(r.closed_at).getTime() - new Date(r.opened_at).getTime();
+        if (ms > 0) g.totalTradeSec += ms / 1000;
+      }
+      if (r.entry_price !== null) {
+        g.exposureRupees += r.entry_price * r.qty;
+      }
+    }
+
+    const out: StrategySummaryRow[] = [];
+    for (const g of groups.values()) {
+      const winRate = g.trades > 0 ? g.wins / g.trades : 0;
+      const avgWin = g.wins > 0 ? g.sumWinPnl / g.wins : 0;
+      const avgLoss = g.losses > 0 ? g.sumLossPnl / g.losses : 0;
+      const avgTimeInTradeSec = g.trades > 0 ? Math.round(g.totalTradeSec / g.trades) : 0;
+      out.push({
+        symbol: g.symbol,
+        strategyId: g.strategyId,
+        mode: g.mode,
+        trades: g.trades,
+        wins: g.wins,
+        losses: g.losses,
+        winRate,
+        grossPnl: g.grossPnl,
+        // netPnl == grossPnl in v1 — the simulated slippage is already baked into the paper
+        // fill prices (PaperBroker applies the adverse tick offset at fill time), so the
+        // stored pnl is already net. The column is exposed separately for future-proofing
+        // (e.g. if a brokerage/STT adjustment is ever added per row).
+        netPnl: g.grossPnl,
+        avgWin,
+        avgLoss,
+        maxDrawdown: g.maxDrawdown,
+        avgTimeInTradeSec,
+        exposureRupees: g.exposureRupees,
+      });
+    }
+    // Stable order: by symbol, strategyId, mode.
+    out.sort((a, b) => {
+      if (a.symbol !== b.symbol) return a.symbol < b.symbol ? -1 : 1;
+      const aS = a.strategyId ?? "";
+      const bS = b.strategyId ?? "";
+      if (aS !== bS) return aS < bS ? -1 : 1;
+      return a.mode < b.mode ? -1 : 1;
+    });
+    return out;
+  },
 };
+
+/** Filter options for positionsRepo.summarizeStrategy (J.3). */
+export interface StrategySummaryOpts {
+  from: string; // YYYY-MM-DD inclusive
+  to: string;   // YYYY-MM-DD inclusive
+  mode?: "paper" | "live";
+  symbol?: string;
+  /** Exact strategy_id string OR the literal "default" to filter the null bucket. */
+  strategyId?: string;
+}
+
+/** One per-group row in the Strategy report. */
+export interface StrategySummaryRow {
+  symbol: string;
+  strategyId: string | null;
+  mode: "paper" | "live";
+  trades: number;
+  wins: number;
+  losses: number;
+  /** wins / trades; 0 when trades=0. */
+  winRate: number;
+  /** Sum of pnl across all trades in the group. */
+  grossPnl: number;
+  /** v1: equal to grossPnl (slippage baked in at fill time); kept distinct for future fees. */
+  netPnl: number;
+  /** Mean pnl of winning trades; 0 if none. */
+  avgWin: number;
+  /** Mean pnl of losing trades (negative); 0 if none. */
+  avgLoss: number;
+  /** Max peak-to-trough decline of the cumulative-P&L curve, in rupees. */
+  maxDrawdown: number;
+  /** Mean (closed_at − opened_at) in seconds, rounded to integer. */
+  avgTimeInTradeSec: number;
+  /** Sum of qty × entry_price across all trades in the group (rupee exposure). */
+  exposureRupees: number;
+}
 
 /** A closed position as the dashboard displays it (entry/exit/P&L summary). */
 export interface ClosedPosition {
