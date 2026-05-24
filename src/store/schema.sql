@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS positions (
   status          TEXT NOT NULL DEFAULT 'open',     -- pending (entry placed, awaiting fill) | open | closed
   opened_at       TEXT,
   closed_at       TEXT,
-  exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed
+  exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed | unfilled
   pnl             REAL
 );
 

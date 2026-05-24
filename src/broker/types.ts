@@ -56,6 +56,26 @@ export interface BrokerPosition {
 }
 
 /**
+ * Normalised order-book entry — what the reconciler (Task 1.11) reads to check whether a DB
+ * order id is still live at the broker, what status it ended in, and (for completed orders)
+ * the average traded price. SmartAPI's `orderstatus` strings (research §3) map to this enum
+ * 1:1; "trigger pending" maps to "open" — both are working states for the reconciler.
+ */
+export type BrokerOrderStatus = "open" | "complete" | "cancelled" | "rejected";
+
+/** One row from the broker's order book, normalised. */
+export interface BrokerOrder {
+  orderId: OrderId;
+  symbol: string;
+  qty: number;
+  /** BUY or SELL — used to identify the flatten SELL when settling a protect_failed row. */
+  side: "BUY" | "SELL";
+  status: BrokerOrderStatus;
+  /** Average traded price on a completed order; absent/0 otherwise. */
+  avgPrice?: number;
+}
+
+/**
  * Source of last-traded prices — the warm in-memory feed.
  *
  * The Broker's synchronous `getLtp` delegates to an LtpSource so the price feed
@@ -136,6 +156,15 @@ export interface Broker {
    * not merely pending/unfilled orders.
    */
   listOpenPositions(): Promise<BrokerPosition[]>;
+
+  /**
+   * Return the broker's order book — every order placed (or visible) for this session today,
+   * with its current normalised status. The reconciler (Task 1.11) consumes this to check
+   * whether DB-tracked order ids are still live (status "open") and to settle protect_failed
+   * rows from a SELL fill's avgPrice. The AngelBroker calls getOrderBook (rate-limited 1/s);
+   * the MockBroker maps its in-memory list.
+   */
+  listOrders(): Promise<BrokerOrder[]>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

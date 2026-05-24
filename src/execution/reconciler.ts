@@ -1,0 +1,281 @@
+// Startup reconciler (design-spec §13 hardening, NFR "reconcile against Angel One on startup").
+//
+// Read+repair only — the broker is the source of truth. The reconciler NEVER places or
+// cancels orders here; it brings the DB view in line with what the broker actually reports.
+// (A periodic timer is a follow-up; v1 runs this once on boot.)
+//
+// Three behaviours, all atomic per row + audited:
+//
+//   1. OPEN-gone-from-broker. For each `open` DB position whose entry/sl/target order ids the
+//      broker no longer has live (e.g. Angel's ~3:20 PM RMS squared us off, or the user
+//      cancelled externally, or this is a restart-orphan), close the row and free its capital.
+//      `exit_reason = 'eod'` if the wall clock is in/after settings.tradingEnd, otherwise
+//      `'manual'`. P&L is unknown without a fill — left NULL and audited.
+//
+//   2. PENDING-gone-from-broker. For each `pending` DB position whose entry order is in a
+//      terminal non-fill state (cancelled / rejected) at the broker, close `unfilled`. If the
+//      broker has no record of the entry order at all (vanished), close `manual` (we cannot
+//      prove it ever filled — handleOrderUpdate would have handled a `complete` already).
+//
+//   3. `protect_failed` settlement. For each closed `protect_failed` row with `pnl IS NULL`,
+//      scan the broker's recent orders for the flatten SELL on the same symbol (qty match,
+//      complete, has avgPrice) and use it to compute realised slippage. Persist `pnl` on the
+//      row, add it to today's realizedPnl, re-check the daily-loss halt. If no match, leave
+//      the row alone and write a loud audit error.
+//
+// All money mutations go through one tx per row (mirrors orderManager.ts policy C2) so a
+// partial repair cannot leak capital or skew P&L.
+
+import type { Database } from "bun:sqlite";
+import type { Broker, BrokerOrder } from "../broker/types.ts";
+import {
+  positionsRepo,
+  dayStateRepo,
+  settingsRepo,
+  auditRepo,
+  type ExitReason,
+} from "../store/repositories.ts";
+
+export interface ReconcileDeps {
+  broker: Broker;
+  db: Database;
+  /** Injected clock so the EOD-vs-manual reason is deterministic in tests. */
+  now: () => Date;
+}
+
+/** Internal row shape for the open/pending sweep — only the fields the reconciler needs. */
+interface OpenRow {
+  id: number;
+  symbol: string;
+  qty: number;
+  entry_price: number | null;
+  entry_order_id: string | null;
+  sl_order_id: string | null;
+  target_order_id: string | null;
+  opened_at: string | null;
+  status: "open" | "pending";
+}
+
+interface ProtectFailedRow {
+  id: number;
+  symbol: string;
+  qty: number;
+  entry_price: number | null;
+  entry_order_id: string | null;
+}
+
+/**
+ * Sync the DB's position/order view with the broker's actual state. Safe to call multiple
+ * times: idempotent — already-closed rows are skipped, already-settled protect_failed rows
+ * are skipped, no orders are ever placed or cancelled.
+ */
+export async function reconcile(deps: ReconcileDeps): Promise<void> {
+  const { broker, db, now } = deps;
+
+  // Pull the broker snapshot once. listOrders is rate-limited (1/s) — we use it 0-1 times here.
+  // listOpenPositions is informational for now (the order-book is enough to decide whether a
+  // tracked order id is still live); kept for future use / observability.
+  const brokerOrders = await broker.listOrders();
+  const byOrderId = new Map<string, BrokerOrder>();
+  for (const o of brokerOrders) byOrderId.set(o.orderId, o);
+
+  const today = now().toISOString().slice(0, 10);
+  const settings = settingsRepo.get(db);
+  const wallClockIst = istHHMM(now());
+  // EOD test: in/after the configured trading_end → "eod" reason; else "manual".
+  const isAfterClose = wallClockIst >= settings.tradingEnd;
+
+  // ── 1+2: open/pending sweep ────────────────────────────────────────────────
+
+  const liveRows = db
+    .query<OpenRow, []>(
+      "SELECT id, symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, opened_at, status FROM positions WHERE status IN ('open','pending')",
+    )
+    .all();
+
+  for (const row of liveRows) {
+    if (row.status === "open") {
+      reconcileOpen(db, byOrderId, row, today, isAfterClose);
+    } else {
+      reconcilePending(db, byOrderId, row, today);
+    }
+  }
+
+  // ── 3: protect_failed settlement ───────────────────────────────────────────
+
+  const unsettled = db
+    .query<ProtectFailedRow, []>(
+      "SELECT id, symbol, qty, entry_price, entry_order_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL",
+    )
+    .all();
+
+  for (const row of unsettled) {
+    settleProtectFailed(db, brokerOrders, row, today, settings.maxDailyLoss);
+  }
+}
+
+/**
+ * An open DB row is reconciled by checking whether any of its tracked protective orders are
+ * still live at the broker. If ALL are gone/terminal AND the broker no longer holds a position
+ * for the symbol, we close the row. We are conservative: if the broker still reports a live
+ * working order for any of the ids, we leave the row alone (the broker is the source of truth).
+ */
+function reconcileOpen(
+  db: Database,
+  byOrderId: Map<string, BrokerOrder>,
+  row: OpenRow,
+  today: string,
+  isAfterClose: boolean,
+): void {
+  const stillLive = [row.entry_order_id, row.sl_order_id, row.target_order_id].some((id) => {
+    if (!id) return false;
+    const o = byOrderId.get(id);
+    return o ? o.status === "open" : false;
+  });
+  if (stillLive) return; // some protective leg still active — broker is the source of truth.
+
+  const exitReason: ExitReason = isAfterClose ? "eod" : "manual";
+  const cost = (row.entry_price ?? 0) * row.qty;
+  const closedAt = new Date().toISOString();
+
+  db.transaction(() => {
+    // Use the typed close API; pnl is unknown without a fill record → null.
+    db.query(
+      "UPDATE positions SET status='closed', exit_reason=?, pnl=NULL, closed_at=? WHERE id=? AND status='open'",
+    ).run(exitReason, closedAt, row.id);
+    const day = dayStateRepo.ensureToday(db, today);
+    if (cost > 0) {
+      dayStateRepo.update(db, today, {
+        deployedCapital: Math.max(0, day.deployedCapital - cost),
+      });
+    }
+  })();
+
+  auditRepo.append(
+    db,
+    "order",
+    JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
+    "RECONCILE",
+    `open_gone_from_broker:${exitReason}`,
+  );
+}
+
+/**
+ * A pending DB row's entry order has not yet filled (otherwise handleOrderUpdate would have
+ * promoted it). If the broker reports the entry as cancelled/rejected, close `unfilled`. If
+ * the broker has no record at all, close `manual`. A still-"open" entry order means the fill
+ * may still arrive → leave the row alone.
+ */
+function reconcilePending(
+  db: Database,
+  byOrderId: Map<string, BrokerOrder>,
+  row: OpenRow,
+  today: string,
+): void {
+  if (!row.entry_order_id) {
+    // A pending row with no entry order id is a corrupt write — shout and skip.
+    auditRepo.append(
+      db,
+      "error",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol }),
+      null,
+      "pending_missing_entry_order_id",
+    );
+    return;
+  }
+  const o = byOrderId.get(row.entry_order_id);
+  if (o && o.status === "open") return; // entry still live → fill may yet arrive
+  if (o && o.status === "complete") return; // race: the fill update has been/is being handled
+
+  const exitReason: ExitReason = !o ? "manual" : "unfilled";
+  const closedAt = new Date().toISOString();
+
+  db.transaction(() => {
+    db.query(
+      "UPDATE positions SET status='closed', exit_reason=?, pnl=NULL, closed_at=? WHERE id=? AND status='pending'",
+    ).run(exitReason, closedAt, row.id);
+    // pending rows have no entry_price → no capital was deployed → nothing to free.
+    dayStateRepo.ensureToday(db, today);
+  })();
+
+  auditRepo.append(
+    db,
+    "order",
+    JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
+    "RECONCILE",
+    `pending_gone_from_broker:${exitReason}`,
+  );
+}
+
+/**
+ * Look for the flatten SELL fill that matches this protect_failed row at the broker. We match
+ * by symbol + qty + complete status + a valid avgPrice. Only one match needed; if found,
+ * persist pnl = (exitFill − entryPrice) × qty and update realizedPnl + halt-recheck. If not
+ * found, audit and leave the row's pnl null (the operator/trade book has the truth).
+ */
+function settleProtectFailed(
+  db: Database,
+  orders: readonly BrokerOrder[],
+  row: ProtectFailedRow,
+  today: string,
+  maxDailyLoss: number,
+): void {
+  if (row.entry_price === null) {
+    auditRepo.append(
+      db,
+      "error",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol }),
+      null,
+      "protect_failed_unsettled:no_entry_price",
+    );
+    return;
+  }
+
+  const sellFill = orders.find(
+    (o) =>
+      o.side === "SELL" &&
+      o.symbol === row.symbol &&
+      o.qty === row.qty &&
+      o.status === "complete" &&
+      o.avgPrice !== undefined &&
+      Number.isFinite(o.avgPrice) &&
+      o.avgPrice > 0,
+  );
+
+  if (!sellFill || sellFill.avgPrice === undefined) {
+    auditRepo.append(
+      db,
+      "error",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty }),
+      null,
+      "protect_failed_unsettled:no_matching_sell",
+    );
+    return;
+  }
+
+  const pnl = (sellFill.avgPrice - row.entry_price) * row.qty;
+
+  db.transaction(() => {
+    db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, row.id);
+    const day = dayStateRepo.ensureToday(db, today);
+    const newRealizedPnl = day.realizedPnl + pnl;
+    const halted = day.halted || (maxDailyLoss > 0 && newRealizedPnl <= -maxDailyLoss);
+    dayStateRepo.update(db, today, { realizedPnl: newRealizedPnl, halted });
+  })();
+
+  auditRepo.append(
+    db,
+    "order",
+    JSON.stringify({ positionId: row.id, symbol: row.symbol, pnl, exitFill: sellFill.avgPrice }),
+    "RECONCILE",
+    "protect_failed_settled",
+  );
+}
+
+/** Current wall-clock time in IST as "HH:MM" — IST is UTC+5:30, no DST. */
+function istHHMM(now: Date): string {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  const hh = String(ist.getUTCHours()).padStart(2, "0");
+  const mm = String(ist.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}

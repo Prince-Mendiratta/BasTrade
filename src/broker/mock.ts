@@ -27,6 +27,8 @@ import type {
   Broker,
   OrderId,
   BrokerPosition,
+  BrokerOrder,
+  BrokerOrderStatus,
   ProtectiveOrderResult,
   OrderUpdate,
   OrderUpdateHandler,
@@ -162,6 +164,25 @@ export class MockBroker implements Broker {
     return this.orders
       .filter((o) => o.type === "MARKET_BUY" && o.status === "OPEN")
       .map((o) => ({ symbol: o.symbol, qty: o.qty, product: o.product }));
+  }
+
+  /**
+   * Broker interface: normalised order-book snapshot from the in-memory orders. Used by the
+   * reconciler. Status mapping mirrors SmartAPI's orderstatus (research §3):
+   *   OPEN      → "open"      (working order, including SL "trigger pending")
+   *   FILLED    → "complete"  (terminal: executed; avgPrice = fillPrice if set)
+   *   CANCELLED → "cancelled" (terminal: not executed)
+   * MARKET_SELL is "SELL"; everything else is "BUY"/"SELL" by order type (SL/TARGET = SELL).
+   */
+  async listOrders(): Promise<BrokerOrder[]> {
+    return this.orders.map((o) => {
+      const side: "BUY" | "SELL" = o.type === "MARKET_BUY" ? "BUY" : "SELL";
+      const status: BrokerOrderStatus =
+        o.status === "FILLED" ? "complete" : o.status === "CANCELLED" ? "cancelled" : "open";
+      const out: BrokerOrder = { orderId: o.id, symbol: o.symbol, qty: o.qty, side, status };
+      if (o.fillPrice !== undefined) out.avgPrice = o.fillPrice;
+      return out;
+    });
   }
 
   // ── Test-only hooks ───────────────────────────────────────────────────────

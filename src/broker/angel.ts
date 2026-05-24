@@ -16,6 +16,8 @@ import type {
   Broker,
   OrderId,
   BrokerPosition,
+  BrokerOrder,
+  BrokerOrderStatus,
   LtpSource,
   ProtectiveOrderResult,
   OrderUpdate,
@@ -30,6 +32,7 @@ import { roundToTick } from "./tick.ts";
 const PLACE_ORDER = "/rest/secure/angelbroking/order/v1/placeOrder";
 const CANCEL_ORDER = "/rest/secure/angelbroking/order/v1/cancelOrder";
 const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
+const GET_ORDER_BOOK = "/rest/secure/angelbroking/order/v1/getOrderBook";
 
 type Variety = "NORMAL" | "STOPLOSS";
 
@@ -54,6 +57,19 @@ interface PositionRow {
   symbolname?: string;
   netqty: string;
   producttype: string;
+}
+
+/** SmartAPI getOrderBook row (research §3) — only the fields the reconciler/poller consumes. */
+interface OrderBookRow {
+  orderid: string;
+  uniqueorderid?: string;
+  orderstatus: string;
+  transactiontype: string; // "BUY" | "SELL"
+  tradingsymbol: string;
+  symbolname?: string;
+  quantity: string | number;
+  averageprice?: string | number;
+  filledshares?: string | number;
 }
 
 export interface AngelBrokerDeps {
@@ -203,6 +219,33 @@ export class AngelBroker implements Broker {
       .filter((p) => p.qty > 0);
   }
 
+  /**
+   * Broker interface: normalised view of getOrderBook (research §3). SmartAPI's `orderstatus`
+   * is free-form ("complete", "open", "cancelled", "rejected", "trigger pending", …); we map
+   * working states (open / trigger pending) to "open" and the obvious terminals through. The
+   * reconciler uses this to decide whether a DB-tracked order id is still live at the broker.
+   * Rate-limited 1/s — call sparingly (once at boot for v1).
+   */
+  async listOrders(): Promise<BrokerOrder[]> {
+    const rows = await this.rest.post<OrderBookRow[] | null>(GET_ORDER_BOOK, {});
+    if (!rows) return [];
+    return rows.map((r) => {
+      const status = normaliseOrderStatus(r.orderstatus);
+      const side: "BUY" | "SELL" = r.transactiontype === "SELL" ? "SELL" : "BUY";
+      const symbol = r.symbolname ?? r.tradingsymbol;
+      const out: BrokerOrder = {
+        orderId: r.orderid,
+        symbol,
+        qty: Number(r.quantity),
+        side,
+        status,
+      };
+      const avg = r.averageprice === undefined ? NaN : Number(r.averageprice);
+      if (Number.isFinite(avg) && avg > 0) out.avgPrice = avg;
+      return out;
+    });
+  }
+
   onOrderUpdate(handler: OrderUpdateHandler): () => void {
     this.orderUpdateHandlers.push(handler);
     return () => {
@@ -226,4 +269,14 @@ export class AngelBroker implements Broker {
     const data = await this.rest.post<PlaceOrderResponse>(PLACE_ORDER, payload);
     return data.orderid;
   }
+}
+
+/** Map SmartAPI's free-form orderstatus string to the normalised BrokerOrderStatus enum. */
+function normaliseOrderStatus(raw: string): BrokerOrderStatus {
+  const s = (raw ?? "").toLowerCase();
+  if (s === "complete") return "complete";
+  if (s === "cancelled") return "cancelled";
+  if (s === "rejected") return "rejected";
+  // "open", "trigger pending", "after market order req received", "validation pending", …
+  return "open";
 }

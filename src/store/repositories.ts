@@ -291,7 +291,7 @@ function toPositionRecord(row: PositionRow): PositionRecord {
   };
 }
 
-export type ExitReason = "stop_loss" | "target" | "eod" | "manual" | "protect_failed";
+export type ExitReason = "stop_loss" | "target" | "eod" | "manual" | "protect_failed" | "unfilled";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
