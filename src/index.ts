@@ -19,6 +19,7 @@ import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
+import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -63,11 +64,37 @@ if (angelSessionRepo.get(wired.db)) {
   }
 }
 
-// Order-update plumbing: a periodic poller of getOrderBook drives the FILLED/CANCELLED/REJECTED
-// updates that OrderManager consumes (createApp already wired broker.onOrderUpdate). The proper
-// production push feed (WSOrderUpdates) is a follow-up.
-const poller = new OrderPoller({ broker: wired.broker });
-poller.start();
+// Order-update plumbing. Two paths feed broker.emitOrderUpdate; createApp already wired
+// broker.onOrderUpdate → OrderManager.handleOrderUpdate. We start ONE of them:
+//
+//   • Default (preferred): WSOrderUpdates — SmartAPI's push feed. Lower latency, no
+//     1-req/s rate limit. Requires a live session (jwt+feedToken) so we only start it
+//     once a session exists in the DB.
+//   • Fallback (ANGEL_USE_ORDER_POLLER=1): OrderPoller — REST poll of getOrderBook.
+//     Day-one rollback hatch if the push feed misbehaves.
+//
+// Both have a one-way state guard, so they are interchangeable from the OrderManager's
+// point of view.
+const poller = config.useOrderPoller ? new OrderPoller({ broker: wired.broker }) : null;
+let pushUpdates: WSOrderUpdates | null = null;
+if (poller) {
+  poller.start();
+} else {
+  const session = angelSessionRepo.get(wired.db);
+  if (session) {
+    pushUpdates = new WSOrderUpdates({
+      broker: wired.broker,
+      jwtToken: session.jwtToken,
+      apiKey: config.angel.apiKey,
+      clientCode: config.angel.clientCode,
+      feedToken: session.feedToken,
+      url: config.angel.orderUpdateUrl,
+    });
+    pushUpdates.start().catch((e) =>
+      console.warn("[boot] WSOrderUpdates not connected:", e instanceof Error ? e.message : e),
+    );
+  }
+}
 
 const server = Bun.serve({
   port: config.port,
@@ -75,9 +102,11 @@ const server = Bun.serve({
 });
 console.log(`BasTrade listening on http://localhost:${server.port}`);
 
-// Graceful-ish shutdown: stop the poller and let the process exit. Bun.serve auto-cleans.
+// Graceful-ish shutdown: stop the order-update client and let the process exit.
+// Bun.serve auto-cleans.
 function shutdown(): void {
-  poller.stop();
+  poller?.stop();
+  pushUpdates?.stop();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

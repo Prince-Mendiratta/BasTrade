@@ -1,0 +1,297 @@
+// SmartAPI WSOrderUpdates — push order-update feed (research §3).
+//
+// Connects to wss://tns.angelone.in/smart-order-update (URL env-overridable via
+// ANGEL_ORDER_UPDATE_URL), authenticates via SmartAPI header-auth:
+//   Authorization: Bearer <jwt>
+//   x-client-code:  <clientCode>
+//   x-api-key:      <apiKey>
+//   x-feed-token:   <feedToken>
+// Messages on this feed are **JSON text** (NOT binary, unlike the LTP feed).
+// We parse → map to a normalised OrderUpdate { orderId, status, avgPrice? } → drive
+// broker.emitOrderUpdate(...), which is the exact same downstream contract OrderPoller
+// already drives. The order manager + OCO path are unchanged.
+//
+// One-way state guard (mirrors OrderPoller): once an orderId has reached a terminal state
+// (FILLED/CANCELLED/REJECTED) we never re-emit, even if the server sends a duplicate or
+// a stale revert to "open" / a second "complete".
+//
+// Reconnect: capped exponential backoff. On every drop we re-authenticate (the next
+// connect carries the current jwt+feed headers); the SmartAPI server side is responsible
+// for replaying any updates missed during the gap (the reconciler is the long-tail backstop
+// either way).
+//
+// Stale detection: if no message arrives for `staleTimeoutMs`, force a reconnect — the
+// session may have been silently dropped on a corporate-NAT timeout.
+//
+// FIELD-NAME CAVEAT (research §3): the exact JSON field names of SmartAPI's
+// WSOrderUpdates payload need live-credential verification. We pick best-guess names
+// based on the getOrderBook REST shape:
+//   orderid / orderstatus|status / averageprice / filledshares
+// and a defensive set of common camelCase variants (orderId / orderStatus / avgPrice).
+// mapOrderUpdate is intentionally pure + small so tweaking it after the first live
+// capture is trivial. ANGEL_ORDER_UPDATE_DEBUG=1 dumps every raw message to stderr —
+// the operator turns it on for the first real-creds run, captures a real payload, and
+// hard-pins the field names here.
+
+import WebSocket from "ws";
+import type { OrderUpdate, OrderUpdateStatus, OrderId } from "./types.ts";
+
+const DEFAULT_URL = "wss://tns.angelone.in/smart-order-update";
+const DEFAULT_RECONNECT_MS = 1_000;
+const DEFAULT_MAX_RECONNECT_MS = 30_000;
+const DEFAULT_STALE_TIMEOUT_MS = 30_000;
+
+/**
+ * Structural broker type the client needs — narrows AngelBroker to the one method this
+ * module actually calls. Lets a unit test plug in a tiny fake without standing up the
+ * full Angel adapter. Production passes a real AngelBroker, which satisfies this shape.
+ */
+export interface OrderUpdateEmitter {
+  emitOrderUpdate(update: OrderUpdate): void | Promise<void>;
+}
+
+export interface WSOrderUpdatesDeps {
+  broker: OrderUpdateEmitter;
+  jwtToken: string;
+  apiKey: string;
+  clientCode: string;
+  feedToken: string;
+  /** WS endpoint. Defaults to SmartAPI's smart-order-update URL; env-overridable. */
+  url?: string;
+  /** Initial reconnect delay (ms). Doubles on each failure, capped at maxReconnectDelayMs. */
+  reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  /** No-message inactivity window before forcing a reconnect (ms). */
+  staleTimeoutMs?: number;
+  /** Test hook: called whenever a connection/error/state event happens. */
+  onEvent?: (event: WSOrderUpdatesEvent) => void;
+}
+
+export type WSOrderUpdatesEvent =
+  | { type: "open" }
+  | { type: "message"; raw: string }
+  | { type: "error"; error: unknown }
+  | { type: "close" }
+  | { type: "stale" };
+
+/**
+ * Push client for SmartAPI's order-update feed. Drives broker.emitOrderUpdate so the
+ * existing order-manager seam runs unchanged. Lifecycle: start() → background loop runs
+ * until stop() is called.
+ */
+export class WSOrderUpdates {
+  private readonly url: string;
+  private readonly reconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
+  private readonly staleTimeoutMs: number;
+  private readonly onEvent: (e: WSOrderUpdatesEvent) => void;
+  private readonly debug: boolean;
+  /** Terminal-state map for the one-way guard (mirrors OrderPoller.emitted). */
+  private readonly terminal = new Set<OrderId>();
+
+  private ws: WebSocket | null = null;
+  private stopped = false;
+  private backoff: number;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private staleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Resolves on the FIRST open. Subsequent reconnects do not block start(). */
+  private firstOpen: { resolve: () => void; reject: (e: unknown) => void } | null = null;
+
+  constructor(private readonly deps: WSOrderUpdatesDeps) {
+    this.url = deps.url ?? DEFAULT_URL;
+    this.reconnectDelayMs = deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS;
+    this.maxReconnectDelayMs = deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS;
+    this.staleTimeoutMs = deps.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
+    this.onEvent = deps.onEvent ?? (() => {});
+    this.backoff = this.reconnectDelayMs;
+    this.debug = process.env.ANGEL_ORDER_UPDATE_DEBUG === "1";
+  }
+
+  /** Open the connection and resolve once the first handshake completes. */
+  start(): Promise<void> {
+    this.stopped = false;
+    return new Promise<void>((resolve, reject) => {
+      this.firstOpen = { resolve, reject };
+      this.open();
+    });
+  }
+
+  /** Halt the client (no reconnect, no further emits). */
+  stop(): void {
+    this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearStaleTimer();
+    if (this.ws) {
+      this.ws.removeAllListeners();
+      try {
+        this.ws.terminate();
+      } catch {
+        /* already closed */
+      }
+      this.ws = null;
+    }
+    this.firstOpen = null;
+  }
+
+  // ── internals ───────────────────────────────────────────────────────────────
+
+  private open(): void {
+    if (this.stopped) return;
+    const ws = new WebSocket(this.url, {
+      headers: {
+        Authorization: `Bearer ${this.deps.jwtToken}`,
+        "x-client-code": this.deps.clientCode,
+        "x-api-key": this.deps.apiKey,
+        "x-feed-token": this.deps.feedToken,
+      },
+    });
+    this.ws = ws;
+
+    ws.on("open", () => {
+      // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
+      this.backoff = this.reconnectDelayMs;
+      this.onEvent({ type: "open" });
+      this.resetStaleTimer();
+      if (this.firstOpen) {
+        this.firstOpen.resolve();
+        this.firstOpen = null;
+      }
+    });
+
+    ws.on("message", (data: WebSocket.RawData) => {
+      const raw = data.toString("utf8");
+      this.resetStaleTimer();
+      this.onEvent({ type: "message", raw });
+      if (this.debug) {
+        process.stderr.write(`[orderUpdates] raw: ${raw}\n`);
+      }
+      this.handleMessage(raw);
+    });
+
+    ws.on("error", (err) => {
+      this.onEvent({ type: "error", error: err });
+      // Surface the FIRST handshake failure to start()'s caller; later errors trigger reconnect
+      // via the close handler. We resolve on close in any case so start() never hangs.
+      if (this.firstOpen) {
+        this.firstOpen.reject(err);
+        this.firstOpen = null;
+      }
+    });
+
+    ws.on("close", () => {
+      this.clearStaleTimer();
+      this.ws = null;
+      this.onEvent({ type: "close" });
+      if (!this.stopped) this.scheduleReconnect();
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = this.backoff;
+    // Exponential, capped.
+    this.backoff = Math.min(this.backoff * 2, this.maxReconnectDelayMs);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      this.open();
+    }, delay);
+  }
+
+  private resetStaleTimer(): void {
+    this.clearStaleTimer();
+    this.staleTimer = setTimeout(() => {
+      this.onEvent({ type: "stale" });
+      // Force a reconnect: close the socket and let the close handler schedule the retry.
+      if (this.ws) {
+        try {
+          this.ws.terminate();
+        } catch {
+          /* already closed */
+        }
+      }
+    }, this.staleTimeoutMs);
+  }
+
+  private clearStaleTimer(): void {
+    if (this.staleTimer) {
+      clearTimeout(this.staleTimer);
+      this.staleTimer = null;
+    }
+  }
+
+  private async handleMessage(raw: string): Promise<void> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // Non-JSON keepalive / heartbeat — ignore.
+      return;
+    }
+    const update = mapOrderUpdate(parsed);
+    if (!update) return;
+
+    // One-way guard: once we've emitted a terminal status for an orderId, never re-emit.
+    // (Downstream handleOrderUpdate is also idempotent, but stopping here keeps the audit
+    // log clean and matches OrderPoller's behaviour.)
+    if (this.terminal.has(update.orderId)) return;
+    this.terminal.add(update.orderId);
+
+    try {
+      await this.deps.broker.emitOrderUpdate(update);
+    } catch (e) {
+      // Defensive: emitOrderUpdate must not crash the WS loop. Log via onEvent.
+      this.onEvent({ type: "error", error: e });
+    }
+  }
+}
+
+/**
+ * Pure: parse a raw SmartAPI WSOrderUpdates JSON object to our normalised OrderUpdate.
+ * Returns null for non-terminal statuses (we only forward terminals) or for messages
+ * missing an orderid. Kept exported + isolated so a unit test pins each field-name
+ * variant — when the live capture lands, this is the ONE function to tweak.
+ *
+ * Field-name resolution (best-effort, pending §3 live verification):
+ *   orderId      ← orderid | orderId
+ *   status       ← orderstatus | status | orderStatus
+ *   avgPrice     ← averageprice | avgPrice
+ * Statuses we recognise: complete → FILLED, cancelled → CANCELLED, rejected → REJECTED.
+ * Anything else (open, trigger pending, validation pending, …) → null (no emit).
+ */
+export function mapOrderUpdate(raw: unknown): OrderUpdate | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+
+  const orderIdField = r.orderid ?? r.orderId;
+  if (typeof orderIdField !== "string" || orderIdField.length === 0) return null;
+
+  const statusField = r.orderstatus ?? r.status ?? r.orderStatus;
+  if (typeof statusField !== "string") return null;
+  const wireStatus = toWireStatus(statusField);
+  if (!wireStatus) return null;
+
+  const update: OrderUpdate = { orderId: orderIdField, status: wireStatus };
+
+  if (wireStatus === "FILLED") {
+    const priceField = r.averageprice ?? r.avgPrice;
+    const avg =
+      typeof priceField === "number" ? priceField : priceField === undefined ? NaN : Number(priceField);
+    if (Number.isFinite(avg) && avg > 0) {
+      update.avgPrice = avg;
+    }
+  }
+  return update;
+}
+
+/** Map SmartAPI's free-form orderstatus string to a normalised wire status. */
+function toWireStatus(raw: string): OrderUpdateStatus | null {
+  const s = raw.toLowerCase();
+  if (s === "complete") return "FILLED";
+  if (s === "cancelled") return "CANCELLED";
+  if (s === "rejected") return "REJECTED";
+  return null; // "open", "trigger pending", "validation pending", …
+}

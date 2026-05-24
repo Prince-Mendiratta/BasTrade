@@ -225,11 +225,16 @@ export class MockBroker implements Broker {
     const order = this.findOrder(orderId);
     order.status = "FILLED";
     order.fillPrice = fillPrice;
-    return this.emitUpdate({ orderId, status: "FILLED", avgPrice: fillPrice });
+    return this.emitOrderUpdate({ orderId, status: "FILLED", avgPrice: fillPrice });
   }
 
-  /** Fan an order update out to all subscribers, awaiting any async handlers. */
-  private async emitUpdate(update: OrderUpdate): Promise<void> {
+  /**
+   * Fan an order update out to all subscribers, awaiting any async handlers. Mirrors
+   * AngelBroker.emitOrderUpdate — the same single fan-out seam that the order-update
+   * feed (production: WSOrderUpdates / OrderPoller; tests: this method) drives. Tests
+   * call this directly to simulate an arbitrary update without going through markFilled.
+   */
+  async emitOrderUpdate(update: OrderUpdate): Promise<void> {
     for (const handler of [...this.orderUpdateHandlers]) {
       await handler(update);
     }

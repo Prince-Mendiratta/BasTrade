@@ -23,5 +23,19 @@ export const config = {
     /** On-disk cache for the scrip master so a restart inside the day doesn't re-download. */
     instrumentMasterCachePath:
       process.env.ANGEL_INSTRUMENT_MASTER_CACHE_PATH ?? "./data/scripmaster.json",
+    /** WSOrderUpdates push feed URL (research §3); env-overridable for tests/staging. */
+    orderUpdateUrl:
+      process.env.ANGEL_ORDER_UPDATE_URL ?? "wss://tns.angelone.in/smart-order-update",
   },
+  /**
+   * Day-one rollback hatch: when set to "1", src/index.ts starts the REST OrderPoller
+   * instead of the WSOrderUpdates push client. Single-character flip if the push feed
+   * misbehaves on go-live.
+   */
+  useOrderPoller: process.env.ANGEL_USE_ORDER_POLLER === "1",
+  /**
+   * Periodic reconciler interval (ms). Default 5 minutes — well under the 1 req/s budget
+   * for getOrderBook. Env-overridable so the operator can crank it up during go-live.
+   */
+  reconcileIntervalMs: Number(process.env.RECONCILE_INTERVAL_MS ?? 5 * 60 * 1000),
 } as const;
