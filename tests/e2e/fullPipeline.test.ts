@@ -1,0 +1,377 @@
+// Task 1.12 — Full pipeline e2e against a mock SmartAPI server.
+// Written BEFORE the production wiring was finalised (TDD: red → green).
+//
+// HERMETIC: the WHOLE app is brought up via wireApp() against:
+//   • an in-process Bun.serve mock SmartAPI HTTP server (login, placeOrder, getPosition,
+//     getOrderBook responders),
+//   • an in-process `ws` mock SmartAPI WebSocket server (sends a binary LTP frame),
+//   • an injected fixture InstrumentResolver (no real scrip-master download).
+// NO real network. NO real credentials.
+//
+// The end-to-end sequence the test drives:
+//   (a) GET /  → dashboard shell served.
+//   (b) POST /api/login (correct password) → session cookie issued.
+//   (c) POST /api/session → SmartAPI login (mock), jwt+feed tokens persisted.
+//   (d) POST /api/capital → today's total_capital + capital_confirmed=true.
+//   (e) Kill-switch is armed (seeded ON for this test).
+//   (f) Connect the LTP feed and push a binary LTP tick on the mock WS → warm cache populated.
+//   (g) POST /webhook with a valid alert → real MARKET BUY placed at the mock SmartAPI.
+//   (h) Drive a FILLED order-update via broker.emitOrderUpdate → protective SL+target placed at
+//       the mock SmartAPI; /api/positions reflects an active position; /api/status counts 1.
+//   (i) Re-POST the same alert → SKIP `duplicate`; only one position remains.
+
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import { WebSocketServer, type WebSocket as WsSocket } from "ws";
+import { wireApp } from "../../src/bootstrap.ts";
+import { buildResolver, type ScripMasterRow } from "../../src/broker/instruments.ts";
+import { dayStateRepo, symbolsRepo, settingsRepo } from "../../src/store/repositories.ts";
+
+// ── Mock SmartAPI HTTP server (login / placeOrder / getPosition / getOrderBook) ─────────────
+
+interface CapturedHttp {
+  path: string;
+  body: Record<string, unknown>;
+}
+
+let httpServer: ReturnType<typeof Bun.serve>;
+let restBaseUrl: string;
+const httpCaptured: CapturedHttp[] = [];
+
+/** A counter used to mint deterministic broker order ids per-call. */
+let nextOrderId = 0;
+function mintOrderId(): string {
+  nextOrderId += 1;
+  return `mock-order-${nextOrderId}`;
+}
+
+beforeAll(() => {
+  httpServer = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        body = {};
+      }
+      httpCaptured.push({ path: url.pathname, body });
+
+      // /loginByPassword
+      if (url.pathname.endsWith("/loginByPassword")) {
+        return Response.json({
+          status: true,
+          message: "SUCCESS",
+          errorcode: "",
+          data: {
+            jwtToken: "mock-jwt",
+            refreshToken: "mock-refresh",
+            feedToken: "mock-feed",
+          },
+        });
+      }
+
+      // /placeOrder
+      if (url.pathname.endsWith("/placeOrder")) {
+        const id = mintOrderId();
+        return Response.json({
+          status: true,
+          message: "SUCCESS",
+          errorcode: "",
+          data: { orderid: id, uniqueorderid: `uniq-${id}` },
+        });
+      }
+
+      // /getPosition / /getOrderBook — empty for the happy-path e2e.
+      if (url.pathname.endsWith("/getPosition") || url.pathname.endsWith("/getOrderBook")) {
+        return Response.json({ status: true, message: "SUCCESS", errorcode: "", data: [] });
+      }
+
+      // /cancelOrder
+      if (url.pathname.endsWith("/cancelOrder")) {
+        return Response.json({
+          status: true,
+          message: "SUCCESS",
+          errorcode: "",
+          data: { orderid: body.orderid ?? "" },
+        });
+      }
+
+      return Response.json({ status: false, message: "unmocked", errorcode: "AB9999", data: null });
+    },
+  });
+  restBaseUrl = `http://127.0.0.1:${httpServer.port}`;
+});
+
+afterAll(() => httpServer.stop(true));
+
+// ── Mock SmartAPI WebSocket server (binary LTP frames) ──────────────────────────────────────
+
+interface MockWs {
+  wss: WebSocketServer;
+  url: string;
+  sockets: WsSocket[];
+  /** Push a binary LTP frame for `token` priced at `paise` to all connected clients. */
+  pushLtp(token: string, paise: number): void;
+  close(): Promise<void>;
+}
+
+function ltpFrame(token: string, ltpPaise: number): Buffer {
+  const buf = Buffer.alloc(47);
+  buf.writeInt8(1, 0); // subscription_mode = LTP
+  buf.writeInt8(1, 1); // exchange_type = nse_cm
+  buf.write(token, 2, "ascii");
+  buf.writeBigInt64LE(1n, 27);
+  buf.writeBigInt64LE(BigInt(Date.now()), 35);
+  buf.writeInt32LE(ltpPaise, 43);
+  return buf;
+}
+
+async function startMockWs(): Promise<MockWs> {
+  const wss = new WebSocketServer({ port: 0 });
+  await new Promise<void>((r) => wss.on("listening", () => r()));
+  const addr = wss.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const server: MockWs = {
+    wss,
+    url: `ws://127.0.0.1:${port}`,
+    sockets: [],
+    pushLtp(token, paise) {
+      const frame = ltpFrame(token, paise);
+      for (const s of server.sockets) if (s.readyState === s.OPEN) s.send(frame);
+    },
+    close() {
+      for (const s of server.sockets) {
+        try {
+          s.terminate();
+        } catch {
+          /* already gone */
+        }
+      }
+      server.sockets = [];
+      return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        wss.close(finish);
+        setTimeout(finish, 200);
+      });
+    },
+  };
+  wss.on("connection", (socket) => {
+    server.sockets.push(socket);
+    // The client may send a subscribe frame + pings — ignore.
+    socket.on("message", () => {
+      /* no-op */
+    });
+  });
+  return server;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor: timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+const PASSWORD = "e2e-password";
+const SESSION_SECRET = "e2e-session-secret";
+const WEBHOOK_SECRET = "shared-secret";
+const NOW = new Date("2026-05-23T04:30:00.000Z"); // 10:00 IST
+const TODAY = "2026-05-23";
+
+// One symbol is enough for the pipeline test.
+const SCRIP_MASTER: ScripMasterRow[] = [
+  { token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000" },
+];
+const resolver = buildResolver(SCRIP_MASTER);
+
+describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
+  let wsServer: MockWs;
+
+  beforeAll(async () => {
+    wsServer = await startMockWs();
+  });
+
+  afterAll(async () => {
+    await wsServer.close();
+  });
+
+  beforeEach(() => {
+    httpCaptured.length = 0;
+    nextOrderId = 0;
+  });
+
+  it("end-to-end: login → session → capital → LTP tick → webhook → fill → SL+target placed → duplicate skipped", async () => {
+    // Build the WHOLE app via the production wiring against the mock servers.
+    const wired = wireApp({
+      dbPath: ":memory:",
+      auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
+      angel: {
+        apiKey: "mock-api-key",
+        clientCode: "C123",
+        mpin: "1234",
+        totpSecret: "JBSWY3DPEHPK3PXP", // valid base32 (not actually used — totpProvider in tests works)
+        restBaseUrl,
+        wsUrl: wsServer.url,
+      },
+      resolver,
+      now: () => NOW,
+    });
+
+    // Seed: enable the symbol + set today's day_state + webhook secret. capital_confirmed is
+    // flipped via POST /api/capital later. kill_switch is armed (1) by ensureDefault default
+    // is OFF — we explicitly arm it for this test.
+    symbolsRepo.upsert(wired.db, {
+      symbol: "RELIANCE",
+      enabled: true,
+      product: "MIS",
+      qty: 10,
+      slPct: 1,
+      targetPct: 2,
+      bandLowerPct: 0,
+      bandUpperPct: 50,
+    });
+    settingsRepo.update(wired.db, { webhookSecret: WEBHOOK_SECRET, killSwitch: true });
+    dayStateRepo.ensureToday(wired.db, TODAY);
+
+    const fetch = wired.app.fetch;
+    const req = (path: string, init?: RequestInit) =>
+      fetch(new Request(`http://localhost${path}`, init));
+
+    // (a) dashboard shell served.
+    const home = await req("/");
+    expect(home.status).toBe(200);
+
+    // (b) login.
+    const login = await req("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: PASSWORD }),
+    });
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const authed = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set("cookie", cookie);
+      return req(path, { ...init, headers });
+    };
+    const postJson = (path: string, body: unknown, method = "POST") =>
+      authed(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    // (c) generate a SmartAPI session (mock login).
+    const sessionRes = await authed("/api/session", { method: "POST" });
+    expect(sessionRes.status).toBe(200);
+    expect(httpCaptured.some((c) => c.path.endsWith("/loginByPassword"))).toBe(true);
+
+    // (d) confirm today's capital.
+    const capRes = await postJson("/api/capital", { amount: 1_000_000 });
+    expect(capRes.status).toBe(200);
+    expect(dayStateRepo.get(wired.db, TODAY)?.capitalConfirmed).toBe(true);
+
+    // (e) sanity: kill-switch armed.
+    expect(settingsRepo.get(wired.db).killSwitch).toBe(true);
+
+    // (f) bring the LTP feed up (production code path) and push a binary tick.
+    const feed = await wired.connectLtpFeed([{ symbol: "RELIANCE", token: "2885" }]);
+    wsServer.pushLtp("2885", 250000); // ₹2500.00
+    await waitFor(() => {
+      try {
+        return wired.broker.getLtp("RELIANCE") === 2500;
+      } catch {
+        return false;
+      }
+    });
+
+    // (g) POST /webhook → MARKET BUY at the mock SmartAPI.
+    const alert = {
+      secret: WEBHOOK_SECRET,
+      symbol: "RELIANCE",
+      price: 2500,
+      barTime: "1716450900",
+      action: "BUY",
+    };
+    const buysBefore = httpCaptured.filter((c) => c.path.endsWith("/placeOrder")).length;
+    const wh = await req("/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(alert),
+    });
+    expect(wh.status).toBe(200);
+    const whJson = (await wh.json()) as { decision: string; entryOrderId?: string };
+    expect(whJson.decision).toBe("PLACE");
+    expect(whJson.entryOrderId).toBeDefined();
+    // A real MARKET BUY went to the mock SmartAPI.
+    const placeAfter = httpCaptured.filter((c) => c.path.endsWith("/placeOrder"));
+    expect(placeAfter.length).toBe(buysBefore + 1);
+    const buyBody = placeAfter[placeAfter.length - 1]!.body;
+    expect(buyBody.transactiontype).toBe("BUY");
+    expect(buyBody.ordertype).toBe("MARKET");
+    expect(buyBody.tradingsymbol).toBe("RELIANCE-EQ");
+    expect(buyBody.quantity).toBe("10");
+
+    // (h) drive a FILLED entry-update — the seam the order poller / WSOrderUpdates feed plug in.
+    const entryOrderId = whJson.entryOrderId!;
+    await wired.broker.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500 });
+
+    // Protective orders went to the mock SmartAPI (SL-M + LIMIT target).
+    const sellLegs = httpCaptured
+      .filter((c) => c.path.endsWith("/placeOrder"))
+      .map((c) => c.body);
+    const sl = sellLegs.find(
+      (b) => b.variety === "STOPLOSS" && b.ordertype === "STOPLOSS_MARKET" && b.transactiontype === "SELL",
+    );
+    const target = sellLegs.find(
+      (b) => b.variety === "NORMAL" && b.ordertype === "LIMIT" && b.transactiontype === "SELL",
+    );
+    expect(sl).toBeDefined();
+    expect(target).toBeDefined();
+    // SL = 2500 × 0.99 = 2475 → already on-tick (0.05). Target = 2500 × 1.02 = 2550 → on-tick.
+    expect(sl!.triggerprice).toBe("2475");
+    expect(target!.price).toBe("2550");
+
+    // /api/status counts 1 open position.
+    const statusRes = await authed("/api/status");
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as { openPositions: number };
+    expect(status.openPositions).toBe(1);
+
+    // /api/positions surfaces the active row.
+    const positionsRes = await authed("/api/positions");
+    const positions = (await positionsRes.json()) as { active: { symbol: string }[] };
+    expect(positions.active.length).toBe(1);
+    expect(positions.active[0]?.symbol).toBe("RELIANCE");
+
+    // (i) re-POST the SAME alert → duplicate. No second MARKET BUY at the broker.
+    const buysBeforeDup = httpCaptured.filter(
+      (c) => c.path.endsWith("/placeOrder") && c.body.transactiontype === "BUY",
+    ).length;
+    const dup = await req("/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(alert),
+    });
+    const dupJson = (await dup.json()) as { decision: string; reason: string };
+    expect(dupJson.decision).toBe("SKIP");
+    expect(dupJson.reason).toBe("duplicate");
+    const buysAfterDup = httpCaptured.filter(
+      (c) => c.path.endsWith("/placeOrder") && c.body.transactiontype === "BUY",
+    ).length;
+    expect(buysAfterDup).toBe(buysBeforeDup);
+
+    // Still exactly one active position.
+    const positions2 = (await (await authed("/api/positions")).json()) as { active: unknown[] };
+    expect(positions2.active.length).toBe(1);
+
+    // Cleanup the feed (the in-process server expects clients to disconnect).
+    feed.close();
+    wired.db.close();
+  });
+});

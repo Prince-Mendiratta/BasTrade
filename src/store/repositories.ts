@@ -194,6 +194,17 @@ export const settingsRepo = {
     return toSettings(row);
   },
 
+  /**
+   * Insert the singleton settings row with safe defaults if absent (no-op otherwise). Called
+   * by the production bootstrap so a brand-new on-disk DB boots ready: killSwitch=false,
+   * maxOpenPositions=5, maxDailyLoss=0, totalCapital=0, tradingStart=09:15, tradingEnd=15:15,
+   * webhook_secret="". The operator then sets webhookSecret + totalCapital via the dashboard
+   * before trading. (decide() refuses to trade with the empty webhook secret — fail-closed.)
+   */
+  ensureDefault(db: Database): void {
+    db.query("INSERT OR IGNORE INTO settings (id) VALUES (1)").run();
+  },
+
   update(db: Database, partial: Partial<Settings>): void {
     const sets: string[] = [];
     const values: unknown[] = [];

@@ -1,27 +1,103 @@
-import { config } from "./config.ts";
-import { openDb } from "./store/db.ts";
-import { MockBroker } from "./broker/mock.ts";
-import { createApp } from "./server/webhook.ts";
-import { assertAuthConfigured } from "./server/auth.ts";
-
-// Thin entrypoint: build the app via createApp() and serve it. All routing logic
-// (POST /webhook, /health, …) lives in src/server/webhook.ts so it stays testable.
+// Thin entrypoint. All wiring lives in src/bootstrap.ts so the e2e test (tests/e2e/fullPipeline)
+// stands up the SAME app against in-process mocks. This file just:
+//   1. Fails fast if dashboard auth is misconfigured (I1).
+//   2. Loads the scrip master (cached daily on disk).
+//   3. Builds the wired app via wireApp(...).
+//   4. Runs the startup reconciler (Task 1.11) so the DB is in sync with the broker.
+//   5. Starts Bun.serve.
 //
-// Broker note: the live Angel One (SmartAPI) adapter is a later build phase. Until it
-// exists, the skeleton server runs on MockBroker so the pipeline is runnable end-to-end.
+// What does NOT happen at boot: minting an Angel session and connecting the LTP feed. Both
+// require interactive TOTP input — the operator hits POST /api/session each morning. Once a
+// session row exists, a subsequent call to wired.connectLtpFeed(subs) brings the LTP feed up;
+// here we wire that to fire automatically the first time the session route succeeds, by
+// polling the angel_session table after boot. For v1 simplicity we leave LTP connection to a
+// follow-up (the engine fails safe to outside_price_band without LTP — no naked trades).
 
-// Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset. An empty
-// session secret would mint forgeable cookies (HMAC over an empty key) → a password-less
-// dashboard that arms a real broker account. Crash loudly here rather than expose that.
+import { config } from "./config.ts";
+import { assertAuthConfigured } from "./server/auth.ts";
+import { wireApp } from "./bootstrap.ts";
+import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
+import { symbolsRepo, angelSessionRepo } from "./store/repositories.ts";
+import type { FeedSubscription } from "./broker/feed.ts";
+import { OrderPoller } from "./broker/orderPoller.ts";
+
+// Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
 
-const db = openDb(config.dbPath);
-const broker = new MockBroker();
-const app = createApp({ broker, db });
+const resolver = await loadInstrumentResolver({
+  url: config.angel.instrumentMasterUrl,
+  cachePath: config.angel.instrumentMasterCachePath,
+});
+
+const wired = wireApp({
+  dbPath: config.dbPath,
+  auth: { password: config.dashboardPassword, sessionSecret: config.sessionSecret },
+  angel: {
+    apiKey: config.angel.apiKey,
+    clientCode: config.angel.clientCode,
+    mpin: config.angel.mpin,
+    totpSecret: config.angel.totpSecret,
+    restBaseUrl: config.angel.restBaseUrl,
+    wsUrl: config.angel.wsUrl,
+  },
+  resolver,
+});
+
+// Bring the DB view in line with the broker before serving traffic. Best-effort: if the broker
+// isn't reachable yet (no session), this throws and we log; the operator then logs in and the
+// next periodic reconciler run (future) or restart will catch up.
+try {
+  await wired.reconcileOnce();
+} catch (e) {
+  console.warn("[boot] startup reconciler skipped:", e instanceof Error ? e.message : e);
+}
+
+// If a session was minted on a previous run (persisted in DB), bring the LTP feed up now using
+// the configured/enabled symbols. (Until the operator first logs in for the day, no session
+// exists → LTP stays cold → the engine skips with outside_price_band, never trades naked.)
+if (angelSessionRepo.get(wired.db)) {
+  const subs = enabledSubscriptions(wired.db, resolver);
+  if (subs.length > 0) {
+    wired.connectLtpFeed(subs).catch((e) =>
+      console.warn("[boot] LTP feed not connected:", e instanceof Error ? e.message : e),
+    );
+  }
+}
+
+// Order-update plumbing: a periodic poller of getOrderBook drives the FILLED/CANCELLED/REJECTED
+// updates that OrderManager consumes (createApp already wired broker.onOrderUpdate). The proper
+// production push feed (WSOrderUpdates) is a follow-up.
+const poller = new OrderPoller({ broker: wired.broker });
+poller.start();
 
 const server = Bun.serve({
   port: config.port,
-  fetch: app.fetch,
+  fetch: wired.app.fetch,
 });
-
 console.log(`BasTrade listening on http://localhost:${server.port}`);
+
+// Graceful-ish shutdown: stop the poller and let the process exit. Bun.serve auto-cleans.
+function shutdown(): void {
+  poller.stop();
+  process.exit(0);
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+function enabledSubscriptions(
+  db: typeof wired.db,
+  resolver: Awaited<ReturnType<typeof loadInstrumentResolver>>,
+): readonly FeedSubscription[] {
+  const out: FeedSubscription[] = [];
+  for (const cfg of symbolsRepo.listEnabled(db)) {
+    try {
+      const inst = resolver.resolve(cfg.symbol);
+      out.push({ symbol: cfg.symbol, token: inst.symboltoken });
+    } catch {
+      // Symbol not in the scrip master → skip and let the operator fix it via the dashboard.
+    }
+  }
+  return out;
+}

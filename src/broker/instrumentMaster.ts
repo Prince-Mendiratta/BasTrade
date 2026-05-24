@@ -1,0 +1,85 @@
+// InstrumentResolver loader: fetches OpenAPIScripMaster.json from Angel One, caches it on
+// disk for the trading day, and builds an in-memory resolver via buildResolver().
+//
+// Production wiring (research §5): the published URL is
+//   https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json
+// and tokens change daily (refresh once per day). On disk we cache to a JSON file alongside
+// the sqlite DB so a process restart inside the same day does not re-download. A stale cache
+// (older than `maxAgeMs`) triggers a re-fetch.
+//
+// Tests must NEVER hit the live URL: they construct an InstrumentResolver directly from a
+// fixture array of ScripMasterRow records (or via buildResolver). This loader is invoked
+// ONLY from src/bootstrap.ts (production) so the test path stays hermetic.
+
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  buildResolver,
+  type Exchange,
+  type InstrumentResolver,
+  type ScripMasterRow,
+} from "./instruments.ts";
+
+/** Default published URL (research §5). */
+export const SCRIP_MASTER_URL =
+  "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json";
+
+/** Default cache freshness window — 12h, enough to span one trading day. */
+const DEFAULT_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
+export interface LoadResolverDeps {
+  /** URL to fetch the scrip master from. Defaults to the live SmartAPI publish URL. */
+  url?: string;
+  /** Path on disk to cache the fetched JSON. */
+  cachePath: string;
+  /** Cache freshness window. Defaults to 12h. */
+  maxAgeMs?: number;
+  /** Equity exchanges to keep in the resolver. */
+  exchanges?: readonly Exchange[];
+  /** Injectable for tests (production uses global fetch). */
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Build an InstrumentResolver from the on-disk cache when fresh, else download the latest
+ * scrip master, write the cache, and build from the fresh data. Throws on any network/IO
+ * failure (the operator must investigate; we never silently trade with stale instrument data).
+ */
+export async function loadInstrumentResolver(
+  deps: LoadResolverDeps,
+): Promise<InstrumentResolver> {
+  const url = deps.url ?? SCRIP_MASTER_URL;
+  const cachePath = deps.cachePath;
+  const maxAgeMs = deps.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  const exchanges = deps.exchanges ?? ["NSE"];
+  const doFetch = deps.fetchImpl ?? fetch;
+
+  const cached = readCache(cachePath, maxAgeMs);
+  if (cached) {
+    return buildResolver(cached, exchanges);
+  }
+
+  const res = await doFetch(url);
+  if (!res.ok) {
+    throw new Error(`instrumentMaster: HTTP ${res.status} fetching ${url}`);
+  }
+  const rows = (await res.json()) as ScripMasterRow[];
+  writeCache(cachePath, rows);
+  return buildResolver(rows, exchanges);
+}
+
+function readCache(path: string, maxAgeMs: number): ScripMasterRow[] | null {
+  if (!existsSync(path)) return null;
+  try {
+    const st = statSync(path);
+    if (Date.now() - st.mtimeMs > maxAgeMs) return null;
+    return JSON.parse(readFileSync(path, "utf-8")) as ScripMasterRow[];
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(path: string, rows: ScripMasterRow[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(rows));
+}

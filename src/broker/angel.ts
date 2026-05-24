@@ -81,7 +81,7 @@ export interface AngelBrokerDeps {
 export class AngelBroker implements Broker {
   private readonly rest: SmartApiRest;
   private readonly resolver: InstrumentResolver;
-  private readonly ltpSource: LtpSource;
+  private ltpSource: LtpSource;
   /**
    * orderid → the variety it was placed with. cancelOrder MUST send the matching variety
    * (research §2), so we remember it. (Lost on restart; recovery from the order book is a
@@ -95,6 +95,16 @@ export class AngelBroker implements Broker {
     this.rest = deps.rest;
     this.resolver = deps.resolver;
     this.ltpSource = deps.ltpSource;
+  }
+
+  /**
+   * Swap the LtpSource. Production wires this AFTER POST /api/session has minted the daily
+   * jwt/feedToken (the WebSocket needs both), so the broker boots with an empty source and
+   * is upgraded to a real LtpFeed once authenticated. Callers can call this multiple times
+   * (e.g. on a session refresh).
+   */
+  setLtpSource(src: LtpSource): void {
+    this.ltpSource = src;
   }
 
   async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
