@@ -127,6 +127,10 @@ function redactedAuditPayload(body: unknown): string {
  */
 const STRATEGY_ID_RE = /^[A-Za-z0-9_-]+$/;
 const STRATEGY_ID_MAX_LEN = 32;
+// K.4 — 'default' is RESERVED. repositories.ts (strategy report repo) treats the filter
+// string "default" as the NULL bucket; allowing it as a stored value would make that exact
+// strategy unfilterable via the API. Case-insensitive check matches the spec wording.
+const STRATEGY_ID_RESERVED = new Set(["default"]);
 
 type StrategyIdParse =
   | { kind: "absent" }
@@ -139,6 +143,7 @@ function parseStrategyId(raw: unknown): StrategyIdParse {
   if (typeof raw !== "string") return { kind: "invalid" };
   if (raw.length > STRATEGY_ID_MAX_LEN) return { kind: "invalid" };
   if (!STRATEGY_ID_RE.test(raw)) return { kind: "invalid" };
+  if (STRATEGY_ID_RESERVED.has(raw.toLowerCase())) return { kind: "invalid" };
   return { kind: "ok", value: raw };
 }
 

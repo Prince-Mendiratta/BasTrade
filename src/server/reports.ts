@@ -81,6 +81,7 @@ function buildSystemReport(
   filters: ParsedFilters,
 ): {
   range: { from: string; to: string };
+  filters: { mode?: "paper" | "live" };
   webhooks: { total: number; byReason: Record<string, number> };
   orders: { placed: { paper: number; live: number }; errors: number };
   latency: { p50: number | null; p95: number | null; samples: number };
@@ -88,13 +89,26 @@ function buildSystemReport(
   halts: { paperHaltMinutes: number; liveHaltMinutes: number };
   sessionDowntimeMinutes: number;
   openPositionsSnapshot: { paper: number; live: number };
+  notes: string[];
 } {
-  const { from, to } = filters;
+  const { from, to, mode } = filters;
   const tsFrom = `${from}T00:00:00.000Z`;
   const tsTo = `${to}T23:59:59.999Z`;
 
+  // K.4 — collect "this field is cross-lane" caveats so the dashboard can flag them. The
+  // mode filter is honoured by positions-derived aggregates only; audit_log doesn't carry
+  // a mode column yet (intentionally deferred — bigger change). Picked option (a) over (b)
+  // to preserve operator workflow while staying honest about partial filtering.
+  const notes: string[] = [];
+  if (mode !== undefined) {
+    notes.push(
+      "webhooks, errors, latency, and skip-reason histogram are cross-lane until audit_log carries mode.",
+    );
+  }
+
   // Webhooks: count audit rows of type=webhook in the range, plus a histogram of skip reasons
-  // from `decision` audit rows whose decision = 'SKIP'.
+  // from `decision` audit rows whose decision = 'SKIP'. These are CROSS-LANE (audit_log has
+  // no mode column) — see `notes` above.
   const webhookTotal = db
     .query<{ n: number }, [string, string]>(
       "SELECT COUNT(*) AS n FROM audit_log WHERE type='webhook' AND ts BETWEEN ? AND ?",
@@ -115,13 +129,24 @@ function buildSystemReport(
   // Orders placed by mode = closed_positions count by mode within the range (good proxy for
   // "completed lifecycles in the window"). Plus pending+open rows tagged with mode that were
   // opened in the window.
-  const ordersByMode = db
-    .query<{ mode: string; n: number }, [string, string]>(
-      `SELECT mode, COUNT(*) AS n FROM positions
-       WHERE opened_at IS NOT NULL AND opened_at BETWEEN ? AND ?
-       GROUP BY mode`,
-    )
-    .all(tsFrom, tsTo);
+  //
+  // K.4 — apply the mode filter at the SQL level so the aggregate only counts the requested
+  // lane. With mode set, the un-requested side comes back as zero (intentional).
+  const ordersByMode = mode === undefined
+    ? db
+        .query<{ mode: string; n: number }, [string, string]>(
+          `SELECT mode, COUNT(*) AS n FROM positions
+           WHERE opened_at IS NOT NULL AND opened_at BETWEEN ? AND ?
+           GROUP BY mode`,
+        )
+        .all(tsFrom, tsTo)
+    : db
+        .query<{ mode: string; n: number }, [string, string, string]>(
+          `SELECT mode, COUNT(*) AS n FROM positions
+           WHERE opened_at IS NOT NULL AND opened_at BETWEEN ? AND ? AND mode = ?
+           GROUP BY mode`,
+        )
+        .all(tsFrom, tsTo, mode);
   const placed = { paper: 0, live: 0 };
   for (const r of ordersByMode) {
     if (r.mode === "paper") placed.paper = r.n;
@@ -135,7 +160,7 @@ function buildSystemReport(
     .get(tsFrom, tsTo)!.n;
 
   // Latency p50/p95 from the existing audit-log latency_ms column. Use ALL latency rows in
-  // the range (one per webhook lifecycle).
+  // the range (one per webhook lifecycle). CROSS-LANE — see `notes` above.
   const latRows = db
     .query<{ latency_ms: number }, [string, string]>(
       "SELECT latency_ms FROM audit_log WHERE latency_ms IS NOT NULL AND ts BETWEEN ? AND ? ORDER BY latency_ms ASC",
@@ -146,11 +171,18 @@ function buildSystemReport(
   const p95 = latencies.length >= 5 ? latencies[Math.min(latencies.length - 1, Math.ceil(0.95 * latencies.length) - 1)]! : null;
 
   // Open positions snapshot (independent of the date range — the snapshot is "now").
-  const openByMode = db
-    .query<{ mode: string; n: number }, []>(
-      "SELECT mode, COUNT(*) AS n FROM positions WHERE status IN ('open','pending') GROUP BY mode",
-    )
-    .all();
+  // K.4 — apply the mode filter to the snapshot too.
+  const openByMode = mode === undefined
+    ? db
+        .query<{ mode: string; n: number }, []>(
+          "SELECT mode, COUNT(*) AS n FROM positions WHERE status IN ('open','pending') GROUP BY mode",
+        )
+        .all()
+    : db
+        .query<{ mode: string; n: number }, [string]>(
+          "SELECT mode, COUNT(*) AS n FROM positions WHERE status IN ('open','pending') AND mode = ? GROUP BY mode",
+        )
+        .all(mode);
   const openPositionsSnapshot = { paper: 0, live: 0 };
   for (const r of openByMode) {
     if (r.mode === "paper") openPositionsSnapshot.paper = r.n;
@@ -167,6 +199,7 @@ function buildSystemReport(
 
   return {
     range: { from, to },
+    filters: mode !== undefined ? { mode } : {},
     webhooks: { total: webhookTotal, byReason },
     orders: { placed, errors: errorsTotal },
     latency: { p50, p95, samples: latencies.length },
@@ -174,6 +207,7 @@ function buildSystemReport(
     halts,
     sessionDowntimeMinutes,
     openPositionsSnapshot,
+    notes,
   };
   // `auditRepo` is used implicitly via the queries above; reference it to keep the lint
   // surface clean once we add helpers there.

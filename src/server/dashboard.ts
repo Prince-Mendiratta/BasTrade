@@ -266,14 +266,20 @@ export async function handleDashboardApi(
       );
       return Response.json({ ok: false, reason: "open_position" }, { status: 409 });
     }
-    symbolsRepo.setPaperMode(db, symbol, newMode === "paper");
-    auditRepo.append(
-      db,
-      "decision",
-      JSON.stringify({ symbol, from: fromMode, to: newMode }),
-      "MODE_CHANGE",
-      `mode_changed:${fromMode}->${newMode}`,
-    );
+    // K.4 — atomic: the symbols.paper_mode flip + the audit row MUST both land or neither.
+    // Pre-K.4 they were two separate statements; an audit insert failure would silently
+    // flip the mode without a trail. The whole route is read-only on the wire if the
+    // transaction throws (we let the error bubble to the /api/* handler's 500 JSON).
+    db.transaction(() => {
+      symbolsRepo.setPaperMode(db, symbol, newMode === "paper");
+      auditRepo.append(
+        db,
+        "decision",
+        JSON.stringify({ symbol, from: fromMode, to: newMode }),
+        "MODE_CHANGE",
+        `mode_changed:${fromMode}->${newMode}`,
+      );
+    })();
     // resolveMode call kept for the live broker's symmetry — also gives us a sanity check
     // that the symbol is now reachable. Void so it doesn't perturb the response.
     void resolveMode(db, symbol);

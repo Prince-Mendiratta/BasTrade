@@ -272,6 +272,37 @@ describe("Reports API (J.3)", () => {
     expect(body.openPositionsSnapshot.live).toBe(0);
   });
 
+  it("K.4: system report with ?mode=paper filters positions aggregates to paper only", async () => {
+    seedFixture();
+    const res = await authed("/api/reports/system?from=2026-05-22&to=2026-05-24&mode=paper");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      orders: { placed: { paper: number; live: number } };
+      openPositionsSnapshot: { paper: number; live: number };
+      filters?: { mode?: string };
+      notes?: string[];
+    };
+    // Paper-only: live counts go to zero in the positions-derived aggregates.
+    expect(body.orders.placed.paper).toBe(5);
+    expect(body.orders.placed.live).toBe(0);
+    expect(body.openPositionsSnapshot.live).toBe(0);
+    // Surface that some audit-log-derived fields stay cross-lane (we picked option (a)).
+    expect(body.notes).toBeDefined();
+    expect(body.notes!.join(" ")).toContain("cross-lane");
+  });
+
+  it("K.4: system report with ?mode=live filters positions aggregates to live only", async () => {
+    seedFixture();
+    const res = await authed("/api/reports/system?from=2026-05-22&to=2026-05-24&mode=live");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      orders: { placed: { paper: number; live: number } };
+      openPositionsSnapshot: { paper: number; live: number };
+    };
+    expect(body.orders.placed.live).toBe(5);
+    expect(body.orders.placed.paper).toBe(0);
+  });
+
   it("system report tallies the skip-reason histogram from audit rows", async () => {
     // Seed two audit rows that look like skip decisions.
     auditRepo.append(db, "decision", null, "SKIP", "duplicate");

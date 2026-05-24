@@ -515,6 +515,14 @@ async function refreshSystemReport() {
       tr.append(cell(k), cell(v));
       body.append(tr);
     }
+    // K.4 — render any cross-lane caveats the server attached (webhooks + latency +
+    // skip-reason histogram are aggregated over audit_log which does not yet carry mode).
+    const noteEl = $("reports-system-note");
+    if (noteEl) {
+      const notes = (report.notes || []).join(" ");
+      noteEl.textContent = notes;
+      noteEl.classList.toggle("hidden", notes.length === 0);
+    }
   } catch (err) {
     if (err.message !== "unauthorized") $("reports-error").textContent = err.message;
   }

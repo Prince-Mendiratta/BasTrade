@@ -159,4 +159,32 @@ describe("POST /webhook — strategyId attribution (J.1)", () => {
     const res = await post({ ...baseAlert, strategyId: 42 });
     expect(res.status).toBe(400);
   });
+
+  // ── K.4: 'default' is reserved (collides with the null/default bucket in reports) ──
+
+  it("K.4: strategyId='default' is rejected (collides with the report's null bucket)", async () => {
+    const res = await post({ ...baseAlert, strategyId: "default" });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { ok: boolean; error?: string };
+    expect(body.error).toBe("invalid_strategy_id");
+    expect(countPositions()).toBe(0);
+  });
+
+  it("K.4: strategyId='Default' (case-insensitive) is rejected too", async () => {
+    const res = await post({ ...baseAlert, strategyId: "Default" });
+    expect(res.status).toBe(400);
+  });
+
+  it("K.4: strategyId='DEFAULT' (uppercase) is rejected too", async () => {
+    const res = await post({ ...baseAlert, strategyId: "DEFAULT" });
+    expect(res.status).toBe(400);
+  });
+
+  it("K.4: literal-null strategyId is treated identically to absent (stored as NULL)", async () => {
+    const res = await post({ ...baseAlert, strategyId: null });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { decision: string };
+    expect(body.decision).toBe("PLACE");
+    expect(fetchStrategyId("RELIANCE")).toBeNull();
+  });
 });
