@@ -103,6 +103,8 @@ describe("decide (skeleton)", () => {
     const d = decide(baseSignal, baseMarket, baseConfig, baseSettings, [], baseDay);
     // J.1 — OrderIntent carries an OPTIONAL strategyId; the skeleton signal has none
     // so it threads through as null ("default" bucket in reports).
+    // K.3 — OrderIntent also carries the resolved routing mode; baseSettings has
+    // globalPaperMode=false and baseConfig.paperMode is unset → live.
     expect(d).toEqual({
       type: "PLACE",
       order: {
@@ -113,6 +115,7 @@ describe("decide (skeleton)", () => {
         slPct: 1,
         targetPct: 2,
         strategyId: null,
+        mode: "live",
       },
     });
   });

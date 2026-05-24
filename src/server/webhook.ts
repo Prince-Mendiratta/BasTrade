@@ -42,7 +42,6 @@ import {
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
 import { handleReportsApi } from "./reports.ts";
-import { resolveMode } from "../broker/routing.ts";
 import {
   handleLogin,
   handleLogout,
@@ -267,7 +266,14 @@ export function createApp(deps: AppDeps): App {
     // `settings.paperTotalCapital` as the capital cap. For live symbols, the existing live
     // columns. The decision engine itself is UNCHANGED — only the caller (this webhook)
     // picks which counter pair to materialise.
-    const symbolMode = resolveMode(db, signal.symbol);
+    //
+    // K.3 — resolve mode from the SAME settings + symbolConfig snapshot the engine sees,
+    // not a fresh DB read. This guarantees the day-state lane and the intent's mode agree
+    // even if global_paper_mode flips while the webhook is mid-flight. `decide()` itself
+    // also derives mode from this snapshot and stamps it on OrderIntent.mode, which
+    // RoutingBroker honours — so the gauntlet → broker handshake stays consistent.
+    const symbolMode: "paper" | "live" =
+      settings.globalPaperMode || symbolConfig?.paperMode === true ? "paper" : "live";
     const day: DayState = symbolMode === "paper"
       ? {
           ...persistedDay,

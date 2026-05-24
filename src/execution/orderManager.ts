@@ -84,10 +84,15 @@ export class OrderManager {
    * the real fill price even after a restart). The fill arrives later via handleOrderUpdate.
    */
   async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
+    // K.3 — forward the gauntlet-resolved lane so RoutingBroker doesn't re-resolve under
+    // a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST agree
+    // with intent.mode: the intent's mode chose the broker, and that broker's order-id
+    // prefix is what modeFromOrderId reads. If they disagreed, paper P&L could leak to live.
     const entryOrderId = await this.broker.placeMarketBuy(
       intent.symbol,
       intent.qty,
       intent.product,
+      intent.mode,
     );
 
     // Persist the pending position FIRST so a crash between here and the fill leaves a

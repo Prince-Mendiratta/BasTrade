@@ -123,8 +123,13 @@ export interface Broker {
    * Place a market buy order for `qty` shares of `symbol`.
    * `qty` must be a positive integer.
    * Returns the broker-assigned order id.
+   *
+   * Batch K.3 — `mode` is optional and only consumed by RoutingBroker, which uses it to
+   * route by the lane the gauntlet evaluated against (closes the race where
+   * global_paper_mode could flip between gauntlet evaluation and broker placement).
+   * Other broker implementations (Angel, Paper, Mock) ignore it.
    */
-  placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId>;
+  placeMarketBuy(symbol: string, qty: number, product: Product, mode?: "paper" | "live"): Promise<OrderId>;
 
   /**
    * Place a market SELL order for `qty` shares of `symbol` — the FLATTEN path. Used to

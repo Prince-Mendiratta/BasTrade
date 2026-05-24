@@ -113,6 +113,8 @@ function openPos(symbol: string): OpenPosition {
 describe("decide gauntlet — happy path", () => {
   it("PLACEs the configured OrderIntent when every gate passes", () => {
     // J.1 — strategyId threads through as null when the signal didn't carry one.
+    // K.3 — mode is derived from the same (settings, symbolConfig) snapshot the gauntlet
+    //       evaluated against, so the broker can route by the lane the gauntlet read.
     expect(run({})).toEqual({
       type: "PLACE",
       order: {
@@ -123,8 +125,31 @@ describe("decide gauntlet — happy path", () => {
         slPct: 1,
         targetPct: 2,
         strategyId: null,
+        mode: "live",
       },
     });
+  });
+});
+
+describe("decide — K.3 mode resolution on the OrderIntent", () => {
+  it("derives mode='paper' when settings.globalPaperMode is on", () => {
+    const decision = run({ settings: { globalPaperMode: true, paperTotalCapital: 1_000_000 } });
+    expect(decision.type).toBe("PLACE");
+    if (decision.type === "PLACE") expect(decision.order.mode).toBe("paper");
+  });
+
+  it("derives mode='paper' when the symbolConfig.paperMode is on (global off)", () => {
+    const decision = run({
+      config: { ...baseConfig, paperMode: true },
+    });
+    expect(decision.type).toBe("PLACE");
+    if (decision.type === "PLACE") expect(decision.order.mode).toBe("paper");
+  });
+
+  it("derives mode='live' when both global and per-symbol paperMode are off", () => {
+    const decision = run({ config: { ...baseConfig, paperMode: false } });
+    expect(decision.type).toBe("PLACE");
+    if (decision.type === "PLACE") expect(decision.order.mode).toBe("live");
   });
 });
 

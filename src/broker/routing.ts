@@ -88,8 +88,20 @@ export class RoutingBroker implements Broker {
 
   // ── Symbol-routed methods ─────────────────────────────────────────────────
 
-  placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
-    return this.brokerFor(symbol).placeMarketBuy(symbol, qty, product);
+  placeMarketBuy(
+    symbol: string,
+    qty: number,
+    product: Product,
+    mode?: RoutingMode,
+  ): Promise<OrderId> {
+    // K.3 — honour the gauntlet-resolved lane when present. A `mode` on the intent means
+    // the engine already evaluated against that lane's capital + halt counters; we MUST
+    // place the order there, even if global_paper_mode has since flipped. When absent
+    // (legacy call sites or hand-built intents in tests) we fall back to a fresh
+    // resolveMode read — the existing behaviour.
+    const lane = mode ?? this.resolveMode(symbol);
+    const broker = lane === "paper" ? this.paper : this.live;
+    return broker.placeMarketBuy(symbol, qty, product);
   }
 
   placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {

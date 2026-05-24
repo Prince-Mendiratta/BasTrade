@@ -111,6 +111,13 @@ export interface OrderIntent {
   // Phase 4 / Batch J.1 — optional attribution carried from the Signal to positions.strategy_id.
   // The engine doesn't use it; it's threaded through so OrderManager can persist it.
   strategyId?: string | null;
+  // Batch K.3 — the routing lane the gauntlet evaluated against. The engine derives this
+  // from the SAME (settings, symbolConfig) snapshot that produced the rest of the decision
+  // and stamps it here. RoutingBroker.placeMarketBuy honours an explicit mode when present,
+  // closing the race window where global_paper_mode could flip between the webhook's
+  // mode-resolution read and the broker's own re-read. Optional only for back-compat with
+  // any test that builds an intent inline; live + paper code paths SHOULD always set it.
+  mode?: "paper" | "live";
 }
 
 /** What the pure engine returns. */

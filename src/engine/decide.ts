@@ -116,6 +116,14 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // J.1 — the optional strategyId from the alert flows through as metadata. The pure engine
   // does NOT key any rule off it (idempotency stays symbol+action+barTime), but threading
   // it onto the OrderIntent lets OrderManager persist it onto positions.strategy_id.
+  //
+  // K.3 — mode is derived from the same (settings, symbolConfig) snapshot the gauntlet ran
+  // against. Stamping it on the intent lets RoutingBroker route by the gauntlet's lane,
+  // closing the global_paper_mode race window between gauntlet and broker placement. Mirrors
+  // src/broker/routing.ts:resolveMode so a future tweak to the rule must update both places.
+  const mode: "paper" | "live" =
+    settings.globalPaperMode || symbolConfig.paperMode === true ? "paper" : "live";
+
   return {
     type: "PLACE",
     order: {
@@ -126,6 +134,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
       slPct: symbolConfig.slPct,
       targetPct: symbolConfig.targetPct,
       strategyId: signal.strategyId ?? null,
+      mode,
     },
   };
 };

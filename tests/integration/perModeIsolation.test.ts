@@ -369,3 +369,84 @@ describe("per-mode isolated halt + capital (J.2)", () => {
   // Keep an unused-var-free closure for typecheck cleanliness:
   void positionsRepo;
 });
+
+// ── K.3 — race between gauntlet evaluation and broker placement ────────────────
+//
+// Repro: webhook resolves mode at decide-time (lane → live), then before the broker
+// physically places the order, an operator (or a concurrent settings PUT) flips
+// global_paper_mode → 1. Pre-K.3, RoutingBroker.placeMarketBuy re-resolves mode and
+// would route to paper, even though the gauntlet evaluated against the LIVE lane
+// (live capital cap, live halt, live counters). Post-K.3, the intent carries the
+// mode the gauntlet picked, RoutingBroker honours it, and the order lands LIVE.
+
+describe("K.3 — resolve mode once on the order path", () => {
+  it("the order routes to the lane the gauntlet evaluated against, even if global_paper_mode flips before placement", async () => {
+    const db = openDb(":memory:");
+    seed(db);
+
+    // Two underlying brokers — one routes paper, one routes live. RoutingBroker picks
+    // between them. Each broker tags its order ids with its own prefix so the test can
+    // unambiguously read back which one the order went to.
+    const liveBroker = new MockBroker();
+    const paperBroker = new MockBroker();
+    paperBroker.setLtp("RELIANCE", 2500);
+    liveBroker.setLtp("RELIANCE", 2500);
+    // PaperBroker mints "paper-*" order ids in production; emulate that for routing.
+    const originalPaperBuy = paperBroker.placeMarketBuy.bind(paperBroker);
+    paperBroker.placeMarketBuy = async (s, q, p) => {
+      const id = await originalPaperBuy(s, q, p);
+      const internal = (paperBroker as unknown as { orders: { id: string }[] }).orders.find(
+        (o) => o.id === id,
+      );
+      const newId = `paper-${id}`;
+      if (internal) internal.id = newId;
+      return newId;
+    };
+
+    // The race: inject a wrapper that flips global_paper_mode IMMEDIATELY before the
+    // underlying broker placement. This is the same window an operator's settings PUT
+    // could open in production.
+    const { RoutingBroker } = await import("../../src/broker/routing.ts");
+    const routing = new RoutingBroker({ db, paper: paperBroker, live: liveBroker });
+    const originalRoutingBuy = routing.placeMarketBuy.bind(routing);
+    routing.placeMarketBuy = (symbol, qty, product, mode) => {
+      // Operator flips global paper mode mid-flight (after gauntlet, before placement).
+      settingsRepo.update(db, { globalPaperMode: true });
+      return originalRoutingBuy(symbol, qty, product, mode);
+    };
+
+    const fetch = createApp({
+      broker: routing,
+      db,
+      now: () => NOW,
+      auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
+    }).fetch;
+
+    const res = await fetch(
+      new Request("http://localhost/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          secret: SECRET,
+          symbol: "RELIANCE",
+          price: 2500,
+          barTime: "1716450900",
+          action: "BUY",
+        }),
+      }),
+    );
+    const body = (await res.json()) as { decision: string; entryOrderId?: string };
+    expect(body.decision).toBe("PLACE");
+    // The order must land on LIVE — i.e. the order id does NOT carry the paper- prefix.
+    expect(body.entryOrderId).toBeDefined();
+    expect(body.entryOrderId!.startsWith("paper-")).toBe(false);
+
+    // The persisted position row mirrors the routing decision.
+    const row = db
+      .query<{ mode: string }, []>("SELECT mode FROM positions ORDER BY id DESC LIMIT 1")
+      .get()!;
+    expect(row.mode).toBe("live");
+
+    db.close();
+  });
+});
