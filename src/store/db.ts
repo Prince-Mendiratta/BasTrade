@@ -39,6 +39,22 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // → the `order` row; SKIP → the relevant `decision` row). The dashboard rolls it into
   // a p50/p95 over the last 100 webhook latencies. Old rows have NULL — naturally ignored.
   { table: "audit_log", column: "latency_ms", def: "INTEGER" },
+
+  // Phase 4 / Batch I.1 — paper-mode + per-mode isolation + strategy attribution. All
+  // additive: an old on-disk DB picks these up via ALTER TABLE on next boot. The defaults
+  // mirror schema.sql so the migration result is byte-equivalent to a fresh CREATE.
+  { table: "positions", column: "mode", def: "TEXT NOT NULL DEFAULT 'live'" },
+  { table: "positions", column: "strategy_id", def: "TEXT" },
+  { table: "symbols", column: "paper_mode", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "symbols", column: "paper_slippage_ticks", def: "REAL NOT NULL DEFAULT 1" },
+  // Fail-safe: an old on-disk DB also flips to paper-default-ON. The operator has to
+  // explicitly toggle the global paper off before live orders can flow.
+  { table: "settings", column: "global_paper_mode", def: "INTEGER NOT NULL DEFAULT 1" },
+  { table: "settings", column: "paper_total_capital", def: "REAL NOT NULL DEFAULT 0" },
+  { table: "day_state", column: "paper_realized_pnl", def: "REAL NOT NULL DEFAULT 0" },
+  { table: "day_state", column: "paper_deployed_capital", def: "REAL NOT NULL DEFAULT 0" },
+  { table: "day_state", column: "paper_trades_count", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "day_state", column: "paper_halted", def: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**

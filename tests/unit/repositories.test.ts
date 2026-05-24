@@ -29,6 +29,10 @@ const RELIANCE: SymbolConfig = {
   targetPct: 2,
   bandLowerPct: 0,
   bandUpperPct: 50,
+  // Phase 4: read-back includes these (defaults), so the fixture pins them too so
+  // .toEqual comparisons match. paperMode=false / paperSlippageTicks=1 mirror the schema.
+  paperMode: false,
+  paperSlippageTicks: 1,
 };
 
 describe("symbolsRepo", () => {
@@ -87,6 +91,10 @@ describe("settingsRepo", () => {
       tradingStart: "09:15",
       tradingEnd: "15:15",
       webhookSecret: "",
+      // Phase 4 columns: schema default sets global_paper_mode=1 (fail-safe ON), and
+      // paper_total_capital=0. An INSERT that omits them picks up these defaults.
+      globalPaperMode: true,
+      paperTotalCapital: 0,
     });
   });
 
@@ -206,6 +214,11 @@ describe("dayStateRepo", () => {
       halted: false,
       capitalConfirmed: false,
       stoppedOutToday: [],
+      // Phase 4 paper-isolated counters — schema defaults are 0/false.
+      paperRealizedPnl: 0,
+      paperDeployedCapital: 0,
+      paperTradesCount: 0,
+      paperHalted: false,
     });
     // Calling again does not overwrite a row already mutated.
     dayStateRepo.update(db, "2026-05-23", { capitalConfirmed: true });

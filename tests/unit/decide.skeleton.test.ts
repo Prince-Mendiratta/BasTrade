@@ -53,6 +53,11 @@ const baseSettings: Settings = {
   tradingStart: "09:15",
   tradingEnd: "15:15",
   webhookSecret: SECRET,
+  // Phase 4 fields: this suite was authored before paper-mode; the existing decide()
+  // semantics still pass with the legacy live-mode counters, so leave globalPaperMode off
+  // here. paperTotalCapital=0 is the schema default.
+  globalPaperMode: false,
+  paperTotalCapital: 0,
 };
 
 const baseDay: DayState = {
@@ -63,6 +68,10 @@ const baseDay: DayState = {
   halted: false,
   capitalConfirmed: true,
   stoppedOutToday: [],
+  paperRealizedPnl: 0,
+  paperDeployedCapital: 0,
+  paperTradesCount: 0,
+  paperHalted: false,
 };
 
 describe("decide (skeleton)", () => {

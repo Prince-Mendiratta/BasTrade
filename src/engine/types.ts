@@ -23,6 +23,12 @@ export interface SymbolConfig {
   targetPct: number; // target %, default 2
   bandLowerPct: number; // floor = price * (1 - bandLowerPct/100)
   bandUpperPct: number; // ceil  = price * (1 + bandUpperPct/100)
+  // Phase 4 — paper routing. paperMode=true routes this symbol's orders to PaperBroker.
+  // paperSlippageTicks is the adverse fill offset in TICKS (multiplied by the symbol's
+  // tick size at fill time); default 1 = one tick. Both default-safe for older callers
+  // (legacy code constructing a SymbolConfig without these still routes live with 1 tick).
+  paperMode?: boolean;
+  paperSlippageTicks?: number;
 }
 
 /** Global settings. */
@@ -34,6 +40,11 @@ export interface Settings {
   tradingStart: string; // "09:15"
   tradingEnd: string; // "15:15"
   webhookSecret: string; // shared secret the alert must carry (compared to signal.secret)
+  // Phase 4: global paper-mode override (fail-safe default = TRUE on a fresh DB).
+  // When true, EVERY symbol routes to paper regardless of its own paper_mode flag.
+  globalPaperMode: boolean;
+  // Paper's own capital cap, isolated from totalCapital.
+  paperTotalCapital: number;
 }
 
 /** Market snapshot the engine needs. Kept as data so the engine stays pure. */
@@ -60,6 +71,13 @@ export interface DayState {
   halted: boolean; // tripped by maxDailyLoss
   capitalConfirmed: boolean; // today's total capital confirmed by the user
   stoppedOutToday: readonly string[]; // symbols locked from re-entry after a stop-loss
+  // Phase 4: paper-isolated counters. A paper halt does NOT halt the live lane, and
+  // vice versa. The webhook picks the per-mode pair to hand `decide()` based on the
+  // resolved routing mode for the symbol.
+  paperRealizedPnl: number;
+  paperDeployedCapital: number;
+  paperTradesCount: number;
+  paperHalted: boolean;
 }
 
 export type SkipReason =

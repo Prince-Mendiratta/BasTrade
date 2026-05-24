@@ -55,6 +55,11 @@ const baseSettings: Settings = {
   tradingStart: "09:15",
   tradingEnd: "15:15",
   webhookSecret: SECRET,
+  // Phase 4 fixtures: paper-mode OFF here so the gauntlet's existing semantics are
+  // unaffected (decide() looks at the existing fields; the new mode/capital fields are
+  // only consumed in Batch J).
+  globalPaperMode: false,
+  paperTotalCapital: 0,
 };
 
 const baseDay: DayState = {
@@ -65,6 +70,10 @@ const baseDay: DayState = {
   halted: false,
   capitalConfirmed: true,
   stoppedOutToday: [],
+  paperRealizedPnl: 0,
+  paperDeployedCapital: 0,
+  paperTradesCount: 0,
+  paperHalted: false,
 };
 
 // Convenience runner over the happy-path base with per-test overrides.

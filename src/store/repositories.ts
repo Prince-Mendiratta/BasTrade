@@ -29,6 +29,8 @@ interface SymbolRow {
   target_pct: number;
   band_lower_pct: number;
   band_upper_pct: number;
+  paper_mode: number;
+  paper_slippage_ticks: number;
 }
 
 interface SettingsRow {
@@ -39,6 +41,8 @@ interface SettingsRow {
   trading_start: string;
   trading_end: string;
   webhook_secret: string;
+  global_paper_mode: number;
+  paper_total_capital: number;
 }
 
 interface PositionRow {
@@ -59,6 +63,8 @@ interface PositionRow {
   entry_order_id: string | null;
   sl_order_id: string | null;
   target_order_id: string | null;
+  mode: string;
+  strategy_id: string | null;
 }
 
 interface DayStateRow {
@@ -68,6 +74,10 @@ interface DayStateRow {
   trades_count: number;
   halted: number;
   capital_confirmed: number;
+  paper_realized_pnl: number;
+  paper_deployed_capital: number;
+  paper_trades_count: number;
+  paper_halted: number;
 }
 
 export interface AuditRow {
@@ -97,6 +107,8 @@ function toSymbolConfig(row: SymbolRow): SymbolConfig {
     targetPct: row.target_pct,
     bandLowerPct: row.band_lower_pct,
     bandUpperPct: row.band_upper_pct,
+    paperMode: row.paper_mode === 1,
+    paperSlippageTicks: row.paper_slippage_ticks,
   };
 }
 
@@ -123,18 +135,25 @@ export const symbolsRepo = {
   },
 
   upsert(db: Database, cfg: SymbolConfig): void {
+    // The new paperMode + paperSlippageTicks fields are OPTIONAL on the type so legacy
+    // call sites need not know about them. We default to the same fail-safe values the
+    // schema uses (paper_mode=0, paper_slippage_ticks=1) when absent.
+    const paperMode = cfg.paperMode === true ? 1 : 0;
+    const paperSlippageTicks = cfg.paperSlippageTicks ?? 1;
     db.query(
       `INSERT INTO symbols
-         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(symbol) DO UPDATE SET
-         enabled        = excluded.enabled,
-         product        = excluded.product,
-         qty            = excluded.qty,
-         sl_pct         = excluded.sl_pct,
-         target_pct     = excluded.target_pct,
-         band_lower_pct = excluded.band_lower_pct,
-         band_upper_pct = excluded.band_upper_pct`,
+         enabled              = excluded.enabled,
+         product              = excluded.product,
+         qty                  = excluded.qty,
+         sl_pct               = excluded.sl_pct,
+         target_pct           = excluded.target_pct,
+         band_lower_pct       = excluded.band_lower_pct,
+         band_upper_pct       = excluded.band_upper_pct,
+         paper_mode           = excluded.paper_mode,
+         paper_slippage_ticks = excluded.paper_slippage_ticks`,
     ).run(
       cfg.symbol,
       cfg.enabled ? 1 : 0,
@@ -144,11 +163,22 @@ export const symbolsRepo = {
       cfg.targetPct,
       cfg.bandLowerPct,
       cfg.bandUpperPct,
+      paperMode,
+      paperSlippageTicks,
     );
   },
 
   setEnabled(db: Database, symbol: string, enabled: boolean): void {
     db.query("UPDATE symbols SET enabled = ? WHERE symbol = ?").run(enabled ? 1 : 0, symbol);
+  },
+
+  /**
+   * Flip the per-symbol paper-mode flag. Used by the dashboard's mode-toggle handler (J.4).
+   * The mode-change guard (RoutingBroker.canChangeMode) runs BEFORE this write — this method
+   * is the persistence step only.
+   */
+  setPaperMode(db: Database, symbol: string, paperMode: boolean): void {
+    db.query("UPDATE symbols SET paper_mode = ? WHERE symbol = ?").run(paperMode ? 1 : 0, symbol);
   },
 
   /** Remove a symbol from the allow-list. Idempotent (a missing symbol is a no-op). */
@@ -168,6 +198,8 @@ function toSettings(row: SettingsRow): Settings {
     tradingStart: row.trading_start,
     tradingEnd: row.trading_end,
     webhookSecret: row.webhook_secret,
+    globalPaperMode: row.global_paper_mode === 1,
+    paperTotalCapital: row.paper_total_capital,
   };
 }
 
@@ -183,6 +215,8 @@ const SETTINGS_COLUMNS: {
   tradingStart: { col: "trading_start", toDb: (v) => v },
   tradingEnd: { col: "trading_end", toDb: (v) => v },
   webhookSecret: { col: "webhook_secret", toDb: (v) => v },
+  globalPaperMode: { col: "global_paper_mode", toDb: (v) => (v ? 1 : 0) },
+  paperTotalCapital: { col: "paper_total_capital", toDb: (v) => v },
 };
 
 export const settingsRepo = {
@@ -223,6 +257,9 @@ export const settingsRepo = {
 
 // ── positions ──────────────────────────────────────────────────────────────────
 
+/** Position routing mode — every row is tagged with how it was routed. */
+export type PositionMode = "paper" | "live";
+
 /** Everything needed to persist an `open` positions row (richer than OpenPosition). */
 export interface InsertOpenInput {
   symbol: string;
@@ -235,6 +272,10 @@ export interface InsertOpenInput {
   entryOrderId: string;
   slOrderId: string;
   targetOrderId: string;
+  /** Optional — defaults to 'live' (matches the column DEFAULT in schema.sql). */
+  mode?: PositionMode;
+  /** Optional strategy attribution from the alert contract (Phase 4 / Batch J.1). */
+  strategyId?: string | null;
 }
 
 /**
@@ -253,6 +294,10 @@ export interface InsertPendingInput {
   entryOrderId: string;
   slPct: number;
   targetPct: number;
+  /** Optional — defaults to 'live'. */
+  mode?: PositionMode;
+  /** Optional strategy attribution. */
+  strategyId?: string | null;
 }
 
 /**
@@ -285,6 +330,8 @@ export interface PositionRecord {
   targetPct: number | null;
   slOrderId: string | null;
   targetOrderId: string | null;
+  mode: PositionMode;
+  strategyId: string | null;
 }
 
 function toPositionRecord(row: PositionRow): PositionRecord {
@@ -299,6 +346,8 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     targetPct: row.target_pct,
     slOrderId: row.sl_order_id,
     targetOrderId: row.target_order_id,
+    mode: row.mode as PositionMode,
+    strategyId: row.strategy_id,
   };
 }
 
@@ -334,10 +383,12 @@ function toOpenPosition(row: PositionRow): OpenPosition {
 export const positionsRepo = {
   /** Insert one `open` row; returns the autoincrement id. */
   insertOpen(db: Database, p: InsertOpenInput): number {
+    const mode = p.mode ?? "live";
+    const strategyId = p.strategyId ?? null;
     db.query(
       `INSERT INTO positions
-         (symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status, opened_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+         (symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status, opened_at, mode, strategy_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -349,6 +400,8 @@ export const positionsRepo = {
       p.slOrderId,
       p.targetOrderId,
       p.openedAt.toISOString(),
+      mode,
+      strategyId,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -360,10 +413,12 @@ export const positionsRepo = {
    * promoteToOpen once the entry fills. Returns the autoincrement id.
    */
   insertPending(db: Database, p: InsertPendingInput): number {
+    const mode = p.mode ?? "live";
+    const strategyId = p.strategyId ?? null;
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId);
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -476,6 +531,21 @@ export const positionsRepo = {
     return row ? toOpenPosition(row) : undefined;
   },
 
+  /**
+   * RoutingBroker.canChangeMode predicate (Task I.3): is `symbol` currently sitting on
+   * any open/pending position row? The mode-change guard refuses to flip the mode while
+   * a position is live (an in-flight or filled paper position must NOT suddenly route
+   * its protective fills through the live broker — and vice versa).
+   */
+  hasActiveBySymbol(db: Database, symbol: string): boolean {
+    const row = db
+      .query<{ id: number }, [string]>(
+        "SELECT id FROM positions WHERE status IN ('open', 'pending') AND symbol = ? LIMIT 1",
+      )
+      .get(symbol);
+    return row !== null;
+  },
+
   close(db: Database, id: number, exitReason: ExitReason, pnl: number, closedAt: Date): void {
     db.query(
       `UPDATE positions
@@ -557,6 +627,10 @@ function toDayState(row: DayStateRow): DayState {
     halted: row.halted === 1,
     capitalConfirmed: row.capital_confirmed === 1,
     stoppedOutToday: [],
+    paperRealizedPnl: row.paper_realized_pnl,
+    paperDeployedCapital: row.paper_deployed_capital,
+    paperTradesCount: row.paper_trades_count,
+    paperHalted: row.paper_halted === 1,
   };
 }
 
@@ -571,6 +645,10 @@ const DAY_STATE_COLUMNS: {
   tradesCount: { col: "trades_count", toDb: (v) => v },
   halted: { col: "halted", toDb: (v) => (v ? 1 : 0) },
   capitalConfirmed: { col: "capital_confirmed", toDb: (v) => (v ? 1 : 0) },
+  paperRealizedPnl: { col: "paper_realized_pnl", toDb: (v) => v },
+  paperDeployedCapital: { col: "paper_deployed_capital", toDb: (v) => v },
+  paperTradesCount: { col: "paper_trades_count", toDb: (v) => v },
+  paperHalted: { col: "paper_halted", toDb: (v) => (v ? 1 : 0) },
 };
 
 export const dayStateRepo = {
@@ -737,5 +815,154 @@ export const auditRepo = {
       )
       .all(n);
     return rows.map((r) => r.latency_ms).reverse();
+  },
+};
+
+// ── paper_orders (Phase 4 / Batch I.1) ──────────────────────────────────────────────
+//
+// PaperBroker's own order book. Live orders never appear here. The PaperBroker persists
+// every order it places (so a restart can rebuild its in-flight set from this table) and
+// flips status open → complete on a simulated fill, or open → cancelled on cancelOrder.
+
+export type PaperOrderSide = "BUY" | "SELL";
+export type PaperOrderType = "MARKET" | "STOPLOSS_MARKET" | "LIMIT";
+export type PaperOrderStatus = "open" | "complete" | "cancelled";
+
+interface PaperOrderRow {
+  id: string;
+  symbol: string;
+  side: string;
+  qty: number;
+  type: string;
+  product: string;
+  trigger_price: number | null;
+  limit_price: number | null;
+  status: string;
+  fill_price: number | null;
+  placed_at: string;
+  filled_at: string | null;
+  mode_at_place: string;
+}
+
+export interface PaperOrderRecord {
+  id: string;
+  symbol: string;
+  side: PaperOrderSide;
+  qty: number;
+  type: PaperOrderType;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  status: PaperOrderStatus;
+  fillPrice: number | null;
+  placedAt: string;
+  filledAt: string | null;
+  modeAtPlace: "paper";
+}
+
+export interface InsertPaperOrderInput {
+  id: string;
+  symbol: string;
+  side: PaperOrderSide;
+  qty: number;
+  type: PaperOrderType;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  placedAt: Date;
+}
+
+function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    side: row.side as PaperOrderSide,
+    qty: row.qty,
+    type: row.type as PaperOrderType,
+    product: row.product as Product,
+    triggerPrice: row.trigger_price,
+    limitPrice: row.limit_price,
+    status: row.status as PaperOrderStatus,
+    fillPrice: row.fill_price,
+    placedAt: row.placed_at,
+    filledAt: row.filled_at,
+    modeAtPlace: "paper",
+  };
+}
+
+export const paperOrdersRepo = {
+  /**
+   * Insert a freshly placed paper order. `placedAt` is the wall clock at placement. The
+   * row starts at status='open'; markFilled / markCancelled flip it terminal.
+   */
+  insert(db: Database, p: InsertPaperOrderInput): void {
+    db.query(
+      `INSERT INTO paper_orders
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper')`,
+    ).run(
+      p.id,
+      p.symbol,
+      p.side,
+      p.qty,
+      p.type,
+      p.product,
+      p.triggerPrice,
+      p.limitPrice,
+      p.placedAt.toISOString(),
+    );
+  },
+
+  /** Fetch by id (any status). Returns undefined if the id is unknown. */
+  getById(db: Database, id: string): PaperOrderRecord | undefined {
+    const row = db
+      .query<PaperOrderRow, [string]>("SELECT * FROM paper_orders WHERE id = ?")
+      .get(id);
+    return row ? toPaperOrderRecord(row) : undefined;
+  },
+
+  /**
+   * List status='open' orders, optionally filtered by symbol. The PaperBroker's tick handler
+   * iterates this list on every LTP tick to decide which orders to fill.
+   */
+  listOpen(db: Database, symbol?: string): PaperOrderRecord[] {
+    if (symbol === undefined) {
+      return db
+        .query<PaperOrderRow, []>(
+          "SELECT * FROM paper_orders WHERE status = 'open' ORDER BY placed_at, id",
+        )
+        .all()
+        .map(toPaperOrderRecord);
+    }
+    return db
+      .query<PaperOrderRow, [string]>(
+        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? ORDER BY placed_at, id",
+      )
+      .all(symbol)
+      .map(toPaperOrderRecord);
+  },
+
+  /**
+   * Flip status open → complete (one-shot guard via WHERE status='open'): records fill_price
+   * and filled_at. A later call with the same id is a no-op (an SL that already filled does
+   * not re-fill if the LTP crosses again).
+   */
+  markFilled(db: Database, id: string, fillPrice: number, filledAt: Date): void {
+    db.query(
+      `UPDATE paper_orders
+         SET status = 'complete', fill_price = ?, filled_at = ?
+       WHERE id = ? AND status = 'open'`,
+    ).run(fillPrice, filledAt.toISOString(), id);
+  },
+
+  /**
+   * Flip status open → cancelled. Idempotent: a row that is already cancelled / complete /
+   * unknown is silently a no-op. The PaperBroker's tick handler skips non-open rows, so a
+   * cancelled order does not fill even if a later tick would have crossed it.
+   */
+  markCancelled(db: Database, id: string): void {
+    db.query(
+      "UPDATE paper_orders SET status = 'cancelled' WHERE id = ? AND status = 'open'",
+    ).run(id);
   },
 };

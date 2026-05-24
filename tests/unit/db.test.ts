@@ -20,6 +20,8 @@ const EXPECTED_TABLES = [
   "idempotency",
   "audit_log",
   "angel_session",
+  // Phase 4 / Batch I.1 — PaperBroker's own order book.
+  "paper_orders",
 ];
 
 describe("openDb", () => {
@@ -27,7 +29,7 @@ describe("openDb", () => {
 
   afterEach(() => db?.close());
 
-  it("creates all 8 schema tables in an in-memory database", () => {
+  it("creates all schema tables in an in-memory database", () => {
     db = openDb(":memory:");
 
     // Exclude internal SQLite tables (e.g. sqlite_sequence created by AUTOINCREMENT).

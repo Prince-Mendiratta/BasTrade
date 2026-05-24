@@ -1,14 +1,20 @@
 -- BasTrade sqlite schema (see docs/specs/design-spec.md §8). Used via bun:sqlite.
 
 CREATE TABLE IF NOT EXISTS symbols (
-  symbol         TEXT PRIMARY KEY,
-  enabled        INTEGER NOT NULL DEFAULT 1,
-  product        TEXT    NOT NULL DEFAULT 'MIS',   -- MIS (INTRADAY) | CNC (DELIVERY)
-  qty            INTEGER NOT NULL,
-  sl_pct         REAL    NOT NULL DEFAULT 1.0,
-  target_pct     REAL    NOT NULL DEFAULT 2.0,
-  band_lower_pct REAL    NOT NULL DEFAULT 0.0,
-  band_upper_pct REAL    NOT NULL DEFAULT 50.0
+  symbol               TEXT PRIMARY KEY,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  product              TEXT    NOT NULL DEFAULT 'MIS',   -- MIS (INTRADAY) | CNC (DELIVERY)
+  qty                  INTEGER NOT NULL,
+  sl_pct               REAL    NOT NULL DEFAULT 1.0,
+  target_pct           REAL    NOT NULL DEFAULT 2.0,
+  band_lower_pct       REAL    NOT NULL DEFAULT 0.0,
+  band_upper_pct       REAL    NOT NULL DEFAULT 50.0,
+  -- Phase 4: per-symbol paper-trade routing. 1 = route to PaperBroker simulator; 0 = live.
+  -- A global override in settings forces all symbols to paper regardless of this flag.
+  paper_mode           INTEGER NOT NULL DEFAULT 0,
+  -- Adverse tick offset on paper fills (ticks). Multiplied by the symbol's tick_size at
+  -- fill time. Default 1 = one tick adverse (₹0.05 on a tick=0.05 symbol).
+  paper_slippage_ticks REAL    NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -19,7 +25,14 @@ CREATE TABLE IF NOT EXISTS settings (
   total_capital      REAL    NOT NULL DEFAULT 0,
   trading_start      TEXT    NOT NULL DEFAULT '09:15',
   trading_end        TEXT    NOT NULL DEFAULT '15:15',
-  webhook_secret     TEXT    NOT NULL DEFAULT ''
+  webhook_secret     TEXT    NOT NULL DEFAULT '',
+  -- Phase 4 fail-safe: a fresh deploy paper-trades until the operator explicitly opts in
+  -- to live trading. Setting this to 1 forces every symbol into paper mode regardless of
+  -- the per-symbol paper_mode flag.
+  global_paper_mode  INTEGER NOT NULL DEFAULT 1,
+  -- Paper's own capital cap, isolated from live's total_capital so paper deployment
+  -- cannot eat into live's budget and vice versa.
+  paper_total_capital REAL   NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -39,7 +52,12 @@ CREATE TABLE IF NOT EXISTS positions (
   opened_at       TEXT,
   closed_at       TEXT,
   exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed | unfilled
-  pnl             REAL
+  pnl             REAL,
+  -- Phase 4: every position is tagged with how it was routed, so paper P&L cannot pollute
+  -- live P&L (and vice versa). 'paper' rows go through PaperBroker; 'live' rows through AngelBroker.
+  mode            TEXT NOT NULL DEFAULT 'live',     -- 'paper' | 'live'
+  -- Optional strategy attribution from the alert contract (Phase 4 / Batch J.1). NULL = default bucket.
+  strategy_id     TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -55,7 +73,13 @@ CREATE TABLE IF NOT EXISTS day_state (
   deployed_capital  REAL    NOT NULL DEFAULT 0,
   trades_count      INTEGER NOT NULL DEFAULT 0,
   halted            INTEGER NOT NULL DEFAULT 0,     -- tripped by max_daily_loss
-  capital_confirmed INTEGER NOT NULL DEFAULT 0      -- today's total capital confirmed by user
+  capital_confirmed INTEGER NOT NULL DEFAULT 0,     -- today's total capital confirmed by user
+  -- Phase 4: paper's day-state is isolated from live's. A paper halt does NOT halt live,
+  -- and vice versa. Counters are bumped only by the matching mode's order manager path.
+  paper_realized_pnl     REAL    NOT NULL DEFAULT 0,
+  paper_deployed_capital REAL    NOT NULL DEFAULT 0,
+  paper_trades_count     INTEGER NOT NULL DEFAULT 0,
+  paper_halted           INTEGER NOT NULL DEFAULT 0
 );
 
 -- Symbols stopped-out today -> blocked from re-entry (target exits do NOT add a row).
@@ -86,4 +110,23 @@ CREATE TABLE IF NOT EXISTS angel_session (
   jwt_token    TEXT,   -- access token
   feed_token   TEXT,   -- for the WebSocket market-data feed
   generated_at TEXT
+);
+
+-- Phase 4: paper-broker's own order book. PaperBroker persists every paper order here
+-- (so a restart can resume tracking pending fills) and updates rows when LTP ticks cross
+-- the trigger/limit. Live orders never appear in this table.
+CREATE TABLE IF NOT EXISTS paper_orders (
+  id            TEXT PRIMARY KEY,                    -- 'paper-<uuid>'
+  symbol        TEXT NOT NULL,
+  side          TEXT NOT NULL,                       -- 'BUY' | 'SELL'
+  qty           INTEGER NOT NULL,
+  type          TEXT NOT NULL,                       -- 'MARKET' | 'STOPLOSS_MARKET' | 'LIMIT'
+  product       TEXT NOT NULL,                       -- 'MIS' | 'CNC'
+  trigger_price REAL,                                -- for STOPLOSS_MARKET; else NULL
+  limit_price   REAL,                                -- for LIMIT; else NULL
+  status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled'
+  fill_price    REAL,                                -- set on markFilled
+  placed_at     TEXT NOT NULL,
+  filled_at     TEXT,
+  mode_at_place TEXT NOT NULL DEFAULT 'paper'        -- always 'paper' (stored for clarity)
 );
