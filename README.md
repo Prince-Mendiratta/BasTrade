@@ -4,9 +4,12 @@ Automated order bridge: **TradingView indicator alerts → Angel One (SmartAPI)*
 A Bun server (the "brain") receives entry signals via webhook, applies configurable risk rules,
 places real orders, and manages exits — all controlled from a password-gated dashboard.
 
-> **Status:** Phase 0–1 complete — full pipeline wired end-to-end against a mock SmartAPI
-> server in tests (`tests/e2e/fullPipeline.test.ts`). Ready to paper-run; see the checklist
-> below. Nothing trades real money until you walk through it on tiny size first.
+> **Status:** Phase 0–1 + 3 + 4 complete — full pipeline wired end-to-end against a mock
+> SmartAPI server in tests (`tests/e2e/fullPipeline.test.ts`). Ships with a built-in
+> **paper-mode simulator** behind the same Broker port the live SmartAPI client uses;
+> fresh DBs default to global paper mode on (fail-safe). Promote individual symbols to
+> live from the dashboard once you've watched the Reports tab convince you. Nothing
+> trades real money until you flip a symbol off paper.
 
 ## The two sides of this repo
 
@@ -65,10 +68,11 @@ placement is rejected from other IPs). Needs always-on **public HTTPS** (Trading
 localhost; use `cloudflared`/`ngrok` for local testing). Each morning, generate the SmartAPI session
 (TOTP-based, one click) and confirm today's capital before trading.
 
-## Paper-run checklist (first time live)
+## Paper → Live runbook (Phase 4)
 
-Before pointing a TradingView alert at the server with real money, walk through this once
-on tiny size on a low-volatility symbol. Every step is reversible.
+A brand-new deployment defaults to **global paper mode ON** — every webhook routes through
+the in-process simulator, no real orders are placed. Promote symbols to live one at a time,
+on your schedule, after the Reports tab convinces you.
 
 1. **Register the static IP** `20.219.30.202` in the SmartAPI portal (My Profile → My APIs → IP
    whitelist). Order placement from any other IP is rejected before it reaches the engine.
@@ -84,29 +88,43 @@ on tiny size on a low-volatility symbol. Every step is reversible.
 
 3. **Deploy** to Azure Central India (or wherever your static IP lives). Bun 1.3+; `bun install`
    then `bun run start`. Reverse-proxy `:8080` behind HTTPS (Caddy / nginx) so TradingView can
-   POST `/webhook`. On a brand-new disk the DB is created with safe defaults (kill switch OFF,
-   `maxOpenPositions=5`, `maxDailyLoss=0`, `totalCapital=0`, hours `09:15–15:15`, empty webhook
-   secret) — you'll fill these from the dashboard.
+   POST `/webhook`. On a brand-new disk the DB is created with safe defaults: **global paper
+   mode ON**, kill switch OFF, `maxOpenPositions=5`, `maxDailyLoss=0`, `totalCapital=0`,
+   `paperTotalCapital=0`, hours `09:15–15:15`, empty webhook secret. You fill these from the
+   dashboard.
 
 4. **Point a TradingView alert** at `https://<your-host>/webhook`, message *Once Per Bar Close*,
    body (no whitespace required):
    ```json
-   {"secret":"<WEBHOOK_SECRET>","symbol":"{{ticker}}","price":{{close}},"barTime":"{{time}}","action":"BUY"}
+   {"secret":"<WEBHOOK_SECRET>","symbol":"{{ticker}}","price":{{close}},"barTime":"{{time}}","action":"BUY","strategyId":"chained-lr"}
    ```
-   Use Webhook URL (HTTP), Method POST. SELL alerts are intentionally ignored — exits run on
-   server-side SL/target.
+   Use Webhook URL (HTTP), Method POST. The optional `strategyId` (string, `[A-Za-z0-9_-]{1,32}`)
+   groups trades on the Reports tab by strategy — leave it out and they bucket as "default".
+   SELL alerts are intentionally ignored — exits run on server-side SL/target.
 
 5. **Each trading morning**: open the dashboard, log in, click *Generate Session* (mints the daily
-   TOTP-authenticated SmartAPI session) and *Confirm Capital* (records today's total capital
-   cap). The engine refuses to trade without both — and refuses to trade outside trading hours,
-   or while kill-switch is OFF, or with an unconfirmed capital.
+   TOTP-authenticated SmartAPI session) and *Confirm Capital*. The capital page accepts a `mode`
+   — confirm paper's cap if you're paper-trading, live's cap once you start promoting symbols.
+   Both lanes can be confirmed; `capital_confirmed` is shared (one confirm covers both for the day).
+   The engine refuses to trade without a session + confirmed capital, outside trading hours, or
+   with the kill switch disarmed.
 
-6. **Start small**: enable ONE low-volatility symbol with tiny quantity (e.g. 1 share at most a
-   few hundred rupees notional). Watch the dashboard's *Recent log* — every webhook should land
-   as either a `PLACE` decision (an order goes through) or a `SKIP` with a clear reason. Verify
-   protective SL+target orders appear on Angel's order book within a second of the entry fill.
+6. **Paper-trade until the Reports tab convinces you**: leave global paper mode ON. Add the
+   symbols you want to test, set tiny `qty` values, point TradingView at the webhook. The
+   Reports tab's *System* view shows latency, skip-reason histogram, paper vs live order counts,
+   and the current open-positions snapshot. The *Strategy* view groups closed P&L by
+   `(symbol, strategyId, mode)` with trades / win rate / gross+net P&L / drawdown — filter by
+   date range, mode, symbol, or strategyId, and download CSV from either sub-view.
 
-7. **Grow gradually**: once a few full lifecycles (entry → exit) round-trip cleanly, raise the
-   quantity, then add more symbols. Re-confirm capital each morning. The reconciler runs on boot
-   to align the DB to Angel's view if anything was squared off externally (Angel's ~3:20 PM RMS
-   intraday close, manual cancel from the broker app, etc.).
+7. **Promote ONE symbol to live** when its paper numbers are good: Symbols tab → that row's
+   *Promote to Live* button → confirm in the modal. The next entry signal for that symbol now
+   routes real money. The mode-change guard rejects the flip while an active position is open;
+   close it first. The audit log records every flip (`mode_changed:paper->live`).
+
+8. **Going fully live** is the rare end-state: Settings → uncheck **Global paper mode** (the
+   banner across the top flips from green "paper" to loud "LIVE armed"). Symbols not flagged
+   paper will now route real money. Most operators never need this — graduating symbols one at
+   a time is the safer pattern.
+
+The reconciler runs on boot to align the DB to Angel's view if anything was squared off
+externally (Angel's ~3:20 PM RMS intraday close, manual cancel from the broker app, etc.).

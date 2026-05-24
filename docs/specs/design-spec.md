@@ -233,3 +233,30 @@ outweigh free + adequate, and **static IP is now required on both** (SEBI), so t
 - **Isolation:** the broker lives behind `src/broker/`, so it stays swappable (Zerodha also has an official client if we ever want redundancy).
 - **Implementation decision — lean path, NOT the SDK (Batch C, 2026-05-23):** we removed `smartapi-javascript` and built against it directly. The adapter (`src/broker/`) is a lean `fetch`-based REST client (`smartApiRest.ts`) + a `ws`-based WebSocket feed (`feed.ts`) parsing binary LTP ticks with `binary-parser` (`wsTick.ts`). Why the SDK was dropped: (1) its WebSocketV2 URL is hardcoded → not pointable at a mock for hermetic tests; (2) it resolves public/local IP + MAC on construct via `public-ip`/`address` (network side-effects that can hang in a sandbox); (3) it ships no TypeScript types; and (4) its axios interceptor resolves BOTH success and business errors (HTTP 200 with `status:false`) to `response.data` and never throws — so callers must inspect the `{status, errorcode}` envelope themselves anyway, which our REST client now does (throwing a typed `BrokerError`). Bun risk de-risked: `ws` custom handshake headers (SmartAPI's header auth — Bun's native WebSocket cannot set these) and `binary-parser` codegen both verified working under Bun 1.3.6 against an in-process mock WS server.
 - **Tick rounding (requirement):** the Angel adapter (Task 1.4) MUST round all order prices (SL/target/limit) to the ₹0.05 equity tick before submission; add a `roundToTick` helper. Angel One rejects or silently rounds off-tick prices, so raw float math from the SL/target % computation cannot go straight to the broker.
+
+## 17. Paper / Analysis mode (Phase 4)
+
+The whole engine — decision gauntlet, OCO, lockout, halt, reconciler — runs against real
+TradingView alerts and the real Angel One LTP feed in **paper mode**: orders go to an
+in-process simulator instead of the broker. The seam is the existing `Broker` port (`src/broker/`):
+a new `PaperBroker` implements every method, and a thin `RoutingBroker` (also implementing
+the port) dispatches each call to either `AngelBroker` or `PaperBroker` based on per-symbol
+mode (with a global override).
+
+- **Configurable globally + per-symbol.** `settings.global_paper_mode` is the override (ON by
+  default on a fresh DB — fail-safe). `symbols.paper_mode` is the per-symbol flag (only
+  consulted when the global is OFF). Flip a symbol from the dashboard's Symbols tab; the
+  guard rejects a flip while an active position is open.
+- **Isolated day-state.** `day_state` carries TWO sets of counters: live (`realized_pnl`,
+  `deployed_capital`, `trades_count`, `halted`) and paper (`paper_*`). The webhook resolves
+  each symbol's mode once and feeds `decide()` the matching pair; OrderManager writes to the
+  matching pair on fills and exits. A paper bad-day halt does NOT halt the live lane and
+  vice versa, and paper capital does not eat into live's budget.
+- **Strategy attribution.** The alert contract gains an OPTIONAL `strategyId` field
+  (`[A-Za-z0-9_-]{1,32}`) persisted on `positions.strategy_id`. The Reports tab groups
+  closed P&L by `(symbol, strategy_id, mode)`. Absent = "default" bucket.
+- **Reports endpoints.** `GET /api/reports/system` (operator health: webhooks total + skip
+  histogram, orders placed by mode, latency p50/p95, open-positions snapshot) and
+  `GET /api/reports/strategy` (per-group trades, wins, win rate, gross/net P&L, avg win/loss,
+  drawdown). Both gated by the dashboard session cookie and both support `?format=csv` for
+  spreadsheet export.
