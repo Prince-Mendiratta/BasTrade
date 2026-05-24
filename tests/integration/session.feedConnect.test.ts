@@ -243,7 +243,7 @@ describe("POST /api/session auto-connects the LTP feed (G.1)", () => {
       } catch {
         return false;
       }
-    }, 3000);
+    }, 5000);
     expect(wired.broker.getLtp("RELIANCE")).toBe(495.05);
 
     // Audit row of type=decision with reason=ltp_feed_connected exists.

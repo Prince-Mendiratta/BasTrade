@@ -20,6 +20,7 @@ import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
+import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -102,11 +103,21 @@ const server = Bun.serve({
 });
 console.log(`BasTrade listening on http://localhost:${server.port}`);
 
-// Graceful-ish shutdown: stop the order-update client and let the process exit.
+// Periodic reconciler — long-tail safety net for silent drifts (broker-side cancels,
+// RMS auto-square-off, missed push messages). Interval env-overridable via
+// RECONCILE_INTERVAL_MS; default 5min. Overlap is coalesced (no stacked ticks).
+const reconcilerLoop = new ReconcilerLoop({
+  reconcileOnce: () => wired.reconcileOnce(),
+  intervalMs: config.reconcileIntervalMs,
+});
+reconcilerLoop.start();
+
+// Graceful-ish shutdown: stop the order-update client + reconciler loop, then exit.
 // Bun.serve auto-cleans.
 function shutdown(): void {
   poller?.stop();
   pushUpdates?.stop();
+  reconcilerLoop.stop();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
