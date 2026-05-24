@@ -87,9 +87,14 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
 
   // ── 1+2: open/pending sweep ────────────────────────────────────────────────
 
+  // Batch K.1 — filter to mode='live' at the SQL level. The reconciler IS the live broker's
+  // reconciler (its byOrderId snapshot is the live order book only), so paper rows would
+  // otherwise always look "gone from broker" and get force-closed with exit_reason='manual'
+  // — violating the J.2 paper/live isolation invariant and writing released capital + P&L
+  // against the live day_state lane. Do NOT remove this predicate.
   const liveRows = db
     .query<OpenRow, []>(
-      "SELECT id, symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, opened_at, status FROM positions WHERE status IN ('open','pending')",
+      "SELECT id, symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, opened_at, status FROM positions WHERE status IN ('open','pending') AND mode='live'",
     )
     .all();
 
@@ -103,9 +108,13 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
 
   // ── 3: protect_failed settlement ───────────────────────────────────────────
 
+  // Batch K.1 — same per-mode isolation rule as the open/pending sweep above. The flatten
+  // SELL fill we scan for lives in the LIVE broker's order book; a paper protect_failed row
+  // must NEVER be settled against a coincidental live SELL fill on the same symbol+qty.
+  // Do NOT remove this predicate.
   const unsettled = db
     .query<ProtectFailedRow, []>(
-      "SELECT id, symbol, qty, entry_price, entry_order_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL",
+      "SELECT id, symbol, qty, entry_price, entry_order_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL AND mode='live'",
     )
     .all();
 
