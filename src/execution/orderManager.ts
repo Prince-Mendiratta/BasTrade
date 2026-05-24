@@ -43,7 +43,7 @@
 import type { Database } from "bun:sqlite";
 import type { Broker, OrderId, OrderUpdate } from "../broker/types.ts";
 import type { OrderIntent } from "../engine/types.ts";
-import type { PositionRecord } from "../store/repositories.ts";
+import type { PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
   dayStateRepo,
@@ -51,6 +51,18 @@ import {
   settingsRepo,
   auditRepo,
 } from "../store/repositories.ts";
+
+/**
+ * PaperBroker mints order ids prefixed with "paper-"; live brokers (Angel SmartAPI) use
+ * opaque numeric strings. We use the prefix to tag the resulting position row with its
+ * routing mode so paper and live P&L stay isolated. Batch J.2 will plumb `mode` through
+ * an explicit OrderIntent field; until then this prefix-derivation is the source of truth
+ * (idempotent — both paths converge on the same answer).
+ */
+const PAPER_ORDER_ID_PREFIX = "paper-";
+function modeFromOrderId(orderId: OrderId): PositionMode {
+  return orderId.startsWith(PAPER_ORDER_ID_PREFIX) ? "paper" : "live";
+}
 
 export interface PlaceEntryResult {
   entryOrderId: OrderId;
@@ -81,6 +93,9 @@ export class OrderManager {
     // Persist the pending position FIRST so a crash between here and the fill leaves a
     // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
     // computed from the REAL fill price in onEntryFilled, using the persisted percentages.
+    //
+    // Phase 4: tag the row with its routing mode (derived from the broker's order id
+    // prefix). Paper rows MUST be `mode='paper'` so paper P&L cannot pollute live P&L.
     const positionId = positionsRepo.insertPending(this.db, {
       symbol: intent.symbol,
       qty: intent.qty,
@@ -88,6 +103,7 @@ export class OrderManager {
       entryOrderId,
       slPct: intent.slPct,
       targetPct: intent.targetPct,
+      mode: modeFromOrderId(entryOrderId),
     });
 
     return { entryOrderId, positionId };

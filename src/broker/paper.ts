@@ -64,12 +64,12 @@ export interface PaperBrokerDeps {
 
 export class PaperBroker implements Broker {
   private readonly db: Database;
-  private readonly ltpSource: TickSource;
+  private ltpSource: TickSource;
   private readonly slippageTicksFor: (symbol: string) => number;
   private readonly tickSizeFor: (symbol: string) => number;
   private readonly now: () => Date;
   private readonly orderUpdateHandlers: OrderUpdateHandler[] = [];
-  private readonly unsubscribeTick: () => void;
+  private unsubscribeTick: () => void;
 
   constructor(deps: PaperBrokerDeps) {
     this.db = deps.db;
@@ -81,6 +81,18 @@ export class PaperBroker implements Broker {
     // Subscribe to ticks. The handler is async (it awaits each order-update fan-out so
     // tests can await a single tick → fill chain deterministically), but onTick callers
     // are not expected to await; the handler's returned promise resolves out-of-band.
+    this.unsubscribeTick = this.ltpSource.onTick((symbol, price) => this.onTick(symbol, price));
+  }
+
+  /**
+   * Swap the TickSource. Production wires this AFTER POST /api/session has minted the
+   * daily WS feed (the same upgrade AngelBroker does via setLtpSource): the PaperBroker
+   * boots with a null source that throws on getLtp and never emits ticks, and is later
+   * upgraded to a real LtpFeed. Safe to call multiple times (e.g. session refresh).
+   */
+  setLtpSource(src: TickSource): void {
+    this.unsubscribeTick();
+    this.ltpSource = src;
     this.unsubscribeTick = this.ltpSource.onTick((symbol, price) => this.onTick(symbol, price));
   }
 

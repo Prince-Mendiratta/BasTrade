@@ -18,12 +18,14 @@ import { settingsRepo, symbolsRepo } from "./store/repositories.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
+import { PaperBroker } from "./broker/paper.ts";
+import { RoutingBroker } from "./broker/routing.ts";
 import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
-import type { LtpSource } from "./broker/types.ts";
+import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
 import type { AngelSession } from "./store/repositories.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 
@@ -72,8 +74,16 @@ export interface WiredApp {
   app: App;
   /** Underlying DB connection (production owns the lifetime). */
   db: Database;
-  /** The live broker (exposed so callers can drive emitOrderUpdate / start the order poller). */
-  broker: AngelBroker;
+  /**
+   * The routing broker — every webhook → OrderManager call flows through this. Per-call
+   * dispatch to `live` or `paper` based on settings.global_paper_mode + the symbol's
+   * paper_mode flag.
+   */
+  broker: RoutingBroker;
+  /** The underlying live broker. Used by OrderPoller / WSOrderUpdates push client. */
+  live: AngelBroker;
+  /** The underlying paper broker — handles paper fills off the shared LTP feed. */
+  paper: PaperBroker;
   /**
    * Build an LtpFeed for `subscriptions` using the session tokens currently in the DB, connect
    * it, and wire it as the broker's LtpSource. Returns the feed so the caller can close() it
@@ -105,6 +115,20 @@ const NULL_LTP_SOURCE: LtpSource = {
 };
 
 /**
+ * A TickSource that throws on getLtp and never delivers ticks. Used by PaperBroker until
+ * the real LtpFeed is connected post-login (mirrors AngelBroker's NULL_LTP_SOURCE). Returning
+ * a noop unsubscribe keeps the PaperBroker constructor's tick subscription contract intact.
+ */
+const NULL_TICK_SOURCE: TickSource = {
+  getLtp(symbol: string): number {
+    throw new Error(`Tick source not yet connected (POST /api/session first; symbol "${symbol}")`);
+  },
+  onTick(_handler: TickHandler): () => void {
+    return () => {};
+  },
+};
+
+/**
  * Build the live app. Does NOT call Bun.serve — the caller owns the server lifecycle.
  * Does NOT connect the LTP feed — call `connectLtpFeed` after a session is minted.
  * Does NOT call reconcile() — exposed as `reconcileOnce` so the caller can sequence it.
@@ -124,12 +148,31 @@ export function wireApp(cfg: WireConfig): WiredApp {
     getJwt: () => angelSessionRepo.get(db)?.jwtToken ?? "",
   });
 
-  const broker = new AngelBroker({
+  const live = new AngelBroker({
     rest,
     resolver: cfg.resolver,
     ltpSource: NULL_LTP_SOURCE,
     db,
   });
+
+  // Paper broker reads slippage + tick size from the symbols + resolver, so paper fills
+  // are realistic. Both fall back to safe defaults if the symbol row is missing (a routing
+  // mismatch would be caught earlier by the gauntlet; here we never throw on lookup).
+  const paper = new PaperBroker({
+    db,
+    ltpSource: NULL_TICK_SOURCE,
+    slippageTicksFor: (symbol) => symbolsRepo.get(db, symbol)?.paperSlippageTicks ?? 1,
+    tickSizeFor: (symbol) => {
+      try {
+        return cfg.resolver.resolve(symbol).tickSize;
+      } catch {
+        return 0.05; // sensible default if symbol isn't in the scrip master yet
+      }
+    },
+    now,
+  });
+
+  const broker = new RoutingBroker({ db, paper, live });
 
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
@@ -145,7 +188,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
       subscriptions,
     });
     await feed.connect();
-    broker.setLtpSource(feed);
+    live.setLtpSource(feed);
+    // PaperBroker also rides the SAME WebSocket feed — paper does not subscribe its own.
+    paper.setLtpSource(feed);
     return feed;
   }
 
@@ -169,7 +214,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
       activeOrderUpdates = null;
     }
     const client = new WSOrderUpdates({
-      broker,
+      // WSOrderUpdates is a LIVE-only feed (push messages from Angel's order book).
+      // Drive the LIVE broker's emitOrderUpdate so its subscribers (which include the
+      // RoutingBroker's onOrderUpdate fan-out) see fills.
+      broker: live,
       jwtToken: session.jwtToken,
       apiKey: cfg.angel.apiKey,
       clientCode: cfg.angel.clientCode,
@@ -195,6 +243,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     cfg.orderUpdates !== undefined && cfg.orderUpdates.useOrderPoller !== true;
 
   const app = createApp({
+    // createApp consumes a Broker port; the RoutingBroker satisfies it (per-symbol
+    // dispatch is transparent to webhook + OrderManager).
     broker,
     db,
     now,
@@ -217,10 +267,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
     app,
     db,
     broker,
+    live,
+    paper,
     connectLtpFeed,
     startOrderUpdates,
     shutdownOrderUpdates,
-    reconcileOnce: () => reconcile({ broker, db, now }),
+    // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position
+    // book). Paper rows live in our own paper_orders table and never need broker-side
+    // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
+    // open paper MIS at trading_end — done in src/index.ts, not here.)
+    reconcileOnce: () => reconcile({ broker: live, db, now }),
   };
 }
 

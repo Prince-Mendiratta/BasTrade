@@ -90,7 +90,9 @@ if (angelSessionRepo.get(wired.db)) {
 //
 // Both have a one-way state guard, so they are interchangeable from the OrderManager's
 // point of view.
-const poller = config.useOrderPoller ? new OrderPoller({ broker: wired.broker }) : null;
+// The order poller polls LIVE order-book updates (Angel One). PaperBroker has its own
+// in-process fill engine driven by the LTP feed — it never needs a poller.
+const poller = config.useOrderPoller ? new OrderPoller({ broker: wired.live }) : null;
 if (poller) {
   poller.start();
 } else if (angelSessionRepo.get(wired.db)) {
@@ -110,8 +112,15 @@ log.info("boot_listening", { port: server.port });
 // Periodic reconciler — long-tail safety net for silent drifts (broker-side cancels,
 // RMS auto-square-off, missed push messages). Interval env-overridable via
 // RECONCILE_INTERVAL_MS; default 5min. Overlap is coalesced (no stacked ticks).
+//
+// Phase 4: each reconciler tick also drives PaperBroker.runEodSquareOff so open paper
+// MIS positions get force-flattened at trading_end (mirror of Angel's live MIS auto-
+// square-off). The PaperBroker no-ops if it's not yet past trading_end.
 const reconcilerLoop = new ReconcilerLoop({
-  reconcileOnce: () => wired.reconcileOnce(),
+  reconcileOnce: async () => {
+    await wired.reconcileOnce();
+    await wired.paper.runEodSquareOff(new Date());
+  },
   intervalMs: config.reconcileIntervalMs,
 });
 reconcilerLoop.start();

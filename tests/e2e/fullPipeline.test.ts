@@ -229,6 +229,10 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     // Seed: enable the symbol + set today's day_state + webhook secret. capital_confirmed is
     // flipped via POST /api/capital later. kill_switch is armed (1) by ensureDefault default
     // is OFF — we explicitly arm it for this test.
+    //
+    // Phase 4: a fresh DB now defaults globalPaperMode=1 (fail-safe). This existing
+    // scenario verifies the LIVE pipeline end-to-end, so explicitly seed globalPaperMode=0
+    // AND keep the symbol's paperMode=0 (default) — every call routes live.
     symbolsRepo.upsert(wired.db, {
       symbol: "RELIANCE",
       enabled: true,
@@ -239,7 +243,11 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
       bandLowerPct: 0,
       bandUpperPct: 50,
     });
-    settingsRepo.update(wired.db, { webhookSecret: WEBHOOK_SECRET, killSwitch: true });
+    settingsRepo.update(wired.db, {
+      webhookSecret: WEBHOOK_SECRET,
+      killSwitch: true,
+      globalPaperMode: false,
+    });
     dayStateRepo.ensureToday(wired.db, TODAY);
 
     const fetch = wired.app.fetch;
@@ -317,9 +325,11 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     expect(buyBody.tradingsymbol).toBe("RELIANCE-EQ");
     expect(buyBody.quantity).toBe("10");
 
-    // (h) drive a FILLED entry-update — the seam the order poller / WSOrderUpdates feed plug in.
+    // (h) drive a FILLED entry-update — the seam the order poller / WSOrderUpdates feed plug
+    // in. For the LIVE path we drive the LIVE broker's emit; RoutingBroker's onOrderUpdate
+    // fan-out routes it to OrderManager.
     const entryOrderId = whJson.entryOrderId!;
-    await wired.broker.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500 });
+    await wired.live.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500 });
 
     // Protective orders went to the mock SmartAPI (SL-M + LIMIT target).
     const sellLegs = httpCaptured
@@ -371,6 +381,135 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     expect(positions2.active.length).toBe(1);
 
     // Cleanup the feed (the in-process server expects clients to disconnect).
+    feed.close();
+    wired.db.close();
+  });
+
+  // ── Phase 4 / Batch I.4 — default global paper mode end-to-end ──────────────────────
+  //
+  // A brand-new DB defaults global_paper_mode=1 (fail-safe). The webhook should route the
+  // entry through PaperBroker — NO placeOrder HTTP call hits the mock SmartAPI — and a
+  // simulated tick fills the order so the position is opened. Protective SL+target also
+  // route paper. /api/positions surfaces the active row tagged mode='paper'.
+  it("default global paper mode: webhook routes paper (no live placeOrder); tick fills; SL+target route paper", async () => {
+    const wired = wireApp({
+      dbPath: ":memory:",
+      auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
+      angel: {
+        apiKey: "mock-api-key",
+        clientCode: "C123",
+        mpin: "1234",
+        totpSecret: "JBSWY3DPEHPK3PXP",
+        restBaseUrl,
+        wsUrl: wsServer.url,
+      },
+      resolver,
+      now: () => NOW,
+    });
+
+    // Seed: enable symbol, webhook secret, kill switch armed. DO NOT flip globalPaperMode
+    // off — we want to verify the default behaviour.
+    symbolsRepo.upsert(wired.db, {
+      symbol: "RELIANCE",
+      enabled: true,
+      product: "MIS",
+      qty: 10,
+      slPct: 1,
+      targetPct: 2,
+      bandLowerPct: 0,
+      bandUpperPct: 50,
+    });
+    settingsRepo.update(wired.db, { webhookSecret: WEBHOOK_SECRET, killSwitch: true });
+    dayStateRepo.ensureToday(wired.db, TODAY);
+
+    // Sanity: ensureDefault (called by wireApp) gave us global_paper_mode=true.
+    expect(settingsRepo.get(wired.db).globalPaperMode).toBe(true);
+
+    const fetch = wired.app.fetch;
+    const req = (path: string, init?: RequestInit) =>
+      fetch(new Request(`http://localhost${path}`, init));
+
+    const login = await req("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: PASSWORD }),
+    });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const authed = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set("cookie", cookie);
+      return req(path, { ...init, headers });
+    };
+    const postJson = (path: string, body: unknown, method = "POST") =>
+      authed(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    await authed("/api/session", { method: "POST" });
+    await postJson("/api/capital", { amount: 1_000_000 });
+
+    // Bring the LTP feed up so PaperBroker has a tick subscription + getLtp.
+    const feed = await wired.connectLtpFeed([{ symbol: "RELIANCE", token: "2885" }]);
+    wsServer.pushLtp("2885", 250000);
+    await waitFor(() => {
+      try {
+        return wired.broker.getLtp("RELIANCE") === 2500;
+      } catch {
+        return false;
+      }
+    });
+
+    // Snapshot the live broker's placeOrder count BEFORE the webhook.
+    const placeOrdersBefore = httpCaptured.filter((c) => c.path.endsWith("/placeOrder")).length;
+
+    // POST /webhook → routed PAPER. No HTTP placeOrder hits the live broker.
+    const alert = {
+      secret: WEBHOOK_SECRET,
+      symbol: "RELIANCE",
+      price: 2500,
+      barTime: "1716450900",
+      action: "BUY",
+    };
+    const wh = await req("/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(alert),
+    });
+    const whJson = (await wh.json()) as { decision: string; entryOrderId?: string };
+    expect(whJson.decision).toBe("PLACE");
+    expect(whJson.entryOrderId).toBeDefined();
+    expect(whJson.entryOrderId!.startsWith("paper-")).toBe(true);
+
+    // The mock SmartAPI saw NO new placeOrder calls — paper bypasses the broker REST.
+    const placeOrdersAfterWebhook = httpCaptured.filter((c) => c.path.endsWith("/placeOrder")).length;
+    expect(placeOrdersAfterWebhook).toBe(placeOrdersBefore);
+
+    // Push another tick — PaperBroker fills the MARKET BUY (avgPrice = 2500 + slippage).
+    wsServer.pushLtp("2885", 250000);
+    await waitFor(() => {
+      const positions = wired.db
+        .query<{ status: string; mode: string }, []>("SELECT status, mode FROM positions ORDER BY id DESC LIMIT 1")
+        .get();
+      return positions?.status === "open" && positions.mode === "paper";
+    });
+
+    // Protective SL+target also routed paper — visible as new rows in paper_orders.
+    const paperOrders = wired.db
+      .query<{ type: string; status: string }, []>("SELECT type, status FROM paper_orders")
+      .all();
+    const slCount = paperOrders.filter((o) => o.type === "STOPLOSS_MARKET").length;
+    const targetCount = paperOrders.filter((o) => o.type === "LIMIT").length;
+    expect(slCount).toBe(1);
+    expect(targetCount).toBe(1);
+
+    // STILL no live placeOrder calls.
+    const placeOrdersAfterProtect = httpCaptured.filter((c) => c.path.endsWith("/placeOrder")).length;
+    expect(placeOrdersAfterProtect).toBe(placeOrdersBefore);
+
+    // /api/positions surfaces the active row.
+    const positionsRes = await authed("/api/positions");
+    const positions = (await positionsRes.json()) as { active: { symbol: string }[] };
+    expect(positions.active.length).toBe(1);
+    expect(positions.active[0]?.symbol).toBe("RELIANCE");
+
     feed.close();
     wired.db.close();
   });

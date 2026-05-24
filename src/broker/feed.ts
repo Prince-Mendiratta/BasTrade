@@ -17,7 +17,7 @@
 // engine fails safe (treats "no fresh price" as a skip) rather than trading on a frozen feed.
 
 import WebSocket from "ws";
-import type { LtpSource } from "./types.ts";
+import type { LtpSource, TickHandler, TickSource } from "./types.ts";
 import { parseLtpTick } from "./wsTick.ts";
 
 const DEFAULT_URL = "wss://smartapisocket.angelone.in/smart-stream";
@@ -57,13 +57,15 @@ interface CachedTick {
   receivedAt: number;
 }
 
-export class LtpFeed implements LtpSource {
+export class LtpFeed implements LtpSource, TickSource {
   private readonly url: string;
   private readonly maxStalenessMs: number;
   private readonly reconnectDelayMs: number;
   private readonly tokenToSymbol = new Map<string, string>();
   private readonly tokens: string[];
   private readonly cache = new Map<string, CachedTick>();
+  // Phase 4: PaperBroker subscribes here to drive paper fills off the real feed.
+  private readonly tickHandlers: TickHandler[] = [];
 
   private ws: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -137,6 +139,18 @@ export class LtpFeed implements LtpSource {
     });
   }
 
+  /**
+   * TickSource: subscribe to every incoming tick. Returns an unsubscribe fn. Used by
+   * PaperBroker to drive simulated fills off the real WebSocket feed.
+   */
+  onTick(handler: TickHandler): () => void {
+    this.tickHandlers.push(handler);
+    return () => {
+      const i = this.tickHandlers.indexOf(handler);
+      if (i >= 0) this.tickHandlers.splice(i, 1);
+    };
+  }
+
   /** LtpSource: latest rupee LTP for `symbol`; throws if unknown or stale (fail-safe). */
   getLtp(symbol: string): number {
     const tick = this.cache.get(symbol);
@@ -193,6 +207,21 @@ export class LtpFeed implements LtpSource {
     const symbol = this.tokenToSymbol.get(tick.token);
     if (!symbol) return; // a token we did not subscribe to
     this.cache.set(symbol, { ltp: tick.ltp, receivedAt: this.now() });
+    // Phase 4: fan the tick out to subscribers (PaperBroker). Fire-and-forget — a handler
+    // throwing must not poison the cache update above. Handlers can be async; we don't
+    // await them here (the WebSocket read loop must stay responsive).
+    for (const h of [...this.tickHandlers]) {
+      try {
+        const ret = h(symbol, tick.ltp);
+        if (ret && typeof (ret as Promise<unknown>).catch === "function") {
+          (ret as Promise<unknown>).catch(() => {
+            /* swallow — observability is the handler's responsibility */
+          });
+        }
+      } catch {
+        /* swallow */
+      }
+    }
   }
 
   private startPing(): void {
