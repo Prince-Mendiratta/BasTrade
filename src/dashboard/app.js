@@ -99,6 +99,13 @@ async function refreshStatus() {
     halted.textContent = s.halted ? "HALTED" : "no";
     halted.className = "badge " + (s.halted ? "bad" : "good");
     $("status-clock").textContent = s.nowIst;
+    // K.2 — render both lanes' current capital so the operator can confirm against either.
+    if ($("capital-paper-current")) {
+      $("capital-paper-current").textContent = `₹${s.paperTotalCapital ?? 0}`;
+    }
+    if ($("capital-live-current")) {
+      $("capital-live-current").textContent = `₹${s.totalCapital ?? 0}`;
+    }
   } catch (err) {
     if (err.message !== "unauthorized") $("status-error").textContent = err.message;
   }
@@ -136,14 +143,41 @@ async function generateSession() {
 
 async function confirmCapital() {
   const amount = Number($("capital-amount").value);
+  // K.2 — paper/live selector. Defaults to "paper" via the on-load default-mode wiring
+  // below; the operator can pick the other lane explicitly. The server defaults to live
+  // when mode is absent, so always sending it prevents accidental live writes on the
+  // out-of-box paper-by-default deploy.
+  const modeEl = $("capital-mode");
+  const mode = modeEl ? modeEl.value : "live";
   $("capital-result").textContent = "";
+  if (!Number.isFinite(amount) || amount <= 0) {
+    $("capital-result").textContent = "Enter a positive amount.";
+    return;
+  }
   try {
-    await post("/api/capital", { amount });
-    $("capital-result").textContent = `Confirmed ₹${amount}.`;
+    await post("/api/capital", { amount, mode });
+    $("capital-result").textContent = `Confirmed ₹${amount} (${mode}).`;
   } catch (err) {
     $("capital-result").textContent = err.message;
   }
   refreshStatus();
+}
+
+/**
+ * K.2 — pick the default capital-mode selector value from settings.globalPaperMode. Called
+ * once during refreshAll so a fresh login lands on the lane the operator is currently in.
+ * Operator-flip after-the-fact is preserved (we only set the default on first paint, then
+ * never overwrite their choice).
+ */
+async function initCapitalModeDefault() {
+  const sel = $("capital-mode");
+  if (!sel || sel.dataset.userPicked === "1") return;
+  try {
+    const { settings } = await get("/api/settings");
+    sel.value = settings.globalPaperMode ? "paper" : "live";
+  } catch {
+    // unauth or transient — leave the default ("paper" per index.html) in place.
+  }
 }
 
 async function toggleKillSwitch() {
@@ -552,6 +586,7 @@ function refreshAll() {
   refreshLog();
   refreshSettings();
   refreshGlobalPaperBanner();
+  initCapitalModeDefault();
 }
 
 // ── wiring ───────────────────────────────────────────────────────────────────
@@ -562,6 +597,13 @@ function init() {
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTab(t.dataset.tab)));
   $("generate-session").addEventListener("click", generateSession);
   $("confirm-capital").addEventListener("click", confirmCapital);
+  // K.2 — mark the capital-mode selector "userPicked" once they interact, so
+  // initCapitalModeDefault never clobbers a deliberate choice on a later refresh.
+  if ($("capital-mode")) {
+    $("capital-mode").addEventListener("change", () => {
+      $("capital-mode").dataset.userPicked = "1";
+    });
+  }
   $("kill-switch-toggle").addEventListener("click", toggleKillSwitch);
   $("add-symbol").addEventListener("submit", addSymbol);
   $("settings-form").addEventListener("submit", saveSettings);

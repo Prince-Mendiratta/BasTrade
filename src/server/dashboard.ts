@@ -334,6 +334,9 @@ export async function handleDashboardApi(
       realizedPnl: day.realizedPnl,
       maxDailyLoss: settings.maxDailyLoss,
       totalCapital: settings.totalCapital,
+      // K.2 — surface the paper cap alongside live so the dashboard's capital card can
+      // show "current: paper ₹X · live ₹Y" without a second round-trip to /api/settings.
+      paperTotalCapital: settings.paperTotalCapital,
       deployedCapital: day.deployedCapital,
       tradesCount: day.tradesCount,
       halted: day.halted,

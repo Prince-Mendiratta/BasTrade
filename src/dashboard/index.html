@@ -53,6 +53,14 @@
             <div class="card">
               <h3>Today's capital</h3>
               <p>Confirmed: <span id="status-capital" class="badge">—</span></p>
+              <p class="muted small">
+                Current: paper <span id="capital-paper-current">—</span>
+                · live <span id="capital-live-current">—</span>
+              </p>
+              <select id="capital-mode">
+                <option value="paper">Paper</option>
+                <option value="live">Live</option>
+              </select>
               <input id="capital-amount" type="number" min="1" step="1" placeholder="Total capital (₹)" />
               <button id="confirm-capital" class="btn">Confirm capital</button>
               <p id="capital-result" class="muted small"></p>

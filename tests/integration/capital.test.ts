@@ -141,6 +141,60 @@ describe("POST /api/capital + day rollover", () => {
     expect(res.status).toBe(404);
   });
 
+  // ── K.2: UI mode support ──────────────────────────────────────────────────────
+  //
+  // The dashboard's capital card now sends {amount, mode}. These tests pin the
+  // server-side contract the UI depends on AND assert the served dashboard JS
+  // sends the mode field.
+
+  it("K.2: POST /api/capital with mode='paper' updates paper_total_capital only", async () => {
+    const r = await postCapital({ amount: 50000, mode: "paper" });
+    expect(r.status).toBe(200);
+    const s = settingsRepo.get(db);
+    expect(s.paperTotalCapital).toBe(50000);
+    // Live cap is untouched (seed left it at 0).
+    expect(s.totalCapital).toBe(0);
+  });
+
+  it("K.2: POST /api/capital with mode='live' updates total_capital only", async () => {
+    // Seed a non-zero paper cap so we can assert it stays unchanged.
+    settingsRepo.update(db, { paperTotalCapital: 80000 });
+    const r = await postCapital({ amount: 750000, mode: "live" });
+    expect(r.status).toBe(200);
+    const s = settingsRepo.get(db);
+    expect(s.totalCapital).toBe(750000);
+    expect(s.paperTotalCapital).toBe(80000);
+  });
+
+  it("K.2: POST /api/capital with an invalid mode is rejected 400", async () => {
+    const r = await postCapital({ amount: 100000, mode: "bogus" });
+    expect(r.status).toBe(400);
+    const body = (await r.json()) as { ok: boolean; error?: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe("invalid_mode");
+  });
+
+  it("K.2: dashboard app.js posts {amount, mode} (not just {amount})", async () => {
+    const res = await fetch(new Request("http://localhost/app.js"));
+    expect(res.status).toBe(200);
+    const js = await res.text();
+    // The confirmCapital handler must send the mode field — guard against a regression to
+    // the {amount}-only call which would silently always write the live lane.
+    expect(js).toContain("/api/capital");
+    expect(js).toMatch(/mode\s*:/);
+  });
+
+  it("K.2: index.html exposes a capital-mode selector with paper + live options", async () => {
+    const res = await fetch(new Request("http://localhost/"));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    // The mode selector lives in the capital card on the Home tab. We assert by the
+    // selector id so the markup can evolve without churning this test.
+    expect(html).toContain('id="capital-mode"');
+    expect(html).toContain('value="paper"');
+    expect(html).toContain('value="live"');
+  });
+
   // ── 2. Day rollover (repo-level) ───────────────────────────────────────────────
 
   it("ensureToday on a NEW date is a clean slate; lockouts are per-date", () => {
