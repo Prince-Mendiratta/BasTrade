@@ -68,6 +68,13 @@ export async function loadInstrumentResolver(
   return buildResolver(rows, exchanges);
 }
 
+/**
+ * Read the on-disk cache if it exists and is fresh. Strict-vs-recover policy (Task H.2):
+ * a CORRUPT cache (JSON parse error) is treated as a cache miss — null is returned so the
+ * caller re-fetches from URL and overwrites the bad file. We never throw from the cache
+ * read: a torn write or a half-flushed file must not block trading when the network is
+ * reachable. The HTTP error path is the loud failure (loadInstrumentResolver throws).
+ */
 function readCache(path: string, maxAgeMs: number): ScripMasterRow[] | null {
   if (!existsSync(path)) return null;
   try {
