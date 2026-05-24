@@ -14,7 +14,7 @@ import { Database } from "bun:sqlite";
 import type { App } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
-import { settingsRepo } from "./store/repositories.ts";
+import { settingsRepo, symbolsRepo } from "./store/repositories.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
@@ -105,16 +105,6 @@ export function wireApp(cfg: WireConfig): WiredApp {
     ltpSource: NULL_LTP_SOURCE,
   });
 
-  const app = createApp({
-    broker,
-    db,
-    now,
-    sessionRest: rest,
-    totpProvider: () => totp(cfg.angel.totpSecret),
-    sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
-    auth: cfg.auth,
-  });
-
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
     if (!session) {
@@ -133,6 +123,21 @@ export function wireApp(cfg: WireConfig): WiredApp {
     return feed;
   }
 
+  const app = createApp({
+    broker,
+    db,
+    now,
+    sessionRest: rest,
+    totpProvider: () => totp(cfg.angel.totpSecret),
+    sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
+    auth: cfg.auth,
+    // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
+    // the session route awaits the start of the attempt but the feed connect itself fires
+    // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
+    connectLtpFeed,
+    enabledSubscriptions: () => enabledSubscriptions(db, cfg.resolver),
+  });
+
   return {
     app,
     db,
@@ -140,6 +145,29 @@ export function wireApp(cfg: WireConfig): WiredApp {
     connectLtpFeed,
     reconcileOnce: () => reconcile({ broker, db, now }),
   };
+}
+
+/**
+ * Build the list of enabled symbol subscriptions for the LTP feed. Reads `symbols` rows
+ * with `enabled = 1` and resolves each to its SmartAPI symboltoken via the InstrumentResolver.
+ * Unknown symbols (not in the scrip master) are silently skipped — the operator fixes them via
+ * the dashboard. Exported so both the session route (auto-connect on login) and the boot-time
+ * restart path (src/index.ts) share one helper.
+ */
+export function enabledSubscriptions(
+  db: Database,
+  resolver: InstrumentResolver,
+): readonly FeedSubscription[] {
+  const out: FeedSubscription[] = [];
+  for (const cfg of symbolsRepo.listEnabled(db)) {
+    try {
+      const inst = resolver.resolve(cfg.symbol);
+      out.push({ symbol: cfg.symbol, token: inst.symboltoken });
+    } catch {
+      // Symbol not in the scrip master → skip and let the operator fix it via the dashboard.
+    }
+  }
+  return out;
 }
 
 export type { AngelSession };

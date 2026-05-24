@@ -15,10 +15,9 @@
 
 import { config } from "./config.ts";
 import { assertAuthConfigured } from "./server/auth.ts";
-import { wireApp } from "./bootstrap.ts";
+import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
-import { symbolsRepo, angelSessionRepo } from "./store/repositories.ts";
-import type { FeedSubscription } from "./broker/feed.ts";
+import { angelSessionRepo } from "./store/repositories.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
@@ -83,21 +82,3 @@ function shutdown(): void {
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
-
-// ── helpers ───────────────────────────────────────────────────────────────────
-
-function enabledSubscriptions(
-  db: typeof wired.db,
-  resolver: Awaited<ReturnType<typeof loadInstrumentResolver>>,
-): readonly FeedSubscription[] {
-  const out: FeedSubscription[] = [];
-  for (const cfg of symbolsRepo.listEnabled(db)) {
-    try {
-      const inst = resolver.resolve(cfg.symbol);
-      out.push({ symbol: cfg.symbol, token: inst.symboltoken });
-    } catch {
-      // Symbol not in the scrip master → skip and let the operator fix it via the dashboard.
-    }
-  }
-  return out;
-}

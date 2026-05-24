@@ -26,6 +26,7 @@
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import type { SmartApiRest } from "../broker/smartApiRest.ts";
+import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
 import {
@@ -73,6 +74,13 @@ export interface AppDeps {
    * tests inject explicit values so they don't depend on process env.
    */
   auth?: AuthConfig;
+  /**
+   * G.1 — auto-connect the LTP feed on a successful POST /api/session. Best-effort and
+   * non-blocking: a feed failure must not fail the route. When both are present the session
+   * route fires the connect after persisting tokens and audits the outcome.
+   */
+  connectLtpFeed?: (subscriptions: readonly FeedSubscription[]) => Promise<LtpFeed>;
+  enabledSubscriptions?: () => readonly FeedSubscription[];
 }
 
 export interface App {
@@ -249,6 +257,8 @@ export function createApp(deps: AppDeps): App {
           rest: deps.sessionRest,
           totpProvider: deps.totpProvider,
           credentials: deps.sessionCredentials,
+          connectLtpFeed: deps.connectLtpFeed,
+          enabledSubscriptions: deps.enabledSubscriptions,
         });
       }
 
