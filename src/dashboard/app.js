@@ -260,8 +260,12 @@ async function refreshSettings() {
     f.maxDailyLoss.value = settings.maxDailyLoss;
     f.tradingStart.value = settings.tradingStart;
     f.tradingEnd.value = settings.tradingEnd;
-    f.webhookSecret.value = settings.webhookSecret;
-    refreshSetupHelper(settings.webhookSecret);
+    // I2: the webhook secret is NOT returned by GET /api/settings. Leave the field empty
+    // (hidden, type=password); the operator reveals it on demand. An empty field on Save
+    // means "unchanged" — we only PUT the secret if they typed a new one.
+    f.webhookSecret.value = "";
+    f.webhookSecret.placeholder = settings.webhookSecretSet ? "(set — hidden)" : "(not set)";
+    refreshSetupHelper(null);
   } catch (err) {
     if (err.message !== "unauthorized") $("settings-error").textContent = err.message;
   }
@@ -271,31 +275,63 @@ async function saveSettings(e) {
   e.preventDefault();
   const f = e.target;
   $("settings-result").textContent = "";
+  const body = {
+    maxOpenPositions: Number(f.maxOpenPositions.value),
+    maxDailyLoss: Number(f.maxDailyLoss.value),
+    tradingStart: f.tradingStart.value,
+    tradingEnd: f.tradingEnd.value,
+  };
+  // Only send the secret if the operator actually typed one (empty = leave unchanged), so a
+  // normal save doesn't blank an existing secret and the redacted GET stays consistent.
+  if (f.webhookSecret.value.length > 0) body.webhookSecret = f.webhookSecret.value;
   try {
-    await put("/api/settings", {
-      maxOpenPositions: Number(f.maxOpenPositions.value),
-      maxDailyLoss: Number(f.maxDailyLoss.value),
-      tradingStart: f.tradingStart.value,
-      tradingEnd: f.tradingEnd.value,
-      webhookSecret: f.webhookSecret.value,
-    });
+    await put("/api/settings", body);
     $("settings-result").textContent = "Saved.";
-    refreshSetupHelper(f.webhookSecret.value);
+    f.webhookSecret.value = "";
   } catch (err) {
     $("settings-error").textContent = err.message;
   }
 }
 
+/** Fetch the actual webhook secret on demand (I2: reveal-on-demand, never in the DOM by default). */
+async function fetchWebhookSecret() {
+  const r = await get("/api/settings/webhook-secret");
+  return r.webhookSecret || "";
+}
+
+async function revealSettingsSecret() {
+  try {
+    const secret = await fetchWebhookSecret();
+    const f = $("settings-form");
+    f.webhookSecret.type = "text";
+    f.webhookSecret.value = secret;
+  } catch (err) {
+    if (err.message !== "unauthorized") $("settings-error").textContent = err.message;
+  }
+}
+
+async function revealAlertSecret() {
+  try {
+    const secret = await fetchWebhookSecret();
+    refreshSetupHelper(secret);
+  } catch (err) {
+    /* ignore */
+  }
+}
+
 // ── setup helper ───────────────────────────────────────────────────────────────
 
+// `webhookSecret` is null when not yet revealed (placeholder shown); the operator clicks
+// "Reveal secret" to fetch it on demand. barTime uses {{time}} (the SIGNAL BAR time — the
+// idempotency-key component); {{timenow}} would change every fire and defeat dedup.
 function refreshSetupHelper(webhookSecret) {
   const url = `${location.origin}/webhook`;
   $("webhook-url").textContent = url;
   const alert = {
-    secret: webhookSecret || "<your-webhook-secret>",
+    secret: webhookSecret || "<click Reveal secret>",
     symbol: "{{ticker}}",
     price: "{{close}}",
-    barTime: "{{timenow}}",
+    barTime: "{{time}}",
     action: "BUY",
   };
   $("alert-json").textContent = JSON.stringify(alert, null, 2);
@@ -327,6 +363,8 @@ function init() {
   $("kill-switch-toggle").addEventListener("click", toggleKillSwitch);
   $("add-symbol").addEventListener("submit", addSymbol);
   $("settings-form").addEventListener("submit", saveSettings);
+  $("reveal-secret").addEventListener("click", revealSettingsSecret);
+  $("reveal-alert-secret").addEventListener("click", revealAlertSecret);
   document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", () => copyTarget(b.dataset.copy)));
 
   // Probe the session: if /api/status is reachable we're already authed, else show login.

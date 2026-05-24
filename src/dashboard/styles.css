@@ -93,6 +93,9 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px,1fr)); gap: 12px; align-items: end; }
 .form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .form-grid input { color: var(--text); }
+.secret-row { display: flex; gap: 6px; align-items: stretch; }
+.secret-row input { flex: 1; }
+.btn.small { padding: 4px 10px; font-size: 12px; }
 
 /* ── tables ── */
 table.data { width: 100%; border-collapse: collapse; margin: 8px 0 18px; }

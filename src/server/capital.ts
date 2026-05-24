@@ -9,9 +9,8 @@
 //   2. day_state(today).capital_confirmed = true   (the §7 step-6 gate; until set, every
 //                                                    webhook is skipped `capital_not_confirmed`)
 //
-// Kept out of webhook.ts so createApp stays thin — it just delegates here. AUTH NOTE: like
-// the other /api/* routes this will be wrapped by the dashboard session guard in Task 1.9;
-// for now it is an unauthenticated /api/* route.
+// Kept out of webhook.ts so createApp stays thin — it just delegates here. Like every other
+// /api/* route, this is gated by the dashboard session guard (Task 1.9).
 
 import type { Database } from "bun:sqlite";
 import { settingsRepo, dayStateRepo, auditRepo } from "../store/repositories.ts";

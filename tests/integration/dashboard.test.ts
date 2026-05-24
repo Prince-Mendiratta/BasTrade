@@ -18,6 +18,7 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
+import { mintCookieValue, SESSION_MAX_AGE_MS } from "../../src/server/auth.ts";
 import { settingsRepo, symbolsRepo, dayStateRepo } from "../../src/store/repositories.ts";
 
 const PASSWORD = "correct horse battery staple";
@@ -152,6 +153,44 @@ describe("dashboard auth + JSON API", () => {
   it("rejects a forged/garbage cookie with 401", async () => {
     const res = await authed("bt_session=forged.value", "/api/status");
     expect(res.status).toBe(401);
+  });
+
+  it("C1: rejects an expired cookie (valid signature, old issuedAt) with 401", async () => {
+    // Mint a genuinely-signed cookie issued past the max age. The signature is valid, but
+    // server-side expiry must still reject it (Max-Age is browser-only; a leaked cookie must
+    // not replay forever).
+    const expiredIssuedAt = Date.now() - SESSION_MAX_AGE_MS - 5000;
+    const expired = mintCookieValue({ password: PASSWORD, sessionSecret: SESSION_SECRET }, expiredIssuedAt);
+    const res = await authed(`bt_session=${expired}`, "/api/status");
+    expect(res.status).toBe(401);
+  });
+
+  it("I1: with an empty SESSION_SECRET, nothing authenticates (fail-closed)", async () => {
+    // A separate app whose session secret is empty: login is refused (no cookie minted), and
+    // even a cookie 'minted' under the empty secret does not grant access.
+    const failClosed = createApp({
+      broker,
+      db,
+      now: () => NOW,
+      auth: { password: PASSWORD, sessionSecret: "" },
+    }).fetch;
+
+    const loginRes = await failClosed(
+      new Request("http://localhost/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      }),
+    );
+    expect(loginRes.status).toBe(401);
+    expect(loginRes.headers.get("set-cookie")).toBeNull();
+
+    // A cookie an attacker forges against the empty key must also be rejected.
+    const forged = mintCookieValue({ password: PASSWORD, sessionSecret: "" });
+    const statusRes = await failClosed(
+      new Request("http://localhost/api/status", { headers: { cookie: `bt_session=${forged}` } }),
+    );
+    expect(statusRes.status).toBe(401);
   });
 
   it("logout clears the session", async () => {

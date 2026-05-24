@@ -131,7 +131,12 @@
             <label>Max daily loss (₹) <input name="maxDailyLoss" type="number" min="0" step="1" /></label>
             <label>Trading start <input name="tradingStart" type="text" placeholder="09:15" /></label>
             <label>Trading end <input name="tradingEnd" type="text" placeholder="15:15" /></label>
-            <label>Webhook secret <input name="webhookSecret" type="text" /></label>
+            <label>Webhook secret
+              <span class="secret-row">
+                <input name="webhookSecret" type="password" placeholder="(set — hidden)" autocomplete="off" />
+                <button type="button" id="reveal-secret" class="btn ghost small">Reveal</button>
+              </span>
+            </label>
             <button type="submit" class="btn primary">Save settings</button>
           </form>
           <p id="settings-result" class="muted small"></p>
@@ -152,7 +157,10 @@
           <p class="muted">Point your TradingView alert at this endpoint:</p>
           <div class="copy-row"><code id="webhook-url"></code><button class="btn ghost" data-copy="webhook-url">Copy</button></div>
           <h3>Alert message (copy-paste JSON)</h3>
-          <p class="muted">Use this as the TradingView alert message. The <code>secret</code> must match your settings' webhook secret.</p>
+          <p class="muted">Use this as the TradingView alert message. The <code>secret</code> is hidden by default — click <strong>Reveal secret</strong> to fill it in before copying.</p>
+          <div class="copy-row">
+            <button type="button" id="reveal-alert-secret" class="btn ghost small">Reveal secret</button>
+          </div>
           <div class="copy-row"><pre id="alert-json" class="code-block"></pre><button class="btn ghost" data-copy="alert-json">Copy</button></div>
         </section>
 

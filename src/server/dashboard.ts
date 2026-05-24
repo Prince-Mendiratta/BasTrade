@@ -69,10 +69,18 @@ function parseSymbolConfig(raw: Record<string, unknown>): { cfg: SymbolConfig } 
   };
 }
 
-/** Validate a partial settings update; returns the cleaned partial or an error string. */
+/** A trading-hours field must be "HH:MM" (24h). Used by the settings validator. */
+const HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+
+/**
+ * Validate a partial settings update; returns the cleaned partial or an error string.
+ *
+ * NOTE (M2): `killSwitch` is deliberately NOT accepted here. The kill switch is a safety
+ * control, so the ONLY way to change it is POST /api/kill-switch, which writes an audit row.
+ * Allowing it through the (unaudited) settings PUT would let a critical change slip by silently.
+ */
 function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<Settings> } | { error: string } {
   const partial: Partial<Settings> = {};
-  if (raw.killSwitch !== undefined) partial.killSwitch = Boolean(raw.killSwitch);
   if (raw.maxOpenPositions !== undefined) {
     if (!isPositiveInt(raw.maxOpenPositions)) return { error: "maxOpenPositions must be a positive integer" };
     partial.maxOpenPositions = raw.maxOpenPositions;
@@ -82,18 +90,36 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
     partial.maxDailyLoss = raw.maxDailyLoss;
   }
   if (raw.tradingStart !== undefined) {
-    if (typeof raw.tradingStart !== "string") return { error: "tradingStart must be a string" };
+    if (typeof raw.tradingStart !== "string" || !HHMM_RE.test(raw.tradingStart)) {
+      return { error: "tradingStart must be HH:MM (24h)" };
+    }
     partial.tradingStart = raw.tradingStart;
   }
   if (raw.tradingEnd !== undefined) {
-    if (typeof raw.tradingEnd !== "string") return { error: "tradingEnd must be a string" };
+    if (typeof raw.tradingEnd !== "string" || !HHMM_RE.test(raw.tradingEnd)) {
+      return { error: "tradingEnd must be HH:MM (24h)" };
+    }
     partial.tradingEnd = raw.tradingEnd;
   }
   if (raw.webhookSecret !== undefined) {
-    if (typeof raw.webhookSecret !== "string") return { error: "webhookSecret must be a string" };
+    // M1: an empty webhook secret makes the webhook gate trivially matchable (decide compares
+    // signal.secret !== settings.webhookSecret; "" === "" passes → anyone can fire orders).
+    if (typeof raw.webhookSecret !== "string" || raw.webhookSecret.length === 0) {
+      return { error: "webhookSecret must be a non-empty string" };
+    }
     partial.webhookSecret = raw.webhookSecret;
   }
   return { partial };
+}
+
+/**
+ * Settings with the webhook secret REDACTED (I2). GET /api/settings returns this so the secret
+ * never sits in the dashboard DOM as plaintext on every load. `webhookSecretSet` tells the UI
+ * whether one is configured; the actual value is fetched on demand via the reveal endpoint.
+ */
+function redactedSettings(s: Settings): Record<string, unknown> {
+  const { webhookSecret, ...rest } = s;
+  return { ...rest, webhookSecretSet: webhookSecret.length > 0 };
 }
 
 /** Current wall-clock time in IST as "HH:MM" (IST is UTC+5:30, no DST). */
@@ -168,10 +194,10 @@ export async function handleDashboardApi(
     return Response.json({ ok: true, symbol });
   }
 
-  // ── settings ─────────────────────────────────────────────────────────────
+  // ── settings (webhook secret REDACTED — I2) ───────────────────────────────
   if (pathname === "/api/settings") {
     if (method === "GET") {
-      return Response.json({ settings: settingsRepo.get(db) });
+      return Response.json({ settings: redactedSettings(settingsRepo.get(db)) });
     }
     if (method === "PUT") {
       const raw = await readJson(req);
@@ -179,9 +205,16 @@ export async function handleDashboardApi(
       const parsed = parseSettingsPartial(raw);
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
       settingsRepo.update(db, parsed.partial);
-      return Response.json({ ok: true, settings: settingsRepo.get(db) });
+      return Response.json({ ok: true, settings: redactedSettings(settingsRepo.get(db)) });
     }
     return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 });
+  }
+
+  // Reveal-on-demand (I2): the actual webhook secret is returned ONLY when explicitly fetched
+  // (gated like everything else), so it is never in the DOM on a normal page load. Used by the
+  // Setup-helper "reveal/copy" action and the Settings "reveal" toggle.
+  if (pathname === "/api/settings/webhook-secret" && method === "GET") {
+    return Response.json({ webhookSecret: settingsRepo.get(db).webhookSecret });
   }
 
   // ── kill-switch ──────────────────────────────────────────────────────────
