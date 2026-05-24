@@ -15,6 +15,7 @@
 import type { Database } from "bun:sqlite";
 import { positionsRepo, auditRepo } from "../store/repositories.ts";
 import type { StrategySummaryRow } from "../store/repositories.ts";
+import { percentile } from "../util/percentile.ts";
 
 /** Reports route arguments parsed from the URL. */
 interface ParsedFilters {
@@ -167,8 +168,11 @@ function buildSystemReport(
     )
     .all(tsFrom, tsTo);
   const latencies = latRows.map((r) => r.latency_ms);
-  const p50 = latencies.length >= 5 ? latencies[Math.min(latencies.length - 1, Math.ceil(0.5 * latencies.length) - 1)]! : null;
-  const p95 = latencies.length >= 5 ? latencies[Math.min(latencies.length - 1, Math.ceil(0.95 * latencies.length) - 1)]! : null;
+  // K.5 — shared percentile helper. The "< 5 samples → null" threshold is the caller-level
+  // policy ("a fresh boot with one outlier shouldn't spook the report"); the helper itself
+  // just does nearest-rank arithmetic.
+  const p50 = latencies.length >= 5 ? percentile(latencies, 0.5) : null;
+  const p95 = latencies.length >= 5 ? percentile(latencies, 0.95) : null;
 
   // Open positions snapshot (independent of the date range — the snapshot is "now").
   // K.4 — apply the mode filter to the snapshot too.

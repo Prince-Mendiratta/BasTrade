@@ -265,9 +265,14 @@ function openModeConfirm(symbol, targetMode) {
   pendingModeChange = { symbol, mode: targetMode };
   const isLive = targetMode === "live";
   $("mode-confirm-title").textContent = isLive ? "Promote to LIVE" : "Switch to PAPER";
+  // K.5 — surface the cross-lane lockout behaviour. Any stop-loss lockout the symbol
+  // accrued earlier today (in either lane) continues to apply across both modes for the
+  // rest of today. Fail-safe by design — see orderManager.ts:lockoutRepo.add comment.
+  const lockoutNote =
+    " Any stop-loss lockouts for this symbol from earlier today continue to apply across both modes for the rest of today.";
   $("mode-confirm-message").textContent = isLive
-    ? `Switching ${symbol} to LIVE will route the next entry signal to your REAL broker account. Proceed?`
-    : `Switching ${symbol} back to PAPER. The next entry signal will be simulated only.`;
+    ? `Switching ${symbol} to LIVE will route the next entry signal to your REAL broker account. Proceed?${lockoutNote}`
+    : `Switching ${symbol} back to PAPER. The next entry signal will be simulated only.${lockoutNote}`;
   $("mode-confirm-error").textContent = "";
   $("mode-confirm-modal").classList.remove("hidden");
 }

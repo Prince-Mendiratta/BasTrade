@@ -331,9 +331,16 @@ export class OrderManager {
         });
       }
       // Re-entry lockout — stop-loss exits only (a target exit may re-enter, §6).
-      // Shared across modes: a paper SL still locks that symbol out of further paper entries
-      // for the day (the symbol's mode is fixed for the day; cross-lane spillage isn't a
-      // concern because resolveMode is read fresh each webhook).
+      //
+      // K.5 (doc-only) — IMPORTANT: day_lockout is keyed `(date, symbol)` with NO mode
+      // column. Cross-lane spillage on a mid-day mode flip is INTENTIONAL and fail-safe:
+      // a paper SL today bars the symbol from BOTH paper AND live re-entries for the rest
+      // of the day, and vice versa. The worst case is blocking a trade you wanted to
+      // place — never leaking money or losing the lockout when an operator promotes a
+      // symbol to live after a paper SL. The promote-to-live modal surfaces this to the
+      // operator. To change to per-lane lockout, add a `mode` column to day_lockout,
+      // migrate, and have decide() read the lane-specific list — that's a future-batch
+      // change (out of scope for Batch K; see plan §K-out-of-scope).
       if (isStopLoss) {
         lockoutRepo.add(this.db, today, symbol);
       }

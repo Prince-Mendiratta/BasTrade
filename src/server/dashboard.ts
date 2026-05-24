@@ -29,6 +29,7 @@ import {
 } from "../store/repositories.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
+import { percentile } from "../util/percentile.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -148,21 +149,16 @@ function istToday(now: Date): string {
 
 /**
  * Rolling p50/p95 over a (small) latency sample. <5 samples → both nulls (an isolated
- * outlier on a fresh boot is noise, not signal). Uses the nearest-rank method (no
- * interpolation) which is the right default for ms-scale ints. Caller passes the samples
- * already sliced to the desired window (last 100).
+ * outlier on a fresh boot is noise, not signal). K.5 — arithmetic now lives in the
+ * shared `percentile` helper (src/util/percentile.ts) so the dashboard and the system
+ * report can't drift out of sync. The "< 5 samples" threshold is the caller's policy.
  */
 function percentiles(samples: readonly number[]): {
   p50: number | null;
   p95: number | null;
 } {
   if (samples.length < 5) return { p50: null, p95: null };
-  const sorted = [...samples].sort((a, b) => a - b);
-  const at = (p: number): number => {
-    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
-    return sorted[idx]!;
-  };
-  return { p50: at(0.5), p95: at(0.95) };
+  return { p50: percentile(samples, 0.5), p95: percentile(samples, 0.95) };
 }
 
 async function readJson(req: Request): Promise<Record<string, unknown> | null> {
