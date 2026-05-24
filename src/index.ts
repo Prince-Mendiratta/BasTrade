@@ -21,6 +21,7 @@ import { angelSessionRepo } from "./store/repositories.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
+import { getLogger } from "./observability/logger.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -54,13 +55,15 @@ function safeMsg(e: unknown): string {
   return redactTokens(raw, angelSessionRepo.get(wired.db));
 }
 
+const log = getLogger();
+
 // Bring the DB view in line with the broker before serving traffic. Best-effort: if the broker
 // isn't reachable yet (no session), this throws and we log; the operator then logs in and the
 // next periodic reconciler run (future) or restart will catch up.
 try {
   await wired.reconcileOnce();
 } catch (e) {
-  console.warn("[boot] startup reconciler skipped:", safeMsg(e));
+  log.warn("boot_reconciler_skipped", { message: safeMsg(e) });
 }
 
 // If a session was minted on a previous run (persisted in DB), bring the LTP feed up now using
@@ -70,7 +73,7 @@ if (angelSessionRepo.get(wired.db)) {
   const subs = enabledSubscriptions(wired.db, resolver);
   if (subs.length > 0) {
     wired.connectLtpFeed(subs).catch((e) =>
-      console.warn("[boot] LTP feed not connected:", safeMsg(e)),
+      log.warn("boot_ltp_feed_failed", { message: safeMsg(e) }),
     );
   }
 }
@@ -94,7 +97,7 @@ if (poller) {
   // Restart path: a session already exists → start the push client now. The fresh-day path
   // (no session at boot) is handled by the session route post-login.
   wired.startOrderUpdates().catch((e) =>
-    console.warn("[boot] WSOrderUpdates not connected:", safeMsg(e)),
+    log.warn("boot_order_updates_failed", { message: safeMsg(e) }),
   );
 }
 
@@ -102,7 +105,7 @@ const server = Bun.serve({
   port: config.port,
   fetch: wired.app.fetch,
 });
-console.log(`BasTrade listening on http://localhost:${server.port}`);
+log.info("boot_listening", { port: server.port });
 
 // Periodic reconciler — long-tail safety net for silent drifts (broker-side cancels,
 // RMS auto-square-off, missed push messages). Interval env-overridable via

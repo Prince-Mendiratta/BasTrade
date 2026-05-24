@@ -14,6 +14,9 @@
 // Exceptions from reconcileOnce never crash the loop; they go to onError and the next
 // tick still runs.
 
+import { getLogger } from "../observability/logger.ts";
+import { getMetrics } from "../observability/metrics.ts";
+
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
 export interface ReconcilerLoopDeps {
@@ -40,7 +43,12 @@ export class ReconcilerLoop {
 
   constructor(private readonly deps: ReconcilerLoopDeps) {
     this.intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
-    this.onError = deps.onError ?? ((e) => console.error("[reconcilerLoop]", e));
+    this.onError = deps.onError ?? ((e) => {
+      getLogger().error("reconciler_loop_error", {
+        message: e instanceof Error ? e.message : String(e),
+      });
+      getMetrics().incError();
+    });
   }
 
   /** Begin the periodic loop. Idempotent — a second call while running is a no-op. */
@@ -76,6 +84,7 @@ export class ReconcilerLoop {
     this.running = true;
     try {
       await this.deps.reconcileOnce();
+      getMetrics().markReconciled();
     } catch (e) {
       this.onError(e);
     } finally {

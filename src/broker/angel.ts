@@ -29,6 +29,7 @@ import type { SmartApiRest } from "./smartApiRest.ts";
 import type { InstrumentResolver } from "./instruments.ts";
 import { roundToTick } from "./tick.ts";
 import { positionsRepo } from "../store/repositories.ts";
+import { getLogger } from "../observability/logger.ts";
 
 // SmartAPI REST endpoints (research §2/§10).
 const PLACE_ORDER = "/rest/secure/angelbroking/order/v1/placeOrder";
@@ -219,6 +220,9 @@ export class AngelBroker implements Broker {
         )
         .get(orderId, orderId, orderId);
       if (!known) {
+        getLogger().warn("cancel_unknown_order_id", { orderId, defaultedVariety: "NORMAL" });
+        // Also write console.warn so the existing test harness that monkey-patches
+        // console.warn (tests/unit/angelBroker.varietyDurability.test.ts) still observes it.
         console.warn(
           `AngelBroker.cancelOrder: orderId=${orderId} not found in positions; defaulting variety to NORMAL`,
         );

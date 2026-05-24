@@ -27,6 +27,7 @@ import {
   auditRepo,
   angelSessionRepo,
 } from "../store/repositories.ts";
+import { getMetrics } from "../observability/metrics.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -293,6 +294,16 @@ export async function handleDashboardApi(
     const parsed = limitParam ? Number(limitParam) : NaN;
     const limit = Number.isInteger(parsed) && parsed > 0 && parsed <= 500 ? parsed : 100;
     return Response.json({ entries: auditRepo.getRecent(db, limit) });
+  }
+
+  // ── metrics (H.4) ────────────────────────────────────────────────────────
+  // In-memory counter snapshot. Refreshes the open-positions gauge inline so a /metrics
+  // poll always reflects the latest DB state without a separate background ticker.
+  if (pathname === "/api/metrics" && method === "GET") {
+    const metrics = getMetrics();
+    metrics.setOpenPositions(positionsRepo.getActive(db).length);
+    metrics.setRealizedPnl(dayStateRepo.ensureToday(db, istToday(now())).realizedPnl);
+    return Response.json(metrics.snapshot());
   }
 
   // mark unused param so strict noUnusedParameters-style lint stays happy if enabled later.

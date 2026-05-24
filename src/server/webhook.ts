@@ -50,6 +50,8 @@ import {
 import { handleDashboardApi } from "./dashboard.ts";
 import { serveStatic } from "./static.ts";
 import { config } from "../config.ts";
+import { getLogger } from "../observability/logger.ts";
+import { getMetrics } from "../observability/metrics.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -141,12 +143,16 @@ export function createApp(deps: AppDeps): App {
     // decision) records the elapsed ms. Read once at entry; helper closes over t0.
     const t0 = performance.now();
     const elapsed = (): number => performance.now() - t0;
+    const log = getLogger();
+    const metrics = getMetrics();
 
     let body: unknown;
     try {
       body = await req.json();
     } catch {
       auditRepo.append(db, "error", null, null, "invalid_json", elapsed());
+      log.warn("webhook_invalid_json", {});
+      metrics.incError();
       return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
     }
 
@@ -154,6 +160,7 @@ export function createApp(deps: AppDeps): App {
     // Audit payload with the shared secret redacted (computed once, reused below).
     const auditPayload = redactedAuditPayload(body);
     auditRepo.append(db, "webhook", auditPayload, null, null);
+    log.info("webhook_in", { symbol: signal.symbol, barTime: signal.barTime });
 
     // Idempotency gate (§7 step 3) — the one STATEFUL step, kept out of the pure engine.
     // Key = symbol+action+barTime. Atomic INSERT OR IGNORE; a duplicate short-circuits
@@ -161,6 +168,8 @@ export function createApp(deps: AppDeps): App {
     const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
     if (!idempotencyRepo.tryInsert(db, idemKey)) {
       auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate", elapsed());
+      metrics.incWebhook("duplicate");
+      log.info("webhook_decision", { symbol: signal.symbol, reason: "duplicate" });
       return Response.json({ ok: true, decision: "SKIP", reason: "duplicate" });
     }
 
@@ -170,6 +179,8 @@ export function createApp(deps: AppDeps): App {
     // POST /api/session establishes it.
     if (!angelSessionRepo.get(db)) {
       auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session", elapsed());
+      metrics.incWebhook("no_session");
+      log.info("webhook_decision", { symbol: signal.symbol, reason: "no_session" });
       return Response.json({ ok: true, decision: "SKIP", reason: "no_session" });
     }
 
@@ -179,6 +190,8 @@ export function createApp(deps: AppDeps): App {
       settings = settingsRepo.get(db);
     } catch {
       auditRepo.append(db, "error", null, null, "settings_missing", elapsed());
+      metrics.incError();
+      log.error("webhook_settings_missing", {});
       return Response.json({ ok: false, error: "settings_missing" }, { status: 500 });
     }
 
@@ -214,6 +227,8 @@ export function createApp(deps: AppDeps): App {
 
     if (decision.type === "SKIP") {
       auditRepo.append(db, "decision", auditPayload, "SKIP", decision.reason, elapsed());
+      metrics.incWebhook(decision.reason);
+      log.info("webhook_decision", { symbol: signal.symbol, reason: decision.reason });
       return Response.json({ ok: true, decision: "SKIP", reason: decision.reason });
     }
 
@@ -224,7 +239,16 @@ export function createApp(deps: AppDeps): App {
     // PLACE: place the MARKET BUY and record a `pending` position. The fill (and the
     // protective OCO placement that depends on its price) arrives later via the broker's
     // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
-    const { entryOrderId } = await orderManager.placeEntry(decision.order);
+    let entryOrderId: string;
+    try {
+      ({ entryOrderId } = await orderManager.placeEntry(decision.order));
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      auditRepo.append(db, "error", null, null, `place_failed: ${message}`, elapsed());
+      metrics.incError();
+      log.error("webhook_place_failed", { symbol: signal.symbol, message });
+      return Response.json({ ok: false, error: message }, { status: 500 });
+    }
     auditRepo.append(
       db,
       "order",
@@ -233,6 +257,9 @@ export function createApp(deps: AppDeps): App {
       null,
       elapsed(),
     );
+    metrics.incWebhook("placed");
+    metrics.incOrderPlaced();
+    log.info("webhook_decision", { symbol: signal.symbol, reason: "placed", entryOrderId });
 
     return Response.json({ ok: true, decision: "PLACE", entryOrderId });
   }

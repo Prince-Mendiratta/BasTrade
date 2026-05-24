@@ -19,6 +19,7 @@ import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
 import { openDb } from "../../src/store/db.ts";
 import { positionsRepo } from "../../src/store/repositories.ts";
+import { Logger, setLogger } from "../../src/observability/logger.ts";
 import type { Instrument, InstrumentResolver } from "../../src/broker/instruments.ts";
 import type { LtpSource } from "../../src/broker/types.ts";
 
@@ -149,13 +150,21 @@ describe("AngelBroker variety durability (H.1)", () => {
     console.warn = (..._args: unknown[]) => {
       warned = true;
     };
+    // Silence the structured logger for this case too — we already have warn evidence
+    // via the monkey-patched console.warn; we just don't want a stray JSON line in the
+    // test output.
+    const lines: string[] = [];
+    setLogger(new Logger({ sink: { write: (s: string) => lines.push(s) } }));
     try {
       await broker.cancelOrder("zzz");
     } finally {
       console.warn = originalWarn;
+      setLogger(new Logger());
     }
     expect(captured[0]!.body.variety).toBe("NORMAL");
     expect(warned).toBe(true);
+    // The structured logger fired the same event.
+    expect(lines.some((l) => l.includes("cancel_unknown_order_id"))).toBe(true);
     db.close();
   });
 

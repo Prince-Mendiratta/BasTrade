@@ -12,6 +12,8 @@
 
 import type { AngelBroker } from "./angel.ts";
 import type { BrokerOrder, BrokerOrderStatus, OrderUpdate, OrderUpdateStatus } from "./types.ts";
+import { getLogger } from "../observability/logger.ts";
+import { getMetrics } from "../observability/metrics.ts";
 
 /** SmartAPI getOrderBook is rate-limited at 1 req/s — poll a touch slower. */
 const DEFAULT_INTERVAL_MS = 2000;
@@ -49,7 +51,12 @@ export class OrderPoller {
   constructor(deps: OrderPollerDeps) {
     this.broker = deps.broker;
     this.intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
-    this.onError = deps.onError ?? ((e) => console.error("[orderPoller]", e));
+    this.onError = deps.onError ?? ((e) => {
+      getLogger().error("order_poller_error", {
+        message: e instanceof Error ? e.message : String(e),
+      });
+      getMetrics().incError();
+    });
   }
 
   start(): void {
