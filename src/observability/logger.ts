@@ -35,6 +35,12 @@ const DEFAULT_REDACT_KEYS: readonly string[] = [
   "mpin",
   "apikey",
   "sessionsecret",
+  // Defense-in-depth: HTTP credential headers. No emitter logs these today, but if any
+  // ever does (e.g. dumps `req.headers` for debugging), the values must not leak.
+  "authorization",
+  "cookie",
+  "setcookie",
+  "bearer",
 ];
 
 export type LogLevel = "info" | "warn" | "error";

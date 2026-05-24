@@ -91,6 +91,11 @@ describe("Logger (H.4)", () => {
       apiKey: "ak_xxx",
       password: "pw",
       secret: "s",
+      // Defense-in-depth HTTP-credential keys (a future debug emitter must not leak these).
+      authorization: "Bearer eyJhbGc.x.y",
+      cookie: "session=abc",
+      setCookie: "bt_session=def",
+      bearer: "raw-bearer-token",
       nested: { feedToken: "innernot", safe: "shown" },
     });
     const obj = JSON.parse(lines[0]!) as Record<string, unknown>;
@@ -105,6 +110,10 @@ describe("Logger (H.4)", () => {
     expect(obj.apiKey).toBe("***");
     expect(obj.password).toBe("***");
     expect(obj.secret).toBe("***");
+    expect(obj.authorization).toBe("***");
+    expect(obj.cookie).toBe("***");
+    expect(obj.setCookie).toBe("***");
+    expect(obj.bearer).toBe("***");
     const nested = obj.nested as Record<string, unknown>;
     expect(nested.feedToken).toBe("***");
     expect(nested.safe).toBe("shown");
