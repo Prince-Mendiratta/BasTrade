@@ -1,0 +1,180 @@
+// RoutingBroker — implements the Broker port; holds an AngelBroker + a PaperBroker and
+// dispatches each call to one of them based on per-symbol mode (with a global override).
+//
+// Resolution rule for a symbol:
+//   mode = (settings.global_paper_mode = 1 OR symbol.paper_mode = 1) ? 'paper' : 'live'
+// Methods without a symbol (`listOpenPositions`, `listOrders`, `onOrderUpdate`,
+// `cancelOrder` for an existing id) work as follows:
+//   • listOpenPositions / listOrders — merge BOTH brokers, tagged with mode='paper'|'live'.
+//   • onOrderUpdate — subscribe to BOTH; the returned unsubscribe detaches from both.
+//   • cancelOrder(orderId) — look at the id prefix. Paper ids start with "paper-"; everything
+//     else routes to live.
+//
+// canChangeMode(symbol) is a side-channel helper the dashboard's mode-toggle route consults
+// BEFORE writing the new mode; the actual DB write of the mode column lives in the dashboard
+// handler (Batch J), so the RoutingBroker only exposes the read-only check here.
+//
+// Constructor: { db, paper, live }.
+
+import type { Database } from "bun:sqlite";
+import type {
+  Broker,
+  BrokerOrder,
+  BrokerPosition,
+  LtpSource,
+  OrderId,
+  OrderUpdate,
+  OrderUpdateHandler,
+  ProtectiveOrderResult,
+} from "./types.ts";
+import type { Product } from "../engine/types.ts";
+import { positionsRepo, settingsRepo, symbolsRepo } from "../store/repositories.ts";
+
+export interface RoutingBrokerDeps {
+  db: Database;
+  paper: Broker;
+  live: Broker;
+}
+
+export type RoutingMode = "paper" | "live";
+
+/** Result of canChangeMode — the dashboard's mode-toggle handler consumes this. */
+export type CanChangeModeResult = { ok: true } | { ok: false; reason: string };
+
+/** Prefix used by every PaperBroker order id. Lets cancelOrder route without a DB lookup. */
+const PAPER_ORDER_ID_PREFIX = "paper-";
+
+export class RoutingBroker implements Broker {
+  private readonly db: Database;
+  private readonly paper: Broker;
+  private readonly live: Broker;
+
+  constructor(deps: RoutingBrokerDeps) {
+    this.db = deps.db;
+    this.paper = deps.paper;
+    this.live = deps.live;
+  }
+
+  // ── Routing decision ──────────────────────────────────────────────────────
+
+  /**
+   * Resolve which lane handles `symbol`. The global override takes precedence over the
+   * per-symbol flag — when global_paper_mode is on (the fail-safe default), every symbol
+   * routes to paper regardless of its own paper_mode.
+   */
+  resolveMode(symbol: string): RoutingMode {
+    if (settingsRepo.get(this.db).globalPaperMode) return "paper";
+    if (symbolsRepo.get(this.db, symbol)?.paperMode === true) return "paper";
+    return "live";
+  }
+
+  /** Pick the underlying broker for `symbol` based on the resolved mode. */
+  private brokerFor(symbol: string): Broker {
+    return this.resolveMode(symbol) === "paper" ? this.paper : this.live;
+  }
+
+  // ── Symbol-routed methods ─────────────────────────────────────────────────
+
+  placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    return this.brokerFor(symbol).placeMarketBuy(symbol, qty, product);
+  }
+
+  placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    return this.brokerFor(symbol).placeMarketSell(symbol, qty, product);
+  }
+
+  placeStopLoss(
+    symbol: string,
+    qty: number,
+    triggerPrice: number,
+    product: Product,
+  ): Promise<ProtectiveOrderResult> {
+    return this.brokerFor(symbol).placeStopLoss(symbol, qty, triggerPrice, product);
+  }
+
+  placeTarget(
+    symbol: string,
+    qty: number,
+    limitPrice: number,
+    product: Product,
+  ): Promise<ProtectiveOrderResult> {
+    return this.brokerFor(symbol).placeTarget(symbol, qty, limitPrice, product);
+  }
+
+  /**
+   * getLtp delegates to LIVE — paper does not subscribe its own feed (it shares the live
+   * WebSocket cache). The PaperBroker's own getLtp would otherwise just delegate to the
+   * same LtpSource anyway; going via live keeps the call path uniform.
+   */
+  getLtp(symbol: string): number {
+    return this.live.getLtp(symbol);
+  }
+
+  // ── Cross-broker methods ──────────────────────────────────────────────────
+
+  /**
+   * cancelOrder routes by id prefix: PaperBroker mints "paper-*" ids; everything else is
+   * a live broker order. A bare lookup against paper_orders would also work but the
+   * prefix is faster + sufficient (PaperBroker.cancelOrder is itself a no-op for unknown
+   * ids, so a misroute can only fail silently in the paper lane — not lose live money).
+   */
+  cancelOrder(orderId: OrderId): Promise<void> {
+    if (orderId.startsWith(PAPER_ORDER_ID_PREFIX)) {
+      return this.paper.cancelOrder(orderId);
+    }
+    return this.live.cancelOrder(orderId);
+  }
+
+  /** Merge BOTH brokers' positions, tagging each with mode='paper'|'live'. */
+  async listOpenPositions(): Promise<BrokerPosition[]> {
+    const [paper, live] = await Promise.all([
+      this.paper.listOpenPositions(),
+      this.live.listOpenPositions(),
+    ]);
+    return [
+      ...paper.map((p) => ({ ...p, mode: "paper" as const })),
+      ...live.map((p) => ({ ...p, mode: "live" as const })),
+    ];
+  }
+
+  /** Merge BOTH brokers' order books, tagging each with mode. */
+  async listOrders(): Promise<BrokerOrder[]> {
+    const [paper, live] = await Promise.all([this.paper.listOrders(), this.live.listOrders()]);
+    return [
+      ...paper.map((o) => ({ ...o, mode: "paper" as const })),
+      ...live.map((o) => ({ ...o, mode: "live" as const })),
+    ];
+  }
+
+  /**
+   * Subscribe the same handler to BOTH brokers' order-update streams. The OrderManager
+   * registers exactly once via Broker.onOrderUpdate; this fan-out is what lets a single
+   * subscription receive paper fills AND live fills.
+   */
+  onOrderUpdate(handler: OrderUpdateHandler): () => void {
+    const offPaper = this.paper.onOrderUpdate(handler);
+    const offLive = this.live.onOrderUpdate(handler);
+    return () => {
+      offPaper();
+      offLive();
+    };
+  }
+
+  // ── Mode-change guard (consumed by the dashboard's symbol mode-toggle) ───
+
+  /**
+   * Mode-change predicate: is `symbol` safe to flip between paper and live? The guard
+   * rejects when ANY open or pending position exists for that symbol — an in-flight or
+   * filled paper position must NOT suddenly route its protective fills through the live
+   * broker (and vice versa). Operator must close all positions for that symbol first.
+   */
+  canChangeMode(symbol: string): CanChangeModeResult {
+    if (positionsRepo.hasActiveBySymbol(this.db, symbol)) {
+      return { ok: false, reason: "open_position" };
+    }
+    return { ok: true };
+  }
+}
+
+// Re-export LtpSource so dependents importing the RoutingBroker don't double-import.
+export type { LtpSource };

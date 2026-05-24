@@ -48,11 +48,17 @@ export type OrderUpdateHandler = (update: OrderUpdate) => void | Promise<void>;
 /**
  * Minimal open position shape returned by listOpenPositions().
  * The real broker adapter maps the SmartAPI response to this shape.
+ *
+ * Phase 4: RoutingBroker merges paper + live positions and tags each entry with the
+ * routing mode so the dashboard's positions panel can render the paper/live pill.
+ * Individual broker implementations may leave `mode` undefined; RoutingBroker sets it
+ * when merging.
  */
 export interface BrokerPosition {
   symbol: string;
   qty: number;
   product: Product;
+  mode?: "paper" | "live";
 }
 
 /**
@@ -73,6 +79,8 @@ export interface BrokerOrder {
   status: BrokerOrderStatus;
   /** Average traded price on a completed order; absent/0 otherwise. */
   avgPrice?: number;
+  /** Phase 4: set by RoutingBroker when merging paper + live order books. */
+  mode?: "paper" | "live";
 }
 
 /**
