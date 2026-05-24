@@ -965,4 +965,16 @@ export const paperOrdersRepo = {
       "UPDATE paper_orders SET status = 'cancelled' WHERE id = ? AND status = 'open'",
     ).run(id);
   },
+
+  /**
+   * Full snapshot of every paper order (any status) — for PaperBroker.listOrders, which
+   * mirrors the broker port's order-book view used by the reconciler. Distinct from
+   * listOpen (which the tick handler uses to find fill candidates).
+   */
+  listAll(db: Database): PaperOrderRecord[] {
+    return db
+      .query<PaperOrderRow, []>("SELECT * FROM paper_orders ORDER BY placed_at, id")
+      .all()
+      .map(toPaperOrderRecord);
+  },
 };

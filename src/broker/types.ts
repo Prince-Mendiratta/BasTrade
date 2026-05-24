@@ -90,6 +90,23 @@ export interface LtpSource {
 }
 
 /**
+ * A handler called for every incoming tick. PaperBroker subscribes via TickSource.onTick
+ * so it can fill open simulated orders whose trigger/limit has been crossed. The handler
+ * receives the bare symbol and rupee price (already converted from paise).
+ */
+export type TickHandler = (symbol: string, price: number) => void | Promise<void>;
+
+/**
+ * An LtpSource that ALSO emits a callback for every incoming tick. The PaperBroker
+ * depends on this richer shape; the live LtpFeed implements it on top of the WebSocket
+ * receive path, and a test stub fans synthesised ticks out the same way.
+ */
+export interface TickSource extends LtpSource {
+  /** Subscribe to every incoming tick. Returns an unsubscribe function. */
+  onTick(handler: TickHandler): () => void;
+}
+
+/**
  * Broker port — all network-bound methods are async.
  * getLtp is synchronous because it reads from a warm in-memory feed (no I/O on hot path).
  */
