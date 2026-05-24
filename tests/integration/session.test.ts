@@ -118,8 +118,9 @@ describe("POST /api/session + session gate", () => {
 
   function seed(): void {
     db.query(
-      `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret)
-       VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?)`,
+      // J.2 — global_paper_mode=0 keeps live semantics; this test pre-dates per-mode isolation.
+      `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret, global_paper_mode)
+       VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?, 0)`,
     ).run(SECRET);
     db.query(
       `INSERT INTO symbols (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct)

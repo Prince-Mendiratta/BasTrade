@@ -41,6 +41,7 @@ import {
 } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
+import { resolveMode } from "../broker/routing.ts";
 import {
   handleLogin,
   handleLogout,
@@ -258,17 +259,37 @@ export function createApp(deps: AppDeps): App {
     // stoppedOutToday assembled from the day_lockout table.
     const today = nowDate.toISOString().slice(0, 10);
     const persistedDay = dayStateRepo.ensureToday(db, today);
-    const day: DayState = {
-      ...persistedDay,
-      stoppedOutToday: lockoutRepo.listSymbols(db, today),
-    };
+
+    // J.2 — per-mode isolation. Resolve THIS symbol's routing lane and project the matching
+    // counters into the DayState that `decide()` sees. For paper symbols the gauntlet reads
+    // `paperRealizedPnl/paperDeployedCapital/paperHalted/paperTradesCount` and uses
+    // `settings.paperTotalCapital` as the capital cap. For live symbols, the existing live
+    // columns. The decision engine itself is UNCHANGED — only the caller (this webhook)
+    // picks which counter pair to materialise.
+    const symbolMode = resolveMode(db, signal.symbol);
+    const day: DayState = symbolMode === "paper"
+      ? {
+          ...persistedDay,
+          realizedPnl: persistedDay.paperRealizedPnl,
+          deployedCapital: persistedDay.paperDeployedCapital,
+          tradesCount: persistedDay.paperTradesCount,
+          halted: persistedDay.paperHalted,
+          stoppedOutToday: lockoutRepo.listSymbols(db, today),
+        }
+      : {
+          ...persistedDay,
+          stoppedOutToday: lockoutRepo.listSymbols(db, today),
+        };
+    const effectiveSettings = symbolMode === "paper"
+      ? { ...settings, totalCapital: settings.paperTotalCapital }
+      : settings;
 
     // Active positions for the one-per-symbol + max-open gates: open AND pending. A pending
     // entry (placed, awaiting fill) must occupy its symbol so a second alert before the fill
     // cannot place a duplicate entry.
     const openPositions = positionsRepo.getActive(db);
 
-    const decision = decide(signal, market, symbolConfig, settings, openPositions, day);
+    const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);
 
     if (decision.type === "SKIP") {
       auditRepo.append(db, "decision", auditPayload, "SKIP", decision.reason, elapsed());

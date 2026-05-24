@@ -21,8 +21,11 @@ const TODAY = "2026-05-23";
 
 function seed(db: Database): void {
   db.query(
-    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret)
-     VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?)`,
+    // global_paper_mode=0 → live semantics (matches pre-J.2 implicit assumption). The schema
+    // defaults to 1 (fail-safe), so a settings INSERT without this column would run the test
+    // in paper mode with paper_total_capital=0 → insufficient_capital.
+    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret, global_paper_mode)
+     VALUES (1, 1, 5, 0, 1000000, '09:15', '15:15', ?, 0)`,
   ).run(SECRET);
 
   db.query(

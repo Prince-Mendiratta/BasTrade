@@ -225,6 +225,7 @@ export class OrderManager {
     const qty = pos.qty;
     const positionId = pos.id;
 
+    const mode = pos.mode;
     this.db.transaction(() => {
       positionsRepo.promoteToOpen(this.db, positionId, {
         entryPrice: fillPrice,
@@ -235,10 +236,20 @@ export class OrderManager {
         openedAt,
       });
       const day = dayStateRepo.ensureToday(this.db, today);
-      dayStateRepo.update(this.db, today, {
-        deployedCapital: day.deployedCapital + qty * fillPrice,
-        tradesCount: day.tradesCount + 1,
-      });
+      // J.2 — write to the lane that matches this position's mode. Paper fills never
+      // touch live counters and vice versa, so a paper-only halt cannot stall live and
+      // paper capital cannot eat into live's deployed budget.
+      if (mode === "paper") {
+        dayStateRepo.update(this.db, today, {
+          paperDeployedCapital: day.paperDeployedCapital + qty * fillPrice,
+          paperTradesCount: day.paperTradesCount + 1,
+        });
+      } else {
+        dayStateRepo.update(this.db, today, {
+          deployedCapital: day.deployedCapital + qty * fillPrice,
+          tradesCount: day.tradesCount + 1,
+        });
+      }
     })();
   }
 
@@ -286,18 +297,38 @@ export class OrderManager {
     const settings = settingsRepo.get(this.db);
     const positionId = pos.id;
     const symbol = pos.symbol;
+    const mode = pos.mode;
     this.db.transaction(() => {
       positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
-      const newRealizedPnl = day.realizedPnl + pnl;
-      const halted =
-        day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
-      dayStateRepo.update(this.db, today, {
-        deployedCapital: day.deployedCapital - cost,
-        realizedPnl: newRealizedPnl,
-        halted,
-      });
+      // J.2 — branch on the position's mode so paper and live each maintain their own halt
+      // + deployed-capital ledger. maxDailyLoss is a single threshold but is evaluated
+      // independently per lane: a -₹X paper run-down trips paperHalted only; a -₹X live
+      // run-down trips halted only. The single cap is fine for v1 — a per-lane cap is a
+      // configuration concern operators can add later via the settings repo if needed.
+      if (mode === "paper") {
+        const newPnl = day.paperRealizedPnl + pnl;
+        const halted =
+          day.paperHalted || (settings.maxDailyLoss > 0 && newPnl <= -settings.maxDailyLoss);
+        dayStateRepo.update(this.db, today, {
+          paperDeployedCapital: day.paperDeployedCapital - cost,
+          paperRealizedPnl: newPnl,
+          paperHalted: halted,
+        });
+      } else {
+        const newRealizedPnl = day.realizedPnl + pnl;
+        const halted =
+          day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
+        dayStateRepo.update(this.db, today, {
+          deployedCapital: day.deployedCapital - cost,
+          realizedPnl: newRealizedPnl,
+          halted,
+        });
+      }
       // Re-entry lockout — stop-loss exits only (a target exit may re-enter, §6).
+      // Shared across modes: a paper SL still locks that symbol out of further paper entries
+      // for the day (the symbol's mode is fixed for the day; cross-lane spillage isn't a
+      // concern because resolveMode is read fresh each webhook).
       if (isStopLoss) {
         lockoutRepo.add(this.db, today, symbol);
       }

@@ -44,6 +44,22 @@ export type CanChangeModeResult = { ok: true } | { ok: false; reason: string };
 /** Prefix used by every PaperBroker order id. Lets cancelOrder route without a DB lookup. */
 const PAPER_ORDER_ID_PREFIX = "paper-";
 
+/**
+ * Standalone routing-mode resolver (J.2). Used by both RoutingBroker (to pick the underlying
+ * broker for each call) and the webhook (to pick the per-mode day_state counters that flow
+ * into `decide()`). Keeping the logic in one place means a future tweak to the routing rule
+ * (e.g. per-symbol overrides) automatically applies everywhere — no chance of the broker and
+ * the gauntlet disagreeing on which lane a symbol is in.
+ *
+ * Rule: global override wins. When `settings.global_paper_mode` is ON every symbol routes to
+ * paper regardless of its own `paper_mode` flag. Otherwise the per-symbol flag decides.
+ */
+export function resolveMode(db: Database, symbol: string): RoutingMode {
+  if (settingsRepo.get(db).globalPaperMode) return "paper";
+  if (symbolsRepo.get(db, symbol)?.paperMode === true) return "paper";
+  return "live";
+}
+
 export class RoutingBroker implements Broker {
   private readonly db: Database;
   private readonly paper: Broker;
@@ -58,14 +74,11 @@ export class RoutingBroker implements Broker {
   // ── Routing decision ──────────────────────────────────────────────────────
 
   /**
-   * Resolve which lane handles `symbol`. The global override takes precedence over the
-   * per-symbol flag — when global_paper_mode is on (the fail-safe default), every symbol
-   * routes to paper regardless of its own paper_mode.
+   * Resolve which lane handles `symbol`. Delegates to the standalone {@link resolveMode}
+   * helper so the broker AND the webhook's day-state assembly use the SAME rule (J.2).
    */
   resolveMode(symbol: string): RoutingMode {
-    if (settingsRepo.get(this.db).globalPaperMode) return "paper";
-    if (symbolsRepo.get(this.db, symbol)?.paperMode === true) return "paper";
-    return "live";
+    return resolveMode(this.db, symbol);
   }
 
   /** Pick the underlying broker for `symbol` based on the resolved mode. */

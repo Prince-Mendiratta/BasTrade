@@ -444,7 +444,10 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
       authed(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
     await authed("/api/session", { method: "POST" });
-    await postJson("/api/capital", { amount: 1_000_000 });
+    // J.2 — in paper mode the deployment cap is the paper one. Confirm capital for BOTH
+    // lanes (capital_confirmed is shared; both /api/capital calls just route the amount
+    // to the right column).
+    await postJson("/api/capital", { amount: 1_000_000, mode: "paper" });
 
     // Bring the LTP feed up so PaperBroker has a tick subscription + getLtp.
     const feed = await wired.connectLtpFeed([{ symbol: "RELIANCE", token: "2885" }]);

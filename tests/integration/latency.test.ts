@@ -30,8 +30,9 @@ const TODAY = "2026-05-23";
 
 function seed(db: Database): void {
   db.query(
-    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret)
-     VALUES (1, 1, 200, 0, 100000000, '09:15', '15:15', ?)`,
+    // J.2 — global_paper_mode=0 keeps live semantics; this test pre-dates per-mode isolation.
+    `INSERT INTO settings (id, kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret, global_paper_mode)
+     VALUES (1, 1, 200, 0, 100000000, '09:15', '15:15', ?, 0)`,
   ).run(SECRET);
   // A pool of 200 symbols so the per-symbol cap doesn't choke a 100-shot perf test.
   for (let i = 0; i < 200; i += 1) {
