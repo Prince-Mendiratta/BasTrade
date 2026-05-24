@@ -11,6 +11,11 @@ export interface Signal {
   price: number; // reference price at signal time (for the band guard)
   barTime: string; // {{time}} — signal bar time; part of the idempotency key
   action: "BUY"; // only BUY accepted in v1
+  // Phase 4 / Batch J.1 — OPTIONAL attribution tag from the alert body. Persisted on
+  // positions.strategy_id so the Reports tab can group P&L by strategy. NULL = "default"
+  // bucket. Validated upstream in the webhook (length ≤ 32, [A-Za-z0-9_-]+); the engine
+  // ignores it — it is metadata only.
+  strategyId?: string | null;
 }
 
 /** Per-symbol configuration (the dashboard's Symbols table). */
@@ -103,6 +108,9 @@ export interface OrderIntent {
   // Protective levels are derived from the ACTUAL fill price after entry:
   slPct: number;
   targetPct: number;
+  // Phase 4 / Batch J.1 — optional attribution carried from the Signal to positions.strategy_id.
+  // The engine doesn't use it; it's threaded through so OrderManager can persist it.
+  strategyId?: string | null;
 }
 
 /** What the pure engine returns. */

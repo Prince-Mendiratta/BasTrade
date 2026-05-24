@@ -112,8 +112,37 @@ function redactedAuditPayload(body: unknown): string {
   return JSON.stringify(body);
 }
 
+/**
+ * Optional strategyId validation (J.1).
+ *
+ * Contract: alphanumeric + `_` + `-`, length 1..32. An absent field or empty string maps to
+ * `null` ("default" bucket). A present-but-malformed value is rejected at the webhook (400)
+ * BEFORE the idempotency-gate runs — a malformed alert is a configuration error, not a
+ * forged-key event.
+ *
+ * The regex is deliberately CSV-safe (no commas, quotes, or control chars) so the Reports
+ * tab's CSV export can never need to quote a strategyId. The CSV writer itself still quotes
+ * defensively but should never need to.
+ */
+const STRATEGY_ID_RE = /^[A-Za-z0-9_-]+$/;
+const STRATEGY_ID_MAX_LEN = 32;
+
+type StrategyIdParse =
+  | { kind: "absent" }
+  | { kind: "ok"; value: string }
+  | { kind: "invalid" };
+
+function parseStrategyId(raw: unknown): StrategyIdParse {
+  if (raw === undefined || raw === null) return { kind: "absent" };
+  if (raw === "") return { kind: "absent" };
+  if (typeof raw !== "string") return { kind: "invalid" };
+  if (raw.length > STRATEGY_ID_MAX_LEN) return { kind: "invalid" };
+  if (!STRATEGY_ID_RE.test(raw)) return { kind: "invalid" };
+  return { kind: "ok", value: raw };
+}
+
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
-function parseSignal(body: unknown): Signal {
+function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
   return {
     secret: typeof b.secret === "string" ? b.secret : "",
@@ -122,6 +151,7 @@ function parseSignal(body: unknown): Signal {
     barTime: typeof b.barTime === "string" ? b.barTime : String(b.barTime ?? ""),
     // decide() validates this; cast keeps the wire value (e.g. "SELL") for the gate.
     action: b.action as "BUY",
+    strategyId,
   };
 }
 
@@ -156,7 +186,22 @@ export function createApp(deps: AppDeps): App {
       return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
     }
 
-    const signal = parseSignal(body);
+    // J.1 — validate the OPTIONAL strategyId BEFORE doing any other work. A malformed
+    // value is a configuration error: we 400 with a clean reason and do NOT consume the
+    // idempotency key (so re-firing the corrected alert later still works).
+    const rawStrategyId = (body && typeof body === "object")
+      ? (body as Record<string, unknown>).strategyId
+      : undefined;
+    const sidParse = parseStrategyId(rawStrategyId);
+    if (sidParse.kind === "invalid") {
+      auditRepo.append(db, "error", null, null, "invalid_strategy_id", elapsed());
+      log.warn("webhook_invalid_strategy_id", {});
+      metrics.incError();
+      return Response.json({ ok: false, error: "invalid_strategy_id" }, { status: 400 });
+    }
+    const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
+
+    const signal = parseSignal(body, strategyId);
     // Audit payload with the shared secret redacted (computed once, reused below).
     const auditPayload = redactedAuditPayload(body);
     auditRepo.append(db, "webhook", auditPayload, null, null);

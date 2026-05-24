@@ -101,6 +101,8 @@ describe("decide (skeleton)", () => {
 
   it("PLACE with the configured OrderIntent on the happy path", () => {
     const d = decide(baseSignal, baseMarket, baseConfig, baseSettings, [], baseDay);
+    // J.1 — OrderIntent carries an OPTIONAL strategyId; the skeleton signal has none
+    // so it threads through as null ("default" bucket in reports).
     expect(d).toEqual({
       type: "PLACE",
       order: {
@@ -110,6 +112,7 @@ describe("decide (skeleton)", () => {
         product: "MIS",
         slPct: 1,
         targetPct: 2,
+        strategyId: null,
       },
     });
   });

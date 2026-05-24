@@ -112,6 +112,10 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
 
   // 14. PLACE — protective levels are derived from the ACTUAL fill price downstream,
   // so the intent only carries the configured percentages.
+  //
+  // J.1 — the optional strategyId from the alert flows through as metadata. The pure engine
+  // does NOT key any rule off it (idempotency stays symbol+action+barTime), but threading
+  // it onto the OrderIntent lets OrderManager persist it onto positions.strategy_id.
   return {
     type: "PLACE",
     order: {
@@ -121,6 +125,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
       product: symbolConfig.product,
       slPct: symbolConfig.slPct,
       targetPct: symbolConfig.targetPct,
+      strategyId: signal.strategyId ?? null,
     },
   };
 };

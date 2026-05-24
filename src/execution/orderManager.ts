@@ -104,6 +104,9 @@ export class OrderManager {
       slPct: intent.slPct,
       targetPct: intent.targetPct,
       mode: modeFromOrderId(entryOrderId),
+      // J.1 — carry the optional strategy attribution onto positions.strategy_id. Absent
+      // (or null) means "default" bucket in the Reports tab.
+      strategyId: intent.strategyId ?? null,
     });
 
     return { entryOrderId, positionId };

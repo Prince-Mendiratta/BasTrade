@@ -87,16 +87,23 @@ Entry-only, long-only. Minimal by design (latency + simplicity):
 
 ```json
 {
-  "secret":  "shared-secret",   // required — proves the alert is yours
-  "symbol":  "{{ticker}}",      // TradingView fills automatically
-  "price":   {{close}},         // reference price for the band guard
-  "barTime": "{{time}}",        // signal bar time — the idempotency key component
-  "action":  "BUY"              // only BUY accepted in v1; anything else rejected
+  "secret":     "shared-secret",   // required — proves the alert is yours
+  "symbol":     "{{ticker}}",      // TradingView fills automatically
+  "price":      {{close}},         // reference price for the band guard
+  "barTime":    "{{time}}",        // signal bar time — the idempotency key component
+  "action":     "BUY",             // only BUY accepted in v1; anything else rejected
+  "strategyId": "chained-lr"       // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
 }
 ```
 
 Set the TradingView alert to **"Once Per Bar Close"** so it can't repeat-fire intrabar.
 Everything else (qty, SL%, target%, band%, product) comes from per-symbol config — not the alert.
+
+**`strategyId` (optional, Phase 4)** — a free-form attribution tag the alert can include so the
+Reports tab can group P&L per strategy. Validated at the webhook (length ≤ 32, regex `^[A-Za-z0-9_-]+$`).
+Absent or empty → stored as `NULL` (rendered as "default" in reports). The idempotency key is
+UNCHANGED (still `symbol+action+barTime`); two strategies firing on the same symbol/bar is a
+configuration concern, not silently both run — the second is a `duplicate` skip.
 
 ## 6. Trading rules (locked) → where each lives
 

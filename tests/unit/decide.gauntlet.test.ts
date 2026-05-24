@@ -112,9 +112,18 @@ function openPos(symbol: string): OpenPosition {
 
 describe("decide gauntlet — happy path", () => {
   it("PLACEs the configured OrderIntent when every gate passes", () => {
+    // J.1 — strategyId threads through as null when the signal didn't carry one.
     expect(run({})).toEqual({
       type: "PLACE",
-      order: { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2 },
+      order: {
+        symbol: "RELIANCE",
+        side: "BUY",
+        qty: 10,
+        product: "MIS",
+        slPct: 1,
+        targetPct: 2,
+        strategyId: null,
+      },
     });
   });
 });
