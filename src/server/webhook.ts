@@ -137,11 +137,16 @@ export function createApp(deps: AppDeps): App {
   broker.onOrderUpdate((update) => orderManager.handleOrderUpdate(update));
 
   async function handleWebhook(req: Request): Promise<Response> {
+    // H.3 — stamp the webhook lifecycle: the FINAL audit row (PLACE → order; SKIP →
+    // decision) records the elapsed ms. Read once at entry; helper closes over t0.
+    const t0 = performance.now();
+    const elapsed = (): number => performance.now() - t0;
+
     let body: unknown;
     try {
       body = await req.json();
     } catch {
-      auditRepo.append(db, "error", null, null, "invalid_json");
+      auditRepo.append(db, "error", null, null, "invalid_json", elapsed());
       return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
     }
 
@@ -155,7 +160,7 @@ export function createApp(deps: AppDeps): App {
     // here WITHOUT calling decide() or the broker.
     const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
     if (!idempotencyRepo.tryInsert(db, idemKey)) {
-      auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate");
+      auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate", elapsed());
       return Response.json({ ok: true, decision: "SKIP", reason: "duplicate" });
     }
 
@@ -164,7 +169,7 @@ export function createApp(deps: AppDeps): App {
     // order and no feed token for LTP, so we refuse BEFORE calling decide(). The morning
     // POST /api/session establishes it.
     if (!angelSessionRepo.get(db)) {
-      auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session");
+      auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session", elapsed());
       return Response.json({ ok: true, decision: "SKIP", reason: "no_session" });
     }
 
@@ -173,7 +178,7 @@ export function createApp(deps: AppDeps): App {
     try {
       settings = settingsRepo.get(db);
     } catch {
-      auditRepo.append(db, "error", null, null, "settings_missing");
+      auditRepo.append(db, "error", null, null, "settings_missing", elapsed());
       return Response.json({ ok: false, error: "settings_missing" }, { status: 500 });
     }
 
@@ -206,17 +211,15 @@ export function createApp(deps: AppDeps): App {
     const openPositions = positionsRepo.getActive(db);
 
     const decision = decide(signal, market, symbolConfig, settings, openPositions, day);
-    auditRepo.append(
-      db,
-      "decision",
-      auditPayload,
-      decision.type,
-      decision.type === "SKIP" ? decision.reason : null,
-    );
 
     if (decision.type === "SKIP") {
+      auditRepo.append(db, "decision", auditPayload, "SKIP", decision.reason, elapsed());
       return Response.json({ ok: true, decision: "SKIP", reason: decision.reason });
     }
+
+    // PLACE: write the (intermediate) decision row sans latency — the order row below is
+    // the FINAL row of this lifecycle and carries the latency.
+    auditRepo.append(db, "decision", auditPayload, decision.type, null);
 
     // PLACE: place the MARKET BUY and record a `pending` position. The fill (and the
     // protective OCO placement that depends on its price) arrives later via the broker's
@@ -228,6 +231,7 @@ export function createApp(deps: AppDeps): App {
       JSON.stringify({ ...decision.order, entryOrderId }),
       "PLACE",
       null,
+      elapsed(),
     );
 
     return Response.json({ ok: true, decision: "PLACE", entryOrderId });

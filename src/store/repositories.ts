@@ -695,16 +695,25 @@ export const angelSessionRepo = {
 export type AuditType = "webhook" | "decision" | "order" | "error";
 
 export const auditRepo = {
+  /**
+   * Append an audit row. `latencyMs` (Task H.3) is rounded to an integer and written ONLY
+   * on the FINAL row of a webhook lifecycle (PLACE → the `order` row; SKIP → the relevant
+   * `decision` row), so the dashboard's p50/p95 sees one sample per webhook.
+   */
   append(
     db: Database,
     type: AuditType,
     payload: string | null = null,
     decision: string | null = null,
     reason: string | null = null,
+    latencyMs: number | null = null,
   ): void {
+    const latency = latencyMs === null || !Number.isFinite(latencyMs)
+      ? null
+      : Math.max(0, Math.round(latencyMs));
     db.query(
-      "INSERT INTO audit_log (ts, type, payload, decision, reason) VALUES (?, ?, ?, ?, ?)",
-    ).run(new Date().toISOString(), type, payload, decision, reason);
+      "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(new Date().toISOString(), type, payload, decision, reason, latency);
   },
 
   getAll(db: Database): AuditRow[] {
@@ -714,5 +723,19 @@ export const auditRepo = {
   /** The N most-recent audit rows, newest first — for the dashboard log panel. */
   getRecent(db: Database, limit: number): AuditRow[] {
     return db.query<AuditRow, [number]>("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?").all(limit);
+  },
+
+  /**
+   * The N most-recent NON-NULL webhook-lifecycle latencies (ms), oldest→newest by id ASC.
+   * Used by the dashboard to roll p50/p95 over the latest webhooks. Excludes pre-H.3 rows
+   * (NULL) and bookkeeping rows (kill-switch toggle, etc.) that don't carry timings.
+   */
+  recentWebhookLatencies(db: Database, n: number): number[] {
+    const rows = db
+      .query<{ latency_ms: number }, [number]>(
+        "SELECT latency_ms FROM audit_log WHERE latency_ms IS NOT NULL ORDER BY id DESC LIMIT ?",
+      )
+      .all(n);
+    return rows.map((r) => r.latency_ms).reverse();
   },
 };

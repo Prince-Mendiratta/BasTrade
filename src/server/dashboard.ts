@@ -136,6 +136,25 @@ function istToday(now: Date): string {
   return ist.toISOString().slice(0, 10);
 }
 
+/**
+ * Rolling p50/p95 over a (small) latency sample. <5 samples → both nulls (an isolated
+ * outlier on a fresh boot is noise, not signal). Uses the nearest-rank method (no
+ * interpolation) which is the right default for ms-scale ints. Caller passes the samples
+ * already sliced to the desired window (last 100).
+ */
+function percentiles(samples: readonly number[]): {
+  p50: number | null;
+  p95: number | null;
+} {
+  if (samples.length < 5) return { p50: null, p95: null };
+  const sorted = [...samples].sort((a, b) => a - b);
+  const at = (p: number): number => {
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+    return sorted[idx]!;
+  };
+  return { p50: at(0.5), p95: at(0.95) };
+}
+
 async function readJson(req: Request): Promise<Record<string, unknown> | null> {
   try {
     const body = await req.json();
@@ -236,6 +255,10 @@ export async function handleDashboardApi(
     const day = dayStateRepo.ensureToday(db, today);
     const hhmm = istHHMM(nowDate);
     const marketOpen = hhmm >= settings.tradingStart && hhmm <= settings.tradingEnd;
+    // H.3 — rolling p50/p95 over the last 100 webhook latencies. <5 samples → null
+    // (a single fast/slow sample is uninformative and would spook the dashboard).
+    const latencies = auditRepo.recentWebhookLatencies(db, 100);
+    const { p50: latencyP50, p95: latencyP95 } = percentiles(latencies);
     return Response.json({
       sessionValid: angelSessionRepo.get(db) !== undefined,
       capitalConfirmed: day.capitalConfirmed,
@@ -251,6 +274,8 @@ export async function handleDashboardApi(
       nowIst: hhmm,
       date: today,
       stoppedOutToday: lockoutRepo.listSymbols(db, today),
+      latencyP50,
+      latencyP95,
     });
   }
 

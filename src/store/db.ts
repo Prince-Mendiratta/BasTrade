@@ -35,6 +35,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // (derived from persisted pcts on fill, not only an in-memory stash) — review item I3.
   { table: "positions", column: "sl_pct", def: "REAL" },
   { table: "positions", column: "target_pct", def: "REAL" },
+  // Task H.3: latency_ms is written on the FINAL audit row of a webhook lifecycle (PLACE
+  // → the `order` row; SKIP → the relevant `decision` row). The dashboard rolls it into
+  // a p50/p95 over the last 100 webhook latencies. Old rows have NULL — naturally ignored.
+  { table: "audit_log", column: "latency_ms", def: "INTEGER" },
 ];
 
 /**

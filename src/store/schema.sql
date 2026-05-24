@@ -72,12 +72,13 @@ CREATE TABLE IF NOT EXISTS idempotency (
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
-  id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts       TEXT NOT NULL,
-  type     TEXT NOT NULL,                           -- webhook | decision | order | error
-  payload  TEXT,
-  decision TEXT,
-  reason   TEXT
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts         TEXT NOT NULL,
+  type       TEXT NOT NULL,                         -- webhook | decision | order | error
+  payload    TEXT,
+  decision   TEXT,
+  reason     TEXT,
+  latency_ms INTEGER                                -- webhook handler latency (only on the final row of a webhook lifecycle)
 );
 
 CREATE TABLE IF NOT EXISTS angel_session (
