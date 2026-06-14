@@ -343,7 +343,7 @@ describe("buildReport — cost overlay on the BasTrade side", () => {
     const r = buildReport({ replay, strategyTrades, shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
     // Strategy net P&L is unchanged (50 - 20 = 30); no cost fields are attached to it.
     expect(r.strategy.netPnl).toBeCloseTo(30, 6);
-    expect((r.strategy as Record<string, unknown>).totalCosts).toBeUndefined();
+    expect((r.strategy as unknown as Record<string, unknown>).totalCosts).toBeUndefined();
   });
 });
 

@@ -61,7 +61,29 @@ import {
   renderReportMarkdown,
   type BacktestReport,
 } from "../src/backtest/report.ts";
+import { roundTripCost } from "../src/backtest/costs.ts";
+import type { ReplayResult } from "../src/backtest/replay.ts";
 import type { Settings, SymbolConfig } from "../src/engine/types.ts";
+
+/**
+ * One day's gross AND net realized P&L from its replay outcomes. Net applies the SAME realistic
+ * Angel One intraday cost overlay the report uses (reporting-only — never fed back into decide()).
+ * A null day result (every symbol's candle fetch failed) contributes 0/0.
+ */
+function dayPnls(result: ReplayResult | null): { trades: number; gross: number; net: number } {
+  if (!result) return { trades: 0, gross: 0, net: 0 };
+  let trades = 0;
+  let gross = 0;
+  let net = 0;
+  for (const o of result.outcomes) {
+    if (o.kind !== "trade") continue;
+    trades += 1;
+    gross += o.pnl;
+    const cost = roundTripCost({ buyValue: o.entryPrice * o.qty, sellValue: o.exitPrice * o.qty }).total;
+    net += o.pnl - cost;
+  }
+  return { trades, gross, net };
+}
 
 // ── Arg parsing ─────────────────────────────────────────────────────────────────────────
 interface Args {
@@ -345,12 +367,12 @@ async function main(): Promise<void> {
 
   // Per-day breakdown line so a multi-day run is auditable at a glance.
   if (multi.days.length > 0) {
-    console.log("[backtest] per-day breakdown:");
+    console.log("[backtest] per-day breakdown (gross / net after costs):");
     for (const d of multi.days) {
-      const taken = d.result ? d.result.outcomes.filter((o) => o.kind === "trade").length : 0;
-      const pnl = d.result ? d.result.outcomes.reduce((a, o) => a + (o.kind === "trade" ? o.pnl : 0), 0) : 0;
+      const { trades: taken, gross, net } = dayPnls(d.result);
       console.log(
-        `  ${d.date}: signals=${d.signalCount} trades=${taken} dayPnl=₹${pnl.toFixed(2)}` +
+        `  ${d.date}: signals=${d.signalCount} trades=${taken} ` +
+          `dayPnl=₹${gross.toFixed(2)} (gross) / ₹${net.toFixed(2)} (net)` +
           (d.failedSymbols.length > 0 ? ` failed=[${d.failedSymbols.join(",")}]` : ""),
       );
     }
@@ -366,14 +388,20 @@ async function main(): Promise<void> {
     range: { from: args.from, to: args.to },
     tradingDays: multi.tradingDays,
     candleFetchFailures: multi.candleFetchFailures,
-    perDay: multi.days.map((d) => ({
-      date: d.date,
-      symbols: d.symbols,
-      signalCount: d.signalCount,
-      failedSymbols: d.failedSymbols,
-      trades: d.result ? d.result.outcomes.filter((o) => o.kind === "trade").length : 0,
-      netPnl: d.result ? d.result.outcomes.reduce((a, o) => a + (o.kind === "trade" ? o.pnl : 0), 0) : 0,
-    })),
+    perDay: multi.days.map((d) => {
+      const { trades, gross, net } = dayPnls(d.result);
+      return {
+        date: d.date,
+        symbols: d.symbols,
+        signalCount: d.signalCount,
+        failedSymbols: d.failedSymbols,
+        trades,
+        // `grossPnl` is the idealised pre-cost day P&L (was `netPnl` before the cost overlay);
+        // `netPnl` is now after the realistic Angel One intraday cost overlay.
+        grossPnl: gross,
+        netPnl: net,
+      };
+    }),
   };
   writeFileSync(mdPath, renderReportMarkdown(report));
   writeFileSync(jsonPath, JSON.stringify(jsonArtifact, null, 2));

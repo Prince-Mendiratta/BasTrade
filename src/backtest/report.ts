@@ -15,6 +15,7 @@
 import type { ReplayResult, TradeOutcome } from "./replay.ts";
 import type { StrategyTrade } from "./ingest.ts";
 import type { SkipReason } from "../engine/types.ts";
+import { roundTripCost } from "./costs.ts";
 
 /** A flattened per-trade row for the report table. */
 export interface ReportTradeRow {
@@ -25,7 +26,12 @@ export interface ReportTradeRow {
   exitPrice: number;
   exitReason: "target" | "stop_loss" | "eod";
   qty: number;
+  /** GROSS (idealised / pre-cost) realized P&L for this trade. */
   pnl: number;
+  /** Realistic Angel One intraday round-trip cost overlaid on this trade (₹). */
+  cost: number;
+  /** Net realized P&L for this trade = gross pnl − cost. */
+  netPnl: number;
 }
 
 /** BasTrade's simulated performance for the day. */
@@ -34,11 +40,20 @@ export interface BastradeSummary {
   skipped: number;
   skipReasonCounts: Partial<Record<SkipReason, number>>;
   trades: ReportTradeRow[];
-  netPnl: number;
-  wins: number; // pnl > 0
-  losses: number; // pnl < 0
+  netPnl: number; // GROSS (idealised / pre-cost) realized P&L — sum of trade gross pnls
+  wins: number; // gross pnl > 0
+  losses: number; // gross pnl < 0
   breakeven: number; // pnl == 0 (e.g. a flat EOD square-off); wins+losses+breakeven == taken
-  winRate: number; // wins / taken (0 when no trades)
+  winRate: number; // gross wins / taken (0 when no trades)
+  // ── Cost overlay (reporting-only; never fed back into any decision) ──────────────────────
+  /** Sum of every taken trade's realistic Angel One intraday round-trip cost (₹). */
+  totalCosts: number;
+  /** Net P&L after costs = netPnl (gross) − totalCosts. */
+  netPnlAfterCosts: number;
+  /** Net wins: trades whose GROSS pnl exceeds their OWN cost (tiny gross wins flip to losers). */
+  netWins: number;
+  /** Net win-rate = netWins / taken (0 when no trades). */
+  netWinRate: number;
   maxDrawdown: number; // peak-to-trough of the realized-P&L equity curve (exit-time order, >= 0)
   exitReasonCounts: Record<"target" | "stop_loss" | "eod", number>;
   /** Whether the daily-loss halt fired during the replay (mirrors the live gauntlet rule). */
@@ -87,6 +102,9 @@ export function buildReport(input: BuildReportInput): BacktestReport {
   for (const o of input.replay.outcomes) {
     if (o.kind === "trade") {
       const t = o as TradeOutcome;
+      // Cost overlay (reporting-only): a long round-trip's buy leg = entryPrice*qty, sell leg =
+      // exitPrice*qty. These are already on the trade outcome; we only annotate, never re-decide.
+      const cost = roundTripCost({ buyValue: t.entryPrice * t.qty, sellValue: t.exitPrice * t.qty }).total;
       trades.push({
         symbol: t.symbol,
         entryTime: t.entryTime,
@@ -96,6 +114,8 @@ export function buildReport(input: BuildReportInput): BacktestReport {
         exitReason: t.exitReason,
         qty: t.qty,
         pnl: t.pnl,
+        cost,
+        netPnl: t.pnl - cost,
       });
       exitReasonCounts[t.exitReason]++;
     } else {
@@ -111,16 +131,24 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     .slice()
     .sort((a, b) => new Date(a.exitTime).getTime() - new Date(b.exitTime).getTime());
 
+  const totalCosts = sum(trades.map((t) => t.cost));
+  const grossNetPnl = sum(trades.map((t) => t.pnl));
+  // A trade is a NET win only if its GROSS pnl clears its OWN round-trip cost (== netPnl > 0).
+  const netWins = trades.filter((t) => t.netPnl > 0).length;
   const bastrade: BastradeSummary = {
     taken: trades.length,
     skipped: input.replay.outcomes.filter((o) => o.kind === "skip").length,
     skipReasonCounts,
     trades,
-    netPnl: sum(trades.map((t) => t.pnl)),
+    netPnl: grossNetPnl,
     wins: trades.filter((t) => t.pnl > 0).length,
     losses: trades.filter((t) => t.pnl < 0).length,
     breakeven: trades.filter((t) => t.pnl === 0).length,
     winRate: trades.length > 0 ? trades.filter((t) => t.pnl > 0).length / trades.length : 0,
+    totalCosts,
+    netPnlAfterCosts: grossNetPnl - totalCosts,
+    netWins,
+    netWinRate: trades.length > 0 ? netWins / trades.length : 0,
     maxDrawdown: maxDrawdown(byExit.map((t) => t.pnl)),
     exitReasonCounts,
     halted: input.replay.finalDay.halted,
@@ -195,19 +223,32 @@ export function renderReportConsole(r: BacktestReport): string {
   L.push(`  Long-only: ${r.shortsDropped} SHORT trade(s) dropped (out of v1 scope).`);
   L.push("");
 
-  // Side-by-side headline aggregates.
+  // Side-by-side headline aggregates. The BasTrade side shows GROSS (idealised / pre-cost) AND
+  // net (after realistic Angel One intraday costs). The strategy side is TradingView's own Net
+  // P&L — costs unknown; NOT re-costed (some KK round-trips are positional, a different schedule).
   L.push("  ── Headline ─────────────────────────────────────────────────────────");
-  L.push(pad("", 22) + pad("BasTrade (1%SL/2%TP)", 24) + "Strategy (own exits)");
-  L.push(pad("  trades", 22) + pad(String(r.bastrade.taken), 24) + String(r.strategy.tradeCount));
-  L.push(pad("  net P&L", 22) + pad(money(r.bastrade.netPnl), 24) + money(r.strategy.netPnl));
+  L.push(pad("", 24) + pad("BasTrade (1%SL/2%TP)", 24) + "Strategy (own exits)");
+  L.push(pad("  trades", 24) + pad(String(r.bastrade.taken), 24) + String(r.strategy.tradeCount));
   L.push(
-    pad("  win-rate", 22) +
+    pad("  gross P&L (pre-cost)", 24) +
+      pad(money(r.bastrade.netPnl), 24) +
+      `${money(r.strategy.netPnl)}  (as TV reports; not re-costed)`,
+  );
+  L.push(pad("  total costs", 24) + pad(money(r.bastrade.totalCosts), 24) + "—");
+  L.push(pad("  net P&L (after costs)", 24) + pad(money(r.bastrade.netPnlAfterCosts), 24) + "—");
+  L.push(
+    pad("  win-rate (gross)", 24) +
       pad(`${pct(r.bastrade.winRate)} (${wlbe(r.bastrade)})`, 24) +
       `${pct(r.strategy.winRate)} (${wlbe(r.strategy)})`,
   );
-  L.push(pad("  max drawdown", 22) + pad(money(r.bastrade.maxDrawdown), 24) + money(r.strategy.maxDrawdown));
+  L.push(
+    pad("  net win-rate", 24) +
+      pad(`${pct(r.bastrade.netWinRate)} (${r.bastrade.netWins}/${r.bastrade.taken})`, 24) +
+      "—",
+  );
+  L.push(pad("  max drawdown", 24) + pad(money(r.bastrade.maxDrawdown), 24) + money(r.strategy.maxDrawdown));
   L.push("");
-  L.push(`  BasTrade − Strategy net P&L delta: ${money(r.deltaNetPnl)}`);
+  L.push(`  BasTrade − Strategy net P&L delta (gross): ${money(r.deltaNetPnl)}`);
   L.push(
     `  Daily-loss halt: ${r.maxDailyLoss > 0 ? `limit ${money(r.maxDailyLoss)}` : "disabled"}` +
       ` — ${r.bastrade.halted ? "FIRED (subsequent entries blocked)" : "not triggered"}`,
@@ -242,7 +283,9 @@ export function renderReportConsole(r: BacktestReport): string {
         pad("entry", 12) +
         pad("exit", 12) +
         pad("reason", 12) +
-        "P&L",
+        pad("gross P&L", 14) +
+        pad("cost", 12) +
+        "net P&L",
     );
     for (const t of r.bastrade.trades) {
       L.push(
@@ -251,7 +294,9 @@ export function renderReportConsole(r: BacktestReport): string {
           pad(t.entryPrice.toFixed(2), 12) +
           pad(t.exitPrice.toFixed(2), 12) +
           pad(t.exitReason, 12) +
-          money(t.pnl),
+          pad(money(t.pnl), 14) +
+          pad(money(t.cost), 12) +
+          money(t.netPnl),
       );
     }
   }
@@ -276,14 +321,19 @@ export function renderReportConsole(r: BacktestReport): string {
  *   • Intrabar straddles resolve conservatively as stop-loss-first; timestamps are IST-normalized.
  */
 const CAVEAT_LINES: readonly string[] = [
-  "NOT apples-to-apples: BasTrade fills are FRICTIONLESS (entry at the reference price,",
-  "exits exactly at the 1% SL / 2% target level) while the strategy baseline uses",
-  "TradingView's Net P&L, which may include commission & slippage. Treat the BasTrade",
-  "side as an idealized upper bound, not a like-for-like P&L.",
-  "Assumptions: timestamps normalized to IST (+05:30); a single candle straddling both",
-  "levels resolves conservatively as stop-loss-first; same-minute ordering is deterministic",
-  "— an exit due at minute T is booked before a signal at minute T (so caps/halt/lockout",
-  "fire correctly relative to later same-minute signals); EOD square-off at 15:15 IST.",
+  "Costs: the BasTrade side now shows GROSS (idealised / pre-cost) AND net P&L after a realistic",
+  "Angel One equity-INTRADAY (MIS) cost overlay (brokerage, STT, NSE txn, SEBI, stamp, GST —",
+  "source: angelone.in/exchange-transaction-charges, June 2026). Costs are REPORTING-ONLY: they",
+  "do NOT feed the daily-loss halt, lockout, or any decision (the live engine halts on GROSS, so",
+  "the replay does too). SLIPPAGE remains UN-MODELLED — fills are still assumed exactly at the",
+  "reference / SL / target level, so net P&L is still an optimistic estimate on that axis.",
+  "NOT apples-to-apples vs the strategy: the strategy baseline is TradingView's own reported Net",
+  "P&L (costs unknown; NOT re-costed — some KK round-trips are positional, a different schedule),",
+  "so the BasTrade-vs-strategy comparison is directional, not a like-for-like P&L.",
+  "Assumptions: timestamps normalized to IST (+05:30); a single candle straddling both levels",
+  "resolves conservatively as stop-loss-first; same-minute ordering is deterministic — an exit",
+  "due at minute T is booked before a signal at minute T (so caps/halt/lockout fire correctly",
+  "relative to later same-minute signals); EOD square-off at 15:15 IST.",
 ];
 
 /** Render the report as a Markdown string (the saved artifact). */
@@ -300,14 +350,20 @@ export function renderReportMarkdown(r: BacktestReport): string {
   L.push("| Metric | BasTrade (1% SL / 2% TP) | Strategy (own exits) |");
   L.push("| --- | --- | --- |");
   L.push(`| Trades | ${r.bastrade.taken} | ${r.strategy.tradeCount} |`);
-  L.push(`| Net P&L | ${money(r.bastrade.netPnl)} | ${money(r.strategy.netPnl)} |`);
   L.push(
-    `| Win-rate | ${pct(r.bastrade.winRate)} (${wlbe(r.bastrade)}) | ` +
+    `| Gross P&L (idealised / pre-cost) | ${money(r.bastrade.netPnl)} | ` +
+      `${money(r.strategy.netPnl)} _(as TradingView reports it — costs unknown; not re-costed)_ |`,
+  );
+  L.push(`| Total costs | ${money(r.bastrade.totalCosts)} | — |`);
+  L.push(`| **Net P&L (gross − costs)** | **${money(r.bastrade.netPnlAfterCosts)}** | — |`);
+  L.push(
+    `| Win-rate (gross) | ${pct(r.bastrade.winRate)} (${wlbe(r.bastrade)}) | ` +
       `${pct(r.strategy.winRate)} (${wlbe(r.strategy)}) |`,
   );
+  L.push(`| Net win-rate | ${pct(r.bastrade.netWinRate)} (${r.bastrade.netWins}/${r.bastrade.taken}) | — |`);
   L.push(`| Max drawdown | ${money(r.bastrade.maxDrawdown)} | ${money(r.strategy.maxDrawdown)} |`);
   L.push("");
-  L.push(`**BasTrade − Strategy net P&L delta:** ${money(r.deltaNetPnl)}`);
+  L.push(`**BasTrade − Strategy net P&L delta (gross):** ${money(r.deltaNetPnl)}`);
   L.push("");
   L.push(
     `**Daily-loss halt:** ${r.maxDailyLoss > 0 ? `limit ${money(r.maxDailyLoss)}` : "disabled"}` +
@@ -333,11 +389,12 @@ export function renderReportMarkdown(r: BacktestReport): string {
   if (r.bastrade.trades.length === 0) {
     L.push("_(no trades taken)_");
   } else {
-    L.push("| Symbol | Entry | Exit | Reason | P&L |");
-    L.push("| --- | --- | --- | --- | --- |");
+    L.push("| Symbol | Entry | Exit | Reason | Gross P&L | Cost | Net P&L |");
+    L.push("| --- | --- | --- | --- | --- | --- | --- |");
     for (const t of r.bastrade.trades) {
       L.push(
-        `| ${t.symbol} | ${t.entryPrice.toFixed(2)} | ${t.exitPrice.toFixed(2)} | ${t.exitReason} | ${money(t.pnl)} |`,
+        `| ${t.symbol} | ${t.entryPrice.toFixed(2)} | ${t.exitPrice.toFixed(2)} | ${t.exitReason} | ` +
+          `${money(t.pnl)} | ${money(t.cost)} | ${money(t.netPnl)} |`,
       );
     }
   }
