@@ -11,6 +11,12 @@
 // be unit-tested with a mocked fetch and no real network.
 
 import { coreBaseURL, coreDashboardPassword } from "./auth/env";
+import { CoreClientError } from "./core-client-error";
+
+// Re-export the (client-safe) error class so server-side callers keep importing it
+// from here. Client routes import it from "./core-client-error" directly, which
+// does NOT pull in this server-only module (and its `typeof window` throw).
+export { CoreClientError } from "./core-client-error";
 
 // Fail loudly if this module is ever pulled into a browser bundle — it holds the
 // core's password and session cookie and must stay on the server.
@@ -35,17 +41,6 @@ export interface CoreClientOptions {
   password: string;
   /** Injectable fetch (defaults to global fetch). Tests pass a mock. */
   fetch?: FetchLike;
-}
-
-export class CoreClientError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly body?: unknown,
-  ) {
-    super(message);
-    this.name = "CoreClientError";
-  }
 }
 
 export interface CoreClient {

@@ -11,7 +11,7 @@ import {
   useSaveSymbol,
   useChangeSymbolMode,
 } from "@/lib/mutations";
-import { CoreClientError } from "@/lib/core-client";
+import { CoreClientError } from "@/lib/core-client-error";
 import type { CoreSymbol } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
