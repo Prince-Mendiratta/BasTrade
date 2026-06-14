@@ -19,6 +19,18 @@ export function setSystemPrefersDark(prefersDark: boolean) {
   for (const listener of listeners) listener(event);
 }
 
+// recharts' ResponsiveContainer observes its parent via ResizeObserver, which
+// jsdom does not implement. Provide a no-op stub so charts mount in tests (they
+// fall back to ChartContainer's initialDimension for their size).
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+if (!("ResizeObserver" in globalThis)) {
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
+}
+
 beforeEach(() => {
   mediaState.matches = false;
   listeners.clear();
