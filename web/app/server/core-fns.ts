@@ -10,7 +10,7 @@
 
 import { createServerFn } from "@tanstack/react-start";
 import { getCoreClient } from "@/lib/core-client";
-import { requireOperatorSession } from "@/lib/auth/guard";
+import { requireOperatorSession } from "@/lib/auth/require-session.server";
 import {
   fetchStatus,
   fetchSymbols,

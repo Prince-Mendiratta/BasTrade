@@ -61,35 +61,3 @@ export const fetchSession = createServerFn({ method: "GET" }).handler(
     };
   },
 );
-
-/**
- * The auth gate every MUTATION server function runs FIRST. A server function is
- * an RPC endpoint reachable by anyone who can hit the app's server, so each
- * mutation must independently verify the operator's Better Auth session — the
- * route `beforeLoad` guard only protects navigation, not direct RPC invocation.
- *
- * Resolves the session from the request cookies and throws an Error (surfaced to
- * the client as a failed RPC) when there is no authenticated operator. Server-only:
- * the Better Auth instance is imported lazily inside the call so this stays out of
- * the client bundle.
- */
-export async function requireOperatorSession(): Promise<OperatorSession> {
-  // Both server-only imports are loaded lazily inside the call so this function
-  // (and the modules that import it, e.g. the mutation server fns) never pull the
-  // server runtime / Better Auth store into a client bundle. requireOperatorSession
-  // is only ever invoked from inside createServerFn handlers.
-  const { getRequestHeaders } = await import("@tanstack/react-start/server");
-  const { getAuth } = await import("./server");
-  const headers = getRequestHeaders();
-  const session = await getAuth().api.getSession({ headers });
-  if (!session?.user) {
-    throw new Error("unauthorized");
-  }
-  return {
-    user: {
-      id: session.user.id,
-      email: session.user.email,
-      name: session.user.name ?? undefined,
-    },
-  };
-}

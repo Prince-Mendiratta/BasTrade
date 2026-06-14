@@ -19,7 +19,7 @@ vi.mock("@tanstack/react-start/server", () => ({
   getRequestHeaders: () => new Headers(),
 }));
 
-import { requireOperatorSession } from "@/lib/auth/guard";
+import { requireOperatorSession } from "@/lib/auth/require-session.server";
 
 beforeEach(() => {
   getSession.mockReset();
