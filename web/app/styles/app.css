@@ -50,6 +50,15 @@
   --warning: oklch(0.72 0.16 75);
   --warning-foreground: oklch(0.26 0.05 75);
 
+  /* Chart series palette (light) — blue · green · amber · violet · red.
+     Verified to read clearly on the light card surface; distinguishable for the
+     common deuteranopia case (we also pair colour with labels/shapes). */
+  --chart-1: oklch(0.55 0.18 264);
+  --chart-2: oklch(0.62 0.16 152);
+  --chart-3: oklch(0.72 0.16 62);
+  --chart-4: oklch(0.55 0.2 300);
+  --chart-5: oklch(0.58 0.21 27);
+
   /* Floating sidebar */
   --sidebar: oklch(0.985 0.003 250);
   --sidebar-foreground: oklch(0.21 0.03 256);
@@ -102,6 +111,14 @@
   --warning: oklch(0.8 0.15 80);
   --warning-foreground: oklch(0.2 0.04 75);
 
+  /* Chart series palette (dark) — lighter, more saturated tonal variants so the
+     series stay vivid against the deep-slate card (not inverted; tuned for dark). */
+  --chart-1: oklch(0.7 0.16 264);
+  --chart-2: oklch(0.74 0.17 152);
+  --chart-3: oklch(0.8 0.15 75);
+  --chart-4: oklch(0.7 0.18 300);
+  --chart-5: oklch(0.7 0.19 25);
+
   --sidebar: oklch(0.21 0.02 257);
   --sidebar-foreground: oklch(0.93 0.01 250);
   --sidebar-primary: oklch(0.68 0.16 258);
@@ -139,6 +156,12 @@
   --color-loss-foreground: var(--loss-foreground);
   --color-warning: var(--warning);
   --color-warning-foreground: var(--warning-foreground);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
