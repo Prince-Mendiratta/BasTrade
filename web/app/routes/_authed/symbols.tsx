@@ -1,17 +1,22 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ListChecks } from "lucide-react";
-import { PagePlaceholder } from "@/components/page-placeholder";
+import { SymbolsTable } from "@/components/symbols/symbols-table";
+import { ScreenError, TableSkeleton } from "@/components/screen-state";
+import { useSymbols } from "@/lib/queries";
 
 export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
 });
 
 function SymbolsPage() {
+  const symbols = useSymbols();
+
+  if (symbols.isError) {
+    return <ScreenError error={symbols.error} onRetry={() => symbols.refetch()} />;
+  }
+
   return (
-    <PagePlaceholder
-      icon={ListChecks}
-      title="Symbols"
-      description="The tradable symbol universe — per-symbol quantity, SL%, target%, price-band guard, mode, and promote-to-live controls."
-    />
+    <div className="mx-auto max-w-6xl">
+      {symbols.data ? <SymbolsTable symbols={symbols.data} /> : <TableSkeleton rows={5} />}
+    </div>
   );
 }

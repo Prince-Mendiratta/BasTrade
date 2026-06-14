@@ -1,17 +1,22 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Settings } from "lucide-react";
-import { PagePlaceholder } from "@/components/page-placeholder";
+import { SettingsView } from "@/components/settings/settings-view";
+import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
+import { useSettings } from "@/lib/queries";
 
 export const Route = createFileRoute("/_authed/settings")({
   component: SettingsPage,
 });
 
 function SettingsPage() {
+  const settings = useSettings();
+
+  if (settings.isError) {
+    return <ScreenError error={settings.error} onRetry={() => settings.refetch()} />;
+  }
+
   return (
-    <PagePlaceholder
-      icon={Settings}
-      title="Settings"
-      description="Global rules — max-open positions, daily-loss cap, trading window, the global paper toggle, webhook secret, and the kill-switch."
-    />
+    <div className="mx-auto max-w-6xl">
+      {settings.data ? <SettingsView settings={settings.data} /> : <ScreenSkeleton rows={4} />}
+    </div>
   );
 }
