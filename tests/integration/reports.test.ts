@@ -13,7 +13,6 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
-import { auditRepo } from "../../src/store/repositories.ts";
 
 const SECRET = "shared-secret";
 const PASSWORD = "reports-pw";
@@ -62,6 +61,21 @@ function insertClosed(
     p.mode,
     p.strategyId,
   );
+}
+
+/**
+ * Insert an audit row directly with an EXPLICIT timestamp. The repo's `auditRepo.append`
+ * stamps `new Date()` (the real wall clock), which would land outside this fixture's
+ * injected-clock date window and make the skip-histogram assertion depend on the real
+ * date the suite happens to run. Stamping the fixture's own NOW keeps the test deterministic.
+ */
+function insertAudit(
+  db: Database,
+  a: { ts: string; type: string; decision: string | null; reason: string | null },
+): void {
+  db.query(
+    "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms) VALUES (?, ?, NULL, ?, ?, NULL)",
+  ).run(a.ts, a.type, a.decision, a.reason);
 }
 
 describe("Reports API (J.3)", () => {
@@ -304,10 +318,12 @@ describe("Reports API (J.3)", () => {
   });
 
   it("system report tallies the skip-reason histogram from audit rows", async () => {
-    // Seed two audit rows that look like skip decisions.
-    auditRepo.append(db, "decision", null, "SKIP", "duplicate");
-    auditRepo.append(db, "decision", null, "SKIP", "duplicate");
-    auditRepo.append(db, "decision", null, "SKIP", "bad_secret");
+    // Seed audit rows that look like skip decisions, stamped inside the queried window
+    // (the fixture clock NOW = 2026-05-23, within from=2026-05-22 / to=2026-05-24).
+    const ts = NOW.toISOString();
+    insertAudit(db, { ts, type: "decision", decision: "SKIP", reason: "duplicate" });
+    insertAudit(db, { ts, type: "decision", decision: "SKIP", reason: "duplicate" });
+    insertAudit(db, { ts, type: "decision", decision: "SKIP", reason: "bad_secret" });
 
     const res = await authed("/api/reports/system?from=2026-05-22&to=2026-05-24");
     const body = (await res.json()) as {
