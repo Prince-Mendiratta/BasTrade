@@ -1,9 +1,16 @@
-// Batch B3.3 — One-off backtest runner CLI (NOT wired into the production server).
+// Batch B3.3 / B3.4 — One-off backtest runner CLI (NOT wired into the production server).
 //
-// Replays last Friday's KK-strategy confirmed-BUY (Condition 3) signals through the SAME pure
-// decide() engine the live system uses, simulates BasTrade's locked 1% SL / 2% target exits
-// (+ EOD square-off) over last Friday's REAL 1-minute Angel candles, and prints a system-vs-
-// strategy report to the console + a markdown/JSON artifact.
+// Replays the KK-strategy confirmed-BUY (Condition 3) signals through the SAME pure decide()
+// engine the live system uses, simulates BasTrade's locked 1% SL / 2% target exits (+ EOD
+// square-off) over the REAL 1-minute Angel candles, and prints a system-vs-strategy report to
+// the console + a markdown/JSON artifact.
+//
+// B3.4 — DATE RANGE: pass --from / --to (or --date for a single day) and the runner replays each
+// in-window trading day that has >= 1 BUY signal with FRESH day-state (capital re-confirmed,
+// daily-loss-halt off, lockout cleared, no overnight positions) — exactly like live MIS EOD
+// square-off — then aggregates across days (cross-day equity-curve drawdown, per-day-tagged
+// trade rows). Days with no signals fetch no candles; a day's candle-fetch failure is logged +
+// counted, never aborting the whole run. See src/backtest/multiday.ts.
 //
 // ⚠️ READ-ONLY: this tool mints a session and fetches historical candles. It NEVER places an
 // order, never touches the order manager, the webhook, or the DB. It is a validation harness.
@@ -23,7 +30,7 @@
 // ── Usage ───────────────────────────────────────────────────────────────────────────────
 //   bun run scripts/backtest-run.ts \
 //     --symbols RELIANCE \
-//     --date 2026-06-12 \
+//     --from 2026-05-13 --to 2026-06-12 \      # or: --date 2026-06-12 (single day; from=to)
 //     --trades ./data/backtest/reliance-trades.csv \
 //     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
 //     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest]
@@ -44,8 +51,9 @@ import { generateSession } from "../src/broker/session.ts";
 import { totp } from "../src/broker/totp.ts";
 import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
 import { fetchDayCandles, CANDLE_DATA_PATH, type Candle, type CandleInterval } from "../src/broker/candles.ts";
-import { parseTradeList, type StrategyTrade } from "../src/backtest/ingest.ts";
-import { replay, type BacktestSignal } from "../src/backtest/replay.ts";
+import { parseTradeList, type DroppedShort, type StrategyTrade } from "../src/backtest/ingest.ts";
+import { type BacktestSignal } from "../src/backtest/replay.ts";
+import { istDateOf, replayMultiDay, type DayCandleFetch } from "../src/backtest/multiday.ts";
 import {
   buildReport,
   renderReportConsole,
@@ -57,7 +65,9 @@ import type { Settings, SymbolConfig } from "../src/engine/types.ts";
 // ── Arg parsing ─────────────────────────────────────────────────────────────────────────
 interface Args {
   symbols: string[];
-  date: string;
+  /** Inclusive date window (IST), "YYYY-MM-DD". `from === to` for a single day. */
+  from: string;
+  to: string;
   trades: string[];
   timeframe: CandleInterval;
   qty: number;
@@ -82,13 +92,20 @@ function parseArgs(argv: readonly string[]): Args {
   }
   const symbols = splitList(m.get("symbols") ?? "");
   const trades = splitList(m.get("trades") ?? "");
+  // --date is back-compat for a single day (from === to); --from/--to define a range.
   const date = m.get("date") ?? "";
+  const from = m.get("from") ?? date;
+  const to = m.get("to") ?? date;
 
-  if (symbols.length === 0 || date === "" || trades.length === 0) {
+  if (symbols.length === 0 || from === "" || to === "" || trades.length === 0) {
     fail(
-      "Missing required args. Need --symbols, --date (YYYY-MM-DD), and --trades (path).\n" +
-        "  e.g. bun run scripts/backtest-run.ts --symbols RELIANCE --date 2026-06-12 --trades ./reliance-trades.csv",
+      "Missing required args. Need --symbols, a date (--date OR --from/--to, YYYY-MM-DD), and --trades (path).\n" +
+        "  single day:  bun run scripts/backtest-run.ts --symbols RELIANCE --date 2026-06-12 --trades ./reliance.csv\n" +
+        "  date range:  bun run scripts/backtest-run.ts --symbols RELIANCE --from 2026-05-13 --to 2026-06-12 --trades ./reliance.csv",
     );
+  }
+  if (from > to) {
+    fail(`--from (${from}) must be on or before --to (${to}).`);
   }
   if (trades.length !== symbols.length) {
     fail(
@@ -98,7 +115,8 @@ function parseArgs(argv: readonly string[]): Args {
   }
   return {
     symbols,
-    date,
+    from,
+    to,
     trades,
     timeframe: (m.get("timeframe") ?? "ONE_MINUTE") as CandleInterval,
     qty: num(m.get("qty"), 1),
@@ -112,6 +130,11 @@ function parseArgs(argv: readonly string[]): Args {
     maxDailyLoss: num(m.get("max-daily-loss"), 10_000),
     out: m.get("out") ?? "./data/backtest",
   };
+}
+
+/** True if `date` ("YYYY-MM-DD") is inside the inclusive window [from, to]. */
+function inWindow(date: string, from: string, to: string): boolean {
+  return date >= from && date <= to;
 }
 
 function splitList(s: string): string[] {
@@ -139,7 +162,8 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log(`[backtest] symbols=${args.symbols.join(",")} date=${args.date} timeframe=${args.timeframe}`);
+  const rangeLabel = args.from === args.to ? args.from : `${args.from}..${args.to}`;
+  console.log(`[backtest] symbols=${args.symbols.join(",")} range=${rangeLabel} timeframe=${args.timeframe}`);
 
   // 1. Mint a session and hold the JWT in-memory (same auth path as src/bootstrap.ts, minus the DB).
   let jwt = "";
@@ -164,12 +188,13 @@ async function main(): Promise<void> {
     cachePath: config.angel.instrumentMasterCachePath,
   }).catch((e) => fail(`could not load instrument master: ${msgOf(e)}`));
 
-  // 3. Per symbol: fetch candles + parse its trade list.
-  const candlesBySymbol: Record<string, Candle[]> = {};
+  // 3. Per symbol: parse its trade list (candles are fetched per-day inside the day loop). We
+  //    window the strategy baseline + dropped-shorts to [from, to] so they line up with the
+  //    BasTrade replay (which only replays in-window days).
   const configsBySymbol: Record<string, SymbolConfig> = {};
   let allSignals: BacktestSignal[] = [];
   const strategyTrades: StrategyTrade[] = [];
-  let shortsDropped = 0;
+  const droppedShorts: DroppedShort[] = [];
 
   for (let i = 0; i < args.symbols.length; i++) {
     const symbol = args.symbols[i]!;
@@ -188,26 +213,6 @@ async function main(): Promise<void> {
       paperMode: false,
     };
 
-    // Fetch this symbol's day candles (B1). Surface a clear, actionable error on failure.
-    console.log(`[backtest] fetching ${args.timeframe} candles for ${symbol} on ${args.date}…`);
-    let candles: Candle[];
-    try {
-      candles = await fetchDayCandles({ rest, resolver, symbol, date: args.date, interval: args.timeframe });
-    } catch (e) {
-      fail(
-        `candle fetch failed for ${symbol}: ${msgOf(e)}\n` +
-          `  Most likely cause: the historical-candle endpoint/interval constants are unconfirmed.\n` +
-          `  Verify CANDLE_DATA_PATH ("${CANDLE_DATA_PATH}") and the interval token ("${args.timeframe}")\n` +
-          `  against the live SmartAPI portal, then re-run. (src/broker/candles.ts)`,
-      );
-    }
-    if (candles.length === 0) {
-      console.warn(`[backtest] WARNING: 0 candles returned for ${symbol} on ${args.date} — was it a trading day? Continuing.`);
-    } else {
-      console.log(`[backtest] ${symbol}: ${candles.length} candles (${candles[0]!.timestamp} … ${candles.at(-1)!.timestamp})`);
-    }
-    candlesBySymbol[symbol] = candles;
-
     // Parse this symbol's trade list (B3.1).
     let csv: string;
     try {
@@ -221,14 +226,20 @@ async function main(): Promise<void> {
     } catch (e) {
       fail(`trade-list parse failed for ${symbol} ("${tradesPath}"): ${msgOf(e)}`);
     }
-    console.log(`[backtest] ${symbol}: ${parsed.longCount} long entries, ${parsed.shortsDropped} shorts dropped`);
-    allSignals = allSignals.concat(parsed.signals);
-    strategyTrades.push(...parsed.strategyTrades);
-    shortsDropped += parsed.shortsDropped;
-  }
 
-  // Replay processes signals in chronological order across all symbols.
-  allSignals.sort((a, b) => new Date(a.barTime).getTime() - new Date(b.barTime).getTime());
+    // Window everything to [from, to]: BUY signals by their entry day, strategy baseline by its
+    // entry day, dropped shorts by their entry day.
+    const winSignals = parsed.signals.filter((s) => inWindow(istDateOf(s.barTime), args.from, args.to));
+    const winStrat = parsed.strategyTrades.filter((t) => inWindow(istDateOf(t.entryTime), args.from, args.to));
+    const winShorts = parsed.droppedShorts.filter((d) => d.entryTime !== "" && inWindow(istDateOf(d.entryTime), args.from, args.to));
+    console.log(
+      `[backtest] ${symbol}: ${parsed.longCount} long entries / ${parsed.shortsDropped} shorts total; ` +
+        `in window [${rangeLabel}]: ${winSignals.length} long, ${winShorts.length} short.`,
+    );
+    allSignals = allSignals.concat(winSignals);
+    strategyTrades.push(...winStrat);
+    droppedShorts.push(...winShorts);
+  }
 
   // 4. Trader-confirmed settings (single-lane LIVE replay; globalPaperMode MUST be false — see replay.ts).
   const settings: Settings = {
@@ -247,22 +258,57 @@ async function main(): Promise<void> {
       `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"})`,
   );
 
-  // 5. Run the replay (B2) and build the report (B3.2).
-  console.log("[backtest] running replay through decide()…");
-  const result = replay({
-    date: args.date,
+  // 5. Run the date-range replay (B3.4): one fresh-state single-day replay() per in-window day
+  //    with >= 1 BUY signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
+  //    failure is logged + counted and that day's symbol is skipped (the run never aborts).
+  console.log(`[backtest] replaying through decide() across in-window trading days…`);
+  const candleCache = new Map<string, Candle[]>();
+  const getDayCandles = async (symbol: string, date: string): Promise<DayCandleFetch> => {
+    const key = `${symbol} ${date}`;
+    const cached = candleCache.get(key);
+    if (cached) return { ok: true, candles: cached };
+    try {
+      console.log(`[backtest] fetching ${args.timeframe} candles for ${symbol} on ${date}…`);
+      const candles = await fetchDayCandles({ rest, resolver, symbol, date, interval: args.timeframe });
+      candleCache.set(key, candles);
+      if (candles.length === 0) {
+        console.warn(`[backtest] WARNING: 0 candles for ${symbol} on ${date} — holiday/half-day? Treating as fetch failure for that day.`);
+        return { ok: false, error: "0 candles returned (likely a non-trading day)" };
+      }
+      console.log(`[backtest] ${symbol} ${date}: ${candles.length} candles (${candles[0]!.timestamp} … ${candles.at(-1)!.timestamp})`);
+      return { ok: true, candles };
+    } catch (e) {
+      const error = msgOf(e);
+      console.warn(
+        `[backtest] WARNING: candle fetch failed for ${symbol} on ${date}: ${error} — skipping that day's signals, continuing.\n` +
+          `  (If EVERY day fails, verify CANDLE_DATA_PATH "${CANDLE_DATA_PATH}" + interval "${args.timeframe}" in src/broker/candles.ts.)`,
+      );
+      return { ok: false, error };
+    }
+  };
+
+  const multi = await replayMultiDay({
+    from: args.from,
+    to: args.to,
     signals: allSignals,
-    candlesBySymbol,
     configsBySymbol,
     settings,
     capitalConfirmed: true,
+    getDayCandles,
   });
+  console.log(
+    `[backtest] replayed ${multi.tradingDays} trading day(s); ` +
+      `candle-fetch failures: ${multi.candleFetchFailures.length}` +
+      (multi.candleFetchFailures.length > 0
+        ? ` (${multi.candleFetchFailures.map((f) => `${f.symbol}@${f.date}`).join(", ")})`
+        : ""),
+  );
 
   const report: BacktestReport = buildReport({
-    replay: result,
+    replay: multi.merged,
     strategyTrades,
-    shortsDropped,
-    date: args.date,
+    shortsDropped: droppedShorts.length,
+    date: rangeLabel,
     symbols: args.symbols,
     maxDailyLoss: args.maxDailyLoss,
   });
@@ -271,12 +317,40 @@ async function main(): Promise<void> {
   const console_ = renderReportConsole(report);
   console.log("\n" + console_ + "\n");
 
+  // Per-day breakdown line so a multi-day run is auditable at a glance.
+  if (multi.days.length > 0) {
+    console.log("[backtest] per-day breakdown:");
+    for (const d of multi.days) {
+      const taken = d.result ? d.result.outcomes.filter((o) => o.kind === "trade").length : 0;
+      const pnl = d.result ? d.result.outcomes.reduce((a, o) => a + (o.kind === "trade" ? o.pnl : 0), 0) : 0;
+      console.log(
+        `  ${d.date}: signals=${d.signalCount} trades=${taken} dayPnl=₹${pnl.toFixed(2)}` +
+          (d.failedSymbols.length > 0 ? ` failed=[${d.failedSymbols.join(",")}]` : ""),
+      );
+    }
+  }
+
   mkdirSync(args.out, { recursive: true });
-  const stamp = `${args.date}_${args.symbols.join("-")}`;
+  const stamp = `${args.from}_${args.to}_${args.symbols.join("-")}`;
   const mdPath = join(args.out, `report_${stamp}.md`);
   const jsonPath = join(args.out, `report_${stamp}.json`);
+  // Persist the per-day breakdown + fetch failures alongside the aggregate report in JSON.
+  const jsonArtifact = {
+    ...report,
+    range: { from: args.from, to: args.to },
+    tradingDays: multi.tradingDays,
+    candleFetchFailures: multi.candleFetchFailures,
+    perDay: multi.days.map((d) => ({
+      date: d.date,
+      symbols: d.symbols,
+      signalCount: d.signalCount,
+      failedSymbols: d.failedSymbols,
+      trades: d.result ? d.result.outcomes.filter((o) => o.kind === "trade").length : 0,
+      netPnl: d.result ? d.result.outcomes.reduce((a, o) => a + (o.kind === "trade" ? o.pnl : 0), 0) : 0,
+    })),
+  };
   writeFileSync(mdPath, renderReportMarkdown(report));
-  writeFileSync(jsonPath, JSON.stringify(report, null, 2));
+  writeFileSync(jsonPath, JSON.stringify(jsonArtifact, null, 2));
   console.log(`[backtest] wrote ${mdPath}`);
   console.log(`[backtest] wrote ${jsonPath}`);
 }

@@ -57,6 +57,13 @@ export interface ParseTradeListOptions {
   strategyId?: string | null;
 }
 
+/** A SHORT round-trip dropped by the long-only filter, kept only for date-window reporting. */
+export interface DroppedShort {
+  tradeNo: string;
+  /** IST-normalized entry timestamp (empty if the export had no entry leg for the short). */
+  entryTime: string;
+}
+
 export interface ParseTradeListResult {
   /** LONG entries as BasTrade BUY signals, sorted chronologically by entry time. */
   signals: BacktestSignal[];
@@ -66,6 +73,11 @@ export interface ParseTradeListResult {
   longCount: number;
   /** Count of SHORT round-trips dropped (long-only v1). */
   shortsDropped: number;
+  /**
+   * The SHORT round-trips that were dropped, each with its IST entry time — so a multi-day
+   * runner can count how many fell inside a date window. `droppedShorts.length === shortsDropped`.
+   */
+  droppedShorts: DroppedShort[];
 }
 
 /** A single export row, decomposed into the logical fields we consume. */
@@ -120,11 +132,12 @@ export function parseTradeList(
   }
 
   const strategyTrades: StrategyTrade[] = [];
-  let shortsDropped = 0;
+  const droppedShorts: DroppedShort[] = [];
   for (const [tradeNo, slot] of byTrade) {
     if (slot.direction === "short") {
       // A short round-trip is counted as dropped once (regardless of which legs are present).
-      shortsDropped++;
+      // Keep its IST entry time so a date-windowed runner can count shorts within [from,to].
+      droppedShorts.push({ tradeNo, entryTime: slot.entry ? toIstTimestamp(slot.entry.time) : "" });
       continue;
     }
     const { entry, exit } = slot;
@@ -162,7 +175,8 @@ export function parseTradeList(
     signals,
     strategyTrades,
     longCount: strategyTrades.length,
-    shortsDropped,
+    shortsDropped: droppedShorts.length,
+    droppedShorts,
   };
 }
 
