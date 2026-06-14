@@ -122,3 +122,64 @@ describe("parseTradeList — TradingView Strategy Tester export", () => {
     expect(keys.size).toBe(r.signals.length);
   });
 });
+
+// ── REAL TradingView export format (the actual file we now have) ──────────────────────────
+// The real "List of Trades" export differs from the assumed columns:
+//   • a UTF-8 BOM precedes the first header cell;
+//   • the id column is "Trade number" (not "Trade #");
+//   • the timestamp column is "Date and time" (not "Date/Time");
+//   • Type values are lowercase ("Entry long" / "Exit long" / "Entry short" / "Exit short");
+//   • the quantity column is "Size (qty)" (not "Quantity"/"Contracts");
+//   • the P&L column is "Net PnL INR" (not "Net P&L"/"Profit");
+//   • each round-trip lists its EXIT row BEFORE its ENTRY row.
+// This slice is copied verbatim from KK_..._NSE_KALYANKJIL_2026-06-15.csv (header + a long
+// round-trip, a short round-trip, and the 2026-06-12 long), prefixed with the real ﻿ BOM.
+const REAL_HEADER =
+  "﻿Trade number,Type,Date and time,Signal,Price INR,Size (qty),Size (value),Net PnL INR,Net PnL %,Favorable excursion INR,Favorable excursion %,Adverse excursion INR,Adverse excursion %,Cumulative PnL INR,Cumulative PnL %";
+const REAL_CSV = [
+  REAL_HEADER,
+  // Trade 1 (long) — exit row listed BEFORE entry row.
+  `1,Exit long,2025-05-15 14:30,BUY EXIT,553.15,18,9909,47.7,0.48,87.3,0.88,-3.6,-0.04,47.7,0.05`,
+  `1,Entry long,2025-05-15 13:35,BUY,550.5,18,9909,47.7,0.48,87.3,0.88,-3.6,-0.04,47.7,0.05`,
+  // Trade 4 (short) — dropped from BasTrade signals, counted in shortsDropped.
+  `4,Exit short,2025-05-19 15:25,SELL EXIT,560.85,17,9483.45,-51,-0.54,3.4,0.04,-51,-0.54,-32.2,-0.03`,
+  `4,Entry short,2025-05-19 14:45,SELL,557.85,17,9483.45,-51,-0.54,3.4,0.04,-51,-0.54,-32.2,-0.03`,
+  // Trade 264 (long) — the 2026-06-12 14:20 @ 342.95 BUY (exit row first).
+  `264,Exit long,2026-06-12 15:25,Open,345.2,29,9945.55,65.25,0.66,81.2,0.82,-36.25,-0.36,385.25,0.39`,
+  `264,Entry long,2026-06-12 14:20,BUY,342.95,29,9945.55,65.25,0.66,81.2,0.82,-36.25,-0.36,385.25,0.39`,
+].join("\n");
+
+describe("parseTradeList — REAL TradingView export columns (BOM, lowercase types, exit-first)", () => {
+  it("parses the BOM-prefixed real header and extracts LONG entries (shorts dropped + counted)", () => {
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+
+    // Two long round-trips → two BUY signals; the one short is dropped.
+    expect(r.signals).toHaveLength(2);
+    expect(r.longCount).toBe(2);
+    expect(r.shortsDropped).toBe(1);
+    expect(r.signals.every((s) => s.action === "BUY")).toBe(true);
+    expect(r.signals.every((s) => s.symbol === "KALYANKJIL")).toBe(true);
+  });
+
+  it("extracts the 2026-06-12 14:20 @ 342.95 BUY from an exit-before-entry pair", () => {
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+    const jun12 = r.signals.find((s) => s.barTime.startsWith("2026-06-12"));
+    expect(jun12).toBeDefined();
+    expect(jun12!.price).toBe(342.95);
+    expect(jun12!.barTime).toBe("2026-06-12T14:20:00+05:30"); // entry leg, IST-normalized
+    expect(jun12!.action).toBe("BUY");
+  });
+
+  it("reads qty from 'Size (qty)' and net P&L from 'Net PnL INR' for the long baseline", () => {
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+    const t264 = r.strategyTrades.find((t) => t.tradeNo === "264");
+    expect(t264).toBeDefined();
+    expect(t264!.qty).toBe(29); // Size (qty)
+    expect(t264!.pnl).toBe(65.25); // Net PnL INR
+    expect(t264!.entryPrice).toBe(342.95);
+    expect(t264!.exitPrice).toBe(345.2);
+    const t1 = r.strategyTrades.find((t) => t.tradeNo === "1");
+    expect(t1!.qty).toBe(18);
+    expect(t1!.pnl).toBe(47.7);
+  });
+});

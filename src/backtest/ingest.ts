@@ -11,24 +11,26 @@
 // It does no I/O (the runner reads the file and hands us the text) and is not wired into the
 // production server.
 //
-// ── Expected TradingView "List of Trades" export columns (TOLERANT parser) ────────────────
-// TradingView exports one ROW per leg, keyed by a `Type` column whose value is one of
-//   "Entry Long" | "Exit Long" | "Entry Short" | "Exit Short"
-// The entry row and exit row of one round-trip share a `Trade #`. Columns we read (header
-// matching is case-insensitive, whitespace-trimmed, and ignores the currency suffix):
-//   • Trade #                      — round-trip id (pairs an Entry row with its Exit row)
-//   • Type                         — Entry/Exit × Long/Short (drives long-only filtering)
-//   • Date/Time                    — IST timestamp of that leg (entry → signal barTime)
-//   • Price[ <ccy>]                — fill price; header may be "Price", "Price INR", "Price USD"
-//   • Quantity / Contracts / Qty   — shares/contracts (strategy baseline only)
-//   • [Net ]P&L|Profit[ <ccy>]     — round-trip net P&L (carried on the EXIT row)
+// ── TradingView "List of Trades" export columns (TOLERANT parser) ─────────────────────────
+// TradingView exports one ROW per leg, keyed by a `Type` column whose value (case-insensitive)
+// is one of "Entry long" | "Exit long" | "Entry short" | "Exit short". The entry row and exit
+// row of one round-trip share a trade id, and — in the REAL export — the EXIT row is listed
+// BEFORE its ENTRY row, so legs are paired by id and identified by `Type`, never by row order.
+// Header matching is case-insensitive, whitespace-trimmed, strips a leading UTF-8 BOM, and
+// ignores the currency suffix. The logical columns and their accepted header aliases:
+//   • Trade #  | Trade number                  — round-trip id (pairs Entry with Exit)
+//   • Type                                      — Entry/Exit × long/short (long-only filter)
+//   • Date/Time | Date and time                 — IST timestamp of that leg (entry → barTime)
+//   • Price[ <ccy>] (e.g. "Price INR")          — fill price
+//   • Quantity | Qty | Contracts | Size (qty)   — shares/contracts (strategy baseline only)
+//   • [Net ](P&L|PnL|Profit)[ <ccy>]            — round-trip net P&L (carried on the EXIT row);
+//                                                  e.g. "Net PnL INR" (the "%" twin is ignored)
 // A required column that is absent throws an error naming it, so a mismatched export fails
-// loudly (the real export is the confirmation — flag clearly if the columns differ).
+// loudly.
 //
-// ⚠️ CONFIRM AGAINST THE REAL EXPORT: TradingView occasionally renames headers (e.g. "Profit"
-// vs "Net Profit", "Contracts" vs "Quantity") and the timestamp formatting depends on the
-// chart's session/timezone. The header resolver below is deliberately broad; if a real export
-// still fails, the thrown error names the missing logical column to fix.
+// The aliases above were confirmed against the REAL NSE/KALYANKJIL export (which adds a BOM,
+// uses lowercase Type values, and lists the exit leg first). The resolver stays deliberately
+// broad; if a future export still fails, the thrown error names the missing logical column.
 
 import type { BacktestSignal } from "./replay.ts";
 
@@ -175,17 +177,35 @@ interface ColumnIndex {
 
 /** Locate the columns we need by tolerant header matching; throw naming any missing required one. */
 function resolveColumns(header: readonly string[]): ColumnIndex {
-  const norm = header.map((h) => h.trim().toLowerCase());
+  // The real export prefixes the first header cell with a UTF-8 BOM (U+FEFF); strip it so the
+  // first column ("Trade number") matches. Then trim/lowercase for case-insensitive matching.
+  const norm = header.map((h) => h.replace(/^﻿/, "").trim().toLowerCase());
   const find = (pred: (h: string) => boolean): number => norm.findIndex(pred);
 
-  const tradeNo = find((h) => h.startsWith("trade #") || h === "trade#" || h === "trade no" || h === "#");
-  const type = find((h) => h === "type");
-  const time = find((h) => h.startsWith("date/time") || h === "date" || h === "time" || h === "datetime");
-  const price = find((h) => h === "price" || h.startsWith("price "));
-  const qty = find(
-    (h) => h === "quantity" || h === "qty" || h === "contracts" || h.startsWith("quantity") || h.startsWith("contracts"),
+  // Trade id: assumed "Trade #" / variants, plus the REAL export's "Trade number".
+  const tradeNo = find(
+    (h) =>
+      h.startsWith("trade #") || h === "trade#" || h === "trade no" || h === "trade number" || h === "#",
   );
-  // Profit / P&L / Net P&L, with or without a currency suffix.
+  const type = find((h) => h === "type");
+  // Timestamp: assumed "Date/Time" / variants, plus the REAL export's "Date and time".
+  const time = find(
+    (h) =>
+      h.startsWith("date/time") || h === "date and time" || h === "date" || h === "time" || h === "datetime",
+  );
+  const price = find((h) => h === "price" || h.startsWith("price "));
+  // Quantity: assumed "Quantity"/"Qty"/"Contracts", plus the REAL export's "Size (qty)".
+  const qty = find(
+    (h) =>
+      h === "quantity" ||
+      h === "qty" ||
+      h === "contracts" ||
+      h === "size (qty)" ||
+      h.startsWith("quantity") ||
+      h.startsWith("contracts"),
+  );
+  // Profit / P&L / Net P&L (assumed), plus the REAL export's "Net PnL INR" — with or without a
+  // currency suffix. (The "%" columns like "Net PnL %" are excluded: handled by suffix matching.)
   const pnl = find(
     (h) =>
       h === "profit" ||
@@ -193,19 +213,25 @@ function resolveColumns(header: readonly string[]): ColumnIndex {
       h === "p&l" ||
       h.startsWith("p&l") ||
       h.startsWith("net p&l") ||
-      h.startsWith("net profit"),
+      h.startsWith("net profit") ||
+      h === "net pnl" ||
+      h.startsWith("net pnl inr") ||
+      (h.startsWith("net pnl") && !h.includes("%")) ||
+      h === "pnl" ||
+      (h.startsWith("pnl") && !h.includes("%")),
   );
 
   const missing: string[] = [];
-  if (tradeNo < 0) missing.push("Trade #");
+  if (tradeNo < 0) missing.push("Trade # / Trade number");
   if (type < 0) missing.push("Type");
-  if (time < 0) missing.push("Date/Time");
+  if (time < 0) missing.push("Date/Time / Date and time");
   if (price < 0) missing.push("Price");
   if (missing.length > 0) {
     throw new Error(
       `parseTradeList: missing required column(s): ${missing.join(", ")}. ` +
-        `Got header [${header.map((h) => h.trim()).join(", ")}]. ` +
-        `Expected a TradingView "List of Trades" export (Trade #, Type, Date/Time, Price[, Quantity, Net P&L]).`,
+        `Got header [${header.map((h) => h.replace(/^﻿/, "").trim()).join(", ")}]. ` +
+        `Expected a TradingView "List of Trades" export ` +
+        `(Trade #/Trade number, Type, Date/Time/Date and time, Price[, Size (qty), Net PnL]).`,
     );
   }
   return { tradeNo, type, time, price, qty, pnl };
