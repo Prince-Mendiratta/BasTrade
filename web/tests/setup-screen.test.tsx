@@ -65,8 +65,8 @@ describe("CapitalForm", () => {
 
   it("shows a success result for the confirmed lane", () => {
     renderForm({ result: { amount: 100000, mode: "paper" } });
-    expect(screen.getByText(/confirmed/i)).toBeInTheDocument();
-    expect(screen.getByText(/paper/i)).toBeInTheDocument();
+    // The success line names the amount + the confirmed lane.
+    expect(screen.getByText(/confirmed .* paper lane/i)).toBeInTheDocument();
   });
 
   it("surfaces a core error", () => {
@@ -99,7 +99,8 @@ describe("GenerateSessionCard", () => {
 
   it("renders a success state", () => {
     renderCard({ status: "success", message: "Session generated at 09:01.", sessionValid: true });
-    expect(screen.getByText(/session generated/i)).toBeInTheDocument();
+    // The exact success message (the AlertTitle also says "Session generated").
+    expect(screen.getByText(/session generated at 09:01/i)).toBeInTheDocument();
   });
 
   it("renders the Angel error message on failure", () => {
