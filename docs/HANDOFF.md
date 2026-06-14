@@ -1,444 +1,264 @@
-# BasTrade — Orchestrator Handoff (v3)
+# BasTrade — Orchestrator Handoff (v4)
 
-**Last session ended:** 14 June 2026.
-**Read this BEFORE doing anything else.** You are taking over as the orchestrator of this build from the prior session's agent. You start with zero conversation history with Prince. Everything you need is in this repo + this document; if you can't find it here, ask Prince rather than guess.
+**Last session ended:** 15 June 2026.
+**Read this IN FULL before doing anything else.** You are taking over as the orchestrator of this build. You own the *entire* process — brainstorm, plan, dispatch subagents, loop fixes, deploy, keep it moving — not just the next task. You start with **zero conversation history**; everything you need is in this repo + this document. If something isn't here, ask Prince rather than guess.
 
-> **What's changed since v2 (24 May 2026):** Batch J final review was run → it found 1 Critical (paper P&L bleeding to live counters via the reconciler) + 6 Important. That spawned **Batch K**, a 5-task fix-up batch — Critical + 5 of the 6 Importants are sealed; I6 (cross-lane lockout) is documented-as-intentional. Phase 4 is now code-complete and approved. After code-complete, the session pivoted to **operator enablement** — a paper-run deploy plan tailored to Prince's state, a `scripts/seed-demo.ts` that fills the dashboard with realistic data, and a non-technical `docs/trader-review.md` document Prince is sharing with his dad (and his dad's trader friends) for sign-off. **The next move is gated on trader feedback, not more code.**
+> **What changed since v3 (14 June 2026):** v3 was written on Prince's laptop for the path `/Users/princemendiratta/...`. **This session ran entirely on the production VM itself**, and we went from "code-complete, waiting on trader feedback" to a **fully deployed, live system** plus a **rebuilt dashboard** and a **working backtest**. Specifically, this session: (1) deployed the core live behind HTTPS; (2) on Prince's direction, **rebuilt the dashboard as a TanStack Start app** (lean-core + control-plane) and cut it over live; (3) restyled it to the **Wise design system**; (4) built a **historical backtest** and ran a **30-day KALYANKJIL** comparison; (5) wrote a **trader-facing report** for Prince's dad. All paths, infra facts, and pending items below are current as of session end.
+
+---
+
+## 0. The single most important orientation facts
+
+- **You are on the production VM** (`prince-remote-dev`, Azure Central India, static IP `20.219.30.202`). This box *is* prod. Be careful — real services are running here.
+- **Project root: `/home/prince/BasTrade`** (a standalone git repo). Memory: `/home/prince/.claude/projects/-home-prince-BasTrade/memory/`.
+- **The system is LIVE** at `https://bastrade.prin.se` (Practice/paper mode — no real money yet). Two systemd services run it (see §7).
+- **Nothing is pushed to `origin` this session.** `main` is ~7 commits ahead of `origin/main`, and the two feature branches are **local-only**. Pushing/merging is pending (Prince's call — see §10).
+- **There are 3 active git lines** (see §6): `main`, and two worktrees on feature branches that are NOT yet merged. The live dashboard is currently served *from a worktree* (unusual — see §12).
 
 ---
 
 ## 1. Who you are, who Prince is, who the trader is
 
-- **You** are the orchestrator: you brainstorm with Prince, write plans, dispatch implementer + reviewer subagents in batches, loop fixes back, and keep the project moving. You own the *whole* process, not just one task. You make documented decisions when they are yours to make; you ask Prince when they aren't.
-- **Prince** is a software engineer. He lightly dabbles in trading but is NOT the trading expert. He owns all the tech decisions (broker SDKs, architecture, code quality). He has been decisive, prefers momentum over endless clarification, and dislikes (a) skipping reviews on money paths, (b) jumping to implementation without alignment, and (c) being asked questions whose answer is sitting in the codebase.
-- **Prince's dad** is the actual end user — a working trader. Trading-logic decisions (sizing, stop-loss, exits, shorting, re-entry, capital limits, etc.) belong to him. The dad signed off on the v1 rules captured in `docs/specs/trading-decisions.md`. Do NOT silently assume defaults on trading-behaviour questions — surface them for dad's review. The trader-facing review doc (`docs/trader-review.md`) is the channel for that.
+- **You** are the orchestrator. You make documented decisions when they're yours (tech, architecture, code quality, process); you ask Prince when they aren't.
+- **Prince** is a software engineer. He owns tech decisions, is decisive, prefers momentum over endless clarification, and dislikes (a) skipping reviews on money/decision paths, (b) jumping to implementation without alignment, (c) being asked things whose answer is in the codebase. This session he was hands-on (gave directions like "use TanStack Start", "use Better Auth", "always prefer background subagents") and pulled you into the deploy.
+- **Prince's dad** is the actual end user — a working trader. **Trading-logic decisions are his** (shorting, exits, sizing, re-entry, symbol universe, capital, lockout). Surface these for his review; never silently assume. Trader-facing material uses **trader vocabulary** (SL, target, drawdown, lockout, MIS, ATR, EMA) — never tech vocabulary. Templates: `docs/trader-review.md` and `docs/trader-update-2026-06-15.md`.
 
 ---
 
 ## 2. What BasTrade is
 
-An automated trading bridge: **TradingView Pine indicators → webhook → Bun/TypeScript server → Angel One (SmartAPI) → real orders on Indian equity**. Entry-only, long-only, MIS + CNC. The whole live system can also be run in **paper mode** (real signals, real LTP feed, simulated fills) with per-symbol promotion to live.
+An automated trading bridge: **TradingView Pine alerts → a Bun/TypeScript core daemon → Angel One (SmartAPI) → real orders on Indian equity**. Entry-only, long-only, MIS + CNC. The whole system runs in **paper mode** (real signals, real LTP feed, simulated fills) with per-symbol promotion to live.
 
-The bridge lives at: `/Users/princemendiratta/Documents/startup/pinescript-agents/BasTrade` — a **separate git repo** nested inside the original Pine starter repo (and gitignored from the parent). Always operate on `BasTrade/`, never the parent. The repo is pushed to **`git@github.com:Prince-Mendiratta/BasTrade.git`**.
-
-Companion side: `BasTrade/pine/` carries the Pine v6 docs and the trader's indicator scripts — that's the **signal side**, separate from the bridge. Coupled only by the webhook contract in `docs/specs/design-spec.md` §5.
+**As of this session it is deployed and live** on the VM, controlled from a TanStack Start dashboard at `https://bastrade.prin.se`.
 
 ---
 
-## 3. The locked v1 trading rules (do NOT change without dad's sign-off)
-
-From `docs/specs/trading-decisions.md` + design-spec §6 (unchanged this session):
+## 3. The locked v1 trading rules (do NOT change without the dad's sign-off)
 
 | Rule | Value |
 |---|---|
-| Instruments | Equity only — Intraday (MIS→INTRADAY) + Delivery (CNC→DELIVERY). NO F&O. |
-| Symbol gate | Approved list with per-symbol on/off toggle |
+| Instruments | Equity only — MIS (INTRADAY) + CNC (DELIVERY). No F&O. |
+| Symbol gate | Approved list + per-symbol on/off |
 | Sizing | Fixed shares per symbol |
-| Stop-loss | Fixed %, default 1% per symbol |
-| Target | Fixed %, 2% per symbol |
+| Stop-loss | Fixed %, default 1% |
+| Target | Fixed %, 2% |
 | Order type | MARKET entry, SL-M stop, LIMIT target |
-| Exits | Only SL or target hit (+ MIS auto EOD square-off). **TradingView never sends sell signals.** |
-| Direction | **Long only** (no shorting, no reversal/flip) |
-| Re-entry | After a stop-loss exit, that symbol is **locked out for the day**. A target exit may re-enter. |
-| Positions | 1 per symbol + a global max-open cap |
-| Max daily loss | A rupee amount → halts new entries when breached |
-| Total capital | Re-confirmed each morning by the trader |
-| Price-band guard | Per-symbol % floor + ceiling vs the signal's reference price |
+| Exits | Only SL or target (+ MIS EOD square-off at 15:15). **TradingView never sends sell signals.** |
+| Direction | **Long only** (no shorting/flip) |
+| Re-entry | After a stop-loss exit, that symbol is **locked out for the day**. Target exits may re-enter. |
+| Positions | 1 per symbol + global max-open cap |
+| Max daily loss | ₹ amount → halts new entries |
+| Total capital | Re-confirmed each morning |
+| Price-band guard | Per-symbol % floor/ceiling vs the signal's reference price |
 | Dedup | Idempotency key = `symbol + action + barTime` |
 
-Out of v1 scope (explicitly): F&O, shorting, exit signals from TradingView, averaging/pyramiding, trailing stops, multi-user.
+**Open trading questions surfaced this session (for the dad — see §10):** the actual strategy (KK v9) trades **long AND short** with **ATR exits**; BasTrade v1 is **long-only with fixed 1%/2%**. So (a) should shorting be added? (b) ATR vs fixed exits? The backtest quantified this.
 
 ---
 
-## 4. Architecture
+## 4. Architecture (UPDATED — lean core + control-plane)
+
+The system is now **two processes** behind one Caddy reverse proxy:
 
 ```
-TradingView (entry-only, long)        BUN SERVER (the brain)             Angel One (SmartAPI)
-┌──────────────────────┐          ┌──────────────────────────────────┐
-│ indicators fire alert │ webhook  │ HTTP (Bun.serve)                   │
-│ alert(secret,symbol, │ ───────► │  POST /webhook ──┐                 │
-│   price,barTime,     │ HTTPS:443│  /api/* (auth + dashboard JSON)    │
-│   strategyId?)       │          │                  ▼                 │
-└──────────────────────┘          │  ┌── DECISION ENGINE (pure) ──┐    │
-                                   │  │ §7 gauntlet → PLACE | SKIP   │    │
-                                   │  │  EMITS the routed mode       │    │
-                                   │  └────────────┬──────────────┘    │
-                                   │       ┌───────▼─────┐               │
-                                   │       │ OrderManager │               │
-                                   │       └───┬──────┬──┘               │
-                                   │      paper│      │live              │
-                                   │   ┌───────▼┐   ┌─▼──────────┐       │
-                                   │   │Paper   │   │AngelBroker │───────┼──► orders
-                                   │   │Broker  │   │REST + WS    │      │
-                                   │   └────────┘   └──────────────┘      │
-                                   │   RoutingBroker honours the          │
-                                   │   gauntlet's emitted mode (Batch K   │
-                                   │   closed the dual-resolve race)      │
-                                   │                                      │
-                                   │  SmartAPI WS LTP feed ◄──────────────┼──── live LTP
-                                   │  WSOrderUpdates push (poller fallback)│
-                                   │  Session manager (TOTP) · Reconciler  │
-                                   │   (WHERE mode='live' — Batch K)       │
-                                   │  Observability (logger + /api/metrics)│
-                                   │  bun:sqlite (config/positions/log)    │
-                                   └────────────────────────────────────────┘
+                          Caddy (TLS, bastrade.prin.se)
+                          ├─ /webhook , /health  → CORE  (Bun, :8080)
+                          └─ everything else      → DASHBOARD (Node, :3000)
+
+CORE (the trading brain — UNCHANGED, the load-bearing seam)        DASHBOARD (control-plane, NEW)
+  Bun + TS, src/, systemd bastrade.service, :8080                   TanStack Start app, web/, systemd bastrade-web.service, :3000
+  • pure Decision Engine decide() (§ never break this)              • Better Auth (operator login) — Node + better-sqlite3
+  • webhook → engine → OrderManager → AngelBroker/PaperBroker       • split-screen login, floating-sidebar shell, dark/light (Wise)
+  • SmartAPI WS LTP feed, order updates, reconciler, sqlite         • screens: Home / Positions+Log / Symbols / Reports / Settings / Setup
+  • TOTP session, capital, lockout, halt, reports JSON+CSV          • a SERVER-ONLY "core-client" logs into the core + proxies its API
 ```
 
-**Core principle (unchanged):** The Decision Engine is a **pure function** (`decide()`) — no I/O, no clock, no broker reference; everything arrives as arguments. Same engine runs live + (future) backtest replay. This is the load-bearing seam — **never break it**.
+**Core principle (unchanged, sacred):** the Decision Engine `decide(signal, market, symbolConfig, settings, openPositions, day) -> Decision` is a **pure function** — no I/O, no clock, no broker ref. Live trading AND backtest replay are adapters around the *same* engine. **Never make it impure.**
 
-**Routing seam (updated post-Batch K):** the engine now emits the resolved `mode` on the `Decision` (derived purely from `settings.globalPaperMode` + `symbolConfig.paperMode`). The webhook + `OrderManager` + `RoutingBroker` all use that single value — no second `resolveMode(symbol)` call exists. `Broker.placeMarketBuy` carries an optional `mode?: 'paper'|'live'` 4th arg that `RoutingBroker` reads; other broker implementations ignore it.
+**The big architectural decision this session:** Prince said "move the **entire** app to TanStack Start." We **discarded the all-in version** (re-platforming the money-critical daemon into a React SSR framework was high-risk right before going live) in favour of **lean core + control-plane**: the trading core stays exactly as it was (Bun, untouched, all its tests green), and the **new dashboard is a separate TanStack Start app** that talks to the core's existing JSON API. The dashboard's *server side* is the only thing that calls the core — it reuses the core's own login + holds the session cookie; the browser never touches the core. So **zero core changes** were needed for the whole dashboard rebuild.
+
+**Auth boundary:** Better Auth guards the operator at the dashboard layer (the auth Prince/dad *see*). The core's own HMAC-cookie login is reused internally by the dashboard's server-only core-client (`bt_session` cookie, re-login once on 401). This is why the core didn't need to change.
 
 ---
 
-## 5. Codebase (current shape, post-Batch K)
+## 5. The strategy + the backtest data
 
-```
-BasTrade/
-  src/
-    index.ts            thin entrypoint: auth check → load scrip master → wireApp → reconcile → serve
-    bootstrap.ts        production wiring factory (used by index.ts AND tests/e2e)
-    config.ts           env loading (auto-loaded from .env by Bun)
-    engine/
-      decide.ts         pure 13-step §7 gauntlet, IST-aware, fail-safe; EMITS mode on Decision
-      types.ts          domain types — Decision now carries mode; OrderIntent has optional mode
-    execution/
-      orderManager.ts   event-driven fills, OCO, no-naked-position flatten, transactional money writes;
-                        lockout comment now documents cross-lane is intentional (Batch K.5)
-      reconciler.ts     read-only DB↔broker sync (close orphans, settle protect_failed)
-                        SELECT … WHERE mode='live' (Batch K.1 — Critical fix)
-      reconcilerLoop.ts periodic timer wrapper
-    broker/
-      types.ts          Broker port; placeMarketBuy takes optional mode arg (Batch K.3)
-      mock.ts           MockBroker (tests only)
-      angel.ts          lean fetch SmartAPI client (variety persisted via positions row)
-      paper.ts          PaperBroker — simulated fills with tick-offset slippage on the real LTP feed
-      routing.ts        RoutingBroker — honours explicit mode arg if present (Batch K.3)
-      feed.ts           SmartAPI WS LTP feed (Bun-verified ws + binary-parser)
-      orderUpdates.ts   SmartAPI WSOrderUpdates push client (JSON text msgs)
-      orderPoller.ts    REST getOrderBook fallback (env-toggle ANGEL_USE_ORDER_POLLER=1)
-      session.ts        TOTP (RFC-6238) + generateSession + persistence
-      instrumentMaster.ts  scrip-master JSON loader with 12h disk cache
-      tick.ts           pure roundToTick helper
-      wsTick.ts         pure binary LTP tick parser (paise → rupee)
-    server/
-      webhook.ts        createApp(); POST /webhook; resolves mode ONCE from settings+symbolConfig (K.3)
-      auth.ts           HMAC-signed session cookie
-      dashboard.ts      JSON API; mode-flip wraps setPaperMode + audit in db.transaction (K.4)
-      reports.ts        /api/reports/system honours ?mode= for positions-derived aggregates; emits a
-                        notes[] caveat for audit-log-derived fields (K.4); /api/reports/strategy
-      session.ts        /api/session
-      capital.ts        /api/capital — per-mode (paper/live) capital confirm
-    store/
-      schema.sql        canonical schema (additive migrations only)
-      db.ts             openDb + additive ALTER TABLE migration list
-      repositories.ts   typed accessors; strategy_id="default" filter = NULL bucket (sentinel)
-    dashboard/
-      index.html        + capital mode selector (paper/live) — K.2
-      app.js            confirmCapital posts {amount, mode}; mode-flip modal copy mentions
-                        cross-lane lockout (K.5); reports tab shows notes[] caveat (K.4)
-      styles.css
-    observability/
-      logger.ts         tiny structured JSON-line logger; recursive secret redaction (16 keys)
-      metrics.ts        in-memory counters + gauges; exposed via /api/metrics
-    util/
-      redact.ts         shared token-redaction helper
-      percentile.ts     pure helper (nearest-rank); used by reports.ts AND dashboard.ts (K.5)
-  scripts/
-    seed-demo.ts        NEW THIS SESSION: deterministic demo-data seeder
-                        (8 symbols, 27 closed paper trades, 2 open, 1 lockout,
-                        60 webhook audit, 7 SKIP audit) — see §11
-  tests/
-    unit/               pure-function + repo + small-component tests (incl. tests/unit/percentile.test.ts)
-    integration/        webhook → engine → order manager → broker
-                        (incl. tests/integration/reconciler.perModeIsolation.test.ts — Batch K.1)
-    e2e/                full app via wireApp against in-process mock SmartAPI HTTP + WS
-  docs/
-    HANDOFF.md          (you are here)
-    trader-review.md    NEW THIS SESSION: non-technical review doc Prince is sharing with dad+traders
-    specs/
-      design-spec.md    locked design
-      trading-decisions.md   the trader's signed-off v1 rules
-    plans/
-      2026-05-23-bastrade-build-plan.md     Phase 0-1 plan
-      2026-05-23-phase-3-hardening.md       Phase 3 plan
-      2026-05-24-phase-4-paper-mode.md      Phase 4 plan
-      2026-05-24-batch-k-batch-j-fixes.md   NEW THIS SESSION: Batch K plan
-    research/
-      angelone-smartapi.md   SDK-source-grounded SmartAPI reference
-  pine/                 TradingView Pine v6 docs + the trader's indicator scripts (separate from the bridge)
-  README.md             paper→live runbook
-  CLAUDE.md             per-project instructions for Claude Code
-  .env.example          all required env keys
-  data/
-    bastrade.db         CONTAINS SEEDED DEMO DATA from `scripts/seed-demo.ts` (see §11/§12)
-    demo.db             sandbox copy used to validate the seeder
-    scripmaster.json    Angel scrip master cache
-  package.json          Bun project
-  tsconfig.json         strict + noUncheckedIndexedAccess
-```
-
-**Run commands:**
-```
-bun install
-bun test               (360 pass / 0 fail)
-bun run typecheck      (tsc --noEmit — 0 errors)
-bun run dev            (Bun.serve with --watch — for local testing)
-bun run start          (production entry point)
-
-# NEW THIS SESSION:
-bun run scripts/seed-demo.ts                          (seeds ./data/bastrade.db)
-DB_PATH=./data/demo.db bun run scripts/seed-demo.ts   (seeds a sandbox DB)
-```
-
-**Branch model (CHANGED):**
-- `main` is now the working branch. Prince merged `build/phase-0-1` into `main` and pushed to `origin/main`.
-- `build/phase-0-1` still exists locally at the same SHA (converged); do NOT keep using it — work on `main`.
-- Remote: `git@github.com:Prince-Mendiratta/BasTrade.git`.
-- **Update from v2 of this doc: the "never work on main" rule is RETIRED.** Prince made that call when he pushed. New feature work goes on `main` directly OR a fresh feature branch off `main` — ask Prince.
+- **Strategy:** *KK Intra & Positional v9* — a trendline breakout/retest system (pivots → support/resistance lines), filtered by 200-EMA trend + a volume spike (≥1.3× 20-bar avg). Trades **long and short** with ATR exits (stop 1.5×ATR, target 3×ATR). 4 alert conditions: an early "touch" pair and a confirmed "retest" pair, each buy & sell.
+- **Which alert feeds BasTrade:** **Condition 3 — "BUY — Breakout Retest Confirmed"** (the strategy's actual long entry, `buySignal`). Long-only, so the SELL conditions are ignored.
+- **Files:** `script.pine` (the Pine source, repo root) and `KK_Intra_and_Positional_version_9_NSE_KALYANKJIL_2026-06-15.csv` (the TradingView "List of Trades" export, repo root — the backtest input).
 
 ---
 
-## 6. What's been built — phase by phase
+## 6. Codebase & git lines (current shape)
 
-| Phase | Status | Outcome |
+**`main`** — the core daemon (unchanged this session except a test fix + docs + the trader data). The dashboard and backtest are NOT on main yet.
+```
+src/            core: engine/ (decide.ts, types.ts), execution/, broker/, server/, store/, dashboard/(OLD vanilla — now superseded), observability/, util/
+tests/          unit / integration / e2e (bun test)
+docs/           HANDOFF.md (this), trader-review.md, trader-update-2026-06-15.md, specs/, plans/, research/
+scripts/        seed-demo.ts (note: NO demo data on this VM — data/ is fresh)
+script.pine, KK_..._KALYANKJIL_2026-06-15.csv   (trader strategy + backtest input)
+.env            (gitignored, 600 — real secrets + Angel creds)  · data/ (gitignored)
+.worktrees/     (gitignored) the two feature worktrees below
+```
+
+**`feat/tanstack-control-plane`** (worktree `.worktrees/tanstack-control-plane`, HEAD ~`8710489`) — the **new dashboard**, all under `web/`. TanStack Start (Vite) on **Node**, Tailwind v4, shadcn/ui, Better Auth (better-sqlite3), TanStack Query, Recharts, Vitest + Playwright. Built in 6 reviewed batches + a Wise restyle + a Symbols bugfix. `web/server.mjs` (srvx) is the prod entry. `web/DESIGN.md` = the Wise design reference. **Core `src/` is provably untouched on this branch** (diff is web/ + docs/ only).
+
+**`feat/backtest-replay`** (worktree `.worktrees/backtest-replay`, HEAD ~`baab001`) — the **backtest**, additive to the core: `src/broker/candles.ts` (Angel historical candles `getCandleData`), `src/backtest/` (`replay.ts` pure engine-replay, `ingest.ts` TV-CSV parser, `report.ts`, `multiday.ts`), `scripts/backtest-run.ts` (the runner CLI). Reuses `decide()` unchanged.
+
+**Verify exact HEADs/state with `git -C <dir> log --oneline -5` and `git worktree list`.** Both feature branches are **unmerged and unpushed**.
+
+**Test/green-bar state (branch-specific!):**
+- `main`: `bun test` core suite green, `bun run typecheck` 0.
+- `feat/backtest-replay`: `bun test` = **413 pass / 0** (360 core + 53 backtest), typecheck 0. (Run with the VM clock in mind — IST normalization is tested under `TZ=UTC`.)
+- `feat/tanstack-control-plane`: the **core's bun tests still pass** (src/ untouched); the **dashboard has its own suite** — in `web/`: `bunx tsc --noEmit` clean, `bun run test` (Vitest, ~202), Playwright (~9). The dashboard runs on **Node**, so its server tests are Vitest-node, not `bun test`.
+
+---
+
+## 7. Infra & live deployment (NEW — all done this session)
+
+- **Domain:** `bastrade.prin.se` → `20.219.30.202` (Prince set the DNS). **Caddy** terminates TLS (Let's Encrypt, auto-renew) and routes: `/webhook*` + `/health*` → core `:8080`; everything else → dashboard `:3000`. Config: `/etc/caddy/Caddyfile`. **Rollback backup:** `/etc/caddy/Caddyfile.bak.precutover` (restores the core-only routing).
+- **Core service:** `systemd bastrade.service` → `bun run src/index.ts`, port 8080, `WorkingDirectory=/home/prince/BasTrade`, `EnvironmentFile=/home/prince/BasTrade/.env`, `Restart=always`.
+- **Dashboard service:** `systemd bastrade-web.service` → `node server.mjs`, port 3000, `WorkingDirectory=/home/prince/BasTrade/.worktrees/tanstack-control-plane/web`, `EnvironmentFile=…/web/.env`. **It runs from the worktree** (see §12 gotcha). Unit artifact also at `web`'s `docs/deploy/`.
+- **Angel One SmartAPI:** the app is registered, the static IP whitelisted, and **the creds are validated working** (a real `generateSession` mints jwt+feed; historical-candle API confirmed live, 375 RELIANCE candles fetched). Client code `P61210812`. Creds live in `/home/prince/BasTrade/.env` (`ANGEL_API_KEY/CLIENT_CODE/MPIN/TOTP_SECRET`) — gitignored, mode 600. **Never commit `.env`.**
+- **Dashboard secrets/operator:** `web/.env` (gitignored, 600) holds `BETTER_AUTH_SECRET`, `OPERATOR_EMAIL=prince.mendi@gmail.com`, `OPERATOR_PASSWORD` (Prince's chosen password — already seeded into `web/data/auth.db`), `CORE_BASE_URL=http://127.0.0.1:8080`, `CORE_DASHBOARD_PASSWORD` (the core's hardened password). The operator account is **seeded** (login verified end-to-end over HTTPS).
+- **Node v24** is installed on the VM (the dashboard needs it; the core uses Bun 1.3.14).
+- **Security note:** the core's `DASHBOARD_PASSWORD` was hardened this session (it had been a weak ~3-char quoted value). After cutover the core's `/api/login` is no longer publicly routed (Caddy sends only `/webhook`+`/health` to the core), so Better Auth is the only public login. The Angel creds + operator password are in the prior session's chat transcript (Prince can rotate if he cares).
+
+**Redeploy the dashboard** (after any `web/` change): `cd /home/prince/BasTrade/.worktrees/tanstack-control-plane/web && npm run build && sudo systemctl restart bastrade-web`. (Use `npm`, not `bun`, for install/build — better-sqlite3 must build for Node.)
+
+---
+
+## 8. What's been built — phase by phase
+
+| Phase / work | Status | Outcome |
 |---|---|---|
-| **0 — Walking skeleton** | ✅ DONE | Toolchain, sqlite init, broker port + MockBroker, minimal `decide`, OCO order manager, webhook end-to-end on the mock. 6 commits. |
-| **1 — Production system** | ✅ DONE | Full §7 gauntlet, idempotency, lean SmartAPI REST + WS feed, RFC-6238 TOTP, event-driven fills, no-naked-position flatten, transactional money writes, OCO exits, stop-loss day-lockout, P&L + halt, capital confirm + rollover, HMAC-cookie auth + JSON API, vanilla dashboard, read-only startup reconciler, full e2e against mock SmartAPI HTTP+WS. 11 commits / 5 batches. |
-| **2 — Backtest replay** | ❌ SKIPPED | Per Prince. Seam remains for later revival. |
-| **3 — Hardening + observability** | ✅ DONE | LTP feed auto-connect, WSOrderUpdates push + REST-poller env-fallback, periodic reconciler loop, variety durability, instrument-master loader tests, webhook latency p50/p95, structured logger + /api/metrics (16-key recursive redaction). 8 commits / 2 batches. |
-| **4 — Paper / Analysis mode** | ✅ DONE & REVIEWED | Paper broker, per-symbol routing, per-mode isolated halt+capital, optional `strategyId`, reports JSON+CSV API, dashboard Reports tab + promote UX + global-paper banner. 9 commits / 2 batches (I + J). |
-| **K — Batch J review fixes** | ✅ DONE & APPROVED | Reconciler scope filter (Critical), capital UI mode selector, resolve-mode-once on order path (gauntlet emits mode), system-report mode filter + strategyId=default reservation + atomic mode flip, shared percentile helper, cross-lane lockout doc. 6 commits incl. plan. Final review APPROVE. |
+| 0 — Walking skeleton | ✅ | toolchain, sqlite, broker port, OCO order manager, webhook e2e |
+| 1 — Production system | ✅ | full gauntlet, idempotency, SmartAPI REST+WS, TOTP, fills, OCO, lockout, halt, capital, auth, dashboard, reconciler |
+| 2 — Backtest replay | ✅ (revived this session) | see "Backtest" below — the seam was finally used |
+| 3 — Hardening + observability | ✅ | feed auto-connect, order updates + poller fallback, reconciler loop, logger + /api/metrics |
+| 4 — Paper/Analysis mode | ✅ | paper broker, per-symbol routing, per-mode halt+capital, strategyId, reports JSON+CSV |
+| K — Batch J fixes | ✅ | reconciler scope, capital UI, resolve-mode-once, system-report filter, atomic mode flip |
+| **Deploy (this session)** | ✅ **LIVE** | Caddy+TLS, systemd, .env, Angel creds validated, core password hardened |
+| **Dashboard → TanStack Start (this session)** | ✅ **LIVE** | 6 reviewed batches + Wise restyle + Symbols fix; cut over at `bastrade.prin.se` |
+| **Backtest (this session)** | ✅ **RAN** | date-range runner; 30-day KALYANKJIL system-vs-strategy report |
 
-**Today (14 June 2026):** 360 tests pass / typecheck 0. Phase 4 + K code-complete and on `main` at `origin/main`.
+**Dashboard batches (all background opus implementer + consolidated reviewer, approved):** 1 scaffold/theme/floating-sidebar shell; 2 Better Auth + split-screen login + server-only core-client; 3 read-path screens; 4 reports + charts; 5 mutations (promote-to-live, kill-switch, capital, generate-session — security-reviewed: every mutation RPC is auth-gated server-side); 6 deploy wiring (`server.mjs`, systemd/Caddy artifacts). Then: Wise restyle (fixed a dark-mode "black on blue" contrast complaint), and a Symbols bugfix (the server-only `core-client` was leaking into the `/symbols` client bundle via a value-import of `CoreClientError` → extracted to a client-safe module + added a CI regression guard).
 
----
+**Backtest:** B1 historical candles, B2 pure replay harness around `decide()`, B3 ingest + report + runner — all reviewed; a final review caught a **CRITICAL timezone bug** (offset-less TV timestamps parsed in the host's UTC zone → every signal skipped as `outside_hours` → silently empty backtest) + a drawdown-ordering bug + honesty/halt fixes (all fixed + verified under `TZ=UTC`). Then the ingest parser was fixed for the **real** TV export columns, and the runner extended to a **date range** (per-day fresh-state replay + cross-day aggregation).
 
-## 7. Current state right now
-
-- **HEAD:** `67481ba` (`docs` — Prince's commit adding `docs/trader-review.md` + `scripts/seed-demo.ts` on top of K.5). On `main`; pushed to `origin/main`. `build/phase-0-1` is at the same SHA.
-- **Working tree:** clean. Verify with `git -C /Users/princemendiratta/Documents/startup/pinescript-agents/BasTrade status -s`.
-- **Tests:** `bun test` → 360 pass / 0 fail. `bun run typecheck` → 0 errors. All hermetic.
-- **DB state:** `./data/bastrade.db` (the default `DB_PATH`) contains the **seeded demo data**, not real trading data. If you `bun run start` and look at the dashboard, you'll see 8 symbols + 27 closed paper trades + 2 open paper positions + a stop-loss lockout — all fictional, from `scripts/seed-demo.ts`. Re-seed any time; the script wipes-and-fills idempotently. The webhook secret in the seeded settings is the literal string `demo-secret-change-me` — change it before any real TradingView alert points at this DB.
-- **Operator state:** the Azure VM at static IP `20.219.30.202` is provisioned. **Nothing else operator-side is done** (no SmartAPI app, no TOTP, no TradingView Pro yet, no deploy). See §11 for the full track list.
-- **Trader review status:** `docs/trader-review.md` exists. As of session end, Prince is preparing to share it with his dad + his dad's experienced trader friends. **No feedback has come back yet.** The doc ends with 7 explicit review questions — when Prince has answers, work begins on whatever rule changes they trigger.
-
-### Things flagged as NOT defects (carried forward)
-
-These are deliberate design choices the prior reviewers documented; do not re-raise unless the context changes:
-
-1. **System report placeholder fields** (`reconnects`, `halts.{paperHaltMinutes,liveHaltMinutes}`, `sessionDowntimeMinutes`) return 0 / empty. Forward-compatible shape; richer instrumentation lands when the observability stack grows.
-2. **Dashboard mode-change handler re-implements `canChangeMode`'s active-position check** using `positionsRepo.hasActiveBySymbol` directly (deps carry generic `Broker` type, not `RoutingBroker`). Functionally identical. If `canChangeMode` ever gains additional checks, the dashboard handler must be swapped.
-3. **WSOrderUpdates JSON field-name mapping is best-guess.** `mapOrderUpdate` is pure + unit-tested. Field names inferred from REST order-book shape. First live-creds capture should set `ANGEL_ORDER_UPDATE_DEBUG=1` to confirm. The fallback `ANGEL_USE_ORDER_POLLER=1` is the proven REST poller.
-4. **Cross-lane day-lockout spillage on mid-day mode flip** (this session's I6). Today a paper SL locks out the LIVE lane for that symbol for the rest of today (and vice versa). Fail-safe direction (blocks trades, never leaks money). Documented at `src/execution/orderManager.ts:333-343` with the rationale + the exact future-batch path to per-lane lockout. **Do NOT change this without dad's explicit ask.** Prince delegated this judgement call mid-Batch-K.
-5. **`audit_log` has no `mode` column.** Batch K's `/api/reports/system?mode=` filter applies to positions-derived aggregates only; webhook count, error count, latency p50/p95, skip histogram remain cross-lane and the response surfaces a `notes[]` caveat that the dashboard renders. A future batch could add the column + migration if the lane-filtered metrics become important.
+**30-day KALYANKJIL result (2026-05-13 → 06-12), for the dad:** BasTrade (long-only, 1%/2%, 3:15) = 5 trades, 80% win, **+₹114.64**, max DD ₹105.76; the strategy's longs (ATR) = 6 trades, 50% win, +₹0.95, DD ₹274.05; **8 shorts dropped** in window (full file = 136 longs / 128 shorts). Caveats: tiny sample, long-only (half the strategy is shorts), idealized fills. Written up in `docs/trader-update-2026-06-15.md`.
 
 ---
 
-## 8. What's pending (priority order)
+## 9. How we work — the orchestration loop (READ THIS)
 
-1. **Wait for trader feedback on `docs/trader-review.md`.** It ends with 7 explicit questions. Prince is sharing the doc with his dad + trader friends. When the answers come back, expect changes to: the rule defaults (capital, daily loss limit, max-open), the symbol universe, per-symbol overrides, possibly the lockout policy (would reopen I6), possibly new safety checks. **This is the only "Prince-side" work that's gating new code.**
-2. **Operator deploy onto the Azure VM** (Track A-E, see §11). HIS to drive, but you may be asked to troubleshoot.
-3. **Paper-run begins** once deployed. Many days of `global_paper_mode=1` until the dad-trader is convinced.
-4. **Promote symbols to live one at a time** via the dashboard.
+**Skills to invoke at session start (Skill tool):** `superpowers:using-superpowers` (auto), `brainstorming` (before creative work), `writing-plans`, `subagent-driven-development`, `test-driven-development`, `verification-before-completion`, `using-git-worktrees`. For UI work: `ui-ux-pro-max`, `shadcn`. For the stack: `tanstack-start-best-practices`, `better-auth-best-practices`.
 
-**Optional future phases (Prince has not committed):**
-- **Phase 5 — Shadow mode** (live + paper recording in parallel for the same symbol).
-- **Phase 6 — Reports v2** (equity-curve charts, drawdown plots).
-- **Phase 2 (revived) — Backtest replay engine** (same Decision Engine, historical signals + OHLC).
-- **audit_log mode column** (small, lifts the notes[] caveat off the system report).
-- **Per-lane day_lockout** (only if dad asks).
+**Standard cycle:** brainstorm (one question at a time, 2-3 options + a recommendation; Prince is decisive — don't loop) → write a **prose plan** to `docs/plans/YYYY-MM-DD-*.md` (**NO code in plans** — Prince has said this repeatedly) → per batch: dispatch ONE implementer, then a consolidated reviewer; loop fixes back to the same implementer via SendMessage; only mark complete when the reviewer approves or a finding is explicitly deferred.
 
----
+**Standing rules Prince has locked about subagents:**
+- **Use opus for ALL subagent dispatches.**
+- **ALWAYS prefer background subagents** (`run_in_background: true`) — directed this session; run workstreams in parallel, name each agent (so you can SendMessage fix-loops), don't poll (you're re-invoked on completion).
+- **Batch 2–5 cohesive tasks per implementer** — not one task per agent.
+- **Reviews are non-negotiable on money/decision/security paths.** This session reviews caught: the reconciler-leak Critical (carried), the backtest timezone Critical, the Symbols client-bundle leak, and verified the mutation auth boundary. Implementers verify INDEPENDENTLY (re-run tests, read code, check bundles) — don't trust claims.
+- **Same-worktree race:** never run two committing subagents in the same worktree at once. Either sequence them (SendMessage the same agent next) or use separate worktrees.
 
-## 9. How we work — the orchestration loop
+**Discipline that paid off:** TDD (failing test first; this session we even required *separate* test/impl commits so test-first is auditable); hermetic tests (never hit a real Angel URL — mock it); strict TS, `noUncheckedIndexedAccess`; never log/commit secrets; for trader output use trader vocabulary.
 
-Skills to invoke at session start with the `Skill` tool:
-
-- `superpowers:using-superpowers` (the meta — auto-prompted at session start)
-- `superpowers:brainstorming` (before creative work)
-- `superpowers:writing-plans` (when turning a brainstorm into a plan)
-- `superpowers:subagent-driven-development` (the orchestration loop you'll run)
-- `superpowers:test-driven-development` (implementer subagents follow this)
-- `superpowers:verification-before-completion` (no success claim without evidence)
-
-**Standard cycle for new work:**
-
-1. **Brainstorm** with Prince (questions one at a time; 2-3 options with trade-offs; he is decisive — don't loop).
-2. **Write a plan** to `docs/plans/YYYY-MM-DD-<topic>.md`. **Prose only** — Prince has been clear he does NOT want code in plans. Break into batches of 2-5 cohesive tasks.
-3. **Per batch:**
-   a. Dispatch ONE implementer subagent (general-purpose, **opus**) with the full task text + scene-setting + the current HEAD SHA as the BASE. Test-first. Commit per task within the batch.
-   b. Dispatch a **consolidated reviewer** (opus) on the batch diff — combine spec compliance + code quality in one prompt (this codebase's established pattern since Phase 4). Reviewer verifies INDEPENDENTLY (reads code, runs tests). Don't trust the implementer's claims.
-   c. If issues found: loop fixes back to the SAME implementer via `SendMessage` (preserves context). Re-run the reviewer. Only mark batch complete when the reviewer approves (or finding is explicitly documented as deferred).
-4. After all batches in a phase: a **final consolidated review** is fair (it caught the Batch J Critical that became all of Batch K).
-
-**Choices Prince has made about how subagents run (stable across sessions):**
-- **Use opus** for ALL subagent dispatches (implementer + reviewers). Stated mid-Phase-1, held since.
-- **Batch multiple tasks per implementer** — 2-5 cohesive tasks. Do NOT do one task per agent.
-- **Work on `main` now** (the prior "never work on main" rule was retired this session when Prince merged + pushed).
-
-**Discipline that has paid off:**
-- **TDD throughout.** Every task has a failing test FIRST.
-- **Hermetic tests.** No test ever hits a real Angel One URL. Mock SmartAPI HTTP via `Bun.serve` and a `ws` WebSocketServer for the WS streams.
-- **Strict TS** with `noUncheckedIndexedAccess`. Typecheck 0 is part of green.
-- **Money-safety bar is high.** Reviews caught: naked-position windows, un-transacted money writes, forever-valid session cookies, forgeable-on-default-secret cookies, wrong binary LTP scaling, paper-prefix collision risk, **reconciler-leaks-paper-into-live (Batch J Critical)**, **dual-resolve-mode race (Batch J I2)**. The pattern is to scrutinise failure edges, not just happy paths.
-- **Never log secrets.** Logger redacts 16 known keys recursively. Webhook audit redacts `signal.secret`. Shared helper at `src/util/redact.ts`.
-
-**When NOT to dispatch a reviewer:**
-- Trivial doc-only commits.
-- Polishing a previously-approved batch with one or two clearly-bounded items.
-- When Prince explicitly asks for inline work.
-
-**A judgement call you may have to make (precedent from this session):**
-When a review finding has *product/trading-rule* content (e.g. should lockout be per-lane?), surface it for Prince. If he delegates back ("up to u"), default to the **fail-safe direction** (the one that blocks trades, never leaks money) AND document the choice explicitly in code so a future reader can see the rationale. That's what was done for I6.
-
-**Trader-facing output:**
-When Prince asks for material to share with traders (charts, docs, briefings), use trader vocabulary (SL, target, drawdown, lockout, MIS, CNC) — never tech vocabulary (webhook, server, engine, broker port). The `docs/trader-review.md` is the established style template.
+**Judgement calls:** when a review finding is a *trading-rule* matter (shorting, exits), surface it for the dad. When it's tech and Prince delegates, decide + document it in code. For prod-affecting actions (cutover, restarts), confirm with Prince and stage with a rollback.
 
 ---
 
-## 10. Decisions Prince has locked — do NOT relitigate
+## 10. What's pending (priority order)
 
-| Decision | Settled because |
+1. **Decisions for the dad** (gating real refinement): shorting (the strategy is ~half shorts, dropped by v1)? ATR vs fixed 1%/2% exits? symbol universe? defaults (capital, daily-loss, max-open, per-symbol SL/target)? — surfaced in `docs/trader-update-2026-06-15.md`, awaiting his reply.
+2. **Wider/longer backtests** — the runner now does date ranges + real TV exports; run more symbols / the full ~13 months for a sample big enough to trust (the 30-day KALYANKJIL was only ~6 longs).
+3. **Operator go-live tasks** (Prince's to drive; you guide): wire the **TradingView alert** (Condition 3 BUY) at `https://bastrade.prin.se/webhook`, *Once Per Bar Close*, body carrying `WEBHOOK_SECRET`; then the morning ritual (Setup → Generate Session → Confirm Capital → enable symbols); **paper-run** for as many days as the dad wants; then **promote symbols to Live one at a time**.
+4. **Housekeeping (parked — Prince's call):** **merge** `feat/tanstack-control-plane` + `feat/backtest-replay` → `main`; **relocate** the dashboard out of the worktree to `/home/prince/BasTrade/web` and repoint `bastrade-web.service`; **push** to `origin` (nothing is pushed yet); **re-sign** the GPG-unsigned feature-branch commits (see §12).
+
+**Parked / minor (do only if asked):** the trader doc can be rendered to PDF / pasted / tone-tweaked (Prince was offered, hadn't chosen); a stray Angel **API Secret** sits on a comment line in the core `.env` (unused — we don't need it; harmless); the v3 carry-overs below.
+
+**Carried from v3 (still open, lower priority):** `audit_log` has no `mode` column (system-report cross-lane caveat); per-lane day-lockout (only if the dad asks); Phase 5 (shadow mode) / Phase 6 (reports v2) — Prince hasn't committed.
+
+---
+
+## 11. Decisions locked — do NOT relitigate
+
+| Decision | Why |
 |---|---|
-| Broker = Angel One SmartAPI | Chosen over Zerodha/Sharekhan/Nuvama/Globe (no API or paid API). |
-| Lean fetch REST + `ws` WebSocket (the `smartapi-javascript` SDK was REMOVED) | Hardcoded URL, side-effects, no types, no error semantics. |
-| Pure Decision Engine + adapter pattern | Enables paper mode + backtest. |
-| Decision Engine now ALSO emits `mode` on the Decision | Closes the dual-resolveMode race (Batch K.3). Engine stays pure — mode is derived from the same (settings, symbolConfig) snapshot the gauntlet evaluates. |
-| TOTP seed in `.env` (Path A, automated) | Path B (OAuth daily login) too much friction. |
-| Static IP `20.219.30.202` (Azure Central India) | Already provisioned. Mandatory per SEBI/Angel from 1 Apr 2026. |
-| Single-user dashboard | One-operator app. |
-| BasTrade lives at `pinescript-agents/BasTrade/` (own git repo, pushed to github.com:Prince-Mendiratta/BasTrade) | His call. |
-| Phase 2 (backtest replay) skipped | Per Prince. May revive later. |
-| Mode is BINARY (per-symbol paper OR live, never both) | Phase 4. Shadow mode = Phase 5 candidate. |
-| Slippage = configurable adverse tick offset, default 1 tick | Per-symbol override. |
-| `strategyId` OPTIONAL on the alert contract; literal `"default"` is RESERVED | NULL bucket sentinel; rejected at webhook validator (case-insensitive). Batch K.4. |
-| Prose-only plans, no code in plan docs | Stated twice. |
-| Subagent dispatches use opus | Stated mid-Phase-1. |
-| Batch multiple tasks per implementer | Stated mid-Phase-1. |
-| Fresh DBs default to `global_paper_mode = 1` | Fail-safe; operator must EXPLICITLY toggle off. |
-| Cross-lane day-lockout is intentional (shared across modes) | Fail-safe; revisit only if dad explicitly asks. Documented at `orderManager.ts:333-343`. This session's I6 call. |
-| `main` is the working branch | Prince converged + pushed this session. Don't re-fork `build/phase-0-1`. |
+| Broker = Angel One SmartAPI; lean `fetch` REST + `ws` (SDK removed) | v1/v2 calls |
+| Pure Decision Engine + adapters; engine emits `mode` | load-bearing seam; backtest is a 2nd adapter |
+| **Dashboard = a separate TanStack Start app (lean core + control-plane), NOT the all-in re-platform** | this session — keep the money-path daemon untouched/low-risk |
+| **Better Auth for the operator; core's own login reused internally by the server-only core-client** | dashboard auth without changing the core |
+| **Dashboard runs on Node + better-sqlite3; core on Bun** | TanStack Start/Better Auth are Node-first; the VM has Node 24 |
+| Tailwind v4 + shadcn/ui + Recharts; **Wise design system** (`web/DESIGN.md`) | Prince's call; fixed the dark-mode contrast |
+| Backtest: **Condition 3** BUY feeds BasTrade; **1%/2%** exits; **long-only**; KALYANKJIL **qty 29** | trader-confirmed for the test |
+| **opus for all subagents; ALWAYS background; batch 2–5 tasks; prose-only plans** | Prince, stable across sessions |
+| Fresh DBs default to `global_paper_mode = 1` | fail-safe |
+| `main` is the working branch (the old "never work on main" rule is retired) | from v3 |
+| TOTP seed in `.env` (Path A) · static IP `20.219.30.202` · single-user | from v1–v3 |
 
 ---
 
-## 11. Operator activities Prince still owes
+## 12. Constraints & gotchas (READ — these will bite you)
 
-**HIS to drive — not yours.** But you should know the order and where he is so you can pace the conversation. Detailed runbook was delivered conversationally this session; consolidated here:
-
-### Where Prince is right now
-- **Track A (Angel):** NOT started.
-- **Track B (TradingView Pro):** NOT started.
-- **Track C (Azure VM):** VM provisioned at `20.219.30.202`. Nothing else.
-- **Track D (.env + smoke test):** depends on A.
-- **Track E (TradingView wire):** depends on A + B + D.
-
-### Track A — Angel One (longest lead time — KYC/processing)
-1. Have a SmartAPI-enabled Angel One trading account.
-2. Register the SmartAPI app at `smartapi.angelone.in` → My Profile → Create an App → **Trading API**. App name `BasTrade`. Redirect URL placeholder (`http://localhost/callback`). Save API Key + API Secret (Secret shown once).
-3. Enable TOTP at `smartapi.angelbroking.com/enable-totp` → scan QR with authenticator app AND **copy the base32 seed** (NOT the 6-digit code). Goes into `.env` as `ANGEL_TOTP_SECRET`.
-4. Whitelist the static IP `20.219.30.202`: My Profile → My APIs → IP whitelist. **Mandatory** since 1 Apr 2026.
-5. Yields: `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_MPIN`, `ANGEL_TOTP_SECRET`.
-
-### Track B — TradingView
-1. TradingView's Webhook URL alert action requires a paid plan (tier-feature split changes — confirm on `tradingview.com/pricing`). Prince can defer paying by using curl in Track D first.
-
-### Track C — Azure VM bring-up
-Assuming Ubuntu (most common Azure default; swap apt→dnf for RHEL).
-1. SSH; `sudo apt update && sudo apt upgrade -y`.
-2. Install Bun 1.3+: `curl -fsSL https://bun.sh/install | bash`; verify `bun --version`.
-3. `git clone git@github.com:Prince-Mendiratta/BasTrade.git /opt/bastrade && cd /opt/bastrade && bun install && mkdir -p data`.
-4. `bun test` on the box — must show 360 pass.
-5. HTTPS termination — recommend Caddy + a domain (two-line config + auto-TLS). Alternative: nginx + certbot. Open port 443 in Azure NSG.
-6. Process supervisor — `/etc/systemd/system/bastrade.service` with `ExecStart=<bun path> run start`, `WorkingDirectory=/opt/bastrade`, `EnvironmentFile=/opt/bastrade/.env`, `Restart=always`, `User=<user>`.
-
-### Track D — first `.env` + smoke test
-1. Generate secrets: `openssl rand -hex 32` → `SESSION_SECRET`; same → `WEBHOOK_SECRET`.
-2. `cp .env.example .env` and fill secrets + the four Angel values from Track A.
-3. `sudo systemctl restart bastrade`; `journalctl -u bastrade -f`.
-4. `curl https://yourdomain/health` from outside → 200.
-5. Log in to the dashboard with `DASHBOARD_PASSWORD`. Green PAPER banner.
-6. Generate Session (one click). Confirm Capital with mode=paper. Add ONE symbol with tiny qty.
-7. `curl -X POST https://yourdomain/webhook -H 'Content-Type: application/json' -d '{...signal...}'` — validates the pipeline without TradingView.
-
-### Track E — TradingView alert
-1. Open indicator in TradingView.
-2. Create alert → Once Per Bar Close → Webhook URL `https://yourdomain/webhook`.
-3. Body:
-   ```json
-   {"secret":"<WEBHOOK_SECRET>","symbol":"{{ticker}}","price":{{close}},"barTime":"{{time}}","action":"BUY","strategyId":"<strat>"}
-   ```
-
-### Pine signal side
-Add `alert()` calls to the indicators in `pine/` that should fire.
-
----
-
-## 12. Constraints & gotchas
-
-1. **`./data/bastrade.db` IS DEMO DATA right now.** The seeder ran against the default DB path this session. If you `bun run start` you'll see fake trades + fake symbols. If Prince wants a clean DB for a real run, either delete it or re-seed via `DB_PATH=./data/demo.db bun run scripts/seed-demo.ts` (the script honours `DB_PATH`).
-2. **The seeded `webhook_secret` is the literal `demo-secret-change-me`.** Change it via the Settings tab (or `.env` + Settings UI) before any real alert points at this DB. Settings table also has `kill_switch=1` (armed) and `global_paper_mode=1` (paper).
-3. **Anthropic plan-limit signal:** the May 2026 weekly limit (resets May 26 22:30 IST) was a one-off. If a subagent terminates with a similar message, pause subagent dispatches and ask Prince whether to continue inline.
-4. **Test fixtures and `global_paper_mode`:** because the fail-safe default is `1` (paper), any test that needs to assert LIVE semantics MUST explicitly seed `global_paper_mode=0`. Multiple existing tests already do this.
-5. **`paper-` order id prefix is the routing key for `cancelOrder`.** Only `PaperBroker` mints IDs starting with `paper-`. SmartAPI IDs are numeric. Hypothetical SmartAPI contract violation acceptable trade-off; do not add a DB lookup on the cancel hot path unless asked.
-6. **Schema additive-migration mechanism:** `src/store/db.ts` runs `PRAGMA table_info` + `ALTER TABLE … ADD COLUMN` for any column missing from an old on-disk DB. Every new column MUST be added to that migration list AND to `schema.sql`.
-7. **MockBroker vs RoutingBroker in tests:** money-safety tests use `MockBroker` directly (not routed). That's fine. E2E tests exercise RoutingBroker end-to-end.
-8. **`OrderManager.modeFromOrderId` invariant:** the broker's order-id prefix is the broker-side source of truth for `positions.mode`. The intent's mode (Batch K) picks the broker, so the two should always agree. Documented at `orderManager.ts:87-90`; not asserted at runtime.
-9. **`canChangeMode` checks both `open` AND `pending` rows.** Don't let a mode flip slip through while an entry order is in flight.
-10. **EOD square-off for paper** is driven from the reconciler loop's tick (`src/index.ts` calls `wired.paper.runEodSquareOff(new Date())` on every loop). No-ops outside the trading window.
-11. **Logger writes to `process.stdout` by default.** Tests inject a buffer sink via `setLogger`.
+1. **The dashboard is served from a git WORKTREE** (`.worktrees/tanstack-control-plane/web`). That's unusual for prod. Redeploy = build there + `sudo systemctl restart bastrade-web`. Cleaner long-term: merge to main + relocate to `/home/prince/BasTrade/web` (parked housekeeping).
+2. **GPG signing hangs for subagents** (`commit.gpgsign=true`, pinentry can't prompt). Subagents commit with `-c commit.gpgsign=false` → feature-branch commits are **unsigned**. Your own interactive `main` commits sign fine. Re-sign at merge if Prince wants signed history.
+3. **Dashboard install/build uses `npm`, not `bun`** — `better-sqlite3` is a native module that must build for the Node runtime. There are two lockfiles by design (bun.lock for dev/test, package-lock.json for the Node runtime).
+4. **The VM clock is UTC.** Anything date/time-sensitive must normalize to **IST (+05:30)** — this caused the backtest CRITICAL bug. The engine is IST-aware; new date code must be too. (A previously-passing test was also date-fragile and was fixed this session.)
+5. **SmartAPI historical-candle API rate-limits** rapid sequential calls (HTTP 403). The runner has `--fetch-delay-ms` (default 1500) pacing + one retry.
+6. **The candle endpoint constant** (`CANDLE_DATA_PATH` in `src/broker/candles.ts`) wasn't in the research doc — it was a best-guess, now **validated live** (works). Don't "fix" it.
+7. **`curl --compressed` + grep on saved HTML gives false negatives** (encoding). To inspect served HTML, use raw `curl <url> | head -c N`.
+8. **`.env` (core + `web/.env`) are gitignored, mode 600, hold real secrets + Angel creds + the operator password.** NEVER commit them or echo their values. `data/` is gitignored. Root `*.png` is gitignored (screenshot junk).
+9. **Two services, two runtimes:** `bastrade.service` (core, Bun, :8080) and `bastrade-web.service` (dashboard, Node, :3000), both fronted by Caddy. Restarting either is a prod action.
+10. **Money-path / engine untouched:** all dashboard + backtest work is provably additive to / separate from the core `src/`. Keep it that way — the `decide()` engine and the order manager are sacred.
+11. **No demo data on this VM** (unlike v3's note). `data/` is fresh; the core DB is created on first run, `global_paper_mode=1`.
+12. **e2e auth (dashboard)** uses its own seeded e2e sqlite, separate from the real `web/data/auth.db`.
 
 ---
 
 ## 13. Memory system
 
-Located at `/Users/princemendiratta/.claude/projects/-Users-princemendiratta-Documents-startup-pinescript-agents/memory/`. The auto-memory system loads `MEMORY.md` into context at session start.
-
-Files there:
-- `MEMORY.md` — the index (under 200 lines).
-- `auto-order-system.md` — running project context (updated this session through Batch K completion).
+At `/home/prince/.claude/projects/-home-prince-BasTrade/memory/` (auto-loaded `MEMORY.md`). Files (recreated this session — the old machine's didn't migrate):
+- `MEMORY.md` — index.
+- `auto-order-system.md` — running project state (current through this session: deploy, dashboard, backtest, Wise, Symbols fix).
+- `prefer-background-subagents.md` — the always-background directive.
 - `trader-is-the-end-user.md` — the dad-is-the-trader fact + how to apply it.
 
-**Action when you start:** read `MEMORY.md` (it's auto-loaded). Update `auto-order-system.md` after any major change — the prior agent (this session) updated it through Batch K. Next material update would land when trader feedback drives rule changes.
+**Action:** read `MEMORY.md` at start; update `auto-order-system.md` after meaningful changes.
 
 ---
 
-## 14. The exact "first thing to do" list (updated for this handover)
+## 14. How to run the backtest
 
-The next move is gated on Prince. **Do NOT auto-dispatch any subagents.** The work likely coming next is one of:
+The runner is `scripts/backtest-run.ts` on **`feat/backtest-replay`** (worktree `.worktrees/backtest-replay`). It needs the core's `.env` for Angel creds. Example (the 30-day run we did):
+```
+cd /home/prince/BasTrade/.worktrees/backtest-replay
+bun --env-file=/home/prince/BasTrade/.env run scripts/backtest-run.ts \
+  --symbols KALYANKJIL --from 2026-05-13 --to 2026-06-12 \
+  --trades /home/prince/BasTrade/KK_Intra_and_Positional_version_9_NSE_KALYANKJIL_2026-06-15.csv \
+  --qty 29
+```
+`--date` still works (single day). It mints a session, fetches real 1-min candles per signal-day, replays the strategy's confirmed **long** entries through `decide()` + simulates 1%/2% + 3:15 exits, and writes a system-vs-strategy report (console + `data/backtest/*.md`/`.json`). Read-only — it never places orders. To run a new symbol, get its TradingView "List of Trades" CSV export (see `docs/trader-update`/the conversation for the steps), and pass `--symbols X --trades file.csv --qty N`.
 
-(A) **Trader feedback arrives** → small rule-change tweaks (defaults in `settings`, symbol universe, per-symbol overrides, possibly the lockout policy). Plan + small batch.
-(B) **Prince hits a deploy issue** on Tracks A-E and wants help troubleshooting. Inline work, possibly small fixes to CLAUDE/README/runbook.
-(C) **Prince signals Phase 5 / Phase 6** is on. Brainstorm → plan → batches.
-(D) **Something unexpected.** Ask.
+---
 
-Concrete first steps:
+## 15. The exact "first thing to do" list
 
 1. Read this whole doc.
-2. `cd /Users/princemendiratta/Documents/startup/pinescript-agents/BasTrade && git status -s && git log --oneline -10` to confirm state.
-3. `bun test` (expect 360 pass) and `bun run typecheck` (expect 0 errors).
-4. Read `docs/trader-review.md` so you know what the trader is being asked.
-5. Read `docs/plans/2026-05-24-batch-k-batch-j-fixes.md` so you understand Batch K (the last build the prior agent shipped).
-6. Read the memory file `auto-order-system.md`.
-7. **Ask Prince what mode he's in** — trader feedback iteration, deploy troubleshooting, Phase 5/6, or something else. Don't assume.
+2. `cd /home/prince/BasTrade && git status -s && git log --oneline -8 && git worktree list` — confirm the 3 lines, all clean, nothing pushed.
+3. Confirm the system is live: `curl -s https://bastrade.prin.se/health` (→ 200) and `sudo systemctl is-active bastrade bastrade-web caddy`.
+4. Read `MEMORY.md` + `auto-order-system.md`.
+5. Read `docs/trader-update-2026-06-15.md` (what the dad has) and skim `docs/plans/2026-06-14-*.md` (the dashboard + backtest plans).
+6. Sanity-check green bars per branch (§6) only if you're about to build on one.
+7. **Ask Prince what mode we're in** — likely one of: (A) trader feedback from the dad → rule changes; (B) wider backtests; (C) operator go-live (wire TradingView, paper-run); (D) the merge/push/relocate housekeeping; (E) Phase 5/6; (F) something else. **Don't auto-start.**
+
+## 16. Shorthands
+- **"Continue."** = proceed without asking again; execute.
+- **"What's next / what's left?"** = give a clear ordered list (pending → milestones → operator tasks).
+- **"Are you sure? Web search and confirm."** = do the web search, verify, cite sources. He's been right to ask.
 
 ---
 
-## 15. If Prince says "Continue."
-
-His shorthand for "you have my approval; proceed without asking again." Don't ask clarifying questions back — execute.
-
-## 16. If Prince says "What are the next steps?" / "What's left?"
-
-Give a clear ordered list — pending tasks first, then phase-level milestones, then operator activities. He values being able to see the path.
-
-## 17. If Prince questions a recommendation ("Are you sure? Web search and confirm")
-
-Do the web search. He's been right to ask. Verify facts before standing behind them, and always include Sources when WebSearch is used.
-
-## 18. Where the next agent's prompt is
-
-See the message Prince sends you — he'll give you a short prompt + a pointer to this doc. Read this doc fully before responding.
-
----
-
-**End of handoff (v3, 14 June 2026). Good luck.**
+**End of handoff (v4, 15 June 2026). The system is live; the next moves are the dad's feedback and the go-live wiring. Good luck.**
