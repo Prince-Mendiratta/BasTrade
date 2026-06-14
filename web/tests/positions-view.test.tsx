@@ -21,6 +21,7 @@ const ACTIVE: CoreActivePosition[] = [
     slPrice: 2871.5,
     targetPrice: 2958.5,
     product: "MIS",
+    openedAt: "2026-06-14T03:55:00.000Z",
   },
 ];
 
@@ -77,6 +78,15 @@ describe("PositionsView", () => {
     expect(cells.getByText("10")).toBeInTheDocument();
     expect(cells.getByText(/2,900.50/)).toBeInTheDocument();
     expect(cells.getByText("MIS")).toBeInTheDocument();
+  });
+
+  it("shows an Opened column for open positions (symmetric with Closed)", () => {
+    render(<PositionsView active={ACTIVE} closed={[]} />);
+    const open = screen.getByRole("table", { name: /open positions/i });
+    expect(within(open).getByRole("columnheader", { name: /opened/i })).toBeInTheDocument();
+    const row = within(open).getByText("RELIANCE").closest("tr")!;
+    // 03:55 UTC → 09:25 IST.
+    expect(within(row).getByText(/09:25/)).toBeInTheDocument();
   });
 
   it("renders closed trades with exit reason and P&L", () => {

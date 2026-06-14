@@ -49,7 +49,8 @@ export function positionsQueryOptions() {
 export function logQueryOptions(limit = 100) {
   return queryOptions({
     queryKey: ["log", limit] as const,
-    queryFn: () => getLog(),
+    // Thread `limit` into the fetch so the key matches what is actually fetched.
+    queryFn: () => getLog({ data: { limit } }),
     staleTime: LIVE_STALE_MS,
     refetchInterval: LOG_REFETCH_MS,
   });

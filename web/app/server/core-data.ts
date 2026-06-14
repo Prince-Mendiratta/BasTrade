@@ -70,9 +70,10 @@ export interface CoreSymbol {
   targetPct: number;
   bandLowerPct: number;
   bandUpperPct: number;
-  /** true = this symbol routes to the paper broker. */
-  paperMode?: boolean;
-  paperSlippageTicks?: number;
+  /** true = this symbol routes to the paper broker. The core always populates it. */
+  paperMode: boolean;
+  /** Synthetic-fill slippage in ticks (paper lane). The core always populates it. */
+  paperSlippageTicks: number;
 }
 
 export async function fetchSymbols(client: CoreClient): Promise<CoreSymbol[]> {
@@ -93,6 +94,8 @@ export interface CoreActivePosition {
   slPrice: number;
   targetPrice: number;
   product: "MIS" | "CNC";
+  /** ISO timestamp the position opened (OpenPosition.openedAt, Date → ISO via JSON). */
+  openedAt: string;
 }
 
 export interface CoreClosedPosition {

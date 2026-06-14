@@ -35,9 +35,21 @@ export const getPositions = createServerFn({ method: "GET" }).handler(
   (): Promise<CorePositions> => fetchPositions(getCoreClient()),
 );
 
-export const getLog = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreLogEntry[]> => fetchLog(getCoreClient()),
-);
+/**
+ * Activity log. Accepts a validated `{ limit }` so the limit the query key is built
+ * from is the limit actually fetched (Batch-3 review fix: the key carried `limit`
+ * but the fetch ignored it). Defaults to 100, clamped to a sane 1..500 window.
+ */
+export const getLog = createServerFn({ method: "GET" })
+  .validator((input: unknown): { limit: number } => {
+    const raw =
+      input && typeof input === "object" && "limit" in input
+        ? (input as { limit: unknown }).limit
+        : undefined;
+    const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 100;
+    return { limit: Math.min(500, Math.max(1, n)) };
+  })
+  .handler(({ data }): Promise<CoreLogEntry[]> => fetchLog(getCoreClient(), data.limit));
 
 export const getSettings = createServerFn({ method: "GET" }).handler(
   (): Promise<CoreSettings> => fetchSettings(getCoreClient()),

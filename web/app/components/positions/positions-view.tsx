@@ -1,6 +1,6 @@
 // Open + closed trades tables for the Positions screen. Presentational: takes the
 // fetched arrays. Renders ONLY the fields the core actually sends:
-//   • active  ← OpenPosition (symbol, qty, entryPrice, slPrice, targetPrice, product)
+//   • active  ← OpenPosition (symbol, qty, entryPrice, slPrice, targetPrice, product, openedAt)
 //   • closed  ← ClosedPosition (symbol, qty, product, entryPrice, exitReason, pnl, closedAt)
 // The core's OpenPosition / ClosedPosition shapes do NOT carry mode or strategyId
 // (they are stripped in src/store/repositories.ts), so those columns are not shown.
@@ -121,6 +121,7 @@ export function PositionsView({
                     <TableHead className="text-right">Stop</TableHead>
                     <TableHead className="text-right">Target</TableHead>
                     <TableHead>Product</TableHead>
+                    <TableHead>Opened</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -141,6 +142,9 @@ export function PositionsView({
                       </TableCell>
                       <TableCell>
                         <Badge variant="secondary">{p.product}</Badge>
+                      </TableCell>
+                      <TableCell className="text-muted-foreground tabular-nums">
+                        {formatTs(p.openedAt)}
                       </TableCell>
                     </TableRow>
                   ))}

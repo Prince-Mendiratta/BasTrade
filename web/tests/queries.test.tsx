@@ -79,11 +79,21 @@ describe("read-path query hooks", () => {
     expect(result.current.data?.[0]).toMatchObject({ symbol: "RELIANCE" });
   });
 
-  it("useLog fetches the activity log", async () => {
+  it("useLog fetches the activity log with the default limit", async () => {
     const { result } = renderHook(() => useLog(), { wrapper: wrapper() });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(getLog).toHaveBeenCalledTimes(1);
+    // The limit the key is built from must be the limit actually fetched.
+    expect(getLog).toHaveBeenCalledWith({ data: { limit: 100 } });
     expect(result.current.data?.[0]).toMatchObject({ id: 1 });
+  });
+
+  it("useLog forwards an explicit limit to the server fn", async () => {
+    const { result } = renderHook(() => useLog(25), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Previously the key was ["log", 25] but getLog() was called with no args,
+    // so the limit was silently ignored — this asserts it is now threaded.
+    expect(getLog).toHaveBeenCalledWith({ data: { limit: 25 } });
   });
 
   it("useSettings fetches global settings", async () => {

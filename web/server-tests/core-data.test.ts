@@ -160,6 +160,9 @@ describe("fetchPositions", () => {
             slPrice: 2871.5,
             targetPrice: 2958.5,
             product: "MIS",
+            // OpenPosition.openedAt is a Date in the core; Response.json serialises
+            // it to an ISO string, so the shaper keeps it as a string.
+            openedAt: "2026-06-14T03:55:00.000Z",
           },
         ],
         closed: [
@@ -188,6 +191,7 @@ describe("fetchPositions", () => {
       slPrice: 2871.5,
       targetPrice: 2958.5,
       product: "MIS",
+      openedAt: "2026-06-14T03:55:00.000Z",
     });
     expect(positions.closed).toHaveLength(1);
     expect(positions.closed[0]).toMatchObject({
