@@ -29,17 +29,19 @@ function tradeOutcome(over: {
   exitReason: "target" | "stop_loss" | "eod";
   pnl: number;
   qty?: number;
+  entryTime?: string;
+  exitTime?: string;
 }): ReplayOutcome {
   return {
     kind: "trade",
     decision: PLACE,
     symbol: over.symbol,
     qty: over.qty ?? 10,
-    entryTime: "2026-05-22T10:00:00+05:30",
+    entryTime: over.entryTime ?? "2026-05-22T10:00:00+05:30",
     entryPrice: over.entryPrice,
     slPrice: over.entryPrice * 0.99,
     targetPrice: over.entryPrice * 1.02,
-    exitTime: "2026-05-22T10:30:00+05:30",
+    exitTime: over.exitTime ?? "2026-05-22T10:30:00+05:30",
     exitPrice: over.exitPrice,
     exitReason: over.exitReason,
     pnl: over.pnl,
@@ -132,6 +134,46 @@ describe("buildReport — BasTrade aggregates", () => {
     ]);
     const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
     expect(r.bastrade.maxDrawdown).toBeCloseTo(50, 6);
+  });
+
+  it("builds the drawdown equity curve in EXIT-time order, not entry-time order", () => {
+    // Realized P&L books at EXIT time. With overlapping trades whose entry order ≠ exit order:
+    //   A: entry 10:00, exit 13:00, pnl -50
+    //   B: entry 11:00, exit 11:30, pnl +80   (entered after A but exits FIRST)
+    //   C: entry 12:00, exit 14:00, pnl -50   (exits LAST)
+    // Exit order (B, A, C): cum +80 (peak 80) → +30 → -20 ⇒ max DD = 80 - (-20) = 100.
+    // Entry order (A, B, C) would give cum -50 → +30 → -20 ⇒ DD 50 (WRONG). Assert 100.
+    const replay = replayResult([
+      tradeOutcome({
+        symbol: "AAA",
+        entryPrice: 100,
+        exitPrice: 95,
+        exitReason: "stop_loss",
+        pnl: -50,
+        entryTime: "2026-05-22T10:00:00+05:30",
+        exitTime: "2026-05-22T13:00:00+05:30",
+      }),
+      tradeOutcome({
+        symbol: "BBB",
+        entryPrice: 100,
+        exitPrice: 108,
+        exitReason: "target",
+        pnl: 80,
+        entryTime: "2026-05-22T11:00:00+05:30",
+        exitTime: "2026-05-22T11:30:00+05:30",
+      }),
+      tradeOutcome({
+        symbol: "CCC",
+        entryPrice: 100,
+        exitPrice: 95,
+        exitReason: "stop_loss",
+        pnl: -50,
+        entryTime: "2026-05-22T12:00:00+05:30",
+        exitTime: "2026-05-22T14:00:00+05:30",
+      }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.bastrade.maxDrawdown).toBeCloseTo(100, 6);
   });
 });
 
