@@ -89,42 +89,53 @@ describe("SymbolsTable", () => {
   });
 });
 
-describe("SettingsView (read-only)", () => {
-  it("renders the global rules", () => {
-    render(<SettingsView settings={SETTINGS} />);
-    expect(screen.getByText(/max open positions/i).closest("*")).toBeInTheDocument();
-    expect(screen.getByText("5")).toBeInTheDocument();
-    expect(screen.getByText(/09:15/)).toBeInTheDocument();
-    expect(screen.getByText(/15:15/)).toBeInTheDocument();
+const settingsHandlers = () => ({
+  onSaveRules: vi.fn(),
+  onToggleGlobalPaper: vi.fn(),
+  onToggleKillSwitch: vi.fn(),
+});
+
+function renderSettings(over: Partial<CoreSettings> = {}) {
+  render(
+    <SettingsView
+      settings={{ ...SETTINGS, ...over }}
+      savingRules={false}
+      rulesError={null}
+      togglingPaper={false}
+      togglingKill={false}
+      {...settingsHandlers()}
+    />,
+  );
+}
+
+describe("SettingsView", () => {
+  it("renders the global rules (now editable)", () => {
+    renderSettings();
+    expect(screen.getByLabelText(/max open positions/i)).toHaveValue(5);
+    expect(screen.getByLabelText(/trading start/i)).toHaveValue("09:15");
+    expect(screen.getByLabelText(/trading end/i)).toHaveValue("15:15");
   });
 
-  it("shows the global paper mode and kill-switch state", () => {
-    render(<SettingsView settings={SETTINGS} />);
-    expect(screen.getByText(/global paper mode/i)).toBeInTheDocument();
-    expect(screen.getByText(/kill switch/i)).toBeInTheDocument();
+  it("shows the global paper mode and kill-switch toggles", () => {
+    renderSettings();
+    expect(screen.getByRole("switch", { name: /global paper/i })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /kill switch/i })).toBeInTheDocument();
   });
 
   it("indicates the webhook secret is set WITHOUT showing it", () => {
-    render(<SettingsView settings={SETTINGS} />);
-    expect(screen.getByText(/configured|set/i)).toBeInTheDocument();
+    renderSettings();
+    expect(screen.getByText(/configured|already set/i)).toBeInTheDocument();
   });
 
   it("indicates when the webhook secret is not set", () => {
-    render(<SettingsView settings={{ ...SETTINGS, webhookSecretSet: false }} />);
+    renderSettings({ webhookSecretSet: false });
     expect(screen.getByText(/not set|not configured/i)).toBeInTheDocument();
-  });
-
-  it("is read-only: no inputs or save button", () => {
-    render(<SettingsView settings={SETTINGS} />);
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: /save|edit|update/i })).toBeNull();
-    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   it("renders in dark theme", () => {
     document.documentElement.classList.add("dark");
-    render(<SettingsView settings={SETTINGS} />);
-    expect(screen.getByText(/max open positions/i)).toBeInTheDocument();
+    renderSettings();
+    expect(screen.getByLabelText(/max open positions/i)).toBeInTheDocument();
     document.documentElement.classList.remove("dark");
   });
 });
