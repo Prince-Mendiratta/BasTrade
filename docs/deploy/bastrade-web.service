@@ -1,0 +1,38 @@
+# BasTrade control-plane dashboard (TanStack Start, Node).
+#
+# ARTIFACT ONLY — this file is NOT installed/enabled by the build batch.
+# The orchestrator performs the cutover (see docs/deploy/README.md).
+#
+# Install target: /etc/systemd/system/bastrade-web.service
+# It runs the PRODUCTION build (`npm run build` must have been run first, so
+# web/dist/ exists) via `node server.mjs`, which serves dist/client statically
+# and SSRs the rest through dist/server/server.js. It binds to 127.0.0.1:3000
+# (PORT comes from the EnvironmentFile); Caddy is the public TLS front.
+
+[Unit]
+Description=BasTrade control-plane dashboard (TanStack Start / Node)
+Documentation=file:///home/prince/BasTrade/.worktrees/tanstack-control-plane/docs/deploy/README.md
+# Start after the network is fully up; the app reaches the core on 127.0.0.1:8080.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prince
+WorkingDirectory=/home/prince/BasTrade/.worktrees/tanstack-control-plane/web
+# All secrets + PORT/NODE_ENV/CORE_BASE_URL/etc. come from web/.env (already
+# configured & seeded). Do NOT duplicate them here.
+EnvironmentFile=/home/prince/BasTrade/.worktrees/tanstack-control-plane/web/.env
+# Absolute node path (fnm-managed Node v24) — `which node` resolved to this.
+ExecStart=/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node server.mjs
+Restart=always
+RestartSec=2
+# Give SSR a moment to drain on stop/reload.
+TimeoutStopSec=15
+# Surface logs via journalctl -u bastrade-web.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastrade-web
+
+[Install]
+WantedBy=multi-user.target
