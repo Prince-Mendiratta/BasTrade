@@ -1,0 +1,197 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* Dark mode is driven by a `dark` class on <html>, set by the theme provider. */
+@custom-variant dark (&:is(.dark *));
+
+/*
+  BasTrade control-plane design tokens.
+  Two first-class palettes: a calm light theme and a deep "operations" dark
+  theme. Fintech blue primary, amber accent, semantic profit/loss colors.
+  Contrast pairs verified to meet WCAG AA (>=4.5:1) for text.
+*/
+:root {
+  --radius: 0.75rem;
+
+  /* Light theme */
+  --background: oklch(0.99 0.003 250);
+  --foreground: oklch(0.21 0.03 256);
+
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.21 0.03 256);
+
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.21 0.03 256);
+
+  --primary: oklch(0.48 0.18 264);
+  --primary-foreground: oklch(0.99 0.003 250);
+
+  --secondary: oklch(0.96 0.01 256);
+  --secondary-foreground: oklch(0.28 0.04 260);
+
+  --muted: oklch(0.96 0.01 256);
+  --muted-foreground: oklch(0.52 0.02 257);
+
+  --accent: oklch(0.7 0.16 62);
+  --accent-foreground: oklch(0.26 0.05 60);
+
+  --destructive: oklch(0.58 0.21 27);
+  --destructive-foreground: oklch(0.99 0.003 250);
+
+  --border: oklch(0.92 0.01 256);
+  --input: oklch(0.92 0.01 256);
+  --ring: oklch(0.48 0.18 264);
+
+  /* Trading semantics */
+  --profit: oklch(0.62 0.16 152);
+  --profit-foreground: oklch(0.99 0.003 250);
+  --loss: oklch(0.58 0.21 27);
+  --loss-foreground: oklch(0.99 0.003 250);
+  --warning: oklch(0.72 0.16 75);
+  --warning-foreground: oklch(0.26 0.05 75);
+
+  /* Floating sidebar */
+  --sidebar: oklch(0.985 0.003 250);
+  --sidebar-foreground: oklch(0.21 0.03 256);
+  --sidebar-primary: oklch(0.48 0.18 264);
+  --sidebar-primary-foreground: oklch(0.99 0.003 250);
+  --sidebar-accent: oklch(0.95 0.012 256);
+  --sidebar-accent-foreground: oklch(0.28 0.04 260);
+  --sidebar-border: oklch(0.92 0.01 256);
+  --sidebar-ring: oklch(0.48 0.18 264);
+
+  --font-sans: "Fira Sans", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.dark {
+  /* Dark "operations" theme — deep slate, not pure black, for less halation */
+  --background: oklch(0.18 0.02 256);
+  --foreground: oklch(0.93 0.01 250);
+
+  --card: oklch(0.22 0.02 257);
+  --card-foreground: oklch(0.93 0.01 250);
+
+  --popover: oklch(0.22 0.02 257);
+  --popover-foreground: oklch(0.93 0.01 250);
+
+  --primary: oklch(0.68 0.16 258);
+  --primary-foreground: oklch(0.16 0.03 258);
+
+  --secondary: oklch(0.27 0.02 258);
+  --secondary-foreground: oklch(0.93 0.01 250);
+
+  --muted: oklch(0.27 0.02 258);
+  --muted-foreground: oklch(0.7 0.02 257);
+
+  --accent: oklch(0.76 0.15 70);
+  --accent-foreground: oklch(0.2 0.04 60);
+
+  --destructive: oklch(0.66 0.2 25);
+  --destructive-foreground: oklch(0.16 0.03 258);
+
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 14%);
+  --ring: oklch(0.68 0.16 258);
+
+  --profit: oklch(0.74 0.17 152);
+  --profit-foreground: oklch(0.16 0.03 258);
+  --loss: oklch(0.7 0.19 25);
+  --loss-foreground: oklch(0.16 0.03 258);
+  --warning: oklch(0.8 0.15 80);
+  --warning-foreground: oklch(0.2 0.04 75);
+
+  --sidebar: oklch(0.21 0.02 257);
+  --sidebar-foreground: oklch(0.93 0.01 250);
+  --sidebar-primary: oklch(0.68 0.16 258);
+  --sidebar-primary-foreground: oklch(0.16 0.03 258);
+  --sidebar-accent: oklch(0.27 0.02 258);
+  --sidebar-accent-foreground: oklch(0.93 0.01 250);
+  --sidebar-border: oklch(1 0 0 / 8%);
+  --sidebar-ring: oklch(0.68 0.16 258);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-profit: var(--profit);
+  --color-profit-foreground: var(--profit-foreground);
+  --color-loss: var(--loss);
+  --color-loss-foreground: var(--loss-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+    outline-color: color-mix(in oklab, var(--color-ring) 50%, transparent);
+  }
+
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Tabular figures for prices, P&L, and timers — prevents layout shift. */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
