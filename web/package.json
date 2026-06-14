@@ -8,14 +8,18 @@
     "dev": "vite dev",
     "build": "vite build",
     "start": "node .output/server/index.mjs",
+    "seed": "bun run scripts/seed-operator.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:server": "bun test server-tests",
+    "test:all": "vitest run && bun test server-tests",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-router": "1.170.15",
     "@tanstack/react-start": "1.168.25",
+    "better-auth": "1.6.18",
     "lucide-react": "1.18.0",
     "radix-ui": "^1.5.0",
     "react": "19.2.7",
