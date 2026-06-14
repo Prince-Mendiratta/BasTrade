@@ -279,3 +279,101 @@ describe("renderReportConsole — readable output", () => {
     expect(md).toMatch(/breakeven|BE/i);
   });
 });
+
+// ── Cost overlay (plan docs/plans/2026-06-15-backtest-cost-model.md) ─────────────────────────
+// Costs are a REPORTING OVERLAY on the BasTrade side only: each taken trade is annotated with its
+// realistic Angel One intraday round-trip cost + a net P&L (gross − cost), and the headline gains
+// total costs, net P&L, and a net win-rate (a trade is a net win only if its GROSS P&L > its own
+// cost). The existing gross P&L row is preserved (relabelled idealised/pre-cost). The strategy
+// baseline is NOT re-costed.
+import { roundTripCost } from "../../src/backtest/costs.ts";
+
+describe("buildReport — cost overlay on the BasTrade side", () => {
+  it("annotates each taken trade with its round-trip cost and net P&L (gross − cost)", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 1000, exitPrice: 1020, exitReason: "target", pnl: 200, qty: 10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    const row = r.bastrade.trades[0]!;
+    // buyValue = 1000*10 = 10000, sellValue = 1020*10 = 10200.
+    const expected = roundTripCost({ buyValue: 1000 * 10, sellValue: 1020 * 10 });
+    expect(row.cost).toBeCloseTo(expected.total, 9);
+    expect(row.netPnl).toBeCloseTo(200 - expected.total, 9);
+  });
+
+  it("keeps the existing gross P&L untouched (idealised/pre-cost) and reports total costs + net P&L", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20, qty: 100 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 200, exitPrice: 198, exitReason: "stop_loss", pnl: -20, qty: 50 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    // Gross row unchanged from today's behaviour.
+    expect(r.bastrade.netPnl).toBeCloseTo(0, 6); // +20 - 20
+
+    const cA = roundTripCost({ buyValue: 100 * 100, sellValue: 102 * 100 });
+    const cB = roundTripCost({ buyValue: 200 * 50, sellValue: 198 * 50 });
+    const totalCosts = cA.total + cB.total;
+    expect(r.bastrade.totalCosts).toBeCloseTo(totalCosts, 9);
+    // Net P&L = sum(gross) − sum(costs).
+    expect(r.bastrade.netPnlAfterCosts).toBeCloseTo(r.bastrade.netPnl - totalCosts, 9);
+  });
+
+  it("net win-rate counts a trade as a net win only if its GROSS P&L exceeds its OWN cost", () => {
+    // A tiny EOD gain whose gross P&L is smaller than its round-trip cost flips to a NET LOSS,
+    // while a real target win clears its cost.
+    const tinyCost = roundTripCost({ buyValue: 100 * 10, sellValue: 100.1 * 10 }); // ~₹1 gross
+    expect(tinyCost.total).toBeGreaterThan(1); // sanity: cost exceeds the ₹1 gross
+    const replay = replayResult([
+      // Real win: +₹200 gross clears its cost → net win.
+      tradeOutcome({ symbol: "AAA", entryPrice: 1000, exitPrice: 1020, exitReason: "target", pnl: 200, qty: 10 }),
+      // Marginal "gross win" of ~₹1 that its cost erases → NET LOSS, not a net win.
+      tradeOutcome({ symbol: "BBB", entryPrice: 100, exitPrice: 100.1, exitReason: "eod", pnl: 1, qty: 10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    // Gross win-rate would be 2/2; net win-rate is 1/2 (the marginal trade is a net loser).
+    expect(r.bastrade.winRate).toBeCloseTo(1, 6);
+    expect(r.bastrade.netWins).toBe(1);
+    expect(r.bastrade.netWinRate).toBeCloseTo(0.5, 6);
+  });
+
+  it("does NOT re-cost the strategy baseline (it stays TradingView's reported Net P&L)", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20, qty: 10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades, shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    // Strategy net P&L is unchanged (50 - 20 = 30); no cost fields are attached to it.
+    expect(r.strategy.netPnl).toBeCloseTo(30, 6);
+    expect((r.strategy as Record<string, unknown>).totalCosts).toBeUndefined();
+  });
+});
+
+describe("renderReport — cost overlay surfaced", () => {
+  const replay = replayResult([
+    tradeOutcome({ symbol: "AAA", entryPrice: 1000, exitPrice: 1020, exitReason: "target", pnl: 200, qty: 10 }),
+  ]);
+  const r = buildReport({ replay, strategyTrades, shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+
+  it("console output shows total costs, net P&L, a net win-rate, and labels the gross row pre-cost", () => {
+    const text = renderReportConsole(r);
+    expect(text).toMatch(/cost/i);
+    expect(text).toMatch(/net P&L/i);
+    expect(text).toMatch(/net win-rate/i);
+    // The gross P&L row is preserved but relabelled as idealised / pre-cost.
+    expect(text).toMatch(/idealised|pre-cost|gross/i);
+  });
+
+  it("markdown output shows the cost + net columns and the strategy 'not re-costed' label", () => {
+    const md = renderReportMarkdown(r);
+    expect(md).toMatch(/cost/i);
+    expect(md).toMatch(/net P&L/i);
+    // Strategy baseline explicitly flagged as TradingView's own figure, not re-costed.
+    expect(md).toMatch(/not re-costed|costs unknown|as TradingView reports/i);
+  });
+
+  it("caveat notes slippage remains un-modelled", () => {
+    const text = renderReportConsole(r);
+    const md = renderReportMarkdown(r);
+    expect(text).toMatch(/slippage/i);
+    expect(md).toMatch(/slippage/i);
+  });
+});
