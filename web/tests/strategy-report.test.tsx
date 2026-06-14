@@ -3,7 +3,7 @@
 // (they take props / callbacks), so they render synchronously with no network.
 
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, within, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ReportFilterBar } from "@/components/reports/report-filter-bar";
 import { StrategyTable } from "@/components/reports/strategy-table";
@@ -52,9 +52,9 @@ describe("StrategyTable", () => {
     expect(within(rel).getByText("ema-cross")).toBeInTheDocument();
     expect(within(rel).getByText("live")).toBeInTheDocument();
     expect(within(rel).getByText("10")).toBeInTheDocument();
-    // 60% win-rate, ₹1,200 net P&L.
+    // 60% win-rate; ₹1,200 appears twice (gross == net in v1).
     expect(within(rel).getByText(/60(\.0)?%/)).toBeInTheDocument();
-    expect(within(rel).getByText(/1,200/)).toBeInTheDocument();
+    expect(within(rel).getAllByText(/1,200/).length).toBeGreaterThanOrEqual(1);
   });
 
   it("labels the null-strategy bucket as 'default'", () => {
@@ -93,8 +93,8 @@ describe("ReportFilterBar", () => {
       <ReportFilterBar value={BASE} symbols={["RELIANCE", "INFY"]} onChange={onChange} />,
     );
     const from = screen.getByLabelText(/from/i);
-    await userEvent.clear(from);
-    await userEvent.type(from, "2026-06-05");
+    // A controlled type=date input takes a full valid value atomically.
+    fireEvent.change(from, { target: { value: "2026-06-05" } });
     // The bar merges the change onto the existing filters.
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({ from: "2026-06-05", to: "2026-06-14" }),
