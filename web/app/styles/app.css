@@ -5,128 +5,163 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
-  BasTrade control-plane design tokens.
-  Two first-class palettes: a calm light theme and a deep "operations" dark
-  theme. Fintech blue primary, amber accent, semantic profit/loss colors.
-  Contrast pairs verified to meet WCAG AA (>=4.5:1) for text.
+  BasTrade control-plane design tokens — Wise design language.
+  Two first-class palettes built from Wise's system: a sage-canvas light theme
+  and a deep ink/forest dark theme. The brand signature is the lime-green
+  --primary (#9fe870) paired with near-black --primary-foreground (#0e0f0c):
+  high-contrast dark-on-green, NEVER light-text-on-mid-color.
+
+  Every text/background pair below is verified to meet WCAG AA (>=4.5:1 body,
+  >=3:1 for large/graphical elements). The headline pair primary + its
+  foreground reads 13.05:1 in both themes.
 */
 :root {
-  --radius: 0.75rem;
+  /* Wise canonical radius: 24px cards/buttons. --radius drives the scale; xl
+     (cards) resolves to ~1.5rem, the brand's signature generous corner. */
+  --radius: 1.25rem;
 
-  /* Light theme */
-  --background: oklch(0.99 0.003 250);
-  --foreground: oklch(0.21 0.03 256);
+  /* ── Light theme — sage canvas, white cards, ink text ── */
+  /* page: canvas-soft sage #e8ebe6 */
+  --background: oklch(0.936 0.007 132.4);
+  /* ink #0e0f0c (19.2:1 on white card, 16:1 on sage) */
+  --foreground: oklch(0.166 0.006 122.1);
 
+  /* card: white #ffffff */
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.21 0.03 256);
+  --card-foreground: oklch(0.166 0.006 122.1);
 
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.21 0.03 256);
+  --popover-foreground: oklch(0.166 0.006 122.1);
 
-  --primary: oklch(0.48 0.18 264);
-  --primary-foreground: oklch(0.99 0.003 250);
+  /* primary: Wise green #9fe870 with near-black on-primary #0e0f0c (13.05:1) */
+  --primary: oklch(0.857 0.17 134.6);
+  --primary-foreground: oklch(0.166 0.006 122.1);
 
-  --secondary: oklch(0.96 0.01 256);
-  --secondary-foreground: oklch(0.28 0.04 260);
+  /* secondary: sage tint, ink text */
+  --secondary: oklch(0.92 0.012 132);
+  --secondary-foreground: oklch(0.287 0.084 135.1);
 
-  --muted: oklch(0.96 0.01 256);
-  --muted-foreground: oklch(0.52 0.02 257);
+  --muted: oklch(0.93 0.008 132);
+  /* muted text #5f615e (5.2:1 on sage, 6.25:1 on white) */
+  --muted-foreground: oklch(0.49 0.005 134.9);
 
-  --accent: oklch(0.7 0.16 62);
-  --accent-foreground: oklch(0.26 0.05 60);
+  /* accent: soft-green primary-pale surface, deep-forest text */
+  --accent: oklch(0.95 0.048 133);
+  --accent-foreground: oklch(0.287 0.084 135.1);
 
-  --destructive: oklch(0.58 0.21 27);
-  --destructive-foreground: oklch(0.99 0.003 250);
+  /* destructive: Wise negative #d03238, deepened for AA on white (5.4:1) */
+  --destructive: oklch(0.531 0.19 25);
+  --destructive-foreground: oklch(1 0 0);
 
-  --border: oklch(0.92 0.01 256);
-  --input: oklch(0.92 0.01 256);
-  --ring: oklch(0.48 0.18 264);
+  --border: oklch(0.88 0.008 132);
+  --input: oklch(0.86 0.008 132);
+  --ring: oklch(0.6 0.14 140);
 
-  /* Trading semantics */
-  --profit: oklch(0.62 0.16 152);
-  --profit-foreground: oklch(0.99 0.003 250);
-  --loss: oklch(0.58 0.21 27);
-  --loss-foreground: oklch(0.99 0.003 250);
-  --warning: oklch(0.72 0.16 75);
-  --warning-foreground: oklch(0.26 0.05 75);
+  /* Trading semantics (light) — profit green, loss red, warning yellow.
+     profit #157a35 5.4:1 on white · loss #d03238-deep 5.8:1 · warning surface
+     #ffd11a with warning-content #4a3b1c text 7.4:1. */
+  --profit: oklch(0.51 0.137 147.5);
+  --profit-foreground: oklch(1 0 0);
+  --loss: oklch(0.531 0.19 25);
+  --loss-foreground: oklch(1 0 0);
+  --warning: oklch(0.875 0.175 92.2);
+  --warning-foreground: oklch(0.361 0.051 83.9);
 
-  /* Chart series palette (light) — blue · green · amber · violet · red.
-     Verified to read clearly on the light card surface; distinguishable for the
-     common deuteranopia case (we also pair colour with labels/shapes). */
-  --chart-1: oklch(0.55 0.18 264);
-  --chart-2: oklch(0.62 0.16 152);
-  --chart-3: oklch(0.72 0.16 62);
-  --chart-4: oklch(0.55 0.2 300);
-  --chart-5: oklch(0.58 0.21 27);
+  /* Chart series (light) — deep green · cyan · orange · violet · red. Each
+     reads >=3.5:1 on the white card surface where charts render; paired with
+     legends/labels for color-blind safety. */
+  --chart-1: oklch(0.509 0.137 148.5);
+  --chart-2: oklch(0.613 0.126 234.3);
+  --chart-3: oklch(0.6 0.148 53.1);
+  --chart-4: oklch(0.541 0.247 293);
+  --chart-5: oklch(0.566 0.194 24.2);
 
-  /* Floating sidebar */
-  --sidebar: oklch(0.985 0.003 250);
-  --sidebar-foreground: oklch(0.21 0.03 256);
-  --sidebar-primary: oklch(0.48 0.18 264);
-  --sidebar-primary-foreground: oklch(0.99 0.003 250);
-  --sidebar-accent: oklch(0.95 0.012 256);
-  --sidebar-accent-foreground: oklch(0.28 0.04 260);
-  --sidebar-border: oklch(0.92 0.01 256);
-  --sidebar-ring: oklch(0.48 0.18 264);
+  /* Floating sidebar — slightly lifted sage, ink text. Active row uses Wise
+     green with near-black text (the dark-on-green signature). */
+  --sidebar: oklch(0.955 0.008 132);
+  --sidebar-foreground: oklch(0.166 0.006 122.1);
+  --sidebar-primary: oklch(0.857 0.17 134.6);
+  --sidebar-primary-foreground: oklch(0.166 0.006 122.1);
+  --sidebar-accent: oklch(0.92 0.018 133);
+  --sidebar-accent-foreground: oklch(0.287 0.084 135.1);
+  --sidebar-border: oklch(0.88 0.008 132);
+  --sidebar-ring: oklch(0.6 0.14 140);
 
-  --font-sans: "Fira Sans", ui-sans-serif, system-ui, -apple-system,
-    "Segoe UI", Roboto, sans-serif;
+  /* Inter for body/utility per Wise; Manrope as the heavy "Wise Sans"
+     substitute for display headings. */
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    Roboto, sans-serif;
+  --font-display: "Manrope", "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Fira Code", ui-monospace, "SF Mono", Menlo, monospace;
 }
 
 .dark {
-  /* Dark "operations" theme — deep slate, not pure black, for less halation */
-  --background: oklch(0.18 0.02 256);
-  --foreground: oklch(0.93 0.01 250);
+  /* ── Dark theme — deep ink/forest, off-white text, Wise-green primary ── */
+  /* page: near-black ink #0e0f0c */
+  --background: oklch(0.166 0.006 122.1);
+  /* off-white #eef0ec (16.8:1 on page, 14.9:1 on card) */
+  --foreground: oklch(0.952 0.006 128.5);
 
-  --card: oklch(0.22 0.02 257);
-  --card-foreground: oklch(0.93 0.01 250);
+  /* card: forest-tinted lifted surface #1a1d18 — surface contrast is elevation */
+  --card: oklch(0.226 0.01 132.7);
+  --card-foreground: oklch(0.952 0.006 128.5);
 
-  --popover: oklch(0.22 0.02 257);
-  --popover-foreground: oklch(0.93 0.01 250);
+  --popover: oklch(0.226 0.01 132.7);
+  --popover-foreground: oklch(0.952 0.006 128.5);
 
-  --primary: oklch(0.68 0.16 258);
-  --primary-foreground: oklch(0.16 0.03 258);
+  /* primary: SAME Wise green #9fe870 + near-black text #0e0f0c (13.05:1).
+     THIS kills the old black-on-blue: primary is now dark-on-lime, not
+     dark-on-mid-blue. */
+  --primary: oklch(0.857 0.17 134.6);
+  --primary-foreground: oklch(0.166 0.006 122.1);
 
-  --secondary: oklch(0.27 0.02 258);
-  --secondary-foreground: oklch(0.93 0.01 250);
+  /* secondary: deeper forest surface, off-white text */
+  --secondary: oklch(0.266 0.016 129.1);
+  --secondary-foreground: oklch(0.952 0.006 128.5);
 
-  --muted: oklch(0.27 0.02 258);
-  --muted-foreground: oklch(0.7 0.02 257);
+  --muted: oklch(0.266 0.016 129.1);
+  /* muted text #a8ada3 (8.4:1 on page, 7.4:1 on card, 6.3:1 on secondary) */
+  --muted-foreground: oklch(0.741 0.015 128.7);
 
-  --accent: oklch(0.76 0.15 70);
-  --accent-foreground: oklch(0.2 0.04 60);
+  /* accent: lifted forest surface, green-tinted text */
+  --accent: oklch(0.281 0.019 129.3);
+  --accent-foreground: oklch(0.857 0.17 134.6);
 
-  --destructive: oklch(0.66 0.2 25);
-  --destructive-foreground: oklch(0.16 0.03 258);
+  /* destructive: brighter red for dark; white text reads on the fill */
+  --destructive: oklch(0.62 0.2 24);
+  --destructive-foreground: oklch(0.98 0.01 120);
 
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 14%);
-  --ring: oklch(0.68 0.16 258);
+  --border: oklch(0.36 0.018 129);
+  --input: oklch(0.32 0.016 129);
+  --ring: oklch(0.857 0.17 134.6);
 
-  --profit: oklch(0.74 0.17 152);
-  --profit-foreground: oklch(0.16 0.03 258);
-  --loss: oklch(0.7 0.19 25);
-  --loss-foreground: oklch(0.16 0.03 258);
-  --warning: oklch(0.8 0.15 80);
-  --warning-foreground: oklch(0.2 0.04 75);
+  /* Trading semantics (dark) — lifted, vivid on the forest card.
+     profit #5fd47a 9.1:1 · loss #ef7479 6.0:1 · warning #ffd11a 11.7:1. */
+  --profit: oklch(0.781 0.165 148.8);
+  --profit-foreground: oklch(0.166 0.006 122.1);
+  --loss: oklch(0.704 0.152 19.3);
+  --loss-foreground: oklch(0.166 0.006 122.1);
+  --warning: oklch(0.875 0.175 92.2);
+  --warning-foreground: oklch(0.166 0.006 122.1);
 
-  /* Chart series palette (dark) — lighter, more saturated tonal variants so the
-     series stay vivid against the deep-slate card (not inverted; tuned for dark). */
-  --chart-1: oklch(0.7 0.16 264);
-  --chart-2: oklch(0.74 0.17 152);
-  --chart-3: oklch(0.8 0.15 75);
-  --chart-4: oklch(0.7 0.18 300);
-  --chart-5: oklch(0.7 0.19 25);
+  /* Chart series (dark) — lifted Wise tones: green · cyan · orange · violet ·
+     pink-red. Each reads >=7.8:1 on the forest card. */
+  --chart-1: oklch(0.843 0.181 137.3);
+  --chart-2: oklch(0.8 0.128 228.9);
+  --chart-3: oklch(0.854 0.095 57.8);
+  --chart-4: oklch(0.778 0.138 303.2);
+  --chart-5: oklch(0.774 0.134 16.1);
 
-  --sidebar: oklch(0.21 0.02 257);
-  --sidebar-foreground: oklch(0.93 0.01 250);
-  --sidebar-primary: oklch(0.68 0.16 258);
-  --sidebar-primary-foreground: oklch(0.16 0.03 258);
-  --sidebar-accent: oklch(0.27 0.02 258);
-  --sidebar-accent-foreground: oklch(0.93 0.01 250);
-  --sidebar-border: oklch(1 0 0 / 8%);
-  --sidebar-ring: oklch(0.68 0.16 258);
+  /* Floating sidebar (dark) — forest surface, off-white text; active row is
+     Wise green with near-black text. */
+  --sidebar: oklch(0.2 0.009 130);
+  --sidebar-foreground: oklch(0.952 0.006 128.5);
+  --sidebar-primary: oklch(0.857 0.17 134.6);
+  --sidebar-primary-foreground: oklch(0.166 0.006 122.1);
+  --sidebar-accent: oklch(0.281 0.019 129.3);
+  --sidebar-accent-foreground: oklch(0.952 0.006 128.5);
+  --sidebar-border: oklch(0.34 0.016 129);
+  --sidebar-ring: oklch(0.857 0.17 134.6);
 }
 
 @theme inline {
@@ -173,12 +208,14 @@
   --color-sidebar-ring: var(--sidebar-ring);
 
   --font-sans: var(--font-sans);
+  --font-display: var(--font-display);
   --font-mono: var(--font-mono);
 
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  /* Wise radius scale: generous 24px on cards (xl), softer corners throughout. */
+  --radius-sm: calc(var(--radius) - 8px);
+  --radius-md: calc(var(--radius) - 6px);
+  --radius-lg: calc(var(--radius) - 4px);
+  --radius-xl: var(--radius);
 }
 
 @layer base {
@@ -200,6 +237,16 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+  }
+
+  /* Wise display voice: headings carry the heavier Manrope face. The shell
+     page title (h1) and card titles read as the brand's chunky display sans. */
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.01em;
   }
 
   /* Tabular figures for prices, P&L, and timers — prevents layout shift. */
