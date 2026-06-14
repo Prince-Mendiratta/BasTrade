@@ -11,3 +11,6 @@ dist/
 
 # Stray script containing a live secret — do not commit (flagged to Prince; relocate/rotate)
 test.sh
+
+# isolated feature worktrees
+.worktrees/
