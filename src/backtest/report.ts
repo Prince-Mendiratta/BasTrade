@@ -96,34 +96,40 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     }
   }
 
-  // Order taken trades by entry time for an honest equity curve.
-  const taken = trades
+  // Realized P&L books at EXIT time, so the drawdown equity curve walks trades in EXIT-time
+  // order (B3 fix #2). With overlapping multi-symbol trades, entry-time order would mis-state
+  // the peak-to-trough. The display `trades` array keeps the original (entry/signal) order.
+  const byExit = trades
     .slice()
-    .sort((a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime());
+    .sort((a, b) => new Date(a.exitTime).getTime() - new Date(b.exitTime).getTime());
 
   const bastrade: BastradeSummary = {
     taken: trades.length,
     skipped: input.replay.outcomes.filter((o) => o.kind === "skip").length,
     skipReasonCounts,
     trades,
-    netPnl: sum(taken.map((t) => t.pnl)),
-    wins: taken.filter((t) => t.pnl > 0).length,
-    losses: taken.filter((t) => t.pnl < 0).length,
-    winRate: taken.length > 0 ? taken.filter((t) => t.pnl > 0).length / taken.length : 0,
-    maxDrawdown: maxDrawdown(taken.map((t) => t.pnl)),
+    netPnl: sum(trades.map((t) => t.pnl)),
+    wins: trades.filter((t) => t.pnl > 0).length,
+    losses: trades.filter((t) => t.pnl < 0).length,
+    winRate: trades.length > 0 ? trades.filter((t) => t.pnl > 0).length / trades.length : 0,
+    maxDrawdown: maxDrawdown(byExit.map((t) => t.pnl)),
     exitReasonCounts,
   };
 
-  const stratSorted = input.strategyTrades
+  // Strategy baseline drawdown also walks in EXIT-time order (P&L books at exit) — fix #2.
+  const stratByExit = input.strategyTrades
     .slice()
-    .sort((a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime());
+    .sort((a, b) => new Date(a.exitTime).getTime() - new Date(b.exitTime).getTime());
   const strategy: StrategySummary = {
-    tradeCount: stratSorted.length,
-    netPnl: sum(stratSorted.map((t) => t.pnl)),
-    wins: stratSorted.filter((t) => t.pnl > 0).length,
-    losses: stratSorted.filter((t) => t.pnl < 0).length,
-    winRate: stratSorted.length > 0 ? stratSorted.filter((t) => t.pnl > 0).length / stratSorted.length : 0,
-    maxDrawdown: maxDrawdown(stratSorted.map((t) => t.pnl)),
+    tradeCount: input.strategyTrades.length,
+    netPnl: sum(input.strategyTrades.map((t) => t.pnl)),
+    wins: input.strategyTrades.filter((t) => t.pnl > 0).length,
+    losses: input.strategyTrades.filter((t) => t.pnl < 0).length,
+    winRate:
+      input.strategyTrades.length > 0
+        ? input.strategyTrades.filter((t) => t.pnl > 0).length / input.strategyTrades.length
+        : 0,
+    maxDrawdown: maxDrawdown(stratByExit.map((t) => t.pnl)),
   };
 
   return {
@@ -143,7 +149,7 @@ function sum(xs: readonly number[]): number {
 
 /**
  * Max drawdown of the cumulative-P&L equity curve: the largest peak-to-trough drop, as a
- * non-negative magnitude. P&Ls are taken in the given (entry-time) order.
+ * non-negative magnitude. The caller passes P&Ls in EXIT-time order (P&L books at exit).
  */
 function maxDrawdown(pnls: readonly number[]): number {
   let cum = 0;
