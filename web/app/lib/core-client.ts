@@ -51,6 +51,12 @@ export class CoreClientError extends Error {
 export interface CoreClient {
   get<T = unknown>(path: string): Promise<T>;
   post<T = unknown>(path: string, body?: unknown): Promise<T>;
+  /**
+   * GET a path and return the raw response body as text (no JSON parse). Used for
+   * CSV passthrough (the core's `?format=csv` reports). Shares the same
+   * login / cookie / 401-retry lifecycle as get/post.
+   */
+  getText(path: string): Promise<string>;
 }
 
 /**
@@ -118,9 +124,10 @@ export function createCoreClient(opts: CoreClientOptions): CoreClient {
   /**
    * Run a request, logging in first if we have no cookie, and re-logging-in
    * exactly once on a 401 before retrying. A second 401 is surfaced as an error
-   * (no infinite loop).
+   * (no infinite loop). Returns the raw Response (the caller decodes the body).
+   * On a non-ok status it consumes the body to surface a useful error message.
    */
-  async function call<T>(path: string, init: RequestInit): Promise<T> {
+  async function callRaw(path: string, init: RequestInit): Promise<Response> {
     if (!sessionCookie) await login();
 
     let res = await request(path, init);
@@ -139,6 +146,11 @@ export function createCoreClient(opts: CoreClientOptions): CoreClient {
           : `core request failed (${res.status})`);
       throw new CoreClientError(message, res.status, body);
     }
+    return res;
+  }
+
+  async function call<T>(path: string, init: RequestInit): Promise<T> {
+    const res = await callRaw(path, init);
     return (await safeJson(res)) as T;
   }
 
@@ -152,6 +164,10 @@ export function createCoreClient(opts: CoreClientOptions): CoreClient {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body ?? {}),
       });
+    },
+    async getText(path: string) {
+      const res = await callRaw(path, { method: "GET" });
+      return res.text();
     },
   };
 }

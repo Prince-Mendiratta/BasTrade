@@ -160,3 +160,102 @@ export async function fetchSettings(client: CoreClient): Promise<CoreSettings> {
   const res = await client.get<{ settings: CoreSettings }>("/api/settings");
   return res.settings;
 }
+
+// ── reports (GET /api/reports/system, /api/reports/strategy) ─────────────────
+// Confirmed against src/server/reports.ts:
+//   • buildSystemReport — the operator-health snapshot (with the cross-lane
+//     `notes[]` caveat the core attaches whenever a `mode` filter is set, because
+//     audit_log has no mode column yet).
+//   • positionsRepo.summarizeStrategy → { rows: StrategySummaryRow[] }.
+// Both accept ?format=csv for a spreadsheet export. The core parses these query
+// params: from, to, mode, symbol, strategyId (and format).
+
+/** Filters the operator can apply to the reports. All optional except the dates. */
+export interface ReportFilters {
+  /** YYYY-MM-DD inclusive. Omit to let the core default (last 7 days). */
+  from?: string;
+  /** YYYY-MM-DD inclusive. Omit to let the core default (today). */
+  to?: string;
+  mode?: "paper" | "live";
+  symbol?: string;
+  /** Exact strategy_id, or the literal "default" to select the null bucket. */
+  strategyId?: string;
+}
+
+/** The operator-health snapshot (1:1 with buildSystemReport's return shape). */
+export interface CoreSystemReport {
+  range: { from: string; to: string };
+  filters: { mode?: "paper" | "live" };
+  webhooks: { total: number; byReason: Record<string, number> };
+  orders: { placed: { paper: number; live: number }; errors: number };
+  /** p50/p95 are null with < 5 samples (the core's policy). */
+  latency: { p50: number | null; p95: number | null; samples: number };
+  reconnects: { ltpFeed: number; orderUpdates: number };
+  halts: { paperHaltMinutes: number; liveHaltMinutes: number };
+  sessionDowntimeMinutes: number;
+  openPositionsSnapshot: { paper: number; live: number };
+  /** Cross-lane caveats the core attaches (e.g. "…cross-lane until audit_log carries mode."). */
+  notes: string[];
+}
+
+/** One per-group row in the Strategy report (1:1 with StrategySummaryRow). */
+export interface CoreStrategyRow {
+  symbol: string;
+  /** null = the "default" (no strategyId) bucket. */
+  strategyId: string | null;
+  mode: "paper" | "live";
+  trades: number;
+  wins: number;
+  losses: number;
+  /** wins / trades; 0 when trades=0. */
+  winRate: number;
+  grossPnl: number;
+  /** v1: equal to grossPnl (slippage baked in at fill time). */
+  netPnl: number;
+  avgWin: number;
+  /** Mean P&L of losing trades (negative). */
+  avgLoss: number;
+  /** Max peak-to-trough decline of the cumulative-P&L curve, in rupees. */
+  maxDrawdown: number;
+  avgTimeInTradeSec: number;
+  exposureRupees: number;
+}
+
+/** Build `?from=&to=&mode=&symbol=&strategyId=` from the filters, omitting empties. */
+function reportQuery(filters: ReportFilters, extra?: Record<string, string>): string {
+  const params = new URLSearchParams();
+  if (filters.from) params.set("from", filters.from);
+  if (filters.to) params.set("to", filters.to);
+  if (filters.mode) params.set("mode", filters.mode);
+  if (filters.symbol) params.set("symbol", filters.symbol);
+  if (filters.strategyId) params.set("strategyId", filters.strategyId);
+  if (extra) for (const [k, v] of Object.entries(extra)) params.set(k, v);
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export async function fetchSystemReport(
+  client: CoreClient,
+  filters: ReportFilters,
+): Promise<CoreSystemReport> {
+  return client.get<CoreSystemReport>(`/api/reports/system${reportQuery(filters)}`);
+}
+
+export async function fetchStrategyReport(
+  client: CoreClient,
+  filters: ReportFilters,
+): Promise<CoreStrategyRow[]> {
+  const res = await client.get<{ rows?: CoreStrategyRow[] }>(
+    `/api/reports/strategy${reportQuery(filters)}`,
+  );
+  return res.rows ?? [];
+}
+
+/** Stream the core's CSV export for a report kind (text passthrough, no JSON parse). */
+export async function fetchReportCsv(
+  client: CoreClient,
+  kind: "system" | "strategy",
+  filters: ReportFilters,
+): Promise<string> {
+  return client.getText(`/api/reports/${kind}${reportQuery(filters, { format: "csv" })}`);
+}

@@ -17,7 +17,10 @@ import {
   getPositions,
   getLog,
   getSettings,
+  getSystemReport,
+  getStrategyReport,
 } from "@/server/core-fns";
+import type { ReportFilters } from "@/server/core-data";
 
 /** Poll cadence for live operational state (status, positions). */
 const LIVE_REFETCH_MS = 5_000;
@@ -72,6 +75,27 @@ export function settingsQueryOptions() {
   });
 }
 
+/** Reports are read-mostly (filter-driven, manual refresh) — no polling. */
+const REPORT_STALE_MS = 30_000;
+
+export function systemReportQueryOptions(filters: ReportFilters) {
+  return queryOptions({
+    // The filters are part of the key so each filter combination is its own
+    // cache entry (qk-include-dependencies).
+    queryKey: ["reports", "system", filters] as const,
+    queryFn: () => getSystemReport({ data: filters }),
+    staleTime: REPORT_STALE_MS,
+  });
+}
+
+export function strategyReportQueryOptions(filters: ReportFilters) {
+  return queryOptions({
+    queryKey: ["reports", "strategy", filters] as const,
+    queryFn: () => getStrategyReport({ data: filters }),
+    staleTime: REPORT_STALE_MS,
+  });
+}
+
 export function useStatus() {
   return useQuery(statusQueryOptions());
 }
@@ -90,4 +114,12 @@ export function useSymbols() {
 
 export function useSettings() {
   return useQuery(settingsQueryOptions());
+}
+
+export function useSystemReport(filters: ReportFilters) {
+  return useQuery(systemReportQueryOptions(filters));
+}
+
+export function useStrategyReport(filters: ReportFilters) {
+  return useQuery(strategyReportQueryOptions(filters));
 }

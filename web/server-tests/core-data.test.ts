@@ -37,6 +37,9 @@ function stubClient(byPath: Record<string, unknown>): {
     async post<T = unknown>(): Promise<T> {
       throw new Error("post not expected in read-path tests");
     },
+    async getText(): Promise<string> {
+      throw new Error("getText not expected in read-path tests");
+    },
   };
   return { client, gets };
 }

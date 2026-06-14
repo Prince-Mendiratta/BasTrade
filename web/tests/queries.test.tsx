@@ -18,6 +18,8 @@ const getSymbols = vi.fn();
 const getPositions = vi.fn();
 const getLog = vi.fn();
 const getSettings = vi.fn();
+const getSystemReport = vi.fn();
+const getStrategyReport = vi.fn();
 
 vi.mock("@/server/core-fns", () => ({
   getStatus: (...args: unknown[]) => getStatus(...args),
@@ -25,6 +27,8 @@ vi.mock("@/server/core-fns", () => ({
   getPositions: (...args: unknown[]) => getPositions(...args),
   getLog: (...args: unknown[]) => getLog(...args),
   getSettings: (...args: unknown[]) => getSettings(...args),
+  getSystemReport: (...args: unknown[]) => getSystemReport(...args),
+  getStrategyReport: (...args: unknown[]) => getStrategyReport(...args),
 }));
 
 import {
@@ -33,11 +37,15 @@ import {
   usePositions,
   useLog,
   useSettings,
+  useSystemReport,
+  useStrategyReport,
   statusQueryOptions,
   symbolsQueryOptions,
   positionsQueryOptions,
   logQueryOptions,
   settingsQueryOptions,
+  systemReportQueryOptions,
+  strategyReportQueryOptions,
 } from "@/lib/queries";
 
 function wrapper() {
@@ -55,6 +63,8 @@ beforeEach(() => {
   getPositions.mockResolvedValue({ active: [], closed: [] });
   getLog.mockResolvedValue([{ id: 1, type: "decision" }]);
   getSettings.mockResolvedValue({ maxOpenPositions: 5 });
+  getSystemReport.mockResolvedValue({ webhooks: { total: 7 }, notes: ["x"] });
+  getStrategyReport.mockResolvedValue([{ symbol: "RELIANCE", trades: 3 }]);
 });
 
 describe("read-path query hooks", () => {
@@ -102,6 +112,22 @@ describe("read-path query hooks", () => {
     expect(getSettings).toHaveBeenCalledTimes(1);
     expect(result.current.data).toMatchObject({ maxOpenPositions: 5 });
   });
+
+  it("useSystemReport forwards the filters and exposes the report", async () => {
+    const filters = { from: "2026-06-01", to: "2026-06-14", mode: "live" as const };
+    const { result } = renderHook(() => useSystemReport(filters), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getSystemReport).toHaveBeenCalledWith({ data: filters });
+    expect(result.current.data).toMatchObject({ webhooks: { total: 7 } });
+  });
+
+  it("useStrategyReport forwards the filters and exposes the rows", async () => {
+    const filters = { from: "2026-06-01", to: "2026-06-14", symbol: "RELIANCE" };
+    const { result } = renderHook(() => useStrategyReport(filters), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getStrategyReport).toHaveBeenCalledWith({ data: filters });
+    expect(result.current.data?.[0]).toMatchObject({ symbol: "RELIANCE", trades: 3 });
+  });
 });
 
 describe("query option factories", () => {
@@ -112,6 +138,10 @@ describe("query option factories", () => {
     expect(logQueryOptions().queryKey).toEqual(["log", 100]);
     expect(logQueryOptions(25).queryKey).toEqual(["log", 25]);
     expect(settingsQueryOptions().queryKey).toEqual(["settings"]);
+    // Report keys include the filters so a filter change is a distinct cache entry.
+    const f = { from: "2026-06-01", to: "2026-06-14", mode: "live" as const };
+    expect(systemReportQueryOptions(f).queryKey).toEqual(["reports", "system", f]);
+    expect(strategyReportQueryOptions(f).queryKey).toEqual(["reports", "strategy", f]);
   });
 
   it("status and positions poll on an interval; symbols and settings do not", () => {
