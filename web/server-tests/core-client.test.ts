@@ -1,10 +1,10 @@
-// Server-only core-client unit tests — run under `bun test`. They use a fully
-// MOCKED fetch (no real network) to assert the cookie lifecycle:
+// Server-only core-client unit tests — run under Vitest's Node project. They use
+// a fully MOCKED fetch (no real network) to assert the cookie lifecycle:
 //   1. logs in exactly once across multiple calls,
 //   2. reuses the captured session cookie on subsequent requests,
 //   3. re-logins exactly once after a 401, then retries the original request.
 
-import { test, expect, describe } from "bun:test";
+import { test, expect, describe } from "vitest";
 import { createCoreClient } from "@/lib/core-client";
 
 const BASE = "http://127.0.0.1:8080";

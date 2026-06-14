@@ -1,10 +1,11 @@
-// Auth server unit tests — run under `bun test` (they need bun:sqlite, which is
-// not importable under Vitest's Vite transform). They build an isolated
-// in-memory Better Auth instance, migrate its schema, seed the single operator,
-// and assert that a correct password logs in while a wrong one is rejected.
+// Auth server unit tests — run under Vitest's Node project (the app's server +
+// better-sqlite3 run on Node, both in `vite dev` SSR and in production). They
+// build an isolated in-memory Better Auth instance, migrate its schema, seed the
+// single operator, and assert that a correct password logs in while a wrong one
+// is rejected.
 
-import { test, expect, describe } from "bun:test";
-import { Database } from "bun:sqlite";
+import { test, expect, describe } from "vitest";
+import Database from "better-sqlite3";
 import { createAuth, applyAuthSchema, seedOperator } from "@/lib/auth/server";
 
 const SECRET = "test-secret-test-secret-test-secret-1234";

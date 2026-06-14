@@ -2,11 +2,15 @@
 //
 // Single-operator email+password auth backed by a dedicated SQLite store
 // (web/data/auth.db, gitignored) — entirely separate from the trading core's
-// own bun:sqlite database. This module imports bun:sqlite, so it MUST NOT be
-// imported from client code; it only runs on the server (route handlers, server
-// functions, the seed script) and in `bun test`.
+// own database. This module must NOT be imported from client code; it only runs
+// on the server (route handlers, server functions, the seed script) and tests.
+//
+// We use `better-sqlite3` (not `bun:sqlite`) deliberately: the prod server runs
+// under Bun, but `vite dev`'s SSR module runner evaluates server code under
+// Node, which cannot import the `bun:` scheme. better-sqlite3 works under both,
+// so login works in dev and in production with one code path.
 
-import { Database } from "bun:sqlite";
+import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { betterAuth } from "better-auth";
@@ -15,8 +19,8 @@ import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { AUTH_DB_PATH, authBaseURL, authSecret } from "./env";
 
 export interface CreateAuthOptions {
-  /** A bun:sqlite Database instance (file-backed for the app, :memory: in tests). */
-  database: Database;
+  /** A better-sqlite3 Database instance (file-backed for the app, ":memory:" in tests). */
+  database: Database.Database;
   /** The HMAC signing secret. */
   secret: string;
   /** The app's base URL (used for cookie domain + CSRF origin checks). */
