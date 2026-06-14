@@ -188,6 +188,26 @@ describe("buildReport — BasTrade aggregates", () => {
     const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
     expect(r.bastrade.maxDrawdown).toBeCloseTo(100, 6);
   });
+
+  it("surfaces the daily-loss limit and whether the halt fired (fix #4)", () => {
+    const replay = replayResult(
+      [tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 95, exitReason: "stop_loss", pnl: -50 })],
+      { halted: true },
+    );
+    const r = buildReport({
+      replay,
+      strategyTrades: [],
+      shortsDropped: 0,
+      date: "2026-05-22",
+      symbols: ["AAA"],
+      maxDailyLoss: 10000,
+    });
+    expect(r.maxDailyLoss).toBe(10000);
+    expect(r.bastrade.halted).toBe(true);
+    const md = renderReportMarkdown(r);
+    expect(md).toMatch(/Daily-loss halt/i);
+    expect(md).toMatch(/FIRED/);
+  });
 });
 
 describe("buildReport — strategy baseline + shorts dropped", () => {

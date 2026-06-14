@@ -35,11 +35,14 @@ export interface BastradeSummary {
   skipReasonCounts: Partial<Record<SkipReason, number>>;
   trades: ReportTradeRow[];
   netPnl: number;
-  wins: number;
-  losses: number;
+  wins: number; // pnl > 0
+  losses: number; // pnl < 0
+  breakeven: number; // pnl == 0 (e.g. a flat EOD square-off); wins+losses+breakeven == taken
   winRate: number; // wins / taken (0 when no trades)
-  maxDrawdown: number; // peak-to-trough of the realized-P&L equity curve (>= 0)
+  maxDrawdown: number; // peak-to-trough of the realized-P&L equity curve (exit-time order, >= 0)
   exitReasonCounts: Record<"target" | "stop_loss" | "eod", number>;
+  /** Whether the daily-loss halt fired during the replay (mirrors the live gauntlet rule). */
+  halted: boolean;
 }
 
 /** The strategy's own long-trade baseline. */
@@ -48,6 +51,7 @@ export interface StrategySummary {
   netPnl: number;
   wins: number;
   losses: number;
+  breakeven: number;
   winRate: number;
   maxDrawdown: number;
 }
@@ -60,6 +64,8 @@ export interface BacktestReport {
   shortsDropped: number;
   /** A compact note describing BasTrade-vs-strategy delta (net P&L). */
   deltaNetPnl: number; // bastrade.netPnl - strategy.netPnl
+  /** The daily-loss halt limit (₹) the replay ran under (locked v1 rule); 0 = no halt. */
+  maxDailyLoss: number;
 }
 
 export interface BuildReportInput {
@@ -68,6 +74,8 @@ export interface BuildReportInput {
   shortsDropped: number;
   date: string;
   symbols: readonly string[];
+  /** The daily-loss halt limit (₹) the replay ran under. Defaults to 0 (no halt) if omitted. */
+  maxDailyLoss?: number;
 }
 
 /** Aggregate a ReplayResult + strategy baseline into a structured {@link BacktestReport}. */
@@ -111,9 +119,11 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     netPnl: sum(trades.map((t) => t.pnl)),
     wins: trades.filter((t) => t.pnl > 0).length,
     losses: trades.filter((t) => t.pnl < 0).length,
+    breakeven: trades.filter((t) => t.pnl === 0).length,
     winRate: trades.length > 0 ? trades.filter((t) => t.pnl > 0).length / trades.length : 0,
     maxDrawdown: maxDrawdown(byExit.map((t) => t.pnl)),
     exitReasonCounts,
+    halted: input.replay.finalDay.halted,
   };
 
   // Strategy baseline drawdown also walks in EXIT-time order (P&L books at exit) — fix #2.
@@ -125,6 +135,7 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     netPnl: sum(input.strategyTrades.map((t) => t.pnl)),
     wins: input.strategyTrades.filter((t) => t.pnl > 0).length,
     losses: input.strategyTrades.filter((t) => t.pnl < 0).length,
+    breakeven: input.strategyTrades.filter((t) => t.pnl === 0).length,
     winRate:
       input.strategyTrades.length > 0
         ? input.strategyTrades.filter((t) => t.pnl > 0).length / input.strategyTrades.length
@@ -139,6 +150,7 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     strategy,
     shortsDropped: input.shortsDropped,
     deltaNetPnl: bastrade.netPnl - strategy.netPnl,
+    maxDailyLoss: input.maxDailyLoss ?? 0,
   };
 }
 
@@ -169,6 +181,10 @@ function maxDrawdown(pnls: readonly number[]): number {
 const money = (n: number): string => (n < 0 ? `-₹${Math.abs(n).toFixed(2)}` : `₹${n.toFixed(2)}`);
 const pct = (n: number): string => `${(n * 100).toFixed(1)}%`;
 
+/** "2W/1L/0BE" win/loss/breakeven tally so wins + losses + breakeven == taken (fix #6). */
+const wlbe = (s: { wins: number; losses: number; breakeven: number }): string =>
+  `${s.wins}W/${s.losses}L/${s.breakeven}BE`;
+
 /** Render the report as a console-friendly plain-text string. */
 export function renderReportConsole(r: BacktestReport): string {
   const L: string[] = [];
@@ -186,12 +202,16 @@ export function renderReportConsole(r: BacktestReport): string {
   L.push(pad("  net P&L", 22) + pad(money(r.bastrade.netPnl), 24) + money(r.strategy.netPnl));
   L.push(
     pad("  win-rate", 22) +
-      pad(`${pct(r.bastrade.winRate)} (${r.bastrade.wins}W/${r.bastrade.losses}L)`, 24) +
-      `${pct(r.strategy.winRate)} (${r.strategy.wins}W/${r.strategy.losses}L)`,
+      pad(`${pct(r.bastrade.winRate)} (${wlbe(r.bastrade)})`, 24) +
+      `${pct(r.strategy.winRate)} (${wlbe(r.strategy)})`,
   );
   L.push(pad("  max drawdown", 22) + pad(money(r.bastrade.maxDrawdown), 24) + money(r.strategy.maxDrawdown));
   L.push("");
   L.push(`  BasTrade − Strategy net P&L delta: ${money(r.deltaNetPnl)}`);
+  L.push(
+    `  Daily-loss halt: ${r.maxDailyLoss > 0 ? `limit ${money(r.maxDailyLoss)}` : "disabled"}` +
+      ` — ${r.bastrade.halted ? "FIRED (subsequent entries blocked)" : "not triggered"}`,
+  );
   L.push("");
 
   // BasTrade exit-reason + skip breakdown.
@@ -236,9 +256,35 @@ export function renderReportConsole(r: BacktestReport): string {
     }
   }
   L.push("");
+
+  // Honesty caveat + assumptions (fixes #3 / #5).
+  L.push("  ── Read this ────────────────────────────────────────────────────────");
+  for (const line of CAVEAT_LINES) L.push(`  ${line}`);
+  L.push("");
   L.push("═══════════════════════════════════════════════════════════════════════");
   return L.join("\n");
 }
+
+/**
+ * Honesty caveat + assumptions, shared by the console and markdown renderers so the disclosure
+ * never drifts between them.
+ *   • #3 — BasTrade fills are frictionless (entry at the reference price, exits exactly at the
+ *          SL/target level), while the strategy baseline uses TradingView's Net P&L (which may
+ *          include commission/slippage). The comparison is therefore NOT apples-to-apples.
+ *   • #5 — Deterministic same-minute ordering: an exit due at minute T is booked BEFORE a signal
+ *          at minute T (so caps/halt/lockout fire correctly relative to later same-minute signals).
+ *   • Intrabar straddles resolve conservatively as stop-loss-first; timestamps are IST-normalized.
+ */
+const CAVEAT_LINES: readonly string[] = [
+  "NOT apples-to-apples: BasTrade fills are FRICTIONLESS (entry at the reference price,",
+  "exits exactly at the 1% SL / 2% target level) while the strategy baseline uses",
+  "TradingView's Net P&L, which may include commission & slippage. Treat the BasTrade",
+  "side as an idealized upper bound, not a like-for-like P&L.",
+  "Assumptions: timestamps normalized to IST (+05:30); a single candle straddling both",
+  "levels resolves conservatively as stop-loss-first; same-minute ordering is deterministic",
+  "— an exit due at minute T is booked before a signal at minute T (so caps/halt/lockout",
+  "fire correctly relative to later same-minute signals); EOD square-off at 15:15 IST.",
+];
 
 /** Render the report as a Markdown string (the saved artifact). */
 export function renderReportMarkdown(r: BacktestReport): string {
@@ -256,12 +302,19 @@ export function renderReportMarkdown(r: BacktestReport): string {
   L.push(`| Trades | ${r.bastrade.taken} | ${r.strategy.tradeCount} |`);
   L.push(`| Net P&L | ${money(r.bastrade.netPnl)} | ${money(r.strategy.netPnl)} |`);
   L.push(
-    `| Win-rate | ${pct(r.bastrade.winRate)} (${r.bastrade.wins}W/${r.bastrade.losses}L) | ` +
-      `${pct(r.strategy.winRate)} (${r.strategy.wins}W/${r.strategy.losses}L) |`,
+    `| Win-rate | ${pct(r.bastrade.winRate)} (${wlbe(r.bastrade)}) | ` +
+      `${pct(r.strategy.winRate)} (${wlbe(r.strategy)}) |`,
   );
   L.push(`| Max drawdown | ${money(r.bastrade.maxDrawdown)} | ${money(r.strategy.maxDrawdown)} |`);
   L.push("");
   L.push(`**BasTrade − Strategy net P&L delta:** ${money(r.deltaNetPnl)}`);
+  L.push("");
+  L.push(
+    `**Daily-loss halt:** ${r.maxDailyLoss > 0 ? `limit ${money(r.maxDailyLoss)}` : "disabled"}` +
+      ` — ${r.bastrade.halted ? "FIRED (subsequent entries blocked)" : "not triggered"}`,
+  );
+  L.push("");
+  L.push("> **Read this — NOT apples-to-apples.** " + CAVEAT_LINES.join(" "));
   L.push("");
   L.push("## BasTrade decisions");
   L.push("");
