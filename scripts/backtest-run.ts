@@ -26,7 +26,7 @@
 //     --date 2026-06-12 \
 //     --trades ./data/backtest/reliance-trades.csv \
 //     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
-//     [--capital 1000000] [--max-open 5] [--out ./data/backtest]
+//     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest]
 //
 //   Multiple symbols: --symbols "RELIANCE,INFY" with --trades "reliance.csv,infy.csv" (one
 //   trade-list per symbol, same order). One --trades file with one --symbols entry is the
@@ -66,6 +66,7 @@ interface Args {
   band: number;
   capital: number;
   maxOpen: number;
+  maxDailyLoss: number;
   out: string;
 }
 
@@ -106,6 +107,9 @@ function parseArgs(argv: readonly string[]): Args {
     band: num(m.get("band"), 0.5),
     capital: num(m.get("capital"), 1_000_000),
     maxOpen: num(m.get("max-open"), 5),
+    // Daily max-loss halt is a LOCKED v1 rule; default ₹10,000 so the backtest exercises it
+    // honestly (pass --max-daily-loss 0 to disable). Fix #4.
+    maxDailyLoss: num(m.get("max-daily-loss"), 10_000),
     out: m.get("out") ?? "./data/backtest",
   };
 }
@@ -230,7 +234,7 @@ async function main(): Promise<void> {
   const settings: Settings = {
     killSwitch: true,
     maxOpenPositions: args.maxOpen,
-    maxDailyLoss: 0, // not part of the trader-confirmed backtest knobs; 0 = no daily-loss halt
+    maxDailyLoss: args.maxDailyLoss, // locked v1 daily max-loss halt (fix #4); default ₹10,000
     totalCapital: args.capital,
     tradingStart: "09:15",
     tradingEnd: "15:15",
@@ -238,6 +242,10 @@ async function main(): Promise<void> {
     globalPaperMode: false,
     paperTotalCapital: 0,
   };
+  console.log(
+    `[backtest] settings: capital=${args.capital} max-open=${args.maxOpen} ` +
+      `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"})`,
+  );
 
   // 5. Run the replay (B2) and build the report (B3.2).
   console.log("[backtest] running replay through decide()…");
@@ -256,6 +264,7 @@ async function main(): Promise<void> {
     shortsDropped,
     date: args.date,
     symbols: args.symbols,
+    maxDailyLoss: args.maxDailyLoss,
   });
 
   // 6. Console output + artifacts.
