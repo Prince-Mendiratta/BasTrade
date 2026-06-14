@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { Wrench } from "lucide-react";
 import { PagePlaceholder } from "@/components/page-placeholder";
 
-export const Route = createFileRoute("/setup")({
+export const Route = createFileRoute("/_authed/setup")({
   component: SetupPage,
 });
 

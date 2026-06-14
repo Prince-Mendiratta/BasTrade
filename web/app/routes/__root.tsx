@@ -6,7 +6,6 @@ import {
   Scripts,
 } from "@tanstack/react-router";
 import { ThemeProvider } from "@/components/theme-provider";
-import { AppShell } from "@/components/shell/app-shell";
 import { themeInitScript } from "@/lib/theme";
 import appCss from "@/styles/app.css?url";
 
@@ -46,10 +45,9 @@ export const Route = createRootRoute({
 function RootComponent() {
   return (
     <RootDocument>
+      {/* The shell lives in the _authed layout; /login renders bare here. */}
       <ThemeProvider>
-        <AppShell>
-          <Outlet />
-        </AppShell>
+        <Outlet />
       </ThemeProvider>
     </RootDocument>
   );

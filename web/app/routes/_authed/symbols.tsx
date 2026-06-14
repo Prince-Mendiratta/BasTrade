@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { ListChecks } from "lucide-react";
 import { PagePlaceholder } from "@/components/page-placeholder";
 
-export const Route = createFileRoute("/symbols")({
+export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
 });
 

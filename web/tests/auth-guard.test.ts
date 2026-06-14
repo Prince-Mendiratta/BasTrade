@@ -16,9 +16,12 @@ describe("requireAuth guard", () => {
       thrown = err;
     }
     expect(isRedirect(thrown)).toBe(true);
-    const redirect = thrown as { to?: string; search?: { redirect?: string } };
-    expect(redirect.to).toBe("/login");
-    expect(redirect.search?.redirect).toBe("/positions");
+    // TanStack Router stows the navigation target under `.options`.
+    const redirect = thrown as {
+      options?: { to?: string; search?: { redirect?: string } };
+    };
+    expect(redirect.options?.to).toBe("/login");
+    expect(redirect.options?.search?.redirect).toBe("/positions");
   });
 
   it("returns the session for authenticated requests (no redirect)", () => {

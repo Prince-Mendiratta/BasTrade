@@ -40,7 +40,13 @@ function usePageTitle(): string {
  *   left, with a top bar and a scrollable main content area.
  * - Mobile: the sidebar collapses into a Sheet overlay opened from the top bar.
  */
-export function AppShell({ children }: { children: React.ReactNode }) {
+export function AppShell({
+  children,
+  operatorEmail,
+}: {
+  children: React.ReactNode;
+  operatorEmail?: string;
+}) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const pageTitle = usePageTitle();
 
@@ -97,7 +103,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-2">
             <ModeBanner />
             <ThemeToggle />
-            <AccountMenu />
+            <AccountMenu operatorEmail={operatorEmail} />
           </div>
         </header>
 

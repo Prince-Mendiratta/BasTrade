@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { Briefcase } from "lucide-react";
 import { PagePlaceholder } from "@/components/page-placeholder";
 
-export const Route = createFileRoute("/positions")({
+export const Route = createFileRoute("/_authed/positions")({
   component: PositionsPage,
 });
 
