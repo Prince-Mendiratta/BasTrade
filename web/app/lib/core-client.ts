@@ -52,6 +52,12 @@ export interface CoreClient {
   get<T = unknown>(path: string): Promise<T>;
   post<T = unknown>(path: string, body?: unknown): Promise<T>;
   /**
+   * PUT a JSON body. Used by the only PUT mutation the core exposes —
+   * `PUT /api/settings` (partial settings update). Shares the same
+   * login / cookie / 401-retry lifecycle as get/post.
+   */
+  put<T = unknown>(path: string, body?: unknown): Promise<T>;
+  /**
    * GET a path and return the raw response body as text (no JSON parse). Used for
    * CSV passthrough (the core's `?format=csv` reports). Shares the same
    * login / cookie / 401-retry lifecycle as get/post.
@@ -161,6 +167,13 @@ export function createCoreClient(opts: CoreClientOptions): CoreClient {
     post<T = unknown>(path: string, body?: unknown) {
       return call<T>(path, {
         method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body ?? {}),
+      });
+    },
+    put<T = unknown>(path: string, body?: unknown) {
+      return call<T>(path, {
+        method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body ?? {}),
       });

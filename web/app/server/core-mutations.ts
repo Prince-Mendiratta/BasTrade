@@ -1,0 +1,153 @@
+// Write-path (mutation) helpers for the control-plane screens.
+//
+// Each function takes a CoreClient and proxies ONE of the core's mutation
+// endpoints — exactly the method + path + body the core expects. The shaping is
+// pure (no React, no TanStack Start runtime) so it is unit-testable against a
+// mocked core-client with NO real network (server-tests/core-mutations.test.ts).
+//
+// The core ALREADY contains all the safety logic (e.g. canChangeMode blocks a
+// flip when a position is open). We do NOT duplicate or weaken those guards here:
+// we proxy the request and let the core-client surface the core's error
+// (CoreClientError) to the caller, which the UI then displays. Confirmed against:
+//   • src/server/dashboard.ts — POST /api/symbols (upsert), POST
+//     /api/symbols/:s/enabled, POST /api/symbols/:s/mode, PUT /api/settings,
+//     POST /api/kill-switch
+//   • src/server/capital.ts   — POST /api/capital { amount, mode }
+//   • src/server/session.ts   — POST /api/session
+
+import type { CoreClient } from "@/lib/core-client";
+import type { CoreSettings } from "./core-data";
+
+// ── symbols ──────────────────────────────────────────────────────────────────
+
+/** The full per-symbol config the core's upsert (`parseSymbolConfig`) validates. */
+export interface SymbolConfigInput {
+  symbol: string;
+  enabled: boolean;
+  product: "MIS" | "CNC";
+  qty: number;
+  slPct: number;
+  targetPct: number;
+  bandLowerPct: number;
+  bandUpperPct: number;
+}
+
+/** Toggle a symbol on/off — POST /api/symbols/:symbol/enabled { enabled }. */
+export async function setSymbolEnabled(
+  client: CoreClient,
+  symbol: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; symbol: string; enabled: boolean }> {
+  return client.post(`/api/symbols/${encodeURIComponent(symbol)}/enabled`, { enabled });
+}
+
+/**
+ * Create/update a symbol's config — POST /api/symbols (upsert). Used by the edit
+ * form (qty / SL% / target% / band%). The core validates and 400s on bad input;
+ * that error is surfaced to the caller.
+ */
+export async function saveSymbolConfig(
+  client: CoreClient,
+  cfg: SymbolConfigInput,
+): Promise<{ ok: boolean; symbol: string }> {
+  return client.post("/api/symbols", cfg);
+}
+
+/**
+ * Flip a symbol's lane — POST /api/symbols/:symbol/mode { mode }. This is the
+ * "Promote to Live" / "Switch to Paper" action. The core's open-position guard
+ * (canChangeMode) returns 409 { ok:false, reason:"open_position" } which the
+ * core-client raises as a CoreClientError — we let it propagate so the modal can
+ * show the reason. We do NOT re-implement the guard here.
+ */
+export async function setSymbolMode(
+  client: CoreClient,
+  symbol: string,
+  mode: "paper" | "live",
+): Promise<{ ok: boolean; symbol: string; mode: "paper" | "live" }> {
+  return client.post(`/api/symbols/${encodeURIComponent(symbol)}/mode`, { mode });
+}
+
+// ── settings ──────────────────────────────────────────────────────────────────
+
+/**
+ * The settings fields the core's PUT accepts (`parseSettingsPartial`). Note that
+ * `killSwitch` is DELIBERATELY excluded — the core rejects it on this route; the
+ * kill switch has its own audited endpoint (setKillSwitch).
+ */
+export interface SettingsPatchInput {
+  maxOpenPositions?: number;
+  maxDailyLoss?: number;
+  tradingStart?: string;
+  tradingEnd?: string;
+  webhookSecret?: string;
+  globalPaperMode?: boolean;
+}
+
+const SETTINGS_KEYS: readonly (keyof SettingsPatchInput)[] = [
+  "maxOpenPositions",
+  "maxDailyLoss",
+  "tradingStart",
+  "tradingEnd",
+  "webhookSecret",
+  "globalPaperMode",
+];
+
+/**
+ * Partial settings update — PUT /api/settings. Only the keys the core accepts are
+ * forwarded; anything else (notably killSwitch, which the core forbids on this
+ * route) is dropped so a stray field can never slip a critical change past the
+ * audited kill-switch route.
+ */
+export async function updateSettings(
+  client: CoreClient,
+  patch: SettingsPatchInput | Record<string, unknown>,
+): Promise<{ ok: boolean; settings: CoreSettings }> {
+  const body: Record<string, unknown> = {};
+  for (const key of SETTINGS_KEYS) {
+    const value = (patch as Record<string, unknown>)[key];
+    if (value !== undefined) body[key] = value;
+  }
+  return client.put("/api/settings", body);
+}
+
+/** Arm/disarm the kill switch — POST /api/kill-switch { armed } (audited route). */
+export async function setKillSwitch(
+  client: CoreClient,
+  armed: boolean,
+): Promise<{ ok: boolean; killSwitch: boolean }> {
+  return client.post("/api/kill-switch", { armed });
+}
+
+// ── capital ──────────────────────────────────────────────────────────────────
+
+export interface CapitalConfirmInput {
+  amount: number;
+  mode: "paper" | "live";
+}
+
+/**
+ * Confirm today's capital for a lane — POST /api/capital { amount, mode }. The
+ * mode is ALWAYS sent explicitly (the core defaults to live when absent, so being
+ * explicit prevents an accidental live write on a paper-by-default deploy).
+ */
+export async function confirmCapital(
+  client: CoreClient,
+  input: CapitalConfirmInput,
+): Promise<{ ok: boolean; amount: number; mode: "paper" | "live"; date: string; capitalConfirmed: boolean }> {
+  return client.post("/api/capital", { amount: input.amount, mode: input.mode });
+}
+
+// ── session ──────────────────────────────────────────────────────────────────
+
+/**
+ * Generate the SmartAPI session — POST /api/session (no body). On a broker
+ * failure the core returns 502 { ok:false, error } with the Angel message, which
+ * the core-client raises as a CoreClientError — propagated so the UI can show the
+ * exact Angel error.
+ */
+export async function generateSession(
+  client: CoreClient,
+): Promise<{ ok: boolean; generatedAt?: string }> {
+  return client.post("/api/session");
+}

@@ -155,4 +155,18 @@ describe("core-client", () => {
     expect(post?.body).toContain("100000");
     expect(post?.body).toContain("paper");
   });
+
+  test("put forwards a JSON body and the session cookie (PUT /api/settings)", async () => {
+    const { fetchImpl, calls } = mockFetch([
+      (c) => (c.url.endsWith("/api/login") ? loginOk() : jsonOk({ ok: true })),
+    ]);
+
+    const client = createCoreClient({ baseURL: BASE, password: PASSWORD, fetch: fetchImpl });
+    await client.put("/api/settings", { maxOpenPositions: 4 });
+
+    const put = calls.find((c) => c.url.endsWith("/api/settings"));
+    expect(put?.method).toBe("PUT");
+    expect(put?.cookie).toContain("bt_session=");
+    expect(put?.body).toContain("maxOpenPositions");
+  });
 });

@@ -38,6 +38,9 @@ function stubClient(opts: {
     async post<T = unknown>(): Promise<T> {
       throw new Error("post not expected in report tests");
     },
+    async put<T = unknown>(): Promise<T> {
+      throw new Error("put not expected in report tests");
+    },
     async getText(path: string): Promise<string> {
       texts.push(path);
       if (!opts.text || !(path in opts.text)) throw new Error(`unexpected getText ${path}`);
