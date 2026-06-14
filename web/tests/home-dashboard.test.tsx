@@ -58,10 +58,10 @@ describe("HomeDashboard", () => {
     const paper = screen.getByTestId("pnl-paper");
     // Live realised P&L comes from status.realizedPnl.
     expect(within(live).getByText(/1,500/)).toBeInTheDocument();
-    // The two cards are distinct regions.
+    // The two cards are distinct regions, each labelled with its lane.
     expect(live).not.toBe(paper);
-    expect(within(paper).getByText(/paper/i)).toBeInTheDocument();
-    expect(within(live).getByText(/live/i)).toBeInTheDocument();
+    expect(within(paper).getByText(/paper p&l/i)).toBeInTheDocument();
+    expect(within(live).getByText(/live p&l/i)).toBeInTheDocument();
   });
 
   it("renders deployed capital and open-position count", () => {

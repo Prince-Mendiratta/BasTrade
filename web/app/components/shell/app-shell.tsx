@@ -12,7 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Brand } from "./brand";
 import { SidebarNav } from "./sidebar-nav";
-import { ModeBanner } from "./mode-banner";
+import { LiveModeBanner } from "./mode-banner";
 import { ThemeToggle } from "./theme-toggle";
 import { AccountMenu } from "./account-menu";
 import { NAV_ITEMS } from "./nav-items";
@@ -101,7 +101,7 @@ export function AppShell({
           </h1>
 
           <div className="ml-auto flex items-center gap-2">
-            <ModeBanner />
+            <LiveModeBanner />
             <ThemeToggle />
             <AccountMenu operatorEmail={operatorEmail} />
           </div>

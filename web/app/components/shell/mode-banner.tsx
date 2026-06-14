@@ -1,10 +1,10 @@
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { useSettings } from "@/lib/queries";
 
 /**
- * Placeholder for the global PAPER / LIVE mode banner. Real wiring lands in a
- * later batch (driven by GET /api/status -> settings.globalPaperMode). For now
- * it renders the neutral "paper" state so the shell composition is complete.
+ * Global PAPER / LIVE mode banner (top bar). Presentational: takes the resolved
+ * `mode`. Driven live by `LiveModeBanner` below (settings.globalPaperMode).
  */
 export function ModeBanner({
   mode = "paper",
@@ -36,4 +36,15 @@ export function ModeBanner({
       {isLive ? "LIVE" : "PAPER"}
     </Badge>
   );
+}
+
+/**
+ * Live top-bar mode banner: resolves the global mode from settings
+ * (globalPaperMode). Defaults to the fail-safe "paper" state until settings load
+ * so the shell never flashes a misleading "LIVE" badge.
+ */
+export function LiveModeBanner({ className }: { className?: string }) {
+  const { data } = useSettings();
+  const mode = data && data.globalPaperMode === false ? "live" : "paper";
+  return <ModeBanner mode={mode} className={className} />;
 }

@@ -1,19 +1,39 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import type { ReactNode } from "react";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "@/components/theme-provider";
 import { AppShell } from "@/components/shell/app-shell";
 import { NAV_ITEMS } from "@/components/shell/nav-items";
 import { renderWithRouter } from "@/test/router-utils";
 
+// The shell's LiveModeBanner reads settings via TanStack Query; mock the server
+// fn so it resolves without a network, and provide a QueryClient.
+vi.mock("@/server/core-fns", () => ({
+  getStatus: vi.fn().mockResolvedValue({}),
+  getSymbols: vi.fn().mockResolvedValue([]),
+  getPositions: vi.fn().mockResolvedValue({ active: [], closed: [] }),
+  getLog: vi.fn().mockResolvedValue([]),
+  getSettings: vi.fn().mockResolvedValue({ globalPaperMode: true }),
+}));
+
+function withProviders(ui: ReactNode) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>{ui}</ThemeProvider>
+    </QueryClientProvider>
+  );
+}
+
 function renderShell(initialLocation = "/") {
   return renderWithRouter(
-
-    <ThemeProvider>
+    withProviders(
       <AppShell>
         <div data-testid="content">Page content</div>
-      </AppShell>
-    </ThemeProvider>,
+      </AppShell>,
+    ),
     { initialLocation },
   );
 }

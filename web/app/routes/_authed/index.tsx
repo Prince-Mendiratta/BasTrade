@@ -1,17 +1,29 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { LayoutDashboard } from "lucide-react";
-import { PagePlaceholder } from "@/components/page-placeholder";
+import { HomeDashboard } from "@/components/home/home-dashboard";
+import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
+import { useSettings, useStatus } from "@/lib/queries";
 
 export const Route = createFileRoute("/_authed/")({
   component: HomePage,
 });
 
 function HomePage() {
+  const status = useStatus();
+  const settings = useSettings();
+
+  if (status.isError) {
+    return <ScreenError error={status.error} onRetry={() => status.refetch()} />;
+  }
+  if (!status.data) {
+    return <ScreenSkeleton rows={4} />;
+  }
+
   return (
-    <PagePlaceholder
-      icon={LayoutDashboard}
-      title="Home"
-      description="Today's P&L, deployed capital, open positions, mode banner, and the kill-switch state will live here — fed live from the trading core."
+    <HomeDashboard
+      status={status.data}
+      // The global mode lives on settings; default to PAPER (the fail-safe) until
+      // settings resolve so we never flash a misleading "LIVE" banner.
+      globalPaperMode={settings.data?.globalPaperMode ?? true}
     />
   );
 }
