@@ -33,7 +33,8 @@
 //     --from 2026-05-13 --to 2026-06-12 \      # or: --date 2026-06-12 (single day; from=to)
 //     --trades ./data/backtest/reliance-trades.csv \
 //     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
-//     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest]
+//     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest] \
+//     [--fetch-delay-ms 1500]   # pace per-day candle fetches under SmartAPI's rate limit
 //
 //   Multiple symbols: --symbols "RELIANCE,INFY" with --trades "reliance.csv,infy.csv" (one
 //   trade-list per symbol, same order). One --trades file with one --symbols entry is the
@@ -78,6 +79,8 @@ interface Args {
   maxOpen: number;
   maxDailyLoss: number;
   out: string;
+  /** Pause (ms) before each candle fetch to stay under SmartAPI's historical rate limit. */
+  fetchDelayMs: number;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -129,6 +132,10 @@ function parseArgs(argv: readonly string[]): Args {
     // honestly (pass --max-daily-loss 0 to disable). Fix #4.
     maxDailyLoss: num(m.get("max-daily-loss"), 10_000),
     out: m.get("out") ?? "./data/backtest",
+    // SmartAPI's historical-candle API rate-limits rapid sequential calls (observed: a burst of
+    // ~3 fast requests then HTTP 403). Pace the per-day fetches; default 1500ms keeps a multi-day
+    // run under the limit. Set 0 to disable (e.g. a single-day run).
+    fetchDelayMs: num(m.get("fetch-delay-ms"), 1500),
   };
 }
 
@@ -136,6 +143,8 @@ function parseArgs(argv: readonly string[]): Args {
 function inWindow(date: string, from: string, to: string): boolean {
   return date >= from && date <= to;
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function splitList(s: string): string[] {
   return s.split(",").map((x) => x.trim()).filter((x) => x.length > 0);
@@ -261,30 +270,47 @@ async function main(): Promise<void> {
   // 5. Run the date-range replay (B3.4): one fresh-state single-day replay() per in-window day
   //    with >= 1 BUY signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
   //    failure is logged + counted and that day's symbol is skipped (the run never aborts).
-  console.log(`[backtest] replaying through decide() across in-window trading days…`);
+  console.log(
+    `[backtest] replaying through decide() across in-window trading days (fetch pacing ${args.fetchDelayMs}ms)`,
+  );
   const candleCache = new Map<string, Candle[]>();
+  // One in-process fetch on the broker, with the configured pacing delay applied beforehand.
+  const fetchOnce = async (symbol: string, date: string): Promise<Candle[]> => {
+    if (args.fetchDelayMs > 0) await sleep(args.fetchDelayMs);
+    return fetchDayCandles({ rest, resolver, symbol, date, interval: args.timeframe });
+  };
   const getDayCandles = async (symbol: string, date: string): Promise<DayCandleFetch> => {
-    const key = `${symbol} ${date}`;
+    const key = `${symbol}_${date}`;
     const cached = candleCache.get(key);
     if (cached) return { ok: true, candles: cached };
+    console.log(`[backtest] fetching ${args.timeframe} candles for ${symbol} on ${date}`);
+    let candles: Candle[];
     try {
-      console.log(`[backtest] fetching ${args.timeframe} candles for ${symbol} on ${date}…`);
-      const candles = await fetchDayCandles({ rest, resolver, symbol, date, interval: args.timeframe });
-      candleCache.set(key, candles);
-      if (candles.length === 0) {
-        console.warn(`[backtest] WARNING: 0 candles for ${symbol} on ${date} — holiday/half-day? Treating as fetch failure for that day.`);
-        return { ok: false, error: "0 candles returned (likely a non-trading day)" };
-      }
-      console.log(`[backtest] ${symbol} ${date}: ${candles.length} candles (${candles[0]!.timestamp} … ${candles.at(-1)!.timestamp})`);
-      return { ok: true, candles };
+      candles = await fetchOnce(symbol, date);
     } catch (e) {
-      const error = msgOf(e);
-      console.warn(
-        `[backtest] WARNING: candle fetch failed for ${symbol} on ${date}: ${error} — skipping that day's signals, continuing.\n` +
-          `  (If EVERY day fails, verify CANDLE_DATA_PATH "${CANDLE_DATA_PATH}" + interval "${args.timeframe}" in src/broker/candles.ts.)`,
-      );
-      return { ok: false, error };
+      // Transient rate-limit (observed as HTTP 403/429) -> one retry after a longer pause before
+      // we count it as a failure. Still read-only; just paces the historical API.
+      const first = msgOf(e);
+      console.warn(`[backtest] candle fetch for ${symbol} on ${date} failed (${first}); retrying after a pause`);
+      try {
+        await sleep(Math.max(args.fetchDelayMs, 2000));
+        candles = await fetchOnce(symbol, date);
+      } catch (e2) {
+        const error = msgOf(e2);
+        console.warn(
+          `[backtest] WARNING: candle fetch failed for ${symbol} on ${date}: ${error} - skipping that day's signals, continuing.\n` +
+            `  (If EVERY day fails, verify CANDLE_DATA_PATH "${CANDLE_DATA_PATH}" + interval "${args.timeframe}" in src/broker/candles.ts.)`,
+        );
+        return { ok: false, error };
+      }
     }
+    candleCache.set(key, candles);
+    if (candles.length === 0) {
+      console.warn(`[backtest] WARNING: 0 candles for ${symbol} on ${date} - holiday/half-day? Treating as fetch failure for that day.`);
+      return { ok: false, error: "0 candles returned (likely a non-trading day)" };
+    }
+    console.log(`[backtest] ${symbol} ${date}: ${candles.length} candles (${candles[0]!.timestamp} .. ${candles.at(-1)!.timestamp})`);
+    return { ok: true, candles };
   };
 
   const multi = await replayMultiDay({
