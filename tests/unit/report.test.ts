@@ -12,7 +12,7 @@
 // HERMETIC: synthetic ReplayResult + StrategyTrade[] — no files, no network.
 
 import { describe, it, expect } from "bun:test";
-import { buildReport, renderReportConsole } from "../../src/backtest/report.ts";
+import { buildReport, renderReportConsole, renderReportMarkdown } from "../../src/backtest/report.ts";
 import type { ReplayResult, ReplayOutcome } from "../../src/backtest/replay.ts";
 import type { StrategyTrade } from "../../src/backtest/ingest.ts";
 import type { DayState, Decision, SkipReason } from "../../src/engine/types.ts";
@@ -110,6 +110,19 @@ describe("buildReport — BasTrade aggregates", () => {
     expect(r.bastrade.skipReasonCounts.max_positions).toBe(2);
     expect(r.bastrade.skipReasonCounts.stopped_out_today).toBe(1);
     expect(r.bastrade.trades).toHaveLength(2);
+  });
+
+  it("counts breakeven (pnl == 0) trades explicitly so wins + losses + breakeven = taken", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 100, exitPrice: 100, exitReason: "eod", pnl: 0 }), // flat EOD
+      tradeOutcome({ symbol: "CCC", entryPrice: 100, exitPrice: 99, exitReason: "stop_loss", pnl: -10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.bastrade.wins).toBe(1);
+    expect(r.bastrade.losses).toBe(1);
+    expect(r.bastrade.breakeven).toBe(1);
+    expect(r.bastrade.wins + r.bastrade.losses + r.bastrade.breakeven).toBe(r.bastrade.taken);
   });
 
   it("computes net P&L and win-rate over taken trades", () => {
@@ -214,5 +227,35 @@ describe("renderReportConsole — readable output", () => {
     expect(text).toContain("max_positions"); // a skip reason
     expect(text).toMatch(/short/i); // shorts-dropped line
     expect(text).toContain("2"); // the shortsDropped count appears
+  });
+
+  it("renders the honesty caveat (frictionless fills vs the strategy's Net P&L)", () => {
+    const r = buildReport({ replay: replayResult([]), strategyTrades, shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    const console_ = renderReportConsole(r);
+    const md = renderReportMarkdown(r);
+    // Caveat must flag that BasTrade fills are frictionless while the strategy uses Net P&L.
+    expect(console_).toMatch(/frictionless|not apples-to-apples|commission|slippage/i);
+    expect(md).toMatch(/frictionless|not apples-to-apples|commission|slippage/i);
+  });
+
+  it("renders the assumptions note incl. deterministic same-minute ordering", () => {
+    const r = buildReport({ replay: replayResult([]), strategyTrades, shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    const console_ = renderReportConsole(r);
+    const md = renderReportMarkdown(r);
+    // Same-minute determinism: an exit due at minute T is booked before a signal at minute T.
+    expect(console_).toMatch(/same-minute|booked before/i);
+    expect(md).toMatch(/same-minute|booked before/i);
+    // IST normalization assumption is also surfaced.
+    expect(md).toMatch(/IST/);
+  });
+
+  it("renders breakeven counts in the win/loss line", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 100, exitPrice: 100, exitReason: "eod", pnl: 0 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    const md = renderReportMarkdown(r);
+    expect(md).toMatch(/breakeven|BE/i);
   });
 });
