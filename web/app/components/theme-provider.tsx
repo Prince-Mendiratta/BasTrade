@@ -78,8 +78,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme(resolveTheme(getStoredTheme()) === "dark" ? "light" : "dark");
-  }, [setTheme]);
+    // Flip from the resolved theme state (what's actually on screen), not a
+    // re-read of storage — so the toggle is correct even in "system" mode.
+    setTheme(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme, setTheme]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({ theme, resolvedTheme, setTheme, toggleTheme }),

@@ -7,9 +7,6 @@ export default defineConfig({
   server: {
     port: 3000,
   },
-  resolve: {
-    tsconfigPaths: true,
-  },
   plugins: [
     tailwindcss(),
     // TanStack Start owns file-based routing. We keep app code under app/

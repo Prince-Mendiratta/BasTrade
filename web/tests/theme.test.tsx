@@ -92,4 +92,33 @@ describe("theme system", () => {
     });
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
   });
+
+  it("toggle flips from the resolved system theme (no stored choice)", async () => {
+    const user = userEvent.setup();
+    // No stored choice → "system" mode. System resolves to dark, so the toggle
+    // must flip to an explicit "light" based on the *resolved* state, not on
+    // re-reading storage (which would yield "system").
+    setSystemPrefersDark(true);
+
+    renderWithProvider(
+      <>
+        <ThemeToggle />
+        <ThemeProbe />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(document.documentElement).toHaveClass("dark");
+    });
+    expect(screen.getByTestId("theme")).toHaveTextContent("system");
+
+    const toggle = screen.getByRole("button", { name: /theme/i });
+    await user.click(toggle);
+
+    await waitFor(() => {
+      expect(document.documentElement).not.toHaveClass("dark");
+    });
+    expect(screen.getByTestId("theme")).toHaveTextContent("light");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+  });
 });
