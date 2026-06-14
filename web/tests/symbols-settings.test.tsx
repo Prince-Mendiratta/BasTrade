@@ -124,7 +124,11 @@ describe("SettingsView", () => {
 
   it("indicates the webhook secret is set WITHOUT showing it", () => {
     renderSettings();
-    expect(screen.getByText(/configured|already set/i)).toBeInTheDocument();
+    // The "Configured" pill + the "already set" helper text both indicate it.
+    expect(screen.getAllByText(/configured|already set/i).length).toBeGreaterThanOrEqual(1);
+    // The plaintext secret value is never echoed (the input is empty).
+    const secret = screen.getByLabelText(/webhook secret/i) as HTMLInputElement;
+    expect(secret.value).toBe("");
   });
 
   it("indicates when the webhook secret is not set", () => {
