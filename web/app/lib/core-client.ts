@@ -171,6 +171,11 @@ let cached: CoreClient | null = null;
 /**
  * The app's singleton core client, configured from env. Lazily built so that
  * importing this module (e.g. for types) does not require the env to be present.
+ *
+ * The cached cookie/session here is intentionally ONE core session shared by the
+ * whole app (BasTrade is single-operator). This is deliberately NOT per-request
+ * isolation: every operator request flows through the same core login, so we keep
+ * a single warm session rather than logging into the core per browser request.
  */
 export function getCoreClient(): CoreClient {
   if (!cached) {

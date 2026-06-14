@@ -41,12 +41,12 @@ export function requireAuth<T extends OperatorSession>(args: {
 /**
  * Server function: resolve the current operator session from request cookies.
  * Returns a trimmed, serialisable session or null. Server-only — the Better Auth
- * instance (and its bun:sqlite store) is loaded inside the handler so this module
- * stays importable from the (isomorphic) guard call sites.
+ * instance (and its better-sqlite3 store) is loaded inside the handler so this
+ * module stays importable from the (isomorphic) guard call sites.
  */
 export const fetchSession = createServerFn({ method: "GET" }).handler(
   async (): Promise<OperatorSession | null> => {
-    // Imported lazily inside the server handler so the bun:sqlite-backed auth
+    // Imported lazily inside the server handler so the better-sqlite3-backed auth
     // server is never pulled into the client bundle.
     const { getAuth } = await import("./server");
     const headers = getRequestHeaders();

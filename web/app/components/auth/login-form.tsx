@@ -79,7 +79,7 @@ export function LoginForm({ signIn, onSuccess }: LoginFormProps) {
   return (
     <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-6">
       {formError ? (
-        <Alert variant="destructive" role="alert">
+        <Alert variant="destructive">
           <AlertCircle />
           <AlertTitle>Unable to sign in</AlertTitle>
           <AlertDescription>{formError}</AlertDescription>
