@@ -1,0 +1,176 @@
+// Batch B3.2 — System-vs-strategy reporter (TDD: written BEFORE impl).
+//
+// buildReport() aggregates a B2 ReplayResult (what BasTrade WOULD have done) alongside the
+// strategy's own long trades (the baseline from B3.1) into:
+//   • BasTrade trades taken vs skipped (with per-reason counts),
+//   • per-trade rows (symbol, entry, exit, reason, P&L),
+//   • aggregates (net P&L, win-rate, max drawdown),
+//   • the strategy's long-trade aggregates, side by side,
+//   • an explicit line on how many SHORT trades were dropped (long-only).
+// renderReportConsole() renders the structured object to a console-friendly string.
+//
+// HERMETIC: synthetic ReplayResult + StrategyTrade[] — no files, no network.
+
+import { describe, it, expect } from "bun:test";
+import { buildReport, renderReportConsole } from "../../src/backtest/report.ts";
+import type { ReplayResult, ReplayOutcome } from "../../src/backtest/replay.ts";
+import type { StrategyTrade } from "../../src/backtest/ingest.ts";
+import type { DayState, Decision, SkipReason } from "../../src/engine/types.ts";
+
+const PLACE: Decision = {
+  type: "PLACE",
+  order: { symbol: "AAA", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2 },
+};
+
+function tradeOutcome(over: {
+  symbol: string;
+  entryPrice: number;
+  exitPrice: number;
+  exitReason: "target" | "stop_loss" | "eod";
+  pnl: number;
+  qty?: number;
+}): ReplayOutcome {
+  return {
+    kind: "trade",
+    decision: PLACE,
+    symbol: over.symbol,
+    qty: over.qty ?? 10,
+    entryTime: "2026-05-22T10:00:00+05:30",
+    entryPrice: over.entryPrice,
+    slPrice: over.entryPrice * 0.99,
+    targetPrice: over.entryPrice * 1.02,
+    exitTime: "2026-05-22T10:30:00+05:30",
+    exitPrice: over.exitPrice,
+    exitReason: over.exitReason,
+    pnl: over.pnl,
+  };
+}
+
+function skipOutcome(symbol: string, reason: SkipReason): ReplayOutcome {
+  return { kind: "skip", symbol, decision: { type: "SKIP", reason } };
+}
+
+const finalDay = (over: Partial<DayState> = {}): DayState => ({
+  date: "2026-05-22",
+  realizedPnl: 0,
+  deployedCapital: 0,
+  tradesCount: 0,
+  halted: false,
+  capitalConfirmed: true,
+  stoppedOutToday: [],
+  paperRealizedPnl: 0,
+  paperDeployedCapital: 0,
+  paperTradesCount: 0,
+  paperHalted: false,
+  ...over,
+});
+
+function replayResult(outcomes: ReplayOutcome[], day: Partial<DayState> = {}): ReplayResult {
+  return { outcomes, finalDay: finalDay({ tradesCount: outcomes.filter((o) => o.kind === "trade").length, ...day }) };
+}
+
+const strategyTrades: StrategyTrade[] = [
+  {
+    tradeNo: "1",
+    direction: "long",
+    entryTime: "2026-05-22T10:00:00+05:30",
+    entryPrice: 100,
+    exitTime: "2026-05-22T11:00:00+05:30",
+    exitPrice: 105,
+    qty: 10,
+    pnl: 50,
+  },
+  {
+    tradeNo: "2",
+    direction: "long",
+    entryTime: "2026-05-22T12:00:00+05:30",
+    entryPrice: 200,
+    exitTime: "2026-05-22T12:30:00+05:30",
+    exitPrice: 198,
+    qty: 10,
+    pnl: -20,
+  },
+];
+
+describe("buildReport — BasTrade aggregates", () => {
+  it("counts trades taken vs skipped, with per-reason skip counts", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 200, exitPrice: 198, exitReason: "stop_loss", pnl: -20 }),
+      skipOutcome("CCC", "max_positions"),
+      skipOutcome("DDD", "stopped_out_today"),
+      skipOutcome("EEE", "max_positions"),
+    ]);
+    const r = buildReport({ replay, strategyTrades, shortsDropped: 3, date: "2026-05-22", symbols: ["AAA"] });
+
+    expect(r.bastrade.taken).toBe(2);
+    expect(r.bastrade.skipped).toBe(3);
+    expect(r.bastrade.skipReasonCounts.max_positions).toBe(2);
+    expect(r.bastrade.skipReasonCounts.stopped_out_today).toBe(1);
+    expect(r.bastrade.trades).toHaveLength(2);
+  });
+
+  it("computes net P&L and win-rate over taken trades", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "CCC", entryPrice: 100, exitPrice: 99, exitReason: "stop_loss", pnl: -10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.bastrade.netPnl).toBeCloseTo(30, 6);
+    expect(r.bastrade.wins).toBe(2);
+    expect(r.bastrade.losses).toBe(1);
+    expect(r.bastrade.winRate).toBeCloseTo(2 / 3, 6);
+  });
+
+  it("computes max drawdown from the equity curve of realized P&L (entry-time order)", () => {
+    // Equity curve: +20, then -50 (peak 20 → trough -30 → DD 50), then +10.
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      tradeOutcome({ symbol: "BBB", entryPrice: 100, exitPrice: 95, exitReason: "stop_loss", pnl: -50 }),
+      tradeOutcome({ symbol: "CCC", entryPrice: 100, exitPrice: 101, exitReason: "target", pnl: 10 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades: [], shortsDropped: 0, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.bastrade.maxDrawdown).toBeCloseTo(50, 6);
+  });
+});
+
+describe("buildReport — strategy baseline + shorts dropped", () => {
+  it("aggregates the strategy's long trades alongside BasTrade", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+    ]);
+    const r = buildReport({ replay, strategyTrades, shortsDropped: 1, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.strategy.tradeCount).toBe(2);
+    expect(r.strategy.netPnl).toBeCloseTo(30, 6); // 50 - 20
+    expect(r.strategy.wins).toBe(1);
+    expect(r.strategy.losses).toBe(1);
+    expect(r.strategy.winRate).toBeCloseTo(0.5, 6);
+  });
+
+  it("records how many short trades were dropped (long-only)", () => {
+    const replay = replayResult([]);
+    const r = buildReport({ replay, strategyTrades, shortsDropped: 4, date: "2026-05-22", symbols: ["AAA"] });
+    expect(r.shortsDropped).toBe(4);
+  });
+});
+
+describe("renderReportConsole — readable output", () => {
+  it("renders headline aggregates, per-trade rows, skip reasons, and the shorts-dropped line", () => {
+    const replay = replayResult([
+      tradeOutcome({ symbol: "AAA", entryPrice: 100, exitPrice: 102, exitReason: "target", pnl: 20 }),
+      skipOutcome("CCC", "max_positions"),
+    ]);
+    const r = buildReport({ replay, strategyTrades, shortsDropped: 2, date: "2026-05-22", symbols: ["AAA", "BBB"] });
+    const text = renderReportConsole(r);
+
+    expect(typeof text).toBe("string");
+    expect(text).toContain("2026-05-22");
+    expect(text).toContain("BasTrade");
+    expect(text).toContain("Strategy");
+    expect(text).toContain("AAA"); // a per-trade row
+    expect(text).toContain("max_positions"); // a skip reason
+    expect(text).toMatch(/short/i); // shorts-dropped line
+    expect(text).toContain("2"); // the shortsDropped count appears
+  });
+});
