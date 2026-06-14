@@ -1,0 +1,295 @@
+//@version=5
+strategy("KK Intra and Positional version 9",
+    overlay=true,
+    initial_capital=100000,
+    default_qty_type=strategy.percent_of_equity,
+    default_qty_value=10,
+    max_lines_count=3,
+    max_labels_count=50)
+
+// ═══════════════════════════════════════════════════
+// INPUTS
+// ═══════════════════════════════════════════════════
+
+grpMode       = "── Mode ──"
+tradeMode     = input.string("Both", "Trade Mode",
+                options=["Intraday", "Positional", "Both"], group=grpMode)
+
+grpPivot      = "── Pivot & Trendline ──"
+len           = input.int(10,    "Pivot Lookback",       minval=3,  group=grpPivot)
+retestBars    = input.int(6,     "Retest Window (bars)",            group=grpPivot)
+touchTol      = input.float(0.4, "Touch Tolerance %",   step=0.05, group=grpPivot)
+
+grpEma        = "── Trend Filter ──"
+emaLen        = input.int(200,   "EMA Length",                      group=grpEma)
+useEmaFilter  = input.bool(true, "Use EMA Filter",                  group=grpEma)
+
+grpVol        = "── Volume ──"
+volLen        = input.int(20,    "Volume MA Length",                 group=grpVol)
+volMult       = input.float(1.3, "Breakout Volume Multiplier", step=0.1, group=grpVol)
+
+grpRisk       = "── Risk Management ──"
+atrLen        = input.int(14,    "ATR Length",                       group=grpRisk)
+slMult        = input.float(1.5, "Stop Loss ATR Mult",   step=0.1,  group=grpRisk)
+tpMult        = input.float(3.0, "Take Profit ATR Mult", step=0.1,  group=grpRisk)
+
+grpSession    = "── Intraday Session (IST) ──"
+intradayStart = input.session("0915-1500", "Intraday Session", group=grpSession)
+
+// ═══════════════════════════════════════════════════
+// SESSION / MODE
+// ═══════════════════════════════════════════════════
+
+inIntraday = time(timeframe.period, intradayStart, "Asia/Kolkata")
+
+var bool allowTrade = true
+if tradeMode == "Intraday"
+   allowTrade := not na(inIntraday)
+else if tradeMode == "Positional"
+   allowTrade := na(inIntraday)
+else
+   allowTrade := true
+
+// ═══════════════════════════════════════════════════
+// CORE INDICATORS
+// ═══════════════════════════════════════════════════
+
+ema200      = ta.ema(close, emaLen)
+atr         = ta.atr(atrLen)
+avgVol      = ta.sma(volume, volLen)
+breakoutVol = volume > avgVol * volMult
+
+plot(ema200, color=color.orange, linewidth=2, title="EMA 200")
+
+emaLongOK  = not useEmaFilter or close > ema200
+emaShortOK = not useEmaFilter or close < ema200
+
+// ═══════════════════════════════════════════════════
+// PIVOT DETECTION
+// ═══════════════════════════════════════════════════
+
+pl = ta.pivotlow(low,   len, len)
+ph = ta.pivothigh(high, len, len)
+
+var float l1 = na,  var float l2 = na
+var int lbar1 = na, var int lbar2 = na
+
+var float h1 = na,  var float h2 = na
+var int hbar1 = na, var int hbar2 = na
+
+if not na(pl)
+   l2    := l1
+   lbar2 := lbar1
+   l1    := pl
+   lbar1 := bar_index - len
+
+if not na(ph)
+   h2    := h1
+   hbar2 := hbar1
+   h1    := ph
+   hbar1 := bar_index - len
+
+// ═══════════════════════════════════════════════════
+// TRENDLINE OBJECTS
+// ═══════════════════════════════════════════════════
+
+var line supportLine  = na
+var line resistLine   = na
+
+if not na(pl) and not na(l2) and lbar1 != lbar2
+   if not na(supportLine)
+       line.delete(supportLine)
+   supportLine := line.new(
+        x1=lbar2, y1=l2, x2=lbar1, y2=l1,
+        color=color.new(color.green, 0),
+        width=2, style=line.style_solid, extend=extend.right)
+
+if not na(ph) and not na(h2) and hbar1 != hbar2
+   if not na(resistLine)
+       line.delete(resistLine)
+   resistLine := line.new(
+        x1=hbar2, y1=h2, x2=hbar1, y2=h1,
+        color=color.new(color.red, 0),
+        width=2, style=line.style_solid, extend=extend.right)
+
+// ═══════════════════════════════════════════════════
+// PROJECT TRENDLINE TO CURRENT BAR
+// ═══════════════════════════════════════════════════
+
+float upTrend   = na
+float downTrend = na
+
+if not na(l1) and not na(l2) and lbar1 != lbar2
+   slope   = (l1 - l2) / (lbar1 - lbar2)
+   upTrend := l1 + slope * (bar_index - lbar1)
+
+if not na(h1) and not na(h2) and hbar1 != hbar2
+   slope     = (h1 - h2) / (hbar1 - hbar2)
+   downTrend := h1 + slope * (bar_index - hbar1)
+
+// ═══════════════════════════════════════════════════
+// TOUCH DETECTION — first bar only
+// ═══════════════════════════════════════════════════
+
+supportTouched =
+    not na(upTrend) and
+    low  <= upTrend * (1 + touchTol / 100) and
+    low  >= upTrend * (1 - touchTol / 100)
+
+resistTouched =
+    not na(downTrend) and
+    high >= downTrend * (1 - touchTol / 100) and
+    high <= downTrend * (1 + touchTol / 100)
+
+var bool wasInSupport = false
+var bool wasInResist  = false
+
+newSupportTouch = supportTouched and not wasInSupport
+newResistTouch  = resistTouched  and not wasInResist
+
+wasInSupport := supportTouched
+wasInResist  := resistTouched
+
+bullishBounce    = newSupportTouch and close > open and emaLongOK
+bearishRejection = newResistTouch  and close < open and emaShortOK
+
+// ═══════════════════════════════════════════════════
+// BREAKDOWN & RETEST (SELL)
+// ═══════════════════════════════════════════════════
+
+var int breakdownBar = na
+
+breakdown =
+    not na(upTrend) and
+    close    < upTrend and
+    close[1] >= upTrend[1] and
+    breakoutVol
+
+if breakdown
+   breakdownBar := bar_index
+
+sellRetest =
+    not na(breakdownBar) and
+    (bar_index - breakdownBar) <= retestBars and
+    not na(upTrend) and
+    high  >= upTrend * (1 - touchTol / 100) and
+    close <  upTrend and
+    emaShortOK and
+    allowTrade
+
+// ═══════════════════════════════════════════════════
+// BREAKOUT & RETEST (BUY)
+// ═══════════════════════════════════════════════════
+
+var int breakoutBar = na
+
+breakout =
+    not na(downTrend) and
+    close    > downTrend and
+    close[1] <= downTrend[1] and
+    breakoutVol
+
+if breakout
+   breakoutBar := bar_index
+
+buyRetest =
+    not na(breakoutBar) and
+    (bar_index - breakoutBar) <= retestBars and
+    not na(downTrend) and
+    low   <= downTrend * (1 + touchTol / 100) and
+    close >  downTrend and
+    emaLongOK and
+    allowTrade
+
+// ═══════════════════════════════════════════════════
+// DEDUPLICATE — 1 signal per event
+// ═══════════════════════════════════════════════════
+
+var bool buyFired  = false
+var bool sellFired = false
+
+if breakout
+   buyFired  := false
+if breakdown
+   sellFired := false
+
+buySignal  = buyRetest  and not buyFired
+sellSignal = sellRetest and not sellFired
+
+if buySignal
+   buyFired  := true
+if sellSignal
+   sellFired := true
+
+// ═══════════════════════════════════════════════════
+// STRATEGY ENTRIES / EXITS
+// ═══════════════════════════════════════════════════
+
+longSL  = close - atr * slMult
+longTP  = close + atr * tpMult
+shortSL = close + atr * slMult
+shortTP = close - atr * tpMult
+
+if buySignal and strategy.position_size <= 0
+   strategy.entry("BUY", strategy.long)
+
+if sellSignal and strategy.position_size >= 0
+   strategy.entry("SELL", strategy.short)
+
+strategy.exit("BUY EXIT",  "BUY",  stop=longSL,  limit=longTP)
+strategy.exit("SELL EXIT", "SELL", stop=shortSL, limit=shortTP)
+
+// ═══════════════════════════════════════════════════
+// PLOTS — unchanged from version 3
+// ═══════════════════════════════════════════════════
+
+plotshape(not na(pl),
+    title="Support Pivot", location=location.belowbar,
+    style=shape.circle, color=color.new(color.aqua, 30), size=size.tiny)
+
+plotshape(not na(ph),
+    title="Resistance Pivot", location=location.abovebar,
+    style=shape.circle, color=color.new(color.red, 30), size=size.tiny)
+
+plotshape(bullishBounce,
+    title="Support Touch", location=location.belowbar,
+    style=shape.circle, color=color.new(color.lime, 0), size=size.small)
+
+plotshape(bearishRejection,
+    title="Resistance Touch", location=location.abovebar,
+    style=shape.circle, color=color.new(color.fuchsia, 0), size=size.small)
+
+plotshape(buySignal,
+    title="BUY", location=location.belowbar,
+    style=shape.labelup, color=color.new(color.lime, 0),
+    textcolor=color.black, size=size.small, text="B")
+
+plotshape(sellSignal,
+    title="SELL", location=location.abovebar,
+    style=shape.labeldown, color=color.new(color.red, 0),
+    textcolor=color.white, size=size.small, text="S")
+
+// ═══════════════════════════════════════════════════
+// ALERTS — 4 separate named conditions
+// Each appears individually in TradingView alert dropdown
+// ═══════════════════════════════════════════════════
+
+// ── Condition 1: BUY — touch bounce (early signal) ──
+alertcondition(bullishBounce and allowTrade,
+    title="BUY — Support Touch",
+    message="BUY SIGNAL | {{ticker}} @ {{close}} | Price bounced off SUPPORT trendline with bullish candle. Timeframe: {{interval}}")
+
+// ── Condition 2: SELL — touch rejection (early signal) ──
+alertcondition(bearishRejection and allowTrade,
+    title="SELL — Resistance Touch",
+    message="SELL SIGNAL | {{ticker}} @ {{close}} | Price rejected at RESISTANCE trendline with bearish candle. Timeframe: {{interval}}")
+
+// ── Condition 3: BUY — breakout retest (confirmed) ──
+alertcondition(buySignal,
+    title="BUY — Breakout Retest Confirmed",
+    message="BUY CONFIRMED | {{ticker}} @ {{close}} | Resistance broken + retest held above. Enter LONG. Timeframe: {{interval}}")
+
+// ── Condition 4: SELL — breakdown retest (confirmed) ──
+alertcondition(sellSignal,
+    title="SELL — Breakdown Retest Confirmed",
+    message="SELL CONFIRMED | {{ticker}} @ {{close}} | Support broken + retest failed below. Enter SHORT. Timeframe: {{interval}}")

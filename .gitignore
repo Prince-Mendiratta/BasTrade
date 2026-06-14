@@ -17,3 +17,6 @@ test.sh
 
 # playwright-mcp browser artifacts
 .playwright-mcp/
+
+# stray screenshot artifacts at repo root
+/*.png
