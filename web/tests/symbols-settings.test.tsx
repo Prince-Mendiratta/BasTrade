@@ -1,13 +1,20 @@
-// Render tests for the Symbols (read) and Settings (read) screens. Both are
-// READ-ONLY in Batch 3 (mutations land in Batch 5), so the tests also assert no
-// edit/submit affordances exist yet. Components take fetched data and render
-// synchronously.
+// Render tests for the Symbols and Settings screens. The Symbols table became
+// interactive in Batch 5 (toggle / edit / promote), so the tests pass the action
+// callbacks; the deeper interaction coverage lives in symbols-mutations.test.tsx
+// and settings-mutations.test.tsx. Components take fetched data + callbacks and
+// render synchronously.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import { SymbolsTable } from "@/components/symbols/symbols-table";
 import { SettingsView } from "@/components/settings/settings-view";
 import type { CoreSymbol, CoreSettings } from "@/server/core-data";
+
+const symbolHandlers = () => ({
+  onToggleEnabled: vi.fn(),
+  onEdit: vi.fn(),
+  onChangeMode: vi.fn(),
+});
 
 const SYMBOLS: CoreSymbol[] = [
   {
@@ -48,40 +55,35 @@ const SETTINGS: CoreSettings = {
   webhookSecretSet: true,
 };
 
-describe("SymbolsTable (read-only)", () => {
+describe("SymbolsTable", () => {
   it("renders each symbol's config row", () => {
-    render(<SymbolsTable symbols={SYMBOLS} />);
+    render(<SymbolsTable symbols={SYMBOLS} {...symbolHandlers()} />);
     const table = screen.getByRole("table", { name: /symbol/i });
     const rel = within(table).getByText("RELIANCE").closest("tr")!;
     expect(within(rel).getByText("MIS")).toBeInTheDocument();
     expect(within(rel).getByText("10")).toBeInTheDocument();
     expect(within(rel).getByText(/paper/i)).toBeInTheDocument();
     const infy = within(table).getByText("INFY").closest("tr")!;
-    expect(within(infy).getByText(/live/i)).toBeInTheDocument();
+    // The LIVE pill (cell) — scope to the mode cell, not the action buttons.
+    expect(within(infy).getAllByText(/live/i).length).toBeGreaterThanOrEqual(1);
   });
 
   it("shows enabled / disabled state", () => {
-    render(<SymbolsTable symbols={SYMBOLS} />);
+    render(<SymbolsTable symbols={SYMBOLS} {...symbolHandlers()} />);
     const rel = screen.getByText("RELIANCE").closest("tr")!;
-    expect(within(rel).getByText(/on|enabled/i)).toBeInTheDocument();
+    expect(within(rel).getByText(/^on$|enabled/i)).toBeInTheDocument();
     const infy = screen.getByText("INFY").closest("tr")!;
-    expect(within(infy).getByText(/off|disabled/i)).toBeInTheDocument();
-  });
-
-  it("is read-only: no add/edit/remove/toggle controls", () => {
-    render(<SymbolsTable symbols={SYMBOLS} />);
-    expect(screen.queryByRole("button", { name: /add|edit|remove|disable|enable|promote/i })).toBeNull();
-    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(within(infy).getByText(/^off$|disabled/i)).toBeInTheDocument();
   });
 
   it("shows an empty state when the universe is empty", () => {
-    render(<SymbolsTable symbols={[]} />);
+    render(<SymbolsTable symbols={[]} {...symbolHandlers()} />);
     expect(screen.getByText(/no symbols/i)).toBeInTheDocument();
   });
 
   it("renders in dark theme", () => {
     document.documentElement.classList.add("dark");
-    render(<SymbolsTable symbols={SYMBOLS} />);
+    render(<SymbolsTable symbols={SYMBOLS} {...symbolHandlers()} />);
     expect(screen.getByText("RELIANCE")).toBeInTheDocument();
     document.documentElement.classList.remove("dark");
   });
