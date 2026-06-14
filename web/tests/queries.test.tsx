@@ -1,0 +1,119 @@
+// Hook tests for the read-path TanStack Query hooks (web/app/lib/queries.ts).
+//
+// The hooks wrap the server functions in core-fns; here we MOCK that module so no
+// RPC / TanStack Start runtime is needed, render the hooks under a test
+// QueryClientProvider, and assert: (1) the right server fn is called, (2) the data
+// flows through, (3) the polling hooks carry a refetchInterval, and (4) the
+// read-mostly hooks (symbols/settings) do NOT poll.
+
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { ReactNode } from "react";
+import { renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+// Mock the server functions the hooks call. Each is an async fn returning a canned
+// payload; the mock identity lets us assert which one each hook invoked.
+const getStatus = vi.fn();
+const getSymbols = vi.fn();
+const getPositions = vi.fn();
+const getLog = vi.fn();
+const getSettings = vi.fn();
+
+vi.mock("@/server/core-fns", () => ({
+  getStatus: (...args: unknown[]) => getStatus(...args),
+  getSymbols: (...args: unknown[]) => getSymbols(...args),
+  getPositions: (...args: unknown[]) => getPositions(...args),
+  getLog: (...args: unknown[]) => getLog(...args),
+  getSettings: (...args: unknown[]) => getSettings(...args),
+}));
+
+import {
+  useStatus,
+  useSymbols,
+  usePositions,
+  useLog,
+  useSettings,
+  statusQueryOptions,
+  symbolsQueryOptions,
+  positionsQueryOptions,
+  logQueryOptions,
+  settingsQueryOptions,
+} from "@/lib/queries";
+
+function wrapper() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+}
+
+beforeEach(() => {
+  getStatus.mockResolvedValue({ killSwitch: true, openPositions: 2 });
+  getSymbols.mockResolvedValue([{ symbol: "RELIANCE" }]);
+  getPositions.mockResolvedValue({ active: [], closed: [] });
+  getLog.mockResolvedValue([{ id: 1, type: "decision" }]);
+  getSettings.mockResolvedValue({ maxOpenPositions: 5 });
+});
+
+describe("read-path query hooks", () => {
+  it("useStatus fetches status and exposes the data", async () => {
+    const { result } = renderHook(() => useStatus(), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toMatchObject({ killSwitch: true, openPositions: 2 });
+  });
+
+  it("usePositions fetches positions", async () => {
+    const { result } = renderHook(() => usePositions(), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getPositions).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toEqual({ active: [], closed: [] });
+  });
+
+  it("useSymbols fetches the symbol universe", async () => {
+    const { result } = renderHook(() => useSymbols(), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getSymbols).toHaveBeenCalledTimes(1);
+    expect(result.current.data?.[0]).toMatchObject({ symbol: "RELIANCE" });
+  });
+
+  it("useLog fetches the activity log", async () => {
+    const { result } = renderHook(() => useLog(), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getLog).toHaveBeenCalledTimes(1);
+    expect(result.current.data?.[0]).toMatchObject({ id: 1 });
+  });
+
+  it("useSettings fetches global settings", async () => {
+    const { result } = renderHook(() => useSettings(), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(getSettings).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toMatchObject({ maxOpenPositions: 5 });
+  });
+});
+
+describe("query option factories", () => {
+  it("use stable, hierarchical query keys", () => {
+    expect(statusQueryOptions().queryKey).toEqual(["status"]);
+    expect(symbolsQueryOptions().queryKey).toEqual(["symbols"]);
+    expect(positionsQueryOptions().queryKey).toEqual(["positions"]);
+    expect(logQueryOptions().queryKey).toEqual(["log", 100]);
+    expect(logQueryOptions(25).queryKey).toEqual(["log", 25]);
+    expect(settingsQueryOptions().queryKey).toEqual(["settings"]);
+  });
+
+  it("status and positions poll on an interval; symbols and settings do not", () => {
+    expect(statusQueryOptions().refetchInterval).toBeGreaterThan(0);
+    expect(positionsQueryOptions().refetchInterval).toBeGreaterThan(0);
+    // Read-mostly config: no polling (refreshed on demand / navigation).
+    expect(symbolsQueryOptions().refetchInterval).toBeUndefined();
+    expect(settingsQueryOptions().refetchInterval).toBeUndefined();
+  });
+
+  it("read-mostly queries carry a non-zero staleTime", () => {
+    expect(symbolsQueryOptions().staleTime).toBeGreaterThan(0);
+    expect(settingsQueryOptions().staleTime).toBeGreaterThan(0);
+  });
+});
