@@ -27,6 +27,19 @@ export function pnlTone(amount: number | null | undefined): "profit" | "loss" | 
   return amount > 0 ? "profit" : "loss";
 }
 
+/**
+ * A compact rupee tick for crowded chart axes: 1200 -> "₹1.2k", 250000 ->
+ * "₹2.5L", -1200 -> "-₹1.2k". The single source of truth for the abbreviated
+ * rupee labels (previously duplicated inline in the chart component).
+ */
+export function compactInr(n: number): string {
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 1_00_000) return `${sign}₹${(abs / 1_00_000).toFixed(1)}L`;
+  if (abs >= 1_000) return `${sign}₹${(abs / 1_000).toFixed(1)}k`;
+  return `${sign}₹${abs}`;
+}
+
 /** A plain integer/number, e.g. 1234 -> "1,234". null/undefined -> "—". */
 export function formatNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return "—";

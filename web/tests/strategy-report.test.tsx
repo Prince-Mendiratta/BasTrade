@@ -76,6 +76,29 @@ describe("StrategyTable", () => {
     expect(screen.getByText(/no trades/i)).toBeInTheDocument();
   });
 
+  it("warns that totals blend paper + live when rows span both lanes", () => {
+    // ROWS has one live + one paper row → the Total row mixes simulated + real.
+    render(<StrategyTable rows={ROWS} onDownloadCsv={() => {}} />);
+    expect(screen.getByText(/blend paper \+ live/i)).toBeInTheDocument();
+  });
+
+  it("does NOT show the blend caveat for a single-lane view", () => {
+    const liveOnly = ROWS.filter((r) => r.mode === "live");
+    render(<StrategyTable rows={liveOnly} onDownloadCsv={() => {}} />);
+    expect(screen.queryByText(/blend paper \+ live/i)).toBeNull();
+  });
+
+  it("renders the paper/live lane Badge with neutral (not P&L) colours", () => {
+    render(<StrategyTable rows={ROWS} onDownloadCsv={() => {}} />);
+    const table = screen.getByRole("table", { name: /strategy report/i });
+    // The lane badge must not borrow the profit/loss tokens (red on a 'live'
+    // row reads like an error; green overloads P&L semantics).
+    const liveBadge = within(table).getByText("live");
+    expect(liveBadge.className).not.toMatch(/text-loss|text-profit/);
+    const paperBadge = within(table).getByText("paper");
+    expect(paperBadge.className).not.toMatch(/text-loss|text-profit/);
+  });
+
   it("renders in dark theme", () => {
     document.documentElement.classList.add("dark");
     render(<StrategyTable rows={ROWS} onDownloadCsv={() => {}} />);

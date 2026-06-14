@@ -49,7 +49,9 @@ const ROWS: CoreStrategyRow[] = [
 ];
 
 const CHARTS = [
-  { name: "Equity curve", Comp: EquityCurveChart, title: /equity curve/i },
+  // Renamed from "Equity curve" (Batch-4 review): the series is per-GROUP, not
+  // time-ordered, so a chronological-equity reading would be misleading.
+  { name: "Cumulative P&L by group", Comp: EquityCurveChart, title: /cumulative p&l by group/i },
   { name: "P&L by group", Comp: PnlByGroupChart, title: /p&l by group/i },
   { name: "Win-rate", Comp: WinRateChart, title: /win[\s-]?rate/i },
   { name: "Drawdown", Comp: DrawdownChart, title: /drawdown/i },
@@ -76,4 +78,15 @@ describe("Reports charts", () => {
       expect(screen.getByText(/no data/i)).toBeInTheDocument();
     });
   }
+
+  it("Cumulative P&L chart warns when the cumulative line blends paper + live", () => {
+    // ROWS spans both lanes → the running cumulative line mixes simulated + real.
+    render(<EquityCurveChart rows={ROWS} />);
+    expect(screen.getByText(/blend paper \+ live/i)).toBeInTheDocument();
+  });
+
+  it("Cumulative P&L chart omits the blend caveat for a single lane", () => {
+    render(<EquityCurveChart rows={ROWS.filter((r) => r.mode === "live")} />);
+    expect(screen.queryByText(/blend paper \+ live/i)).toBeNull();
+  });
 });

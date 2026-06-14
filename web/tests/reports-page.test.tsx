@@ -6,7 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ReactNode } from "react";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { CoreStrategyRow, CoreSystemReport, CoreSymbol } from "@/server/core-data";
@@ -91,6 +91,9 @@ function renderPage() {
 }
 
 beforeEach(() => {
+  // Clear call counts AND any leftover one-shot resolutions between tests so an
+  // async download from a prior test can't bleed its downloadCsv call forward.
+  vi.clearAllMocks();
   useSymbols.mockReturnValue({ data: SYMBOLS });
   useStrategyReport.mockReturnValue({ data: STRATEGY_ROWS, isError: false });
   useSystemReport.mockReturnValue({ data: SYSTEM_REPORT, isError: false });
@@ -101,8 +104,9 @@ describe("ReportsPage", () => {
   it("renders the strategy table and charts on the default tab", () => {
     renderPage();
     expect(screen.getByRole("table", { name: /strategy report/i })).toBeInTheDocument();
-    expect(screen.getByText(/equity curve/i)).toBeInTheDocument();
-    expect(screen.getByText(/p&l by group/i)).toBeInTheDocument();
+    expect(screen.getByText(/cumulative p&l by group/i)).toBeInTheDocument();
+    // "P&L by group" (the bar chart) also renders; both titles share the phrase.
+    expect(screen.getAllByText(/p&l by group/i).length).toBeGreaterThanOrEqual(2);
   });
 
   it("switches to the System tab and shows the cross-lane caveat note", async () => {
@@ -119,7 +123,11 @@ describe("ReportsPage", () => {
     expect(getReportCsv).toHaveBeenCalledWith({
       data: { kind: "strategy", filters: {} },
     });
-    expect(downloadCsv).toHaveBeenCalledWith("metric,value\r\n", "bastrade-strategy.csv");
+    // Wait for the async export handler to settle so its downloadCsv call lands
+    // inside THIS test (and doesn't leak into the next one).
+    await waitFor(() =>
+      expect(downloadCsv).toHaveBeenCalledWith("metric,value\r\n", "bastrade-strategy.csv"),
+    );
   });
 
   it("re-fetches with a mode filter when a mode toggle is chosen", async () => {
@@ -127,5 +135,18 @@ describe("ReportsPage", () => {
     await userEvent.click(screen.getByRole("radio", { name: /^live$/i }));
     // The hooks are called again with the merged filter object.
     expect(useStrategyReport).toHaveBeenCalledWith({ mode: "live" });
+  });
+
+  it("shows an inline Alert when the CSV export fails", async () => {
+    // Reset so any pending one-shots from prior tests don't bleed in, then make
+    // every export attempt reject for this test.
+    getReportCsv.mockReset();
+    getReportCsv.mockRejectedValue(new Error("boom"));
+    renderPage();
+    await userEvent.click(screen.getByRole("button", { name: /csv/i }));
+    expect(await screen.findByText(/export failed/i)).toBeInTheDocument();
+    expect(screen.getByText(/could not export the csv/i)).toBeInTheDocument();
+    // The download itself never happened.
+    expect(downloadCsv).not.toHaveBeenCalled();
   });
 });

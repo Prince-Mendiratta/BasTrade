@@ -13,6 +13,7 @@ import {
   drawdownSeries,
   equityCurveSeries,
   reportTotals,
+  spansBothLanes,
 } from "@/lib/report-charts";
 
 function row(over: Partial<CoreStrategyRow>): CoreStrategyRow {
@@ -111,5 +112,17 @@ describe("reportTotals", () => {
   test("blended win-rate is 0 when there are no trades", () => {
     expect(reportTotals([]).winRatePct).toBe(0);
     expect(reportTotals([]).trades).toBe(0);
+  });
+});
+
+describe("spansBothLanes", () => {
+  test("true when rows include BOTH a paper and a live group", () => {
+    expect(spansBothLanes([row({ mode: "live" }), row({ mode: "paper" })])).toBe(true);
+  });
+
+  test("false for a single-lane (or empty) set of rows", () => {
+    expect(spansBothLanes([row({ mode: "live" }), row({ mode: "live" })])).toBe(false);
+    expect(spansBothLanes([row({ mode: "paper" })])).toBe(false);
+    expect(spansBothLanes([])).toBe(false);
   });
 });

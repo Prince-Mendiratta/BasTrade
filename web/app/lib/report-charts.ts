@@ -77,6 +77,27 @@ export function drawdownSeries(rows: readonly CoreStrategyRow[]): GroupPoint[] {
   }));
 }
 
+/**
+ * True when the visible rows include BOTH a paper and a live group. The blended
+ * "Total" row, blended win-rate, and the cumulative-P&L line then mix simulated
+ * (paper) with real (live) P&L, so callers should surface a caveat. Filter by a
+ * single mode for a lane-pure view.
+ */
+export function spansBothLanes(rows: readonly CoreStrategyRow[]): boolean {
+  let hasPaper = false;
+  let hasLive = false;
+  for (const r of rows) {
+    if (r.mode === "paper") hasPaper = true;
+    else if (r.mode === "live") hasLive = true;
+    if (hasPaper && hasLive) return true;
+  }
+  return false;
+}
+
+/** The shared caveat copy for a blended (paper + live) view. */
+export const BLEND_CAVEAT =
+  "Totals blend paper + live lanes — filter by mode for a single-lane view.";
+
 /** Cumulative net P&L across groups (running equity total). */
 export function equityCurveSeries(rows: readonly CoreStrategyRow[]): EquityPoint[] {
   let running = 0;

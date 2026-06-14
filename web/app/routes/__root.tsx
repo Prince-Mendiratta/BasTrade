@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "@/components/theme-provider";
+import { Toaster } from "@/components/ui/sonner";
 import { getQueryClient } from "@/lib/query-client";
 import { themeInitScript } from "@/lib/theme";
 import appCss from "@/styles/app.css?url";
@@ -52,6 +53,8 @@ function RootComponent() {
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
           <Outlet />
+          {/* Global toast surface for mutation feedback (Batch 5). */}
+          <Toaster position="bottom-right" richColors closeButton />
         </ThemeProvider>
       </QueryClientProvider>
     </RootDocument>

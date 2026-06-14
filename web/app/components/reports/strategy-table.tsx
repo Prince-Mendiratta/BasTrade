@@ -3,7 +3,7 @@
 // Presentational: takes the rows and a download callback. 1:1 with the core's
 // StrategySummaryRow (src/store/repositories.ts).
 
-import { Download, Inbox } from "lucide-react";
+import { Download, Inbox, Info } from "lucide-react";
 import type { CoreStrategyRow } from "@/server/core-data";
 import {
   Card,
@@ -33,7 +33,7 @@ import {
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { formatInr, formatNumber, formatPnl, pnlTone } from "@/lib/format";
-import { reportTotals } from "@/lib/report-charts";
+import { reportTotals, spansBothLanes, BLEND_CAVEAT } from "@/lib/report-charts";
 
 function PnlCell({ pnl }: { pnl: number }) {
   const tone = pnlTone(pnl);
@@ -62,6 +62,7 @@ export function StrategyTable({
   onDownloadCsv: () => void;
 }) {
   const totals = reportTotals(rows);
+  const blended = spansBothLanes(rows);
   return (
     <Card>
       <CardHeader>
@@ -117,14 +118,12 @@ export function StrategyTable({
                       {r.strategyId ?? "default"}
                     </TableCell>
                     <TableCell>
+                      {/* Neutral lane chip — NOT the profit/loss tokens, which
+                          would overload P&L semantics (red on a 'live' row reads
+                          like an error). paper = filled secondary, live = outline. */}
                       <Badge
-                        variant="outline"
-                        className={cn(
-                          "font-semibold",
-                          r.mode === "paper"
-                            ? "border-profit/40 text-profit"
-                            : "border-loss/40 text-loss",
-                        )}
+                        variant={r.mode === "paper" ? "secondary" : "outline"}
+                        className="font-medium uppercase"
                       >
                         {r.mode}
                       </Badge>
@@ -168,6 +167,14 @@ export function StrategyTable({
             </Table>
           </div>
         )}
+        {/* Blend caveat: when rows span BOTH lanes the Total row and blended
+            win-rate mix simulated (paper) + real (live) P&L. */}
+        {blended ? (
+          <p className="mt-3 flex items-start gap-1.5 text-xs text-muted-foreground">
+            <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span>{BLEND_CAVEAT}</span>
+          </p>
+        ) : null}
       </CardContent>
     </Card>
   );

@@ -11,7 +11,7 @@
 // app.css), passed through the shadcn ChartConfig, so light/dark are handled by
 // the CSS variables — no manual dark: overrides.
 
-import { LineChart as LineChartIcon } from "lucide-react";
+import { LineChart as LineChartIcon, Info } from "lucide-react";
 import {
   Area,
   AreaChart,
@@ -43,17 +43,10 @@ import {
   winRateSeries,
   drawdownSeries,
   equityCurveSeries,
+  spansBothLanes,
+  BLEND_CAVEAT,
 } from "@/lib/report-charts";
-import { formatInr } from "@/lib/format";
-
-/** Compact rupee tick (₹1.2k / ₹3.4L) so the y-axis stays readable. */
-function compactInr(n: number): string {
-  const abs = Math.abs(n);
-  const sign = n < 0 ? "-" : "";
-  if (abs >= 1_00_000) return `${sign}₹${(abs / 1_00_000).toFixed(1)}L`;
-  if (abs >= 1_000) return `${sign}₹${(abs / 1_000).toFixed(1)}k`;
-  return `${sign}₹${abs}`;
-}
+import { formatInr, compactInr } from "@/lib/format";
 
 /** Shared card shell with title, accessible figure role, and an empty state. */
 function ChartCard({
@@ -61,12 +54,15 @@ function ChartCard({
   description,
   ariaLabel,
   hasData,
+  caveat,
   children,
 }: {
   title: string;
   description: string;
   ariaLabel: string;
   hasData: boolean;
+  /** Optional grey caveat note rendered under the chart (e.g. blended lanes). */
+  caveat?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -90,6 +86,12 @@ function ChartCard({
             </EmptyHeader>
           </Empty>
         )}
+        {hasData && caveat ? (
+          <p className="mt-3 flex items-start gap-1.5 text-xs text-muted-foreground">
+            <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span>{caveat}</span>
+          </p>
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -116,10 +118,11 @@ export function EquityCurveChart({ rows }: { rows: CoreStrategyRow[] }) {
   const last = data.at(-1)?.equity ?? 0;
   return (
     <ChartCard
-      title="Equity curve"
-      description="Cumulative net P&L across groups"
-      ariaLabel={`Equity curve. Cumulative net P&L ends at ${formatInr(last)} across ${data.length} groups.`}
+      title="Cumulative P&L by group"
+      description="Running net P&L across groups — not time-ordered"
+      ariaLabel={`Cumulative P&L by group (not time-ordered). Ends at ${formatInr(last)} across ${data.length} groups.`}
       hasData={data.length > 0}
+      caveat={spansBothLanes(rows) ? BLEND_CAVEAT : undefined}
     >
       <ChartContainer config={EQUITY_CONFIG} className="aspect-[16/7] w-full">
         <AreaChart accessibilityLayer data={data} margin={{ left: 4, right: 12, top: 8 }}>
