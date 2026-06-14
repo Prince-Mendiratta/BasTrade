@@ -398,11 +398,50 @@ function ltpAt(candles: readonly Candle[], now: Date): number {
   return best ? best.close : Number.NaN;
 }
 
-/** Parse a broker IST timestamp (ISO with offset, or epoch-seconds string) into a Date. */
+/**
+ * Parse a broker / trade-list timestamp into a Date.
+ *
+ * Accepts: numeric epoch-seconds, an ISO string WITH an explicit offset/Z, OR an offset-less
+ * wall-clock string ("YYYY-MM-DD HH:MM[:SS]" or the "T" variant). An offset-less string is
+ * interpreted as **IST (Asia/Kolkata, UTC+05:30)** — NOT the host timezone. This is the B3
+ * fix #1 defence: TradingView trade-list cells are offset-less, and on a UTC production host a
+ * naive `new Date("...")` would shift every signal 5.5h, landing 10:00 IST signals outside the
+ * trading window (outside_hours) and silently emptying the backtest. ingest.ts also stamps an
+ * explicit +05:30; this is belt-and-suspenders so a hand-built signal is safe too.
+ */
 function parseTs(ts: string): Date {
   // Numeric epoch-seconds (some exports use {{time}} as a unix seconds string).
   if (/^\d+$/.test(ts)) return new Date(Number(ts) * 1000);
-  return new Date(ts);
+  // Has an explicit timezone designator (Z, +HH:MM, -HHMM, +HH)? Trust the native parser.
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$|[+-]\d{2}$/.test(ts.trim())) return new Date(ts);
+  // Offset-less wall-clock → interpret as IST.
+  const ist = parseOffsetlessAsIst(ts);
+  return ist ?? new Date(ts); // fall back to the native parser if the shape is unexpected
+}
+
+/** IST is UTC+05:30 (no DST). Minutes to subtract from an IST wall-clock to get UTC. */
+const IST_OFFSET_MINUTES = 5 * 60 + 30;
+
+/**
+ * Parse an offset-less "YYYY-MM-DD[ T]HH:MM[:SS]" wall-clock string AS Indian Standard Time,
+ * returning the corresponding absolute Date (or null if the shape doesn't match). Component
+ * parsing + Date.UTC avoids any dependence on process.env.TZ.
+ */
+function parseOffsetlessAsIst(ts: string): Date | null {
+  const m = ts
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s] = m;
+  const utcMs = Date.UTC(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    s ? Number(s) : 0,
+  );
+  return new Date(utcMs - IST_OFFSET_MINUTES * 60_000);
 }
 
 /** Parse "HH:MM" into minutes since midnight. */

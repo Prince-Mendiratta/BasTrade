@@ -127,19 +127,23 @@ export function parseTradeList(
     }
     const { entry, exit } = slot;
     if (!entry) continue; // an exit with no entry is unusable for the baseline; skip it
+    // Timestamps are normalized to an explicit IST offset (B3 fix #1): TradingView Date/Time
+    // cells are offset-less, and a naive parse on the UTC production host would shift them 5.5h.
     strategyTrades.push({
       tradeNo,
       direction: "long",
-      entryTime: entry.time,
+      entryTime: toIstTimestamp(entry.time),
       entryPrice: entry.price,
-      exitTime: exit?.time ?? entry.time,
+      exitTime: toIstTimestamp(exit?.time ?? entry.time),
       exitPrice: exit?.price ?? entry.price,
       qty: Number.isFinite(entry.qty) ? entry.qty : exit?.qty ?? 0,
       pnl: exit?.pnl ?? 0,
     });
   }
 
-  // BasTrade signals = the LONG entries, sorted chronologically by entry time.
+  // BasTrade signals = the LONG entries, sorted chronologically by entry time. entryTime is
+  // already IST-normalized above, so barTime carries an explicit +05:30 and parses identically
+  // on any host — critically the UTC production host (otherwise: outside_hours → empty backtest).
   const signals: BacktestSignal[] = strategyTrades
     .slice()
     .sort((a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime())
@@ -223,6 +227,26 @@ function parseType(typeLower: string): { kind: "entry" | "exit"; direction: Trad
 
 function cell(row: readonly string[], idx: number): string {
   return idx >= 0 && idx < row.length ? row[idx]! : "";
+}
+
+/**
+ * Normalize a trade-list Date/Time cell to an explicit-IST ISO string (B3 fix #1).
+ *
+ * TradingView "List of Trades" cells are offset-less ("YYYY-MM-DD HH:MM[:SS]"). We stamp an
+ * explicit "+05:30" so the value parses to the SAME instant on any host — critically the UTC
+ * production host, where a naive parse would read 10:00 IST as 10:00 UTC (= 15:30 IST) and
+ * decide() would skip it as outside_hours. A cell that ALREADY has an offset/Z (or epoch
+ * seconds) is passed through unchanged.
+ */
+export function toIstTimestamp(raw: string): string {
+  const ts = raw.trim();
+  if (ts === "") return ts;
+  // Already has a timezone designator (Z / ±HH:MM / ±HHMM / ±HH) or is epoch seconds → leave it.
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$|[+-]\d{2}$/.test(ts) || /^\d+$/.test(ts)) return ts;
+  const m = ts.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return ts; // unexpected shape → leave as-is (parseTs has its own IST fallback)
+  const [, y, mo, d, h, mi, s] = m;
+  return `${y}-${mo}-${d}T${h}:${mi}:${s ?? "00"}+05:30`;
 }
 
 /** Parse a numeric cell, stripping quotes, thousands separators, currency symbols and spaces. */
