@@ -1,22 +1,152 @@
+import { useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { SymbolsTable } from "@/components/symbols/symbols-table";
+import { SymbolEditDialog } from "@/components/symbols/symbol-edit-dialog";
+import { ModeChangeModal } from "@/components/symbols/mode-change-modal";
 import { ScreenError, TableSkeleton } from "@/components/screen-state";
 import { useSymbols } from "@/lib/queries";
+import {
+  useToggleSymbolEnabled,
+  useSaveSymbol,
+  useChangeSymbolMode,
+} from "@/lib/mutations";
+import { CoreClientError } from "@/lib/core-client";
+import type { CoreSymbol } from "@/server/core-data";
+import type { SymbolConfigInput } from "@/server/core-mutations";
 
 export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
 });
 
+/** Turn any thrown mutation error into the message the operator should see. */
+function errorMessage(err: unknown, fallback: string): string {
+  // The core's open-position mode-flip block (409 { reason: "open_position" }).
+  if (err instanceof CoreClientError) {
+    const body = err.body as { reason?: string; error?: string } | undefined;
+    if (body?.reason === "open_position") return "Open position exists — close it first.";
+    if (body?.reason) return `Mode change blocked: ${body.reason}`;
+    if (body?.error) return body.error;
+    return err.message;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
 function SymbolsPage() {
   const symbols = useSymbols();
+
+  const toggle = useToggleSymbolEnabled();
+  const save = useSaveSymbol();
+  const changeMode = useChangeSymbolMode();
+
+  // Edit-dialog state.
+  const [editing, setEditing] = useState<CoreSymbol | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  // Mode-confirm modal state.
+  const [pendingMode, setPendingMode] = useState<{
+    symbol: string;
+    mode: "paper" | "live";
+  } | null>(null);
+  const [modeError, setModeError] = useState<string | null>(null);
 
   if (symbols.isError) {
     return <ScreenError error={symbols.error} onRetry={() => symbols.refetch()} />;
   }
 
+  function handleToggle(symbol: string, enabled: boolean) {
+    toggle.mutate(
+      { symbol, enabled },
+      {
+        onSuccess: () =>
+          toast.success(`${symbol} ${enabled ? "enabled" : "disabled"}.`),
+        onError: (e) => toast.error(errorMessage(e, "Could not update the symbol.")),
+      },
+    );
+  }
+
+  function handleEdit(symbol: CoreSymbol) {
+    setEditError(null);
+    setEditing(symbol);
+  }
+
+  function handleSaveEdit(cfg: SymbolConfigInput) {
+    setEditError(null);
+    save.mutate(cfg, {
+      onSuccess: () => {
+        toast.success(`${cfg.symbol} updated.`);
+        setEditing(null);
+      },
+      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.")),
+    });
+  }
+
+  function handleRequestMode(symbol: string, targetMode: "paper" | "live") {
+    setModeError(null);
+    setPendingMode({ symbol, mode: targetMode });
+  }
+
+  function handleConfirmMode() {
+    if (!pendingMode) return;
+    setModeError(null);
+    changeMode.mutate(pendingMode, {
+      onSuccess: () => {
+        toast.success(
+          `${pendingMode.symbol} is now ${pendingMode.mode.toUpperCase()}.`,
+        );
+        setPendingMode(null);
+      },
+      // Keep the modal open and show the core's reason (e.g. open-position block).
+      onError: (e) => setModeError(errorMessage(e, "Could not change the mode.")),
+    });
+  }
+
   return (
     <div className="mx-auto max-w-6xl">
-      {symbols.data ? <SymbolsTable symbols={symbols.data} /> : <TableSkeleton rows={5} />}
+      {symbols.data ? (
+        <SymbolsTable
+          symbols={symbols.data}
+          onToggleEnabled={handleToggle}
+          onEdit={handleEdit}
+          onChangeMode={handleRequestMode}
+          busySymbol={toggle.isPending ? toggle.variables?.symbol : null}
+        />
+      ) : (
+        <TableSkeleton rows={5} />
+      )}
+
+      {editing ? (
+        <SymbolEditDialog
+          open={editing !== null}
+          symbol={editing}
+          pending={save.isPending}
+          error={editError}
+          onSubmit={handleSaveEdit}
+          onOpenChange={(open) => {
+            if (!open) {
+              setEditing(null);
+              setEditError(null);
+            }
+          }}
+        />
+      ) : null}
+
+      {pendingMode ? (
+        <ModeChangeModal
+          open={pendingMode !== null}
+          symbol={pendingMode.symbol}
+          targetMode={pendingMode.mode}
+          pending={changeMode.isPending}
+          error={modeError}
+          onConfirm={handleConfirmMode}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPendingMode(null);
+              setModeError(null);
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 }
