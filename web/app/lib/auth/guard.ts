@@ -74,6 +74,11 @@ export const fetchSession = createServerFn({ method: "GET" }).handler(
  * the client bundle.
  */
 export async function requireOperatorSession(): Promise<OperatorSession> {
+  // Both server-only imports are loaded lazily inside the call so this function
+  // (and the modules that import it, e.g. the mutation server fns) never pull the
+  // server runtime / Better Auth store into a client bundle. requireOperatorSession
+  // is only ever invoked from inside createServerFn handlers.
+  const { getRequestHeaders } = await import("@tanstack/react-start/server");
   const { getAuth } = await import("./server");
   const headers = getRequestHeaders();
   const session = await getAuth().api.getSession({ headers });
