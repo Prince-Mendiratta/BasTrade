@@ -284,6 +284,12 @@ mode (with a global override).
   each symbol's mode once and feeds `decide()` the matching pair; OrderManager writes to the
   matching pair on fills and exits. A paper bad-day halt does NOT halt the live lane and
   vice versa, and paper capital does not eat into live's budget.
+- **Paper fill model (never kinder than the market; Batch B).** MARKET fills at LTP ± one
+  adverse slippage step. A SL-M stop fills at the worse of trigger and LTP, plus adverse slippage
+  (gap-aware: long `min(trigger, LTP) − slip`, short `max(trigger, LTP) + slip`). A LIMIT target
+  fills **at its limit**, never better. EOD square-off force-fills the open protective order at
+  LTP and is booked `exit_reason = eod` with **no lockout**. The OCO sibling is cancelled and is
+  never reported as filled. Long = sell out, short = buy back.
 - **Strategy attribution.** The alert contract gains an OPTIONAL `strategyId` field
   (`[A-Za-z0-9_-]{1,32}`) persisted on `positions.strategy_id`. The Reports tab groups
   closed P&L by `(symbol, strategy_id, mode)`. Absent = "default" bucket.

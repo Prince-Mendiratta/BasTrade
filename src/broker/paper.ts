@@ -10,20 +10,27 @@
 // ── Slippage model ──────────────────────────────────────────────────────────────────────
 // Configurable per-symbol "adverse tick offset" (default ₹0.05 = one tick). Adverse meaning
 // "worse than the bare price for the trader", to discourage strategies that ignore execution
-// cost. Multiplied by the symbol's tick size at fill time. Batch B makes every order type
-// side-aware (a SHORT enters with a SELL and exits with BUYs):
-//   MARKET BUY             avgPrice = ltp + slip                (fills on the next tick)
-//   MARKET SELL            avgPrice = ltp − slip                (fills on the next tick)
-//   STOPLOSS_MARKET SELL   ltp ≤ trigger → trigger − slip       (a long's stop)
-//   STOPLOSS_MARKET BUY    ltp ≥ trigger → trigger + slip       (a short's stop)
-//   LIMIT SELL             ltp ≥ limit   → limit + slip         (a long's target; v1 model)
-//   LIMIT BUY              ltp ≤ limit   → limit − slip         (a short's target; mirror of v1)
-//   STOPLOSS_LIMIT SELL    ltp ≤ trigger AND ltp ≥ limit → max(trigger − slip, limit)
-//   STOPLOSS_LIMIT BUY     ltp ≥ trigger AND ltp ≤ limit → min(trigger + slip, limit)
-// (STOPLOSS_LIMIT is not used by the current order-type policy; it is simulated so a future
-// policy swap needs no broker change. Simplification: a tick that gaps THROUGH the limit leaves
-// the order working, and it is re-evaluated on every later tick.) Prices are simulated at the
-// raw level as in v1 — tick rounding is a live-exchange constraint applied by AngelBroker.
+// cost. Multiplied by the symbol's tick size at fill time. Paper is NEVER kinder than the
+// market. Every order type is side-aware (a SHORT enters with a SELL and exits with BUYs):
+//   MARKET BUY             avgPrice = ltp + slip                     (fills on the next tick)
+//   MARKET SELL            avgPrice = ltp − slip                     (fills on the next tick)
+//   STOPLOSS_MARKET SELL   ltp ≤ trigger → min(trigger, ltp) − slip  (a long's stop)
+//   STOPLOSS_MARKET BUY    ltp ≥ trigger → max(trigger, ltp) + slip  (a short's stop)
+//   LIMIT SELL             ltp ≥ limit   → limit                     (a long's target)
+//   LIMIT BUY              ltp ≤ limit   → limit                     (a short's target)
+//   STOPLOSS_LIMIT SELL    ltp ≤ trigger AND ltp ≥ limit → max(min(trigger, ltp) − slip, limit)
+//   STOPLOSS_LIMIT BUY     ltp ≥ trigger AND ltp ≤ limit → min(max(trigger, ltp) + slip, limit)
+//
+// Stops are GAP-AWARE: the SL-M fills at the worse of trigger and LTP, then slips further. A tick
+// exactly at the trigger fills at trigger ∓ slip; a tick that gapped through it fills at ltp ∓ slip
+// (a stop-market order becomes a market order once triggered, so it gets the prevailing price).
+// LIMIT orders fill AT their limit — never better, with no slippage either way. That is
+// deliberately conservative: a real limit can fill better on a gap, but paper does not assume it.
+// (v1 filled a long target at limit + slip — in the trader's favour. Fixed in Batch B.)
+// STOPLOSS_LIMIT is not used by the current order-type policy; it is simulated so a future policy
+// swap needs no broker change. Simplification: a tick that gaps THROUGH the limit leaves the order
+// working, re-evaluated on every later tick. Prices are simulated at the raw level as in v1 —
+// tick rounding is a live-exchange constraint applied by AngelBroker.
 //
 // ── EOD square-off ──────────────────────────────────────────────────────────────────────
 // runEodSquareOff(now) is called by the reconciler loop (Task I.4 wiring); when the wall
@@ -268,22 +275,26 @@ export class PaperBroker implements Broker {
     }
     if (order.type === "STOPLOSS_MARKET") {
       if (order.triggerPrice === null) return null; // corrupt row — skip
-      if (isBuy) return price >= order.triggerPrice ? order.triggerPrice + slippage : null;
-      return price <= order.triggerPrice ? order.triggerPrice - slippage : null;
+      // Gap-aware + adverse: the worse of trigger and LTP, then slip further against the trader.
+      if (isBuy) {
+        return price >= order.triggerPrice ? Math.max(order.triggerPrice, price) + slippage : null;
+      }
+      return price <= order.triggerPrice ? Math.min(order.triggerPrice, price) - slippage : null;
     }
     if (order.type === "LIMIT") {
       if (order.limitPrice === null) return null;
-      if (isBuy) return price <= order.limitPrice ? order.limitPrice - slippage : null;
-      return price >= order.limitPrice ? order.limitPrice + slippage : null;
+      // AT the limit, never better (and no slippage: a limit cannot fill worse than its limit).
+      if (isBuy) return price <= order.limitPrice ? order.limitPrice : null;
+      return price >= order.limitPrice ? order.limitPrice : null;
     }
     if (order.type === "STOPLOSS_LIMIT") {
       if (order.triggerPrice === null || order.limitPrice === null) return null;
       if (isBuy) {
         if (price < order.triggerPrice || price > order.limitPrice) return null;
-        return Math.min(order.triggerPrice + slippage, order.limitPrice);
+        return Math.min(Math.max(order.triggerPrice, price) + slippage, order.limitPrice);
       }
       if (price > order.triggerPrice || price < order.limitPrice) return null;
-      return Math.max(order.triggerPrice - slippage, order.limitPrice);
+      return Math.max(Math.min(order.triggerPrice, price) - slippage, order.limitPrice);
     }
     return null;
   }
@@ -294,7 +305,10 @@ export class PaperBroker implements Broker {
     fillPrice: number,
     exitReason?: "eod",
   ): Promise<void> {
-    paperOrdersRepo.markFilled(this.db, order.id, fillPrice, this.now());
+    // Emit ONLY on a real open → complete transition. The tick and EOD loops work from a snapshot
+    // taken before any fill; handling one fill can cancel its OCO sibling (still in the snapshot),
+    // which must then NOT be reported as filled too.
+    if (!paperOrdersRepo.markFilled(this.db, order.id, fillPrice, this.now())) return;
     const update: OrderUpdate = { orderId: order.id, status: "FILLED", avgPrice: fillPrice };
     if (exitReason !== undefined) update.exitReason = exitReason;
     await this.emitOrderUpdate(update);
@@ -327,7 +341,9 @@ export class PaperBroker implements Broker {
       } catch {
         continue;
       }
-      await this.executeFill(order, ltp, "eod"); // same emit seam, tagged EOD; markFilled is one-shot.
+      // Same emit seam, tagged EOD. The first protective fill closes the position and cancels its
+      // sibling; executeFill then skips the sibling (markFilled finds it no longer open).
+      await this.executeFill(order, ltp, "eod");
     }
   }
 

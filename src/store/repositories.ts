@@ -1212,14 +1212,17 @@ export const paperOrdersRepo = {
   /**
    * Flip status open → complete (one-shot guard via WHERE status='open'): records fill_price
    * and filled_at. A later call with the same id is a no-op (an SL that already filled does
-   * not re-fill if the LTP crosses again).
+   * not re-fill if the LTP crosses again). Returns true iff this call filled the row.
    */
-  markFilled(db: Database, id: string, fillPrice: number, filledAt: Date): void {
-    db.query(
+  markFilled(db: Database, id: string, fillPrice: number, filledAt: Date): boolean {
+    const { changes } = db.query(
       `UPDATE paper_orders
          SET status = 'complete', fill_price = ?, filled_at = ?
        WHERE id = ? AND status = 'open'`,
     ).run(fillPrice, filledAt.toISOString(), id);
+    // Batch B — report whether THIS call made the open → complete transition, so the caller
+    // emits a FILLED update only for a real fill (never for an already-cancelled/filled row).
+    return changes === 1;
   },
 
   /**
