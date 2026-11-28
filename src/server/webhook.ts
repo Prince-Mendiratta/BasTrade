@@ -168,24 +168,50 @@ function parseSignal(body: unknown, strategyId: string | null): Signal {
     action: b.action as "BUY",
     strategyId,
     // v2 Batch A — optional TradingView {{timenow}}; metadata only (engine ignores it).
-    firedAt: typeof b.firedAt === "string" && b.firedAt !== ""
-      ? b.firedAt
-      : typeof b.firedAt === "number" ? String(b.firedAt) : null,
+    // Only a VALID value is kept (see parseFiredAt); junk becomes null.
+    firedAt: parseFiredAt(b.firedAt).value,
   };
 }
 
-/**
- * v2 Batch A — parse `firedAt` to epoch ms (ISO-8601 or epoch-ms number). TradingView's
- * {{timenow}} has SECOND resolution, so the derived delivery lag is only good to ±1 s.
- * Unparseable → undefined (recorded verbatim on the trace, never rejected).
- */
-function firedAtMs(firedAt: string | null | undefined): number | undefined {
-  if (!firedAt) return undefined;
-  if (/^\d{12,}$/.test(firedAt)) return Number(firedAt);
-  if (!/^\d{4}-\d{2}-\d{2}T/.test(firedAt)) return undefined;
-  const t = Date.parse(firedAt);
-  return Number.isFinite(t) ? t : undefined;
+/** v2 Batch A — result of validating the optional `firedAt` field. */
+interface FiredAt {
+  /** Normalised value (ISO string, or epoch-ms digits), or null if absent/invalid. */
+  value: string | null;
+  /** Epoch ms when valid. */
+  ms: number | undefined;
+  /** Present but rejected (too long / wrong shape / unparseable). */
+  invalid: boolean;
 }
+
+const FIRED_AT_MAX_LEN = 40;
+const FIRED_AT_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})$/;
+const EPOCH_MS_RE = /^\d{13}$/;
+
+/**
+ * v2 Batch A — validate `firedAt` (TradingView {{timenow}}): an ISO-8601 string with an
+ * explicit zone, or a 13-digit epoch-ms number/string; at most 40 chars. {{timenow}} has
+ * SECOND resolution, so the derived delivery lag is only good to ±1 s. Invalid input is
+ * flagged, never echoed and never rejected — the field is metadata only.
+ */
+function parseFiredAt(raw: unknown): FiredAt {
+  if (raw === undefined || raw === null || raw === "") return { value: null, ms: undefined, invalid: false };
+  const s = typeof raw === "number" && Number.isInteger(raw) ? String(raw) : typeof raw === "string" ? raw : null;
+  if (s === null || s.length > FIRED_AT_MAX_LEN) return { value: null, ms: undefined, invalid: true };
+  if (EPOCH_MS_RE.test(s)) return { value: s, ms: Number(s), invalid: false };
+  if (FIRED_AT_ISO_RE.test(s)) {
+    const t = Date.parse(s);
+    if (Number.isFinite(t)) return { value: s, ms: t, invalid: false };
+  }
+  return { value: null, ms: undefined, invalid: true };
+}
+
+/** A delivery lag beyond ±1 h is not a delivery lag (wrong clock / replayed alert): drop it. */
+const TV_DELIVERY_MAX_ABS_US = 3_600_000_000;
+
+/** Unauthenticated strings are clipped before they go into trace attrs. */
+const ATTR_MAX_LEN = 64;
+const clip = (v: unknown): string | null =>
+  typeof v === "string" ? (v.length > ATTR_MAX_LEN ? v.slice(0, ATTR_MAX_LEN) : v) : null;
 
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
@@ -258,15 +284,19 @@ export function createApp(deps: AppDeps): App {
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
 
     const signal = parseSignal(body, strategyId);
+    const fired = parseFiredAt((body as Record<string, unknown> | null)?.firedAt);
     trace.mark("webhook.parsed", {
-      symbol: signal.symbol,
-      action: signal.action,
-      barTime: signal.barTime,
+      symbol: clip(signal.symbol),
+      action: clip(signal.action),
+      barTime: clip(signal.barTime),
       strategyId,
-      firedAt: signal.firedAt ?? null,
+      firedAt: fired.value,
+      ...(fired.invalid ? { firedAtInvalid: true } : {}),
     });
-    const firedMs = firedAtMs(signal.firedAt);
-    if (firedMs !== undefined) trace.measure("tv.delivery", trace.startUs - firedMs * 1000);
+    if (fired.ms !== undefined) {
+      const lagUs = trace.startUs - fired.ms * 1000;
+      if (Number.isFinite(lagUs) && Math.abs(lagUs) <= TV_DELIVERY_MAX_ABS_US) trace.measure("tv.delivery", lagUs);
+    }
     // Audit payload with the shared secret redacted (computed once, reused below).
     const auditPayload = redactedAuditPayload(body);
     auditRepo.append(db, "webhook", auditPayload, null, null);

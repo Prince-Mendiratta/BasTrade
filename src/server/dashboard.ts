@@ -32,7 +32,7 @@ import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
 import type { TraceRecorder } from "../observability/trace.ts";
 import { getLastClockHealth } from "../observability/clock.ts";
-import { parseWindowSec, traceMetrics } from "./traces.ts";
+import { parseInclude, parseWindowSec, traceMetrics } from "./traces.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -382,8 +382,12 @@ export async function handleDashboardApi(
     // v2 Batch A — extend (not duplicate) the snapshot: per-stage p50/p95/p99/max over
     // ?window= seconds (default 24 h), recorder buffer/drop stats, and clock health.
     if (!deps.tracer) return Response.json({ ...metrics.snapshot(), clock: getLastClockHealth() });
-    const windowSec = parseWindowSec(new URL(req.url).searchParams.get("window"));
-    return Response.json({ ...metrics.snapshot(), ...traceMetrics(db, deps.tracer, windowSec) });
+    const params = new URL(req.url).searchParams;
+    const windowSec = parseWindowSec(params.get("window"));
+    return Response.json({
+      ...metrics.snapshot(),
+      ...traceMetrics(db, deps.tracer, windowSec, parseInclude(params.get("include"))),
+    });
   }
 
   // mark unused param so strict noUnusedParameters-style lint stays happy if enabled later.

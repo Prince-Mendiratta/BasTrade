@@ -12,7 +12,7 @@
 // webhook path (dashboard requests), so the synchronous flush is acceptable here.
 
 import type { Database } from "bun:sqlite";
-import { percentile } from "../util/percentile.ts";
+import { percentileSorted } from "../util/percentile.ts";
 import type { TraceEventRow, TraceRecorder, TraceRecorderStats } from "../observability/trace.ts";
 import { nowUs } from "../observability/trace.ts";
 import { getLastClockHealth, type ClockHealth } from "../observability/clock.ts";
@@ -210,6 +210,32 @@ export interface StageStats {
   max: number;
 }
 
+/** Hard cap on rows read into JS for one stats call (newest rows win; result flagged). */
+export const STAGE_STATS_MAX_ROWS = 50_000;
+
+/**
+ * Alert outcomes that are rejected input, not trading work: excluded from the percentiles by
+ * default so unauthenticated junk cannot skew them.
+ */
+const REJECTED_REASONS = ["bad_secret", "invalid_json", "invalid_strategy_id"] as const;
+
+export interface StageStatsOptions {
+  atUs?: number;
+  /** Include sys:* traces (feed tick lag, clock health). Default false. */
+  includeSystem?: boolean;
+  /** Include rejected alerts (REJECTED_REASONS). Default false. */
+  includeRejected?: boolean;
+  maxRows?: number;
+}
+
+export interface StageStatsResult {
+  stages: Record<string, StageStats>;
+  /** Rows that went into the stats. */
+  rows: number;
+  /** True when the row cap cut the window short (oldest rows dropped). */
+  truncated: boolean;
+}
+
 /** Clamp a `?window=` (seconds) to [60 s, 30 d]; absent/invalid → 24 h. */
 export function parseWindowSec(raw: string | null): number {
   if (raw === null || raw === "") return DEFAULT_WINDOW_SEC;
@@ -218,44 +244,95 @@ export function parseWindowSec(raw: string | null): number {
   return Math.min(MAX_WINDOW_SEC, Math.max(MIN_WINDOW_SEC, Math.floor(n)));
 }
 
-/** Per-stage percentiles of dur_us over events newer than `windowSec`. */
-export function stageStats(db: Database, windowSec: number, atUs: number = nowUs()): Record<string, StageStats> {
+/** Parse `?include=system,rejected`. */
+export function parseInclude(raw: string | null): { includeSystem: boolean; includeRejected: boolean } {
+  const parts = new Set((raw ?? "").split(",").map((p) => p.trim().toLowerCase()));
+  return { includeSystem: parts.has("system"), includeRejected: parts.has("rejected") };
+}
+
+/**
+ * Per-stage percentiles of dur_us over events newer than `windowSec`.
+ *
+ * Bounded by construction:
+ *   • sys:* traces (the bulk of rows: sampled feed ticks) are excluded by default via two
+ *     range scans on idx_trace_events_trace ("not starting with 'sys:'" ⇔ id < 'sys:' OR
+ *     id >= 'sys;'). The planner would otherwise walk idx_trace_events_ts and read every
+ *     feed row (~160 ms per 300k rows) only to discard it.
+ *   • at most `maxRows` (default 50 000) rows are read, newest first; `truncated` says so;
+ *   • each stage is sorted ONCE and p50/p95/p99/max are read from the sorted array.
+ */
+export function stageStats(db: Database, windowSec: number, opts: StageStatsOptions = {}): StageStatsResult {
+  const atUs = opts.atUs ?? nowUs();
   const since = atUs - windowSec * 1_000_000;
+  const maxRows = Math.max(1, opts.maxRows ?? STAGE_STATS_MAX_ROWS);
+  const from = opts.includeSystem
+    ? "trace_events e WHERE"
+    : "trace_events e INDEXED BY idx_trace_events_trace WHERE (e.trace_id < 'sys:' OR e.trace_id >= 'sys;') AND";
+  const rejected = opts.includeRejected
+    ? ""
+    : `AND e.trace_id NOT IN (
+         SELECT r.trace_id FROM trace_events r
+          WHERE r.stage = 'webhook.response' AND r.ts_us >= ?1
+            AND json_extract(r.attrs, '$.reason') IN (${REJECTED_REASONS.map((x) => `'${x}'`).join(",")}))`;
   const rows = db
-    .query<{ stage: string; dur_us: number }, [number]>(
-      "SELECT stage, dur_us FROM trace_events WHERE ts_us >= ? AND dur_us IS NOT NULL",
+    .query<{ stage: string; dur_us: number }, [number, number]>(
+      `SELECT e.stage, e.dur_us FROM ${from} e.ts_us >= ?1 AND e.dur_us IS NOT NULL ${rejected}
+        ORDER BY e.ts_us DESC LIMIT ?2`,
     )
-    .all(since);
+    .all(since, maxRows + 1);
+  const truncated = rows.length > maxRows;
+  if (truncated) rows.length = maxRows;
+
   const samples = new Map<string, number[]>();
   for (const r of rows) {
     const list = samples.get(r.stage);
     if (list) list.push(r.dur_us);
     else samples.set(r.stage, [r.dur_us]);
   }
-  const out: Record<string, StageStats> = {};
+  const stages: Record<string, StageStats> = {};
   for (const stage of [...samples.keys()].sort()) {
-    const xs = samples.get(stage)!;
-    out[stage] = {
+    const xs = samples.get(stage)!.sort((a, b) => a - b);
+    stages[stage] = {
       count: xs.length,
-      p50: percentile(xs, 0.5),
-      p95: percentile(xs, 0.95),
-      p99: percentile(xs, 0.99),
-      max: xs.reduce((m, x) => (x > m ? x : m), -Infinity),
+      p50: percentileSorted(xs, 0.5),
+      p95: percentileSorted(xs, 0.95),
+      p99: percentileSorted(xs, 0.99),
+      max: xs[xs.length - 1]!,
     };
   }
-  return out;
+  return { stages, rows: rows.length, truncated };
 }
 
 export interface TraceMetrics {
-  traces: { window_sec: number; stages: Record<string, StageStats>; recorder: TraceRecorderStats };
+  traces: {
+    window_sec: number;
+    include: { system: boolean; rejected: boolean };
+    rows: number;
+    truncated: boolean;
+    stages: Record<string, StageStats>;
+    recorder: TraceRecorderStats;
+  };
   clock: ClockHealth | null;
 }
 
 /** The block GET /api/metrics merges into its snapshot. */
-export function traceMetrics(db: Database, tracer: TraceRecorder, windowSec: number): TraceMetrics {
+export function traceMetrics(
+  db: Database,
+  tracer: TraceRecorder,
+  windowSec: number,
+  include: { includeSystem: boolean; includeRejected: boolean } = { includeSystem: false, includeRejected: false },
+): TraceMetrics {
   tracer.flush();
+  const r = stageStats(db, windowSec, include);
   return {
-    traces: { window_sec: windowSec, stages: stageStats(db, windowSec), recorder: tracer.stats() },
+    traces: {
+      window_sec: windowSec,
+      include: { system: include.includeSystem, rejected: include.includeRejected },
+      rows: r.rows,
+      truncated: r.truncated,
+      stages: r.stages,
+      recorder: tracer.stats(),
+    },
     clock: getLastClockHealth(),
   };
 }

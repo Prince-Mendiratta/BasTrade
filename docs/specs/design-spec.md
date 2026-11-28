@@ -113,7 +113,10 @@ i.e. how long TradingView took to reach us. **`{{timenow}}` has only SECOND reso
 truncated to the whole second, so `tv.delivery` is only accurate to about ±1 s (it can even read
 slightly negative). Use it to spot multi-second TradingView delays, never for sub-second tuning; our own
 stages are timed in microseconds. It is **metadata only**: the decision engine ignores it, it is not part
-of the idempotency key, and a missing or unparseable value is ignored (never rejected).
+of the idempotency key, and a missing or unparseable value is ignored (never rejected). Accepted shapes: an
+ISO-8601 string with an explicit zone (`Z` or `±hh:mm`), or a 13-digit epoch-ms number/string, at most 40
+characters. Anything else is flagged on the trace (`firedAtInvalid`) and not echoed. A computed delay beyond
+±1 hour is treated as a wrong clock or a replayed alert, and no `tv.delivery` is recorded.
 
 ## 6. Trading rules (locked) → where each lives
 
@@ -308,7 +311,9 @@ about 2 µs per alert (budget: well under 100 µs; enforced by `tests/integratio
 `sincePrevUs`, plus linked audit rows and the position), `GET /api/traces?limit=N` (recent alert traces with
 handler/decide/broker/to-fill/fill-to-protected durations and the outcome), and `GET /api/metrics?window=S`,
 which adds `traces.stages` (count/p50/p95/p99/max per stage, default 24 h, clamped 60 s–30 d),
-`traces.recorder` (buffered/dropped/flushed/flushErrors) and `clock`.
+`traces.rows` / `traces.truncated` (at most 50 000 newest rows are read), `traces.recorder`
+(buffered/dropped/flushed/flushErrors) and `clock`. By default the percentiles exclude `sys:*` traces and
+rejected alerts (`bad_secret`, `invalid_json`, `invalid_strategy_id`); `?include=system,rejected` opts in.
 
 **Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned daily at 16:00 IST, and at boot only when
 boot is outside 09:00–16:00 IST), `TRACE_FLUSH_INTERVAL_MS`

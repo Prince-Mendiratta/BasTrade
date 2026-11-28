@@ -19,7 +19,15 @@
  */
 export function percentile(samples: readonly number[], q: number): number {
   if (samples.length === 0) return NaN;
-  const sorted = [...samples].sort((a, b) => a - b);
+  return percentileSorted([...samples].sort((a, b) => a - b), q);
+}
+
+/**
+ * Same nearest-rank rule over an ALREADY ascending-sorted array (no copy, no sort). Use when
+ * reading several quantiles from one sample: sort once, then call this per quantile.
+ */
+export function percentileSorted(sorted: readonly number[], q: number): number {
+  if (sorted.length === 0) return NaN;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1));
   return sorted[idx]!;
 }
