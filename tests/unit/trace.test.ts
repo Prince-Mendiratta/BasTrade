@@ -10,6 +10,7 @@
 //     stop() flushes, prune() honours retention, attrs are redacted at the storage boundary.
 
 import { describe, it, expect, afterEach } from "bun:test";
+import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import {
@@ -237,5 +238,58 @@ describe("TraceRecorder", () => {
     expect(raw).not.toContain("JWT-SECRET-VALUE");
     expect(raw).not.toContain("FEED-SECRET-VALUE");
     expect(JSON.parse(raw)).toMatchObject({ secret: "***", nested: { password: "***", ok: 1 } });
+  });
+
+  it("one unserialisable event (BigInt / cycle) is skipped and counted — the rest of the batch is written", () => {
+    db = openDb(":memory:");
+    const prev = getLogger();
+    const lines: Record<string, unknown>[] = [];
+    setLogger(new Logger({ sink: { write: (l) => lines.push(JSON.parse(l) as Record<string, unknown>) } }));
+    try {
+      const rec = new TraceRecorder({ db, flushIntervalMs: 0 });
+      const t = rec.newTrace();
+      const cyclic: Record<string, unknown> = { a: 1 };
+      cyclic.self = cyclic;
+      t.mark("good1");
+      t.mark("bigint", { n: 10n });
+      t.mark("cycle", cyclic);
+      t.mark("good2");
+      expect(() => rec.flush()).not.toThrow();
+      expect(rows(db).map((r) => r.stage)).toEqual(["good1", "good2"]);
+      expect(rec.stats()).toMatchObject({ flushed: 2, badEvents: 2, dropped: 2, flushErrors: 0 });
+      // The first error is logged once (warn), with the stage, never the value.
+      const errs = lines.filter((l) => l.event === "trace_flush_error");
+      expect(errs.length).toBe(1);
+      expect(errs[0]).toMatchObject({ level: "warn", kind: "serialise", stage: "bigint" });
+
+      // Rate-limited: another bad batch right after does not log again.
+      t.mark("bigint2", { n: 1n });
+      rec.flush();
+      expect(lines.filter((l) => l.event === "trace_flush_error").length).toBe(1);
+      expect(rec.stats().badEvents).toBe(3);
+    } finally {
+      setLogger(prev);
+    }
+  });
+
+  it("a write failure (closed db) is logged once, rate-limited", () => {
+    db = openDb(":memory:");
+    const prev = getLogger();
+    const lines: Record<string, unknown>[] = [];
+    setLogger(new Logger({ sink: { write: (l) => lines.push(JSON.parse(l) as Record<string, unknown>) } }));
+    try {
+      const rec = new TraceRecorder({ db, flushIntervalMs: 0 });
+      db.close();
+      rec.newTrace().mark("a");
+      rec.flush();
+      rec.newTrace().mark("b");
+      rec.flush();
+      expect(rec.stats().flushErrors).toBe(2);
+      const errs = lines.filter((l) => l.event === "trace_flush_error");
+      expect(errs.length).toBe(1);
+      expect(errs[0]).toMatchObject({ level: "warn", kind: "write" });
+    } finally {
+      setLogger(prev);
+    }
   });
 });

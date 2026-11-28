@@ -348,4 +348,39 @@ describe("trace — one alert end to end", () => {
     tracer.flush();
     expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM trace_events").get()!.n).toBe(0);
   });
+
+  it("a tracing failure on protect.sl.ack / protect.target.ack can never flatten the position", async () => {
+    class ThrowOnAck extends TraceRecorder {
+      override record(...args: Parameters<TraceRecorder["record"]>): void {
+        if (args[1] === "protect.sl.ack" || args[1] === "protect.target.ack") throw new Error("sink exploded");
+        super.record(...args);
+      }
+    }
+    const throwing = new ThrowOnAck({ db, flushIntervalMs: 0 });
+    // A FRESH broker: the shared one already has beforeEach's (non-throwing) app subscribed.
+    const broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500);
+    const app = createApp({
+      broker,
+      db,
+      now: () => NOW,
+      auth: { password: "pw", sessionSecret: "s" },
+      tracer: throwing,
+    });
+    const res = await app.fetch(
+      new Request("http://localhost/webhook", {
+        method: "POST",
+        body: JSON.stringify({ secret: SECRET, symbol: "RELIANCE", price: 2500, barTime: "ack1", action: "BUY" }),
+      }),
+    );
+    const { entryOrderId } = (await res.json()) as { entryOrderId: string };
+    await broker.markFilled(entryOrderId, 2501);
+    const pos = db
+      .query<{ status: string; exit_reason: string | null }, [string]>(
+        "SELECT status, exit_reason FROM positions WHERE entry_order_id = ?",
+      )
+      .get(entryOrderId)!;
+    expect(pos).toEqual({ status: "open", exit_reason: null });
+    expect(broker.getOrders().some((o) => o.type === "MARKET_SELL")).toBe(false);
+  });
 });

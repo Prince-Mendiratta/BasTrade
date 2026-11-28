@@ -90,51 +90,67 @@ describe("tracing overhead", () => {
     db.close();
   });
 
-  it("(2) A/B: real webhook PLACE, db-backed vs discarding recorder, median delta < 200 µs", async () => {
+  it("(2) A/B: real webhook PLACE, db-backed vs discarding recorder, alternating per alert, median delta < 200 µs", async () => {
     const prev = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
     const N = 300;
-    async function run(rec: TraceRecorder, db: Database): Promise<number[]> {
+    function makeApp(rec: TraceRecorder, db: Database) {
       const broker = new MockBroker();
       for (let i = 0; i < N; i += 1) broker.setLtp(`S${i}`, 100);
-      const app = createApp({
+      return createApp({
         broker,
         db,
         now: () => new Date("2026-05-23T04:30:00.000Z"),
         auth: { password: "pw", sessionSecret: "s" },
         tracer: rec,
       });
-      const out: number[] = [];
-      for (let i = 0; i < N; i += 1) {
-        const req = new Request("http://localhost/webhook", {
-          method: "POST",
-          body: JSON.stringify({ secret: "s", symbol: `S${i}`, price: 100, barTime: `b${i}`, action: "BUY" }),
-        });
-        const t0 = performance.now();
-        const res = await app.fetch(req);
-        out.push((performance.now() - t0) * 1000);
-        if (res.status !== 200) throw new Error(`status ${res.status}`);
-      }
-      return out;
+    }
+    async function timeOne(app: ReturnType<typeof createApp>, i: number, tag: string): Promise<number> {
+      const req = new Request("http://localhost/webhook", {
+        method: "POST",
+        body: JSON.stringify({ secret: "s", symbol: `S${i}`, price: 100, barTime: `${tag}${i}`, action: "BUY" }),
+      });
+      const t0 = performance.now();
+      const res = await app.fetch(req);
+      const us = (performance.now() - t0) * 1000;
+      if (res.status !== 200) throw new Error(`status ${res.status}`);
+      return us;
     }
     const dbA = openDb(":memory:");
     const dbB = openDb(":memory:");
+    const dbW = openDb(":memory:");
     seed(dbA, N);
     seed(dbB, N);
-    const traced = new TraceRecorder({ db: dbA, flushIntervalMs: 0, batchSize: 1_000_000, maxBuffer: 1_000_000 });
-    const untraced = new TraceRecorder({});
-    // Interleave a warm-up of each so neither side benefits from JIT order.
-    const dbW = openDb(":memory:");
     seed(dbW, N);
-    await run(new TraceRecorder({}), dbW);
-    const a = await run(traced, dbA);
-    const b = await run(untraced, dbB);
+    const traced = new TraceRecorder({ db: dbA, flushIntervalMs: 0, batchSize: 1_000_000, maxBuffer: 1_000_000 });
+    const appA = makeApp(traced, dbA);
+    const appB = makeApp(new TraceRecorder({}), dbB);
+    const appW = makeApp(new TraceRecorder({}), dbW);
+    for (let i = 0; i < N; i += 1) await timeOne(appW, i, "w"); // warm-up (JIT)
+
+    // Alternate A/B on EVERY alert (and swap who goes first each time) so a load spike hits
+    // both sides equally.
+    const a: number[] = [];
+    const b: number[] = [];
+    for (let i = 0; i < N; i += 1) {
+      if (i % 2 === 0) {
+        a.push(await timeOne(appA, i, "b"));
+        b.push(await timeOne(appB, i, "b"));
+      } else {
+        b.push(await timeOne(appB, i, "b"));
+        a.push(await timeOne(appA, i, "b"));
+      }
+    }
     const delta = median(a) - median(b);
+    const pairDelta = median(a.map((x, i) => x - b[i]!));
     console.log(
-      `[trace-overhead] webhook median traced=${median(a).toFixed(1)} µs untraced=${median(b).toFixed(1)} µs delta=${delta.toFixed(1)} µs`,
+      `[trace-overhead] webhook median traced=${median(a).toFixed(1)} µs untraced=${median(b).toFixed(1)} µs delta=${delta.toFixed(1)} µs paired-delta=${pairDelta.toFixed(1)} µs`,
     );
     expect(traced.stats().buffered).toBeGreaterThan(N * 10);
+    expect(a.length).toBe(N);
+    expect(b.length).toBe(N);
     expect(delta).toBeLessThan(200);
+    expect(pairDelta).toBeLessThan(200);
     setLogger(prev);
     dbA.close();
     dbB.close();
