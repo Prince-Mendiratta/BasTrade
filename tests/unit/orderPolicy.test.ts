@@ -35,7 +35,6 @@ describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
       product: "MIS",
       side: "BUY",
       kind: "MARKET",
-      rounding: "nearest",
       mode: "live",
     });
   });
@@ -56,7 +55,7 @@ describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
       side: "SELL",
       kind: "STOPLOSS_MARKET",
       triggerPrice: 2475.123,
-      rounding: "nearest",
+      triggerRounding: "nearest",
     });
   });
 
@@ -70,7 +69,7 @@ describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
       side: "SELL",
       kind: "LIMIT",
       limitPrice: 2550.4,
-      rounding: "nearest",
+      limitRounding: "nearest",
     });
   });
 
@@ -83,7 +82,6 @@ describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
       product: "MIS",
       side: "SELL",
       kind: "MARKET",
-      rounding: "nearest",
     });
   });
 });
@@ -103,13 +101,13 @@ describe("CURRENT_ORDER_POLICY — SHORT mirrors it", () => {
 
   it("stop = STOPLOSS_MARKET BUY, rounded DOWN (toward the fill — never wider than the configured SL)", () => {
     const s = p.stop({ ...base, positionSide: "SHORT", level: 2525.03 });
-    expect(s).toMatchObject({ side: "BUY", kind: "STOPLOSS_MARKET", triggerPrice: 2525.03, rounding: "down" });
+    expect(s).toMatchObject({ side: "BUY", kind: "STOPLOSS_MARKET", triggerPrice: 2525.03, triggerRounding: "down" });
     expect(s.limitPrice).toBeUndefined();
   });
 
   it("target = LIMIT BUY, rounded UP (toward the fill — never deeper than the configured target)", () => {
     const s = p.target({ ...base, positionSide: "SHORT", level: 2449.97 });
-    expect(s).toMatchObject({ side: "BUY", kind: "LIMIT", limitPrice: 2449.97, rounding: "up" });
+    expect(s).toMatchObject({ side: "BUY", kind: "LIMIT", limitPrice: 2449.97, limitRounding: "up" });
     expect(s.triggerPrice).toBeUndefined();
   });
 

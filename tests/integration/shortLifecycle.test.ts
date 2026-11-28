@@ -259,7 +259,6 @@ describe("reconciler — SHORT protect_failed settlement", () => {
       product: "MIS",
       side: "SELL",
       kind: "MARKET",
-      rounding: "nearest",
     });
     await broker.markFilled(entry.orderId, 2500);
     const flat = await broker.placeOrder({
@@ -270,7 +269,6 @@ describe("reconciler — SHORT protect_failed settlement", () => {
       product: "MIS",
       side: "BUY",
       kind: "MARKET",
-      rounding: "nearest",
     });
     await broker.markFilled(flat.orderId, 2510); // bought back 10 higher → −100
     db.query(

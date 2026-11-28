@@ -303,21 +303,43 @@ describe("AngelBroker.placeOrder — shorts", () => {
     expect(captured[0]!.body).toMatchObject({ variety: "NORMAL", ordertype: "MARKET", transactiontype: "BUY" });
   });
 
-  it("LONG specs through placeOrder produce byte-identical payloads to the v1 methods", async () => {
+  // The v1 LONG payloads, pinned byte-for-byte (key order included) as AngelBroker sent them
+  // before Batch B (b133107:src/broker/angel.ts). Both the policy path and the v1 convenience
+  // methods must produce exactly these bodies.
+  const V1 = (fields: string): string =>
+    `{${fields},"squareoff":"0","stoploss":"0","quantity":"10","tradingsymbol":"RELIANCE-EQ","symboltoken":"2885","exchange":"NSE"}`;
+  const V1_ENTRY = V1(`"variety":"NORMAL","ordertype":"MARKET","transactiontype":"BUY","producttype":"INTRADAY","duration":"DAY","price":"0","triggerprice":"0"`);
+  const V1_STOP = V1(`"variety":"STOPLOSS","ordertype":"STOPLOSS_MARKET","transactiontype":"SELL","producttype":"INTRADAY","duration":"DAY","price":"0","triggerprice":"2475.1"`);
+  const V1_TARGET = V1(`"variety":"NORMAL","ordertype":"LIMIT","transactiontype":"SELL","producttype":"INTRADAY","duration":"DAY","price":"2550.05","triggerprice":"0"`);
+  const V1_FLATTEN = V1(`"variety":"NORMAL","ordertype":"MARKET","transactiontype":"SELL","producttype":"INTRADAY","duration":"DAY","price":"0","triggerprice":"0"`);
+
+  it("LONG specs from the CURRENT policy produce the pinned v1 payloads exactly", async () => {
+    const a = makeAngel();
+    await a.placeOrder(P.entry({ ...base, positionSide: "LONG" }));
+    await a.placeOrder(P.stop({ ...base, positionSide: "LONG", level: 2475.123 })); // nearest → 2475.1
+    await a.placeOrder(P.target({ ...base, positionSide: "LONG", level: 2550.03 })); // nearest → 2550.05
+    await a.placeOrder(P.flatten({ ...base, positionSide: "LONG" }));
+    expect(captured.map((c) => JSON.stringify(c.body))).toEqual([V1_ENTRY, V1_STOP, V1_TARGET, V1_FLATTEN]);
+  });
+
+  it("the v1 convenience methods still produce the pinned v1 payloads exactly", async () => {
     const a = makeAngel();
     await a.placeMarketBuy("RELIANCE", 10, "MIS");
-    await a.placeOrder(P.entry({ ...base, positionSide: "LONG" }));
     await a.placeStopLoss("RELIANCE", 10, 2475.123, "MIS");
-    await a.placeOrder(P.stop({ ...base, positionSide: "LONG", level: 2475.123 }));
     await a.placeTarget("RELIANCE", 10, 2550.03, "MIS");
-    await a.placeOrder(P.target({ ...base, positionSide: "LONG", level: 2550.03 }));
     await a.placeMarketSell("RELIANCE", 10, "MIS");
-    await a.placeOrder(P.flatten({ ...base, positionSide: "LONG" }));
-    for (let i = 0; i < 8; i += 2) {
-      expect(JSON.stringify(captured[i + 1]!.body)).toBe(JSON.stringify(captured[i]!.body));
-    }
-    expect(captured[2]!.body.triggerprice).toBe("2475.1"); // nearest (v1)
-    expect(captured[4]!.body.price).toBe("2550.05"); // nearest (v1)
+    expect(captured.map((c) => JSON.stringify(c.body))).toEqual([V1_ENTRY, V1_STOP, V1_TARGET, V1_FLATTEN]);
+  });
+
+  it("an SL-Limit spec rounds its trigger and its limit INDEPENDENTLY (triggerRounding / limitRounding)", async () => {
+    const r = await makeAngel().placeOrder({
+      ...P.stop({ ...base, positionSide: "SHORT", level: 2525.04 }), // triggerRounding: down → 2525
+      kind: "STOPLOSS_LIMIT",
+      limitPrice: 2537.66,
+      limitRounding: "up", // → 2537.7
+    });
+    expect(r).toMatchObject({ triggerPrice: 2525, limitPrice: 2537.7 });
+    expect(captured[0]!.body).toMatchObject({ variety: "STOPLOSS", ordertype: "STOPLOSS_LIMIT", triggerprice: "2525", price: "2537.7" });
   });
 
   it("listOpenPositions maps a negative netqty to a SHORT of |netqty| (longs unchanged)", async () => {
