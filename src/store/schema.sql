@@ -14,7 +14,12 @@ CREATE TABLE IF NOT EXISTS symbols (
   paper_mode           INTEGER NOT NULL DEFAULT 0,
   -- Adverse tick offset on paper fills (ticks). Multiplied by the symbol's tick_size at
   -- fill time. Default 1 = one tick adverse (₹0.05 on a tick=0.05 symbol).
-  paper_slippage_ticks REAL    NOT NULL DEFAULT 1
+  paper_slippage_ticks REAL    NOT NULL DEFAULT 1,
+  -- Batch B: per-side switches. Existing/new symbols trade LONG by default; SHORT is OFF until
+  -- the operator enables it symbol by symbol (fail-safe). Shorts additionally require MIS (the
+  -- dashboard rejects allow_short=1 on a CNC symbol; the engine skips short_requires_mis).
+  allow_long           INTEGER NOT NULL DEFAULT 1,
+  allow_short          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -57,7 +62,10 @@ CREATE TABLE IF NOT EXISTS positions (
   -- live P&L (and vice versa). 'paper' rows go through PaperBroker; 'live' rows through AngelBroker.
   mode            TEXT NOT NULL DEFAULT 'live',     -- 'paper' | 'live'
   -- Optional strategy attribution from the alert contract (Phase 4 / Batch J.1). NULL = default bucket.
-  strategy_id     TEXT
+  strategy_id     TEXT,
+  -- Batch B: which way the position faces. LONG = entered with a BUY (exits SELL); SHORT =
+  -- entered with a SELL (exits BUY, MIS only). Pre-shorts rows default to LONG.
+  side            TEXT NOT NULL DEFAULT 'LONG'      -- 'LONG' | 'SHORT'
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -120,10 +128,10 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   symbol        TEXT NOT NULL,
   side          TEXT NOT NULL,                       -- 'BUY' | 'SELL'
   qty           INTEGER NOT NULL,
-  type          TEXT NOT NULL,                       -- 'MARKET' | 'STOPLOSS_MARKET' | 'LIMIT'
+  type          TEXT NOT NULL,                       -- 'MARKET' | 'LIMIT' | 'STOPLOSS_MARKET' | 'STOPLOSS_LIMIT'
   product       TEXT NOT NULL,                       -- 'MIS' | 'CNC'
-  trigger_price REAL,                                -- for STOPLOSS_MARKET; else NULL
-  limit_price   REAL,                                -- for LIMIT; else NULL
+  trigger_price REAL,                                -- for STOPLOSS_*; else NULL
+  limit_price   REAL,                                -- for LIMIT / STOPLOSS_LIMIT; else NULL
   status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled'
   fill_price    REAL,                                -- set on markFilled
   placed_at     TEXT NOT NULL,

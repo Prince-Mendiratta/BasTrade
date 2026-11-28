@@ -1,13 +1,20 @@
 // AngelBroker — the live Angel One (SmartAPI) implementation of the Broker port.
 //
-// Maps broker-neutral intent to the exact SmartAPI payloads/enums from research §2/§10:
+// Maps broker-neutral intent to the exact SmartAPI payloads/enums from research §2/§10.
+// Batch B: every order goes through placeOrder(spec) — the order-type policy decides the
+// kind/side, this adapter only translates (see placeOrder). The v1 conveniences are fixed
+// LONG specs and produce the same payloads as before:
 //   placeMarketBuy → variety NORMAL, ordertype MARKET, BUY, product MIS→INTRADAY/CNC→DELIVERY
 //   placeStopLoss  → variety STOPLOSS, ordertype STOPLOSS_MARKET, SELL, rounded triggerprice
 //   placeTarget    → variety NORMAL, ordertype LIMIT, SELL, rounded price
 //   cancelOrder    → variety MUST match the live order (STOPLOSS to cancel an SL order)
+// A SHORT is the mirror: SELL MARKET entry (INTRADAY), BUY STOPLOSS_MARKET stop, BUY LIMIT
+// target, BUY MARKET flatten.
 //
-// Tick rounding (design-spec §16): SL triggerprice and target price are snapped to the
-// symbol's tick (from the resolver) before submission — Angel One rejects off-tick prices.
+// Tick rounding (design-spec §16): trigger and limit prices are snapped to the symbol's tick
+// (from the resolver) before submission — Angel One rejects off-tick prices. The direction
+// comes from spec.rounding ("nearest" = v1 half-up for longs; the policy rounds a short's stop
+// down and its target up).
 //
 // getLtp delegates to an injected LtpSource (the WebSocket warm cache in production, a
 // stub in tests); the REST path here never fetches LTP on the hot path.
@@ -16,6 +23,8 @@ import type { Database } from "bun:sqlite";
 import type {
   Broker,
   OrderId,
+  OrderSpec,
+  PlacedOrder,
   BrokerPosition,
   BrokerOrder,
   BrokerOrderStatus,
@@ -27,7 +36,8 @@ import type {
 import type { Product } from "../engine/types.ts";
 import type { SmartApiRest } from "./smartApiRest.ts";
 import type { InstrumentResolver } from "./instruments.ts";
-import { roundToTick } from "./tick.ts";
+import { roundToTickDirected } from "./tick.ts";
+import { assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
 import { positionsRepo } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 
@@ -111,44 +121,55 @@ export class AngelBroker implements Broker {
     this.ltpSource = src;
   }
 
-  async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
-    const inst = this.resolver.resolve(symbol);
+  /**
+   * Batch B — the single order-construction path. Translates a broker-neutral OrderSpec (built
+   * by the order-type policy) into the exact SmartAPI placeOrder payload:
+   *   variety      STOPLOSS for STOPLOSS_MARKET / STOPLOSS_LIMIT, else NORMAL
+   *   ordertype    spec.kind (SmartAPI uses the same enum)
+   *   transaction  spec.side (BUY | SELL — a SHORT entry is a SELL, its protective orders BUYs)
+   *   producttype  MIS → INTRADAY, CNC → DELIVERY
+   *   triggerprice spec.triggerPrice tick-rounded per spec.rounding, else "0"
+   *   price        spec.limitPrice tick-rounded per spec.rounding, else "0"
+   * Returns the broker-held (rounded) prices so the DB persists what Angel accepted.
+   */
+  async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    assertWellFormedSpec(spec);
+    const inst = this.resolver.resolve(spec.symbol);
+    const trigger = needsTrigger(spec)
+      ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.rounding)
+      : undefined;
+    const limit = needsLimit(spec)
+      ? roundToTickDirected(spec.limitPrice!, inst.tickSize, spec.rounding)
+      : undefined;
     const id = await this.place({
-      variety: "NORMAL",
-      ordertype: "MARKET",
-      transactiontype: "BUY",
-      producttype: productType(product),
+      variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",
+      ordertype: spec.kind,
+      transactiontype: spec.side,
+      producttype: productType(spec.product),
       duration: "DAY",
-      price: "0",
-      triggerprice: "0",
+      price: limit === undefined ? "0" : String(limit),
+      triggerprice: trigger === undefined ? "0" : String(trigger),
       squareoff: "0",
       stoploss: "0",
-      quantity: String(qty),
+      quantity: String(spec.qty),
       tradingsymbol: inst.tradingsymbol,
       symboltoken: inst.symboltoken,
       exchange: inst.exchange,
     });
-    return id;
+    const out: PlacedOrder = { orderId: id };
+    if (trigger !== undefined) out.triggerPrice = trigger;
+    if (limit !== undefined) out.limitPrice = limit;
+    return out;
+  }
+
+  // ── v1 LONG conveniences (fixed specs through placeOrder; payloads unchanged) ─────────
+
+  async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    return (await this.placeOrder(v1LongSpec.marketBuy(symbol, qty, product))).orderId;
   }
 
   async placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {
-    const inst = this.resolver.resolve(symbol);
-    const id = await this.place({
-      variety: "NORMAL",
-      ordertype: "MARKET",
-      transactiontype: "SELL",
-      producttype: productType(product),
-      duration: "DAY",
-      price: "0",
-      triggerprice: "0",
-      squareoff: "0",
-      stoploss: "0",
-      quantity: String(qty),
-      tradingsymbol: inst.tradingsymbol,
-      symboltoken: inst.symboltoken,
-      exchange: inst.exchange,
-    });
-    return id;
+    return (await this.placeOrder(v1LongSpec.marketSell(symbol, qty, product))).orderId;
   }
 
   async placeStopLoss(
@@ -157,25 +178,9 @@ export class AngelBroker implements Broker {
     triggerPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
-    const inst = this.resolver.resolve(symbol);
-    const trigger = roundToTick(triggerPrice, inst.tickSize);
-    const id = await this.place({
-      variety: "STOPLOSS",
-      ordertype: "STOPLOSS_MARKET",
-      transactiontype: "SELL",
-      producttype: productType(product),
-      duration: "DAY",
-      price: "0",
-      triggerprice: String(trigger),
-      squareoff: "0",
-      stoploss: "0",
-      quantity: String(qty),
-      tradingsymbol: inst.tradingsymbol,
-      symboltoken: inst.symboltoken,
-      exchange: inst.exchange,
-    });
+    const r = await this.placeOrder(v1LongSpec.stopLoss(symbol, qty, triggerPrice, product));
     // Return the tick-rounded trigger the broker actually holds (not the raw level).
-    return { orderId: id, price: trigger };
+    return { orderId: r.orderId, price: r.triggerPrice! };
   }
 
   async placeTarget(
@@ -184,25 +189,9 @@ export class AngelBroker implements Broker {
     limitPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
-    const inst = this.resolver.resolve(symbol);
-    const price = roundToTick(limitPrice, inst.tickSize);
-    const id = await this.place({
-      variety: "NORMAL",
-      ordertype: "LIMIT",
-      transactiontype: "SELL",
-      producttype: productType(product),
-      duration: "DAY",
-      price: String(price),
-      triggerprice: "0",
-      squareoff: "0",
-      stoploss: "0",
-      quantity: String(qty),
-      tradingsymbol: inst.tradingsymbol,
-      symboltoken: inst.symboltoken,
-      exchange: inst.exchange,
-    });
+    const r = await this.placeOrder(v1LongSpec.target(symbol, qty, limitPrice, product));
     // Return the tick-rounded limit price the broker actually holds.
-    return { orderId: id, price };
+    return { orderId: r.orderId, price: r.limitPrice! };
   }
 
   async cancelOrder(orderId: OrderId): Promise<void> {
@@ -238,14 +227,21 @@ export class AngelBroker implements Broker {
   async listOpenPositions(): Promise<BrokerPosition[]> {
     const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {});
     if (!rows) return [];
-    return rows
-      .map((r) => ({
+    const out: BrokerPosition[] = [];
+    for (const r of rows) {
+      const net = Number(r.netqty);
+      // A flat (0) or unparseable row is not a position.
+      if (!Number.isFinite(net) || net === 0) continue;
+      const pos: BrokerPosition = {
         symbol: r.symbolname ?? r.tradingsymbol,
-        qty: Number(r.netqty),
+        qty: Math.abs(net),
         product: toProduct(r.producttype),
-      }))
-      // Only net-long exposure counts as an open position (entry-only, long-only v1).
-      .filter((p) => p.qty > 0);
+      };
+      // Batch B — a negative netqty is a net SHORT (intraday). Longs keep the v1 shape.
+      if (net < 0) pos.side = "SHORT";
+      out.push(pos);
+    }
+    return out;
   }
 
   /**

@@ -13,10 +13,17 @@
  * - getLtp throws for unknown symbols (consistent with the port contract): callers
  *   must catch and treat a missing LTP as a signal to skip the trade.
  *
- * - listOpenPositions synthesises positions from OPEN MARKET_BUY orders so that
+ * - listOpenPositions synthesises positions from OPEN entry orders so that
  *   tests can exercise position-list logic without a separate addPosition hook.
- *   Only MARKET_BUY orders whose status is OPEN contribute to the position list;
- *   FILLED/CANCELLED orders do not appear.
+ *   Only entry orders whose status is OPEN contribute to the position list (a SHORT entry
+ *   is reported with side 'SHORT'); FILLED/CANCELLED orders do not appear.
+ *
+ * - Batch B: every order goes through placeOrder(spec). Each record keeps the spec's
+ *   purpose / side / kind; `type` stays a ROLE name for readable tests:
+ *     entry → "MARKET_BUY" (BUY) | "MARKET_SELL" (SELL)   — a working order (OPEN)
+ *     flatten → "MARKET_SELL" (SELL) | "MARKET_BUY" (BUY)  — fills immediately (FILLED)
+ *     stop → "STOP_LOSS", target → "TARGET"                — working orders (OPEN)
+ *   The v1 placeMarketBuy/placeMarketSell/placeStopLoss/placeTarget are fixed LONG specs.
  *
  * - Test-only helpers (setLtp, markFilled, getOrders) are NOT on the Broker interface.
  *   They are public methods on MockBroker so tests can call them directly after
@@ -26,6 +33,11 @@
 import type {
   Broker,
   OrderId,
+  OrderKind,
+  OrderPurpose,
+  OrderSide,
+  OrderSpec,
+  PlacedOrder,
   BrokerPosition,
   BrokerOrder,
   BrokerOrderStatus,
@@ -34,6 +46,7 @@ import type {
   OrderUpdateHandler,
 } from "./types.ts";
 import type { Product } from "../engine/types.ts";
+import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
 
 export type OrderType = "MARKET_BUY" | "MARKET_SELL" | "STOP_LOSS" | "TARGET";
 export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED";
@@ -46,9 +59,13 @@ export interface MockOrder {
   qty: number;
   product: Product;
   status: OrderStatus;
-  /** Populated for STOP_LOSS orders. */
+  /** Batch B — the spec this order was placed from. */
+  purpose: OrderPurpose;
+  side: OrderSide;
+  kind: OrderKind;
+  /** Populated for stop-type orders (STOPLOSS_MARKET / STOPLOSS_LIMIT). */
   triggerPrice?: number;
-  /** Populated for TARGET orders. */
+  /** Populated for limit-type orders (LIMIT / STOPLOSS_LIMIT). */
   limitPrice?: number;
   /** Populated when markFilled() is called. */
   fillPrice?: number;
@@ -63,27 +80,61 @@ export class MockBroker implements Broker {
   // rejects (one-shot). Lets tests exercise the no-naked-position protection paths (C1).
   private failNextStopLossError: Error | null = null;
   private failNextTargetError: Error | null = null;
-  private failNextMarketSellError: Error | null = null;
+  private failNextFlattenError: Error | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
 
-  async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
+  /**
+   * Batch B — the single placement path. Records the spec and echoes its raw prices (the mock
+   * has no tick; AngelBroker returns tick-rounded prices). A flatten fills immediately — it is
+   * a realised exit, not a working order, so it never contributes to listOpenPositions.
+   */
+  async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    if (spec.purpose === "stop" && this.failNextStopLossError) {
+      const err = this.failNextStopLossError;
+      this.failNextStopLossError = null;
+      throw err;
+    }
+    if (spec.purpose === "target" && this.failNextTargetError) {
+      const err = this.failNextTargetError;
+      this.failNextTargetError = null;
+      throw err;
+    }
+    if (spec.purpose === "flatten" && this.failNextFlattenError) {
+      const err = this.failNextFlattenError;
+      this.failNextFlattenError = null;
+      throw err;
+    }
+    assertWellFormedSpec(spec);
     const id = this.allocateId();
-    this.orders.push({ id, type: "MARKET_BUY", symbol, qty, product, status: "OPEN" });
-    return id;
+    const order: MockOrder = {
+      id,
+      type: roleType(spec),
+      symbol: spec.symbol,
+      qty: spec.qty,
+      product: spec.product,
+      status: spec.purpose === "flatten" ? "FILLED" : "OPEN",
+      purpose: spec.purpose,
+      side: spec.side,
+      kind: spec.kind,
+    };
+    if (spec.triggerPrice !== undefined) order.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) order.limitPrice = spec.limitPrice;
+    this.orders.push(order);
+    const out: PlacedOrder = { orderId: id };
+    if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) out.limitPrice = spec.limitPrice;
+    return out;
+  }
+
+  // ── v1 LONG conveniences (fixed specs through placeOrder) ─────────────────
+
+  async placeMarketBuy(symbol: string, qty: number, product: Product): Promise<OrderId> {
+    return (await this.placeOrder(v1LongSpec.marketBuy(symbol, qty, product))).orderId;
   }
 
   async placeMarketSell(symbol: string, qty: number, product: Product): Promise<OrderId> {
-    if (this.failNextMarketSellError) {
-      const err = this.failNextMarketSellError;
-      this.failNextMarketSellError = null;
-      throw err;
-    }
-    const id = this.allocateId();
-    // A flatten/square-off sell fills immediately in the mock (status FILLED). It is a
-    // realised exit, not a working order, so it never contributes to listOpenPositions.
-    this.orders.push({ id, type: "MARKET_SELL", symbol, qty, product, status: "FILLED" });
-    return id;
+    return (await this.placeOrder(v1LongSpec.marketSell(symbol, qty, product))).orderId;
   }
 
   async placeStopLoss(
@@ -92,24 +143,8 @@ export class MockBroker implements Broker {
     triggerPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
-    if (this.failNextStopLossError) {
-      const err = this.failNextStopLossError;
-      this.failNextStopLossError = null;
-      throw err;
-    }
-    const id = this.allocateId();
-    this.orders.push({
-      id,
-      type: "STOP_LOSS",
-      symbol,
-      qty,
-      product,
-      status: "OPEN",
-      triggerPrice,
-    });
-    // The mock has no tick, so it echoes the requested price verbatim. (AngelBroker returns
-    // the tick-rounded price; the order manager persists whatever comes back here.)
-    return { orderId: id, price: triggerPrice };
+    const r = await this.placeOrder(v1LongSpec.stopLoss(symbol, qty, triggerPrice, product));
+    return { orderId: r.orderId, price: triggerPrice };
   }
 
   async placeTarget(
@@ -118,14 +153,8 @@ export class MockBroker implements Broker {
     limitPrice: number,
     product: Product,
   ): Promise<ProtectiveOrderResult> {
-    if (this.failNextTargetError) {
-      const err = this.failNextTargetError;
-      this.failNextTargetError = null;
-      throw err;
-    }
-    const id = this.allocateId();
-    this.orders.push({ id, type: "TARGET", symbol, qty, product, status: "OPEN", limitPrice });
-    return { orderId: id, price: limitPrice };
+    const r = await this.placeOrder(v1LongSpec.target(symbol, qty, limitPrice, product));
+    return { orderId: r.orderId, price: limitPrice };
   }
 
   async cancelOrder(orderId: OrderId): Promise<void> {
@@ -162,8 +191,12 @@ export class MockBroker implements Broker {
 
   async listOpenPositions(): Promise<BrokerPosition[]> {
     return this.orders
-      .filter((o) => o.type === "MARKET_BUY" && o.status === "OPEN")
-      .map((o) => ({ symbol: o.symbol, qty: o.qty, product: o.product }));
+      .filter((o) => o.purpose === "entry" && o.status === "OPEN")
+      .map((o) => {
+        const p: BrokerPosition = { symbol: o.symbol, qty: o.qty, product: o.product };
+        if (o.side === "SELL") p.side = "SHORT";
+        return p;
+      });
   }
 
   /**
@@ -172,11 +205,11 @@ export class MockBroker implements Broker {
    *   OPEN      → "open"      (working order, including SL "trigger pending")
    *   FILLED    → "complete"  (terminal: executed; avgPrice = fillPrice if set)
    *   CANCELLED → "cancelled" (terminal: not executed)
-   * MARKET_SELL is "SELL"; everything else is "BUY"/"SELL" by order type (SL/TARGET = SELL).
+   * The side is the order's own transaction side from its spec (a short's stop is a BUY).
    */
   async listOrders(): Promise<BrokerOrder[]> {
     return this.orders.map((o) => {
-      const side: "BUY" | "SELL" = o.type === "MARKET_BUY" ? "BUY" : "SELL";
+      const side = o.side;
       const status: BrokerOrderStatus =
         o.status === "FILLED" ? "complete" : o.status === "CANCELLED" ? "cancelled" : "open";
       const out: BrokerOrder = { orderId: o.id, symbol: o.symbol, qty: o.qty, side, status };
@@ -205,9 +238,14 @@ export class MockBroker implements Broker {
     this.failNextTargetError = error;
   }
 
-  /** Make the NEXT placeMarketSell reject (one-shot) — to test a failed flatten. */
+  /** Make the NEXT flatten reject (one-shot) — to test a failed flatten (v1 name: a long's SELL). */
   failNextMarketSell(error: Error = new Error("MockBroker: placeMarketSell failed")): void {
-    this.failNextMarketSellError = error;
+    this.failNextFlattenError = error;
+  }
+
+  /** Batch B — make the NEXT flatten (either side) reject, one-shot. */
+  failNextFlatten(error: Error = new Error("MockBroker: flatten failed")): void {
+    this.failNextFlattenError = error;
   }
 
   /**
@@ -260,5 +298,18 @@ export class MockBroker implements Broker {
       throw new Error(`MockBroker: order "${orderId}" not found`);
     }
     return order;
+  }
+}
+
+/** The readable role name tests filter on (see the module header). */
+function roleType(spec: OrderSpec): OrderType {
+  switch (spec.purpose) {
+    case "stop":
+      return "STOP_LOSS";
+    case "target":
+      return "TARGET";
+    case "entry":
+    case "flatten":
+      return spec.side === "BUY" ? "MARKET_BUY" : "MARKET_SELL";
   }
 }

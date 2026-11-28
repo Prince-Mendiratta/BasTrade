@@ -46,3 +46,35 @@ function decimalPlaces(tick: number): number {
   const dot = s.indexOf(".");
   return dot === -1 ? 0 : s.length - dot - 1;
 }
+
+/**
+ * Batch B — tick rounding with an explicit direction, for side-aware protective orders.
+ *
+ *   "nearest" → exactly {@link roundToTick} (v1 half-up; longs are unchanged).
+ *   "up"      → the smallest tick multiple ≥ price.
+ *   "down"    → the largest tick multiple ≤ price.
+ *
+ * A price that is already on the tick up to float noise (e.g. 2500 × 1.01 = 2525.0000000000005)
+ * is NOT pushed a whole tick away: we snap to the nearest tick first when within 1e-9 ticks.
+ * Same money-safety guards as roundToTick (non-finite / non-positive price throws BrokerError).
+ */
+export function roundToTickDirected(
+  price: number,
+  tick: number,
+  mode: "nearest" | "up" | "down",
+): number {
+  if (mode === "nearest") return roundToTick(price, tick);
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new BrokerError(
+      "INVALID_PRICE",
+      `roundToTickDirected: price must be a finite positive number, got ${price}`,
+    );
+  }
+  if (!(tick > 0)) {
+    throw new Error(`roundToTickDirected: tick must be positive, got ${tick}`);
+  }
+  const raw = price / tick;
+  const nearest = Math.round(raw);
+  const ticks = Math.abs(raw - nearest) < 1e-9 ? nearest : mode === "up" ? Math.ceil(raw) : Math.floor(raw);
+  return Number((ticks * tick).toFixed(decimalPlaces(tick)));
+}

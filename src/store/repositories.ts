@@ -16,6 +16,7 @@ import type {
   OpenPosition,
   DayState,
   Product,
+  PositionSide,
 } from "../engine/types.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
@@ -31,6 +32,8 @@ interface SymbolRow {
   band_upper_pct: number;
   paper_mode: number;
   paper_slippage_ticks: number;
+  allow_long: number;
+  allow_short: number;
 }
 
 interface SettingsRow {
@@ -65,6 +68,7 @@ interface PositionRow {
   target_order_id: string | null;
   mode: string;
   strategy_id: string | null;
+  side: string;
 }
 
 interface DayStateRow {
@@ -109,7 +113,14 @@ function toSymbolConfig(row: SymbolRow): SymbolConfig {
     bandUpperPct: row.band_upper_pct,
     paperMode: row.paper_mode === 1,
     paperSlippageTicks: row.paper_slippage_ticks,
+    allowLong: row.allow_long === 1,
+    allowShort: row.allow_short === 1,
   };
+}
+
+/** Map the stored side to the PositionSide union (anything but 'SHORT' reads as LONG). */
+function toSide(raw: string | null | undefined): PositionSide {
+  return raw === "SHORT" ? "SHORT" : "LONG";
 }
 
 export const symbolsRepo = {
@@ -140,10 +151,14 @@ export const symbolsRepo = {
     // schema uses (paper_mode=0, paper_slippage_ticks=1) when absent.
     const paperMode = cfg.paperMode === true ? 1 : 0;
     const paperSlippageTicks = cfg.paperSlippageTicks ?? 1;
+    // Batch B — side switches default to the fail-safe schema values: long ON unless
+    // explicitly false, short OFF unless explicitly true.
+    const allowLong = cfg.allowLong === false ? 0 : 1;
+    const allowShort = cfg.allowShort === true ? 1 : 0;
     db.query(
       `INSERT INTO symbols
-         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks, allow_long, allow_short)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(symbol) DO UPDATE SET
          enabled              = excluded.enabled,
          product              = excluded.product,
@@ -153,7 +168,9 @@ export const symbolsRepo = {
          band_lower_pct       = excluded.band_lower_pct,
          band_upper_pct       = excluded.band_upper_pct,
          paper_mode           = excluded.paper_mode,
-         paper_slippage_ticks = excluded.paper_slippage_ticks`,
+         paper_slippage_ticks = excluded.paper_slippage_ticks,
+         allow_long           = excluded.allow_long,
+         allow_short          = excluded.allow_short`,
     ).run(
       cfg.symbol,
       cfg.enabled ? 1 : 0,
@@ -165,7 +182,22 @@ export const symbolsRepo = {
       cfg.bandUpperPct,
       paperMode,
       paperSlippageTicks,
+      allowLong,
+      allowShort,
     );
+  },
+
+  /**
+   * Batch B — set one or both per-side switches. Only the keys present are written. The
+   * dashboard validates (e.g. CNC cannot enable short) BEFORE calling this.
+   */
+  setSides(db: Database, symbol: string, sides: { allowLong?: boolean; allowShort?: boolean }): void {
+    if (sides.allowLong !== undefined) {
+      db.query("UPDATE symbols SET allow_long = ? WHERE symbol = ?").run(sides.allowLong ? 1 : 0, symbol);
+    }
+    if (sides.allowShort !== undefined) {
+      db.query("UPDATE symbols SET allow_short = ? WHERE symbol = ?").run(sides.allowShort ? 1 : 0, symbol);
+    }
   },
 
   setEnabled(db: Database, symbol: string, enabled: boolean): void {
@@ -276,6 +308,8 @@ export interface InsertOpenInput {
   mode?: PositionMode;
   /** Optional strategy attribution from the alert contract (Phase 4 / Batch J.1). */
   strategyId?: string | null;
+  /** Batch B — optional; defaults to 'LONG' (matches the column DEFAULT). */
+  side?: PositionSide;
 }
 
 /**
@@ -298,6 +332,8 @@ export interface InsertPendingInput {
   mode?: PositionMode;
   /** Optional strategy attribution. */
   strategyId?: string | null;
+  /** Batch B — LONG (entered with a BUY) or SHORT (entered with a SELL). Defaults to 'LONG'. */
+  side?: PositionSide;
 }
 
 /**
@@ -332,6 +368,8 @@ export interface PositionRecord {
   targetOrderId: string | null;
   mode: PositionMode;
   strategyId: string | null;
+  /** Batch B — drives exit order sides, protective-level direction and the P&L sign. */
+  side: PositionSide;
 }
 
 function toPositionRecord(row: PositionRow): PositionRecord {
@@ -348,6 +386,7 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     targetOrderId: row.target_order_id,
     mode: row.mode as PositionMode,
     strategyId: row.strategy_id,
+    side: toSide(row.side),
   };
 }
 
@@ -377,6 +416,7 @@ function toOpenPosition(row: PositionRow): OpenPosition {
     targetPrice: row.target_price,
     product: row.product as Product,
     openedAt: new Date(row.opened_at),
+    side: toSide(row.side),
   };
 }
 
@@ -385,10 +425,11 @@ export const positionsRepo = {
   insertOpen(db: Database, p: InsertOpenInput): number {
     const mode = p.mode ?? "live";
     const strategyId = p.strategyId ?? null;
+    const side = p.side ?? "LONG";
     db.query(
       `INSERT INTO positions
-         (symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status, opened_at, mode, strategy_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+         (symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status, opened_at, mode, strategy_id, side)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -402,6 +443,7 @@ export const positionsRepo = {
       p.openedAt.toISOString(),
       mode,
       strategyId,
+      side,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -415,10 +457,11 @@ export const positionsRepo = {
   insertPending(db: Database, p: InsertPendingInput): number {
     const mode = p.mode ?? "live";
     const strategyId = p.strategyId ?? null;
+    const side = p.side ?? "LONG";
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, side);
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -518,6 +561,7 @@ export const positionsRepo = {
           targetPrice: 0,
           product: row.product as Product,
           openedAt: row.opened_at ? new Date(row.opened_at) : new Date(0),
+          side: toSide(row.side),
         };
       });
   },
@@ -801,6 +845,8 @@ export interface ClosedPosition {
   pnl: number | null;
   openedAt: string | null;
   closedAt: string | null;
+  /** Batch B — LONG or SHORT. */
+  side: PositionSide;
 }
 
 function toClosedPosition(row: PositionRow): ClosedPosition {
@@ -814,6 +860,7 @@ function toClosedPosition(row: PositionRow): ClosedPosition {
     pnl: row.pnl,
     openedAt: row.opened_at,
     closedAt: row.closed_at,
+    side: toSide(row.side),
   };
 }
 
@@ -1030,7 +1077,7 @@ export const auditRepo = {
 // flips status open → complete on a simulated fill, or open → cancelled on cancelOrder.
 
 export type PaperOrderSide = "BUY" | "SELL";
-export type PaperOrderType = "MARKET" | "STOPLOSS_MARKET" | "LIMIT";
+export type PaperOrderType = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";
 export type PaperOrderStatus = "open" | "complete" | "cancelled";
 
 interface PaperOrderRow {

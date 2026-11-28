@@ -23,6 +23,8 @@ import type {
   BrokerPosition,
   LtpSource,
   OrderId,
+  OrderSpec,
+  PlacedOrder,
   OrderUpdate,
   OrderUpdateHandler,
   ProtectiveOrderResult,
@@ -87,6 +89,18 @@ export class RoutingBroker implements Broker {
   }
 
   // ── Symbol-routed methods ─────────────────────────────────────────────────
+
+  /**
+   * Batch B — the single order-construction seam. K.3: an entry spec carries the gauntlet's
+   * lane as `spec.mode`; we MUST place it there even if global_paper_mode has since flipped.
+   * A spec without a mode (protective orders, flatten) routes by a fresh resolveMode read —
+   * exactly what the v1 placeStopLoss/placeTarget/placeMarketSell did.
+   */
+  placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    const lane = spec.mode ?? this.resolveMode(spec.symbol);
+    const broker = lane === "paper" ? this.paper : this.live;
+    return broker.placeOrder(spec);
+  }
 
   placeMarketBuy(
     symbol: string,
