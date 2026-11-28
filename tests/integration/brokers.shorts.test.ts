@@ -5,8 +5,8 @@
 //                     fills immediately; listOpenPositions/listOrders report the side.
 //   • PaperBroker   — MARKET SELL entry fills at ltp − slippage (adverse for a seller); a BUY
 //                     stop (SL-M) fills once ltp ≥ trigger at trigger + slippage (adverse for a
-//                     buyer); a BUY LIMIT target fills once ltp ≤ limit (mirrors the long target
-//                     model); EOD force-fills the protective BUYs (the buy-back) at LTP and tags
+//                     buyer, gap-aware); a BUY LIMIT target fills AT its limit once ltp ≤ limit;
+//                     EOD force-fills the protective BUYs (the buy-back) at LTP and tags
 //                     the update as an EOD exit; listOpenPositions reports SHORT.
 //   • AngelBroker   — exact SmartAPI payloads for a short: SELL MARKET entry (INTRADAY), BUY
 //                     STOPLOSS_MARKET stop (variety STOPLOSS, trigger rounded per spec), BUY LIMIT
@@ -140,7 +140,7 @@ describe("PaperBroker.placeOrder — shorts", () => {
     expect(fills[0]!.avgPrice).toBeCloseTo(2500 - SLIP, 9);
   });
 
-  it("BUY stop (SL-M) does not fill below the trigger; fills at ≥ trigger at trigger + slippage", async () => {
+  it("BUY stop (SL-M) does not fill below the trigger; fills at ≥ trigger at max(trigger, ltp) + slippage", async () => {
     const { orderId } = await broker.placeOrder(P.stop({ ...base, positionSide: "SHORT", level: 2525 }));
     expect(paperOrdersRepo.getById(db, orderId)).toMatchObject({ side: "BUY", type: "STOPLOSS_MARKET" });
     ltp.setLtp("RELIANCE", 2510);
@@ -151,10 +151,10 @@ describe("PaperBroker.placeOrder — shorts", () => {
     await flush();
     expect(fills).toHaveLength(1);
     expect(fills[0]!.orderId).toBe(orderId);
-    expect(fills[0]!.avgPrice).toBeCloseTo(2525 + SLIP, 9);
+    expect(fills[0]!.avgPrice).toBeCloseTo(2526 + SLIP, 9); // gapped to 2526 → ltp + slip
   });
 
-  it("BUY LIMIT target does not fill above the limit; fills at ≤ limit (mirror of the long target model)", async () => {
+  it("BUY LIMIT target does not fill above the limit; fills AT the limit once ltp ≤ limit", async () => {
     const { orderId } = await broker.placeOrder(P.target({ ...base, positionSide: "SHORT", level: 2450 }));
     expect(paperOrdersRepo.getById(db, orderId)).toMatchObject({ side: "BUY", type: "LIMIT" });
     ltp.setLtp("RELIANCE", 2460);
@@ -163,7 +163,7 @@ describe("PaperBroker.placeOrder — shorts", () => {
     ltp.setLtp("RELIANCE", 2449);
     await flush();
     expect(fills).toHaveLength(1);
-    expect(fills[0]!.avgPrice).toBeCloseTo(2450 - SLIP, 9);
+    expect(fills[0]!.avgPrice).toBe(2450);
   });
 
   it("EOD square-off buys back: the protective BUYs are force-filled at LTP and tagged as an EOD exit", async () => {
