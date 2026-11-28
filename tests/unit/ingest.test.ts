@@ -20,6 +20,10 @@
 //   • Profit <ccy>/"P&L <ccy>"/"Net P&L <ccy>" — round-trip P&L (present on the EXIT row)
 // The parser is tolerant: header matching is case-insensitive and trims whitespace; the exact
 // currency suffix is ignored. If a required column is absent it throws a clear error naming it.
+//
+// Batch B (v2): shorts are now traded, so parseTradeList's DEFAULT is `sides: "both"` (short
+// entries become SELL signals — see tests/unit/backtest.shorts.test.ts). These v1 tests pin the
+// long-only filter explicitly with `sides: "long"`; their assertions are unchanged.
 
 import { describe, it, expect } from "bun:test";
 import { parseTradeList } from "../../src/backtest/ingest.ts";
@@ -44,7 +48,7 @@ const CSV = [
 
 describe("parseTradeList — TradingView Strategy Tester export", () => {
   it("emits LONG entries only as chronological BacktestSignals (shorts dropped)", () => {
-    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA" });
+    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA", sides: "long" });
 
     // Two long entries → two BUY signals; the one short entry is dropped.
     expect(r.signals).toHaveLength(2);
@@ -62,13 +66,13 @@ describe("parseTradeList — TradingView Strategy Tester export", () => {
   });
 
   it("reports how many SHORT round-trips were dropped (long-only)", () => {
-    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA" });
+    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA", sides: "long" });
     expect(r.shortsDropped).toBe(1);
     expect(r.longCount).toBe(2);
   });
 
   it("captures the strategy's own LONG trades (entry/exit time+price, qty, P&L)", () => {
-    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA" });
+    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA", sides: "long" });
     expect(r.strategyTrades).toHaveLength(2);
     const byEntry = [...r.strategyTrades].sort(
       (a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime(),
@@ -113,11 +117,11 @@ describe("parseTradeList — TradingView Strategy Tester export", () => {
 
   it("throws a clear error when a required column is missing", () => {
     const csv = [`Trade #,Type,Date/Time,Quantity`, `1,Entry Long,2026-05-22 10:00:00,5`].join("\n");
-    expect(() => parseTradeList(csv, { secret: SECRET, symbol: "AAA" })).toThrow(/Price/i);
+    expect(() => parseTradeList(csv, { secret: SECRET, symbol: "AAA", sides: "long" })).toThrow(/Price/i);
   });
 
   it("emits an idempotency-distinct barTime per entry (no accidental dedup)", () => {
-    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA" });
+    const r = parseTradeList(CSV, { secret: SECRET, symbol: "AAA", sides: "long" });
     const keys = new Set(r.signals.map((s) => s.barTime));
     expect(keys.size).toBe(r.signals.length);
   });
@@ -151,7 +155,7 @@ const REAL_CSV = [
 
 describe("parseTradeList — REAL TradingView export columns (BOM, lowercase types, exit-first)", () => {
   it("parses the BOM-prefixed real header and extracts LONG entries (shorts dropped + counted)", () => {
-    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL", sides: "long" });
 
     // Two long round-trips → two BUY signals; the one short is dropped.
     expect(r.signals).toHaveLength(2);
@@ -162,7 +166,7 @@ describe("parseTradeList — REAL TradingView export columns (BOM, lowercase typ
   });
 
   it("extracts the 2026-06-12 14:20 @ 342.95 BUY from an exit-before-entry pair", () => {
-    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL", sides: "long" });
     const jun12 = r.signals.find((s) => s.barTime.startsWith("2026-06-12"));
     expect(jun12).toBeDefined();
     expect(jun12!.price).toBe(342.95);
@@ -171,7 +175,7 @@ describe("parseTradeList — REAL TradingView export columns (BOM, lowercase typ
   });
 
   it("reads qty from 'Size (qty)' and net P&L from 'Net PnL INR' for the long baseline", () => {
-    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL" });
+    const r = parseTradeList(REAL_CSV, { secret: SECRET, symbol: "KALYANKJIL", sides: "long" });
     const t264 = r.strategyTrades.find((t) => t.tradeNo === "264");
     expect(t264).toBeDefined();
     expect(t264!.qty).toBe(29); // Size (qty)

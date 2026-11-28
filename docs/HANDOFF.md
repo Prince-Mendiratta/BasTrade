@@ -1,5 +1,7 @@
 # BasTrade — Orchestrator Handoff (v4)
 
+> **Update 28 Nov 2026:** the domain moved from `bastrade.prin.se` (lapsed) to **`bastrade.princem.si`** (DNS-only A → 20.219.30.202, Caddy TLS). Old-domain mentions below are historical.
+
 **Last session ended:** 15 June 2026.
 **Read this IN FULL before doing anything else.** You are taking over as the orchestrator of this build. You own the *entire* process — brainstorm, plan, dispatch subagents, loop fixes, deploy, keep it moving — not just the next task. You start with **zero conversation history**; everything you need is in this repo + this document. If something isn't here, ask Prince rather than guess.
 

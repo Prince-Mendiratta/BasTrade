@@ -18,8 +18,11 @@
 //      prove it ever filled — handleOrderUpdate would have handled a `complete` already).
 //
 //   3. `protect_failed` settlement. For each closed `protect_failed` row with `pnl IS NULL`,
-//      scan the broker's recent orders for the flatten SELL on the same symbol (qty match,
-//      complete, has avgPrice) and use it to compute realised slippage. Persist `pnl` on the
+//      settle from the row's OWN flatten order (positions.flatten_order_id): once the broker
+//      reports it complete with an avgPrice, persist the side-signed P&L. Legacy rows without
+//      an id fall back to scanning for an exit-side order on the same symbol + qty (a SELL for
+//      a LONG, a BUY for a SHORT) that NO positions row references (entry/sl/target/flatten) —
+//      so another position's look-alike order can never settle this one. Persist `pnl` on the
 //      row, add it to today's realizedPnl, re-check the daily-loss halt. If no match, leave
 //      the row alone and write a loud audit error.
 //
@@ -28,6 +31,8 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrder } from "../broker/types.ts";
+import { exitOrderSide, realizedPnl } from "../engine/side.ts";
+import type { PositionSide } from "../engine/types.ts";
 import {
   positionsRepo,
   dayStateRepo,
@@ -81,6 +86,8 @@ interface ProtectFailedRow {
   qty: number;
   entry_price: number | null;
   entry_order_id: string | null;
+  side: string;
+  flatten_order_id: string | null;
   trace_id: string | null;
 }
 
@@ -135,12 +142,16 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
   // Do NOT remove this predicate.
   const unsettled = db
     .query<ProtectFailedRow, []>(
-      "SELECT id, symbol, qty, entry_price, entry_order_id, trace_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL AND mode='live'",
+      "SELECT id, symbol, qty, entry_price, entry_order_id, side, flatten_order_id, trace_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL AND mode='live'",
     )
     .all();
 
-  for (const row of unsettled) {
-    settleProtectFailed(db, brokerOrders, row, today, settings.maxDailyLoss, tracer);
+  if (unsettled.length > 0) {
+    // Every order id ANY positions row owns — the legacy fallback must never pick one of these.
+    const tracked = trackedOrderIds(db);
+    for (const row of unsettled) {
+      settleProtectFailed(db, brokerOrders, byOrderId, tracked, row, today, settings.maxDailyLoss, tracer);
+    }
   }
 }
 
@@ -243,15 +254,36 @@ function reconcilePending(
   );
 }
 
+/** Every order id referenced by any positions row (entry, stop, target, flatten), any status. */
+function trackedOrderIds(db: Database): Set<string> {
+  const rows = db
+    .query<
+      { e: string | null; s: string | null; t: string | null; f: string | null },
+      []
+    >("SELECT entry_order_id AS e, sl_order_id AS s, target_order_id AS t, flatten_order_id AS f FROM positions")
+    .all();
+  const ids = new Set<string>();
+  for (const r of rows) for (const id of [r.e, r.s, r.t, r.f]) if (id) ids.add(id);
+  return ids;
+}
+
+const hasUsablePrice = (o: BrokerOrder): boolean =>
+  o.status === "complete" && o.avgPrice !== undefined && Number.isFinite(o.avgPrice) && o.avgPrice > 0;
+
 /**
- * Look for the flatten SELL fill that matches this protect_failed row at the broker. We match
- * by symbol + qty + complete status + a valid avgPrice. Only one match needed; if found,
- * persist pnl = (exitFill − entryPrice) × qty and update realizedPnl + halt-recheck. If not
- * found, audit and leave the row's pnl null (the operator/trade book has the truth).
+ * Settle a protect_failed row from its flatten fill.
+ *   • Row has flatten_order_id → use exactly that order; until the broker reports it complete
+ *     with an avgPrice the row stays unsettled (audited). Never borrows another order.
+ *   • Legacy row (no id) → the exit-side order (SELL for a LONG, BUY for a SHORT) on the same
+ *     symbol + qty, complete with an avgPrice, that NO positions row references.
+ * If found, persist the side-signed pnl and update realizedPnl + halt-recheck; else audit and
+ * leave the row's pnl null (the operator/trade book has the truth).
  */
 function settleProtectFailed(
   db: Database,
   orders: readonly BrokerOrder[],
+  byOrderId: ReadonlyMap<string, BrokerOrder>,
+  tracked: ReadonlySet<string>,
   row: ProtectFailedRow,
   today: string,
   maxDailyLoss: number,
@@ -268,29 +300,37 @@ function settleProtectFailed(
     return;
   }
 
-  const sellFill = orders.find(
-    (o) =>
-      o.side === "SELL" &&
-      o.symbol === row.symbol &&
-      o.qty === row.qty &&
-      o.status === "complete" &&
-      o.avgPrice !== undefined &&
-      Number.isFinite(o.avgPrice) &&
-      o.avgPrice > 0,
-  );
+  const side: PositionSide = row.side === "SHORT" ? "SHORT" : "LONG";
+  const flattenSide = exitOrderSide(side);
+  let sellFill: BrokerOrder | undefined;
+  if (row.flatten_order_id) {
+    const own = byOrderId.get(row.flatten_order_id);
+    sellFill = own && hasUsablePrice(own) ? own : undefined;
+  } else {
+    sellFill = orders.find(
+      (o) =>
+        o.side === flattenSide &&
+        !tracked.has(o.orderId) &&
+        o.symbol === row.symbol &&
+        o.qty === row.qty &&
+        hasUsablePrice(o),
+    );
+  }
 
   if (!sellFill || sellFill.avgPrice === undefined) {
     auditRepo.append(
       db,
       "error",
-      JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty }),
+      JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, flattenOrderId: row.flatten_order_id }),
       null,
-      "protect_failed_unsettled:no_matching_sell",
+      row.flatten_order_id
+        ? "protect_failed_unsettled:flatten_not_filled"
+        : "protect_failed_unsettled:no_matching_sell",
     );
     return;
   }
 
-  const pnl = (sellFill.avgPrice - row.entry_price) * row.qty;
+  const pnl = realizedPnl(side, row.entry_price, sellFill.avgPrice, row.qty);
 
   db.transaction(() => {
     db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, row.id);

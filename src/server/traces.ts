@@ -101,8 +101,8 @@ export function traceTimeline(db: Database, traceId: string) {
   const position =
     db
       .query(
-        `SELECT id, symbol, qty, product, status, mode, strategy_id, entry_price, sl_price, target_price,
-                entry_order_id, sl_order_id, target_order_id, opened_at, closed_at, exit_reason, pnl
+        `SELECT id, symbol, side, qty, product, status, mode, strategy_id, entry_price, sl_price, target_price,
+                entry_order_id, sl_order_id, target_order_id, flatten_order_id, opened_at, closed_at, exit_reason, pnl
            FROM positions WHERE trace_id = ? ORDER BY id DESC LIMIT 1`,
       )
       .get(traceId) ?? null;

@@ -1,8 +1,14 @@
 // Core domain types for the BasTrade decision engine.
 // These encode the alert contract + data model from docs/specs/design-spec.md.
-// v1 is entry-only, long-only.
+// Entry-only. Since v2 / Batch B: BUY opens a LONG and SELL opens a SHORT (never "close a long").
 
 export type Product = "MIS" | "CNC";
+
+/** The entry action on the wire. BUY = open a LONG; SELL = open a SHORT. Never an exit. */
+export type Action = "BUY" | "SELL";
+
+/** Which way a position faces. Persisted as positions.side (default 'LONG'). */
+export type PositionSide = "LONG" | "SHORT";
 
 /** The webhook payload TradingView sends. */
 export interface Signal {
@@ -10,7 +16,9 @@ export interface Signal {
   symbol: string; // TradingView ticker, e.g. "RELIANCE"
   price: number; // reference price at signal time (for the band guard)
   barTime: string; // {{time}} — signal bar time; part of the idempotency key
-  action: "BUY"; // only BUY accepted in v1
+  // BUY = open a LONG, SELL = open a SHORT. The webhook upper-cases the wire value before the
+  // engine sees it (case-insensitive contract); the engine itself accepts exactly these two.
+  action: Action;
   // Phase 4 / Batch J.1 — OPTIONAL attribution tag from the alert body. Persisted on
   // positions.strategy_id so the Reports tab can group P&L by strategy. NULL = "default"
   // bucket. Validated upstream in the webhook (length ≤ 32, [A-Za-z0-9_-]+); the engine
@@ -38,6 +46,11 @@ export interface SymbolConfig {
   // (legacy code constructing a SymbolConfig without these still routes live with 1 tick).
   paperMode?: boolean;
   paperSlippageTicks?: number;
+  // Batch B — per-side switches. Optional for back-compat with callers that predate shorts:
+  // an ABSENT allowLong means ON (existing symbols keep trading long) and an ABSENT allowShort
+  // means OFF (fail-safe: shorts are enabled symbol by symbol). Shorts also require MIS.
+  allowLong?: boolean;
+  allowShort?: boolean;
 }
 
 /** Global settings. */
@@ -70,6 +83,8 @@ export interface OpenPosition {
   targetPrice: number;
   product: Product;
   openedAt: Date;
+  /** Batch B — LONG or SHORT. Absent = LONG (pre-shorts callers). */
+  side?: PositionSide;
 }
 
 export interface DayState {
@@ -91,9 +106,11 @@ export interface DayState {
 
 export type SkipReason =
   | "bad_secret"
-  | "bad_action"
+  | "bad_action" // action is neither BUY nor SELL
   | "duplicate" // idempotency key already seen
   | "symbol_not_allowed"
+  | "short_requires_mis" // SELL (short) on a CNC symbol — shorts are intraday only
+  | "side_not_allowed" // the symbol's allowLong / allowShort switch is off for this side
   | "stopped_out_today" // re-entry locked after a stop-loss exit
   | "capital_not_confirmed" // today's capital not yet confirmed
   | "kill_switch_off"
@@ -106,7 +123,8 @@ export type SkipReason =
 
 export interface OrderIntent {
   symbol: string;
-  side: "BUY";
+  /** The ENTRY order side: BUY opens a LONG, SELL opens a SHORT. */
+  side: Action;
   qty: number;
   product: Product;
   // Protective levels are derived from the ACTUAL fill price after entry:

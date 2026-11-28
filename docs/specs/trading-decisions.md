@@ -93,6 +93,25 @@
 
 **Your choice: ______**
 
+> **v2 update (decided by Prince on 28 Nov 2026; awaiting the trader's sign-off):** the system
+> now supports **both** (option a), with these rules:
+>
+> - A **BUY** alert opens a long. A **SELL** alert opens a short. A SELL **never** closes a long.
+>   TradingView still never sends exits: the system closes every trade itself.
+> - **One position per stock, either side.** If any trade is open on the stock, a new alert in
+>   either direction is ignored.
+> - **Shorts are intraday only.** A SELL on a stock set to Delivery is ignored.
+> - **Each side is switched on per stock.** Long stays on for existing stocks. **Short starts
+>   OFF** and is turned on stock by stock.
+> - **Short exits mirror long exits.** The stop-loss sits above the entry price and the target
+>   below it. The system buys back at the end of the day.
+> - **A stop-loss on either side locks the stock for the rest of the day, for both sides.**
+> - Capital check, max open trades, max loss per day, price band and duplicate protection work
+>   the same for both sides.
+> - **Alerts must come from the indicator's alert conditions** (Condition 3 = BUY, Condition 4 =
+>   SELL), **never** from strategy "order fill" alerts. A strategy's "sell" also fires when it
+>   closes a long, which would open a short by mistake.
+
 ---
 
 ### 8. Should we allow more than one trade open per symbol at a time?

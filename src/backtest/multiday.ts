@@ -5,7 +5,7 @@
 // day — capital re-confirmed, daily-loss-halt off, lockout cleared, no overnight positions —
 // exactly like the live system (MIS EOD square-off; nothing carries to the next morning). This
 // module is the thin orchestrator that:
-//   1. groups the parsed BUY signals by their IST trading day and keeps only days inside the
+//   1. groups the parsed entry signals (BUY/SELL) by their IST trading day and keeps only days inside the
 //      [from, to] window that have >= 1 signal (no signals → no candle fetch, no replay);
 //   2. for each such day, asks the caller (via an injected `getDayCandles`) for that day's
 //      candles, builds a FRESH single-day ReplayInput, and runs the UNCHANGED `replay()`;
@@ -30,7 +30,7 @@ export interface ReplayMultiDayInput {
   /** Inclusive date window, "YYYY-MM-DD" (IST). `from === to` is a single day (back-compat). */
   from: string;
   to: string;
-  /** All BUY signals across the window (any order); grouped by IST day internally. */
+  /** All entry signals (BUY and SELL) across the window (any order); grouped by IST day internally. */
   signals: readonly BacktestSignal[];
   /** Per-symbol config keyed by symbol; a missing entry → symbol_not_allowed in decide(). */
   configsBySymbol: Readonly<Record<string, SymbolConfig>>;

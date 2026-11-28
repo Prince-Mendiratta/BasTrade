@@ -168,8 +168,10 @@ describe("decide gauntlet — each SKIP reason in isolation (in §7 order)", () 
   });
 
   it("2. bad_action", () => {
+    // Batch B (v2): SELL is now a valid action (open a SHORT), so an UNKNOWN action stands in
+    // for the "not a recognised entry action" case this gate covers.
     const d = decide(
-      { ...baseSignal, action: "SELL" } as unknown as Signal,
+      { ...baseSignal, action: "EXIT" } as unknown as Signal,
       baseMarket,
       baseConfig,
       baseSettings,

@@ -383,4 +383,76 @@ describe("trace — one alert end to end", () => {
     expect(pos).toEqual({ status: "open", exit_reason: null });
     expect(broker.getOrders().some((o) => o.type === "MARKET_SELL")).toBe(false);
   });
+
+  it("SHORT: SELL entry → BUY stop + BUY target, stop fill → closed; side/positionSide on every mark", async () => {
+    symbolsRepo.upsert(db, {
+      symbol: "TCS",
+      enabled: true,
+      product: "MIS",
+      qty: 5,
+      slPct: 1,
+      targetPct: 2,
+      bandLowerPct: 0,
+      bandUpperPct: 50,
+      allowLong: true,
+      allowShort: true,
+    });
+    broker.setLtp("TCS", 4000);
+    const res = await post({ secret: SECRET, symbol: "TCS", price: 4000, barTime: "s1", action: "SELL" });
+    const body = (await res.json()) as { decision: string; entryOrderId: string };
+    expect(body.decision).toBe("PLACE");
+    const traceId = res.headers.get("x-trace-id")!;
+    await broker.markFilled(body.entryOrderId, 3999);
+    const pos = db
+      .query<{ sl_order_id: string; side: string; trace_id: string }, []>(
+        "SELECT sl_order_id, side, trace_id FROM positions WHERE symbol = 'TCS'",
+      )
+      .get()!;
+    expect(pos).toMatchObject({ side: "SHORT", trace_id: traceId });
+    await broker.markFilled(pos.sl_order_id, 4040); // stop above the fill
+    tracer.flush();
+
+    const ev = events(db, traceId);
+    const by = (s: string) => attrs(ev.find((e) => e.stage === s));
+    expect(ev.map((e) => e.stage)).toEqual([
+      "webhook.received",
+      "webhook.parsed",
+      "audit.written",
+      "idempotency.claimed",
+      "session.gate",
+      "engine.inputs",
+      "ltp.tick_age",
+      "decide.start",
+      "decide.end",
+      "broker.sent",
+      "broker.ack",
+      "position.pending",
+      "webhook.response",
+      "webhook.total",
+      "order.update",
+      "protect.sl.sent",
+      "protect.sl.ack",
+      "protect.target.sent",
+      "protect.target.ack",
+      "position.opened",
+      "order.update",
+      "oco.cancel.sent",
+      "oco.cancel.ack",
+      "position.closed",
+    ]);
+    expect(by("webhook.parsed")).toMatchObject({ action: "SELL", side: "SHORT" });
+    expect(by("broker.sent")).toMatchObject({ purpose: "entry", side: "SELL", positionSide: "SHORT", mode: "live" });
+    expect(by("broker.ack")).toMatchObject({ purpose: "entry", orderId: body.entryOrderId, side: "SELL" });
+    expect(by("position.pending")).toMatchObject({ side: "SHORT" });
+    const sl = by("protect.sl.sent");
+    expect(sl).toMatchObject({ purpose: "stop", side: "BUY", positionSide: "SHORT", mode: "live" });
+    expect(sl.trigger as number).toBeGreaterThan(3999); // a short's stop sits ABOVE the fill
+    const tgt = by("protect.target.sent");
+    expect(tgt).toMatchObject({ purpose: "target", side: "BUY", positionSide: "SHORT" });
+    expect(tgt.limit as number).toBeLessThan(3999); // target BELOW the fill
+    expect(by("position.opened")).toMatchObject({ side: "SHORT", mode: "live", entryPrice: 3999 });
+    const updates = ev.filter((e) => e.stage === "order.update").map(attrs);
+    expect(updates[1]).toMatchObject({ leg: "sl", positionSide: "SHORT" });
+    expect(by("position.closed")).toMatchObject({ side: "SHORT", exitReason: "stop_loss", pnl: (3999 - 4040) * 5 });
+  });
 });

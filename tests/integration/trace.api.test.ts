@@ -151,7 +151,7 @@ describe("trace read API", () => {
     expect(t.events.find((e) => e.stage === "decide.end")!.attrs).toMatchObject({ decision: "PLACE" });
     expect(t.audit.map((a) => a.type)).toEqual(["webhook", "decision", "order"]);
     expect(t.audit.every((a) => a.trace_id === traceId)).toBe(true);
-    expect(t.position).toMatchObject({ symbol: "RELIANCE", status: "open" });
+    expect(t.position).toMatchObject({ symbol: "RELIANCE", status: "open", side: "LONG" });
   });
 
   it("GET /api/traces/:id → 404 for an unknown id, 400 for a malformed one", async () => {

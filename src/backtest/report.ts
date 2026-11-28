@@ -9,17 +9,21 @@
 //   • BasTrade trades TAKEN vs SKIPPED, with per-reason skip counts,
 //   • per-trade rows (symbol, entry, exit, reason, P&L),
 //   • aggregates: net P&L, win-rate, max drawdown,
-//   • the strategy's long-trade aggregates SIDE BY SIDE,
-//   • an explicit "SHORT trades dropped (long-only)" line.
+//   • the strategy's own aggregates SIDE BY SIDE,
+//   • Batch B: a LONG vs SHORT vs TOTAL split (trades, win rate, gross, costs, net) for
+//     BasTrade and the strategy baseline, and a line counting trades a side filter excluded.
 
 import type { ReplayResult, TradeOutcome } from "./replay.ts";
 import type { StrategyTrade } from "./ingest.ts";
-import type { SkipReason } from "../engine/types.ts";
-import { roundTripCost } from "./costs.ts";
+import type { PositionSide, SkipReason } from "../engine/types.ts";
+import { tradeCost } from "./costs.ts";
+import type { SideFilter } from "./ingest.ts";
 
 /** A flattened per-trade row for the report table. */
 export interface ReportTradeRow {
   symbol: string;
+  /** Batch B — LONG or SHORT. */
+  side: PositionSide;
   entryTime: string;
   entryPrice: number;
   exitTime: string;
@@ -32,6 +36,30 @@ export interface ReportTradeRow {
   cost: number;
   /** Net realized P&L for this trade = gross pnl − cost. */
   netPnl: number;
+}
+
+/** Batch B — one side's (or the combined) BasTrade aggregate. */
+export interface SideStats {
+  trades: number;
+  wins: number; // gross pnl > 0
+  losses: number; // gross pnl < 0
+  breakeven: number;
+  winRate: number; // gross wins / trades (0 when none)
+  grossPnl: number;
+  costs: number;
+  netPnl: number; // grossPnl − costs
+  netWins: number; // trades whose gross pnl clears their own cost
+  netWinRate: number;
+}
+
+/** Batch B — the strategy baseline per direction (TradingView's own net P&L, not re-costed). */
+export interface StrategySideStats {
+  trades: number;
+  netPnl: number;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  winRate: number;
 }
 
 /** BasTrade's simulated performance for the day. */
@@ -58,6 +86,8 @@ export interface BastradeSummary {
   exitReasonCounts: Record<"target" | "stop_loss" | "eod", number>;
   /** Whether the daily-loss halt fired during the replay (mirrors the live gauntlet rule). */
   halted: boolean;
+  /** Batch B — long / short / total split. */
+  bySide: { long: SideStats; short: SideStats; total: SideStats };
 }
 
 /** The strategy's own long-trade baseline. */
@@ -69,6 +99,8 @@ export interface StrategySummary {
   breakeven: number;
   winRate: number;
   maxDrawdown: number;
+  /** Batch B — the baseline split by direction. */
+  bySide: { long: StrategySideStats; short: StrategySideStats };
 }
 
 export interface BacktestReport {
@@ -81,6 +113,8 @@ export interface BacktestReport {
   deltaNetPnl: number; // bastrade.netPnl - strategy.netPnl
   /** The daily-loss halt limit (₹) the replay ran under (locked v1 rule); 0 = no halt. */
   maxDailyLoss: number;
+  /** Batch B — which directions were replayed (the ingest side filter). */
+  sides: SideFilter;
 }
 
 export interface BuildReportInput {
@@ -91,6 +125,8 @@ export interface BuildReportInput {
   symbols: readonly string[];
   /** The daily-loss halt limit (₹) the replay ran under. Defaults to 0 (no halt) if omitted. */
   maxDailyLoss?: number;
+  /** Batch B — which directions were replayed; defaults to "both". Display only. */
+  sides?: SideFilter;
 }
 
 /** Aggregate a ReplayResult + strategy baseline into a structured {@link BacktestReport}. */
@@ -102,11 +138,14 @@ export function buildReport(input: BuildReportInput): BacktestReport {
   for (const o of input.replay.outcomes) {
     if (o.kind === "trade") {
       const t = o as TradeOutcome;
-      // Cost overlay (reporting-only): a long round-trip's buy leg = entryPrice*qty, sell leg =
-      // exitPrice*qty. These are already on the trade outcome; we only annotate, never re-decide.
-      const cost = roundTripCost({ buyValue: t.entryPrice * t.qty, sellValue: t.exitPrice * t.qty }).total;
+      const side: PositionSide = t.side ?? "LONG";
+      // Cost overlay (reporting-only): LONG buys at entry / sells at exit; SHORT sells at entry /
+      // buys back at exit — tradeCost puts STT and stamp duty on the right legs. We only
+      // annotate the already-simulated trade, never re-decide.
+      const cost = tradeCost(side, t.entryPrice, t.exitPrice, t.qty).total;
       trades.push({
         symbol: t.symbol,
+        side,
         entryTime: t.entryTime,
         entryPrice: t.entryPrice,
         exitTime: t.exitTime,
@@ -152,6 +191,11 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     maxDrawdown: maxDrawdown(byExit.map((t) => t.pnl)),
     exitReasonCounts,
     halted: input.replay.finalDay.halted,
+    bySide: {
+      long: sideStats(trades.filter((t) => t.side === "LONG")),
+      short: sideStats(trades.filter((t) => t.side === "SHORT")),
+      total: sideStats(trades),
+    },
   };
 
   // Strategy baseline drawdown also walks in EXIT-time order (P&L books at exit) — fix #2.
@@ -169,6 +213,10 @@ export function buildReport(input: BuildReportInput): BacktestReport {
         ? input.strategyTrades.filter((t) => t.pnl > 0).length / input.strategyTrades.length
         : 0,
     maxDrawdown: maxDrawdown(stratByExit.map((t) => t.pnl)),
+    bySide: {
+      long: strategySideStats(input.strategyTrades.filter((t) => t.direction === "long")),
+      short: strategySideStats(input.strategyTrades.filter((t) => t.direction === "short")),
+    },
   };
 
   return {
@@ -179,7 +227,46 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     shortsDropped: input.shortsDropped,
     deltaNetPnl: bastrade.netPnl - strategy.netPnl,
     maxDailyLoss: input.maxDailyLoss ?? 0,
+    sides: input.sides ?? "both",
   };
+}
+
+/** Batch B — aggregate a set of BasTrade trade rows (one side, or all). */
+function sideStats(rows: readonly ReportTradeRow[]): SideStats {
+  const grossPnl = sum(rows.map((t) => t.pnl));
+  const costs = sum(rows.map((t) => t.cost));
+  const wins = rows.filter((t) => t.pnl > 0).length;
+  const netWins = rows.filter((t) => t.netPnl > 0).length;
+  return {
+    trades: rows.length,
+    wins,
+    losses: rows.filter((t) => t.pnl < 0).length,
+    breakeven: rows.filter((t) => t.pnl === 0).length,
+    winRate: rows.length > 0 ? wins / rows.length : 0,
+    grossPnl,
+    costs,
+    netPnl: grossPnl - costs,
+    netWins,
+    netWinRate: rows.length > 0 ? netWins / rows.length : 0,
+  };
+}
+
+/** Batch B — aggregate a set of strategy round-trips (one direction). */
+function strategySideStats(rows: readonly StrategyTrade[]): StrategySideStats {
+  const wins = rows.filter((t) => t.pnl > 0).length;
+  return {
+    trades: rows.length,
+    netPnl: sum(rows.map((t) => t.pnl)),
+    wins,
+    losses: rows.filter((t) => t.pnl < 0).length,
+    breakeven: rows.filter((t) => t.pnl === 0).length,
+    winRate: rows.length > 0 ? wins / rows.length : 0,
+  };
+}
+
+/** Human label for the replayed directions. */
+function sidesLabel(sides: SideFilter): string {
+  return sides === "both" ? "long + short" : sides === "long" ? "long only" : "short only";
 }
 
 /** Sum a list of numbers. */
@@ -220,7 +307,10 @@ export function renderReportConsole(r: BacktestReport): string {
   L.push(`  BasTrade backtest — ${r.date}   symbols: ${r.symbols.join(", ") || "(none)"}`);
   L.push("═══════════════════════════════════════════════════════════════════════");
   L.push("");
-  L.push(`  Long-only: ${r.shortsDropped} SHORT trade(s) dropped (out of v1 scope).`);
+  L.push(`  Sides replayed: ${sidesLabel(r.sides)}.`);
+  if (r.shortsDropped > 0) {
+    L.push(`  ${r.shortsDropped} SHORT trade(s) excluded by the side filter.`);
+  }
   L.push("");
 
   // Side-by-side headline aggregates. The BasTrade side shows GROSS (idealised / pre-cost) AND
@@ -255,6 +345,32 @@ export function renderReportConsole(r: BacktestReport): string {
   );
   L.push("");
 
+  // Batch B — long vs short vs total.
+  L.push("  ── By side ──────────────────────────────────────────────────────────");
+  L.push(
+    "  " +
+      pad("", 8) +
+      pad("trades", 8) +
+      pad("win-rate", 10) +
+      pad("gross P&L", 14) +
+      pad("costs", 12) +
+      pad("net P&L", 14) +
+      "strategy (trades / TV net)",
+  );
+  for (const [label, b, st] of sideRows(r)) {
+    L.push(
+      "  " +
+        pad(label, 8) +
+        pad(String(b.trades), 8) +
+        pad(pct(b.winRate), 10) +
+        pad(money(b.grossPnl), 14) +
+        pad(money(b.costs), 12) +
+        pad(money(b.netPnl), 14) +
+        `${st.trades} / ${money(st.netPnl)}`,
+    );
+  }
+  L.push("");
+
   // BasTrade exit-reason + skip breakdown.
   L.push("  ── BasTrade decisions ───────────────────────────────────────────────");
   L.push(
@@ -280,6 +396,7 @@ export function renderReportConsole(r: BacktestReport): string {
     L.push(
       "  " +
         pad("symbol", 12) +
+        pad("side", 7) +
         pad("entry", 12) +
         pad("exit", 12) +
         pad("reason", 12) +
@@ -291,6 +408,7 @@ export function renderReportConsole(r: BacktestReport): string {
       L.push(
         "  " +
           pad(t.symbol, 12) +
+          pad(t.side, 7) +
           pad(t.entryPrice.toFixed(2), 12) +
           pad(t.exitPrice.toFixed(2), 12) +
           pad(t.exitReason, 12) +
@@ -331,7 +449,9 @@ const CAVEAT_LINES: readonly string[] = [
   "P&L (costs unknown; NOT re-costed — some KK round-trips are positional, a different schedule),",
   "so the BasTrade-vs-strategy comparison is directional, not a like-for-like P&L.",
   "Assumptions: timestamps normalized to IST (+05:30); a single candle straddling both levels",
-  "resolves conservatively as stop-loss-first; same-minute ordering is deterministic — an exit",
+  "resolves conservatively as stop-loss-first (for longs AND shorts); shorts mirror longs (stop",
+  "above / target below the fill; STT on the short's entry sell, stamp on its buy-back); same-",
+  "minute ordering is deterministic — an exit",
   "due at minute T is booked before a signal at minute T (so caps/halt/lockout fire correctly",
   "relative to later same-minute signals); EOD square-off at 15:15 IST.",
 ];
@@ -343,7 +463,11 @@ export function renderReportMarkdown(r: BacktestReport): string {
   L.push("");
   L.push(`Symbols: ${r.symbols.map((s) => `\`${s}\``).join(", ") || "(none)"}`);
   L.push("");
-  L.push(`**Long-only:** ${r.shortsDropped} SHORT trade(s) dropped (out of v1 scope).`);
+  L.push(`**Sides replayed:** ${sidesLabel(r.sides)}.`);
+  if (r.shortsDropped > 0) {
+    L.push("");
+    L.push(`${r.shortsDropped} SHORT trade(s) excluded by the side filter.`);
+  }
   L.push("");
   L.push("## Headline — BasTrade vs Strategy");
   L.push("");
@@ -372,6 +496,17 @@ export function renderReportMarkdown(r: BacktestReport): string {
   L.push("");
   L.push("> **Read this — NOT apples-to-apples.** " + CAVEAT_LINES.join(" "));
   L.push("");
+  L.push("## By side — long vs short");
+  L.push("");
+  L.push("| Side | Trades | Win-rate (gross) | Gross P&L | Costs | Net P&L | Strategy trades | Strategy net (TV) |");
+  L.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const [label, b, st] of sideRows(r)) {
+    L.push(
+      `| ${label} | ${b.trades} | ${pct(b.winRate)} | ${money(b.grossPnl)} | ${money(b.costs)} | ` +
+        `${money(b.netPnl)} | ${st.trades} | ${money(st.netPnl)} |`,
+    );
+  }
+  L.push("");
   L.push("## BasTrade decisions");
   L.push("");
   L.push(
@@ -389,17 +524,28 @@ export function renderReportMarkdown(r: BacktestReport): string {
   if (r.bastrade.trades.length === 0) {
     L.push("_(no trades taken)_");
   } else {
-    L.push("| Symbol | Entry | Exit | Reason | Gross P&L | Cost | Net P&L |");
-    L.push("| --- | --- | --- | --- | --- | --- | --- |");
+    L.push("| Symbol | Side | Entry | Exit | Reason | Gross P&L | Cost | Net P&L |");
+    L.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const t of r.bastrade.trades) {
       L.push(
-        `| ${t.symbol} | ${t.entryPrice.toFixed(2)} | ${t.exitPrice.toFixed(2)} | ${t.exitReason} | ` +
+        `| ${t.symbol} | ${t.side} | ${t.entryPrice.toFixed(2)} | ${t.exitPrice.toFixed(2)} | ${t.exitReason} | ` +
           `${money(t.pnl)} | ${money(t.cost)} | ${money(t.netPnl)} |`,
       );
     }
   }
   L.push("");
   return L.join("\n");
+}
+
+/** The Long / Short / Total rows shared by both renderers (strategy total = long + short). */
+function sideRows(r: BacktestReport): [string, SideStats, { trades: number; netPnl: number }][] {
+  const sl = r.strategy.bySide.long;
+  const ss = r.strategy.bySide.short;
+  return [
+    ["Long", r.bastrade.bySide.long, sl],
+    ["Short", r.bastrade.bySide.short, ss],
+    ["Total", r.bastrade.bySide.total, { trades: sl.trades + ss.trades, netPnl: sl.netPnl + ss.netPnl }],
+  ];
 }
 
 /** Left-justify-pad a cell to `width` (truncating if longer). */

@@ -10,7 +10,10 @@
 // Source: Angel One official pricing page — angelone.in/exchange-transaction-charges, June 2026.
 // All BasTrade backtest trades are intraday (MIS, squared off by 15:15 IST), so the equity
 // intraday schedule applies. For a LONG round-trip, buyValue = entryPrice*qty (the entry leg)
-// and sellValue = exitPrice*qty (the exit leg); turnover = buyValue + sellValue.
+// and sellValue = exitPrice*qty (the exit leg); turnover = buyValue + sellValue. For a SHORT
+// (Batch B) the legs swap: the ENTRY is the sell (sellValue = entryPrice*qty → STT) and the
+// EXIT is the buy-back (buyValue = exitPrice*qty → stamp duty). Every other charge is
+// symmetric. Use {@link tradeCost} to get the legs right for either side.
 //
 //   • Brokerage — lower of ₹20 or 0.1% of the order value, with a ₹5 minimum, charged on EACH
 //     executed order (both the entry buy and the exit sell). Source: pricing page, verbatim
@@ -30,6 +33,8 @@
 //
 // Shaped so a DELIVERY (CNC) schedule COULD be added later (a second cost function / a `product`
 // discriminator), but delivery is intentionally NOT built now (out of scope per the plan).
+
+import type { PositionSide } from "../engine/types.ts";
 
 // ── Rate constants (single source of truth; a rate change is a one-line edit here) ───────────
 /** Brokerage = lower of CAP or RATE×orderValue, floored at MIN, per executed order. */
@@ -95,4 +100,21 @@ export function roundTripCost(rt: RoundTrip): CostBreakdown {
   const total = brokerage + stt + nseTxn + sebi + stamp + gst;
 
   return { brokerage, stt, nseTxn, sebi, stamp, gst, total };
+}
+
+/**
+ * Batch B — the itemised intraday cost of one round-trip of either side, with STT and stamp duty
+ * on the correct legs: LONG buys at entry / sells at exit; SHORT sells at entry / buys at exit.
+ */
+export function tradeCost(
+  side: PositionSide,
+  entryPrice: number,
+  exitPrice: number,
+  qty: number,
+): CostBreakdown {
+  const entryValue = entryPrice * qty;
+  const exitValue = exitPrice * qty;
+  return side === "SHORT"
+    ? roundTripCost({ buyValue: exitValue, sellValue: entryValue })
+    : roundTripCost({ buyValue: entryValue, sellValue: exitValue });
 }
