@@ -17,6 +17,7 @@ import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { dayStateRepo, angelSessionRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import { TraceRecorder, nowUs } from "../../src/observability/trace.ts";
+import { stageStats } from "../../src/server/traces.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
 
 const SECRET = "shared-secret";
@@ -98,11 +99,15 @@ describe("trace read API", () => {
   async function get(path: string): Promise<Response> {
     return fetch(new Request(`http://localhost${path}`, { headers: { Cookie: await cookie() } }));
   }
-  async function alert(symbol: string, barTime: string): Promise<{ traceId: string; body: Record<string, unknown> }> {
+  async function alert(
+    symbol: string,
+    barTime: string,
+    secret: string = SECRET,
+  ): Promise<{ traceId: string; body: Record<string, unknown> }> {
     const res = await fetch(
       new Request("http://localhost/webhook", {
         method: "POST",
-        body: JSON.stringify({ secret: SECRET, symbol, price: 2500, barTime, action: "BUY" }),
+        body: JSON.stringify({ secret, symbol, price: 2500, barTime, action: "BUY" }),
       }),
     );
     return { traceId: res.headers.get("x-trace-id")!, body: (await res.json()) as Record<string, unknown> };
@@ -221,5 +226,71 @@ describe("trace read API", () => {
     expect(lo.traces.window_sec).toBe(60);
     const hi = (await (await get("/api/metrics?window=99999999")).json()) as { traces: { window_sec: number } };
     expect(hi.traces.window_sec).toBe(30 * 86_400);
+  });
+
+  it("percentiles exclude sys:* traces by default; ?include=system opts in", async () => {
+    const now = nowUs();
+    tracer.record("01ALERT", "webhook.total", now, 100, null);
+    tracer.record("sys:feed", "feed.tick_lag", now, 5_000, null);
+    tracer.record("sys:clock", "clock.health", now, 3, null);
+    const def = (await (await get("/api/metrics")).json()) as { traces: { stages: Record<string, unknown> } };
+    expect(Object.keys(def.traces.stages)).toEqual(["webhook.total"]);
+    const inc = (await (await get("/api/metrics?include=system")).json()) as { traces: { stages: Record<string, unknown> } };
+    expect(Object.keys(inc.traces.stages).sort()).toEqual(["clock.health", "feed.tick_lag", "webhook.total"]);
+  });
+
+  it("percentiles exclude rejected alerts (bad_secret, invalid_json) by default; ?include=rejected opts in", async () => {
+    await alert("RELIANCE", "ok1"); // PLACE
+    await alert("RELIANCE", "bad1", "wrong-secret"); // SKIP bad_secret
+    await fetch(new Request("http://localhost/webhook", { method: "POST", body: "{junk" })); // invalid_json
+    type M = { traces: { stages: Record<string, { count: number }> } };
+    const def = (await (await get("/api/metrics")).json()) as M;
+    expect(def.traces.stages["webhook.total"]!.count).toBe(1);
+    expect(def.traces.stages["decide.end"]!.count).toBe(1);
+    const inc = (await (await get("/api/metrics?include=rejected")).json()) as M;
+    expect(inc.traces.stages["webhook.total"]!.count).toBe(3);
+    expect(inc.traces.stages["decide.end"]!.count).toBe(2);
+  });
+
+  it("stageStats has a hard row cap: newest rows win and the result is flagged truncated", () => {
+    const now = nowUs();
+    for (let i = 0; i < 150; i += 1) tracer.record(`T${i}`, "s", now - i, i < 50 ? 1 : 1_000, null);
+    tracer.flush();
+    const capped = stageStats(db, 3600, { maxRows: 50 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.rows).toBe(50);
+    expect(capped.stages.s).toEqual({ count: 50, p50: 1, p95: 1, p99: 1, max: 1 });
+    const full = stageStats(db, 3600);
+    expect(full.truncated).toBe(false);
+    expect(full.rows).toBe(150);
+  });
+
+  it("a large window stays bounded: 300k sys:feed rows do not reach the JS percentile work", async () => {
+    const now = nowUs();
+    const ins = db.prepare("INSERT INTO trace_events (trace_id, seq, stage, ts_us, dur_us, attrs) VALUES (?,?,?,?,?,?)");
+    db.transaction(() => {
+      for (let i = 0; i < 300_000; i += 1) {
+        ins.run("sys:feed", i, "feed.tick_lag", now - Math.floor(Math.random() * 29 * 86_400e6), i % 1_000_000, null);
+      }
+      for (let i = 0; i < 1_000; i += 1) ins.run(`A${i}`, i, "webhook.total", now - i * 1_000_000, i, null);
+    })();
+    const t0 = performance.now();
+    const res = await get(`/api/metrics?window=${30 * 86_400}`);
+    const ms = performance.now() - t0;
+    const snap = (await res.json()) as {
+      traces: { rows: number; truncated: boolean; stages: Record<string, { count: number }> };
+    };
+    console.log(`[trace-stats] /api/metrics 30d window over 301k rows: ${ms.toFixed(1)} ms`);
+    expect(snap.traces.stages["webhook.total"]!.count).toBe(1_000);
+    expect(snap.traces.stages["feed.tick_lag"]).toBeUndefined();
+    expect(snap.traces.truncated).toBe(false);
+    expect(ms).toBeLessThan(250); // was ~500 ms of synchronous work before the fix
+
+    // Opting in to system rows is capped too (bounded JS work, flagged).
+    const sys = (await (await get(`/api/metrics?window=${30 * 86_400}&include=system`)).json()) as {
+      traces: { rows: number; truncated: boolean };
+    };
+    expect(sys.traces.truncated).toBe(true);
+    expect(sys.traces.rows).toBeLessThanOrEqual(50_000);
   });
 });

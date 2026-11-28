@@ -257,7 +257,45 @@ describe("trace — one alert end to end", () => {
     tracer.flush();
     const ev = events(db, res.headers.get("x-trace-id")!);
     expect(ev.some((e) => e.stage === "tv.delivery")).toBe(false);
-    expect(attrs(ev.find((e) => e.stage === "webhook.parsed"))).toMatchObject({ firedAt: "not-a-time" });
+    // Junk is not echoed into the trace (unauthenticated input) — only flagged.
+    expect(attrs(ev.find((e) => e.stage === "webhook.parsed"))).toMatchObject({ firedAt: null, firedAtInvalid: true });
+  });
+
+  it("firedAt validation: ≤ 40 chars, ISO or 13-digit epoch ms; |Δ| > 1 h drops tv.delivery", async () => {
+    let n = 0;
+    async function stagesFor(firedAt: unknown): Promise<{ stages: string[]; parsed: Record<string, unknown> }> {
+      n += 1;
+      const res = await post({ secret: SECRET, symbol: "RELIANCE", price: 2500, barTime: `fv${n}`, action: "BUY", firedAt });
+      tracer.flush();
+      const ev = events(db, res.headers.get("x-trace-id")!);
+      return { stages: ev.map((e) => e.stage), parsed: attrs(ev.find((e) => e.stage === "webhook.parsed")) };
+    }
+    const epochMs = Date.now() - 2_000;
+    const a = await stagesFor(epochMs); // 13-digit number
+    expect(a.stages).toContain("tv.delivery");
+    expect(a.parsed.firedAt).toBe(String(epochMs));
+    const b = await stagesFor(String(epochMs)); // 13-digit string
+    expect(b.stages).toContain("tv.delivery");
+    const c = await stagesFor(Math.floor(epochMs / 1000)); // 10-digit seconds → invalid
+    expect(c.stages).not.toContain("tv.delivery");
+    expect(c.parsed.firedAtInvalid).toBe(true);
+    const d = await stagesFor(new Date().toISOString() + "x".repeat(20)); // > 40 chars
+    expect(d.stages).not.toContain("tv.delivery");
+    expect(d.parsed).toMatchObject({ firedAt: null, firedAtInvalid: true });
+    const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const e = await stagesFor(twoHoursAgo); // valid but implausible delivery lag
+    expect(e.stages).not.toContain("tv.delivery");
+    expect(e.parsed.firedAt).toBe(twoHoursAgo);
+    const f = await stagesFor(new Date(Date.now() + 2 * 3_600_000).toISOString()); // far future
+    expect(f.stages).not.toContain("tv.delivery");
+  });
+
+  it("unauthenticated string fields are clipped in trace attrs (symbol / barTime ≤ 64 chars)", async () => {
+    const res = await post({ secret: "nope", symbol: "S".repeat(5_000), price: 1, barTime: "B".repeat(5_000), action: "BUY" });
+    tracer.flush();
+    const parsed = attrs(events(db, res.headers.get("x-trace-id")!).find((e) => e.stage === "webhook.parsed"));
+    expect((parsed.symbol as string).length).toBeLessThanOrEqual(64);
+    expect((parsed.barTime as string).length).toBeLessThanOrEqual(64);
   });
 
   it("order update carrying exchange time + socket receipt time → order.update at receipt, order.exchange_lag", async () => {
