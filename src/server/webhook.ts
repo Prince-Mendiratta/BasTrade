@@ -42,6 +42,7 @@ import {
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
 import { handleReportsApi } from "./reports.ts";
+import { handleTracesApi } from "./traces.ts";
 import {
   handleLogin,
   handleLogout,
@@ -435,7 +436,7 @@ export function createApp(deps: AppDeps): App {
       }
 
       // Dashboard JSON API (symbols / settings / kill-switch / status / positions / log).
-      const dash = await handleDashboardApi(req, pathname, { db, broker, now });
+      const dash = await handleDashboardApi(req, pathname, { db, broker, now, tracer });
       if (dash) return dash;
 
       if (pathname === "/api/capital" && req.method === "POST") {
@@ -446,6 +447,12 @@ export function createApp(deps: AppDeps): App {
       if (pathname.startsWith("/api/reports/")) {
         const r = handleReportsApi(req, { db, now });
         if (r) return r;
+      }
+
+      // v2 Batch A — trace timeline + recent traces (percentiles live on /api/metrics).
+      if (pathname === "/api/traces" || pathname.startsWith("/api/traces/")) {
+        const t = handleTracesApi(req, pathname, { db, tracer });
+        if (t) return t;
       }
 
       if (pathname === "/api/session" && req.method === "POST") {

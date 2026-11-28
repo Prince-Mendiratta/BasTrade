@@ -22,6 +22,7 @@ import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
+import { startObservabilityMaintenance } from "./observability/maintenance.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -47,6 +48,19 @@ const wired = wireApp({
     url: config.angel.orderUpdateUrl,
     useOrderPoller: config.useOrderPoller,
   },
+  trace: {
+    flushIntervalMs: config.traceFlushIntervalMs,
+    maxBuffer: config.traceBufferMax,
+    feedTickSampleEvery: config.feedTickSampleEvery,
+  },
+});
+
+// v2 Batch A — clock health (boot + hourly) and trace retention (boot + daily). Fire-and-
+// forget: fails soft and never delays boot.
+const obsMaintenance = startObservabilityMaintenance({
+  tracer: wired.tracer,
+  retentionDays: config.traceRetentionDays,
+  clockIntervalMs: config.clockCheckIntervalMs,
 });
 
 /** Strip any current jwt/feedToken from a log string before printing (defence in depth). */
@@ -131,6 +145,7 @@ function shutdown(): void {
   poller?.stop();
   wired.shutdownOrderUpdates();
   reconcilerLoop.stop();
+  obsMaintenance.stop();
   // v2 Batch A — final synchronous flush of buffered trace events before exit.
   wired.tracer.stop();
   process.exit(0);
