@@ -629,7 +629,7 @@ export const positionsRepo = {
   },
 
   /**
-   * Reports aggregation (J.3). Groups CLOSED positions by (symbol, strategy_id, mode) over
+   * Reports aggregation (J.3). Groups CLOSED positions by (symbol, strategy_id, mode, side) over
    * the given closed_at date range and computes the per-group P&L stats consumed by the
    * Strategy report (JSON + CSV).
    *
@@ -639,6 +639,7 @@ export const positionsRepo = {
    *   • symbol    — restricts to one symbol.
    *   • strategyId — restricts to one bucket (use the literal "default" to filter the
    *                  null-strategy bucket; otherwise the exact strategy_id string).
+   *   • side      — Batch B: restricts to LONG or SHORT; omitted = both (one row per side).
    *
    * Drawdown is computed in JS over the chronologically-ordered pnl sequence per group
    * (max peak-to-trough decline of the cumulative-P&L curve). Open positions are excluded
@@ -664,6 +665,10 @@ export const positionsRepo = {
       wheres.push("symbol = ?");
       params.push(opts.symbol);
     }
+    if (opts.side) {
+      wheres.push("side = ?");
+      params.push(opts.side);
+    }
     if (opts.strategyId) {
       // "default" → null bucket; otherwise exact match.
       if (opts.strategyId === "default") {
@@ -678,6 +683,7 @@ export const positionsRepo = {
       symbol: string;
       strategy_id: string | null;
       mode: string;
+      side: string;
       pnl: number | null;
       entry_price: number | null;
       qty: number;
@@ -688,7 +694,7 @@ export const positionsRepo = {
     // Order by closed_at so the per-group drawdown loop sees rows in chronological order.
     const rows = db
       .query<ClosedRow, (string | number | null)[]>(
-        `SELECT symbol, strategy_id, mode, pnl, entry_price, qty, opened_at, closed_at
+        `SELECT symbol, strategy_id, mode, side, pnl, entry_price, qty, opened_at, closed_at
          FROM positions WHERE ${wheres.join(" AND ")}
          ORDER BY closed_at ASC, id ASC`,
       )
@@ -698,6 +704,7 @@ export const positionsRepo = {
       symbol: string;
       strategyId: string | null;
       mode: "paper" | "live";
+      side: PositionSide;
       trades: number;
       wins: number;
       losses: number;
@@ -713,13 +720,15 @@ export const positionsRepo = {
 
     const groups = new Map<string, GroupAcc>();
     for (const r of rows) {
-      const key = `${r.symbol}|${r.strategy_id ?? ""}|${r.mode}`;
+      const side = toSide(r.side);
+      const key = `${r.symbol}|${r.strategy_id ?? ""}|${r.mode}|${side}`;
       let g = groups.get(key);
       if (!g) {
         g = {
           symbol: r.symbol,
           strategyId: r.strategy_id,
           mode: r.mode === "paper" ? "paper" : "live",
+          side,
           trades: 0,
           wins: 0,
           losses: 0,
@@ -769,6 +778,7 @@ export const positionsRepo = {
         symbol: g.symbol,
         strategyId: g.strategyId,
         mode: g.mode,
+        side: g.side,
         trades: g.trades,
         wins: g.wins,
         losses: g.losses,
@@ -786,13 +796,14 @@ export const positionsRepo = {
         exposureRupees: g.exposureRupees,
       });
     }
-    // Stable order: by symbol, strategyId, mode.
+    // Stable order: by symbol, strategyId, mode, side (LONG before SHORT).
     out.sort((a, b) => {
       if (a.symbol !== b.symbol) return a.symbol < b.symbol ? -1 : 1;
       const aS = a.strategyId ?? "";
       const bS = b.strategyId ?? "";
       if (aS !== bS) return aS < bS ? -1 : 1;
-      return a.mode < b.mode ? -1 : 1;
+      if (a.mode !== b.mode) return a.mode < b.mode ? -1 : 1;
+      return a.side < b.side ? -1 : a.side > b.side ? 1 : 0;
     });
     return out;
   },
@@ -806,6 +817,8 @@ export interface StrategySummaryOpts {
   symbol?: string;
   /** Exact strategy_id string OR the literal "default" to filter the null bucket. */
   strategyId?: string;
+  /** Batch B — LONG or SHORT only; omitted = both. */
+  side?: PositionSide;
 }
 
 /** One per-group row in the Strategy report. */
@@ -813,6 +826,8 @@ export interface StrategySummaryRow {
   symbol: string;
   strategyId: string | null;
   mode: "paper" | "live";
+  /** Batch B — the rows are split per side. */
+  side: PositionSide;
   trades: number;
   wins: number;
   losses: number;

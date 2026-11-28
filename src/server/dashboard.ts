@@ -6,6 +6,7 @@
 //   POST   /api/symbols                  → upsert a SymbolConfig (validated)
 //   DELETE /api/symbols/:symbol          → remove a symbol
 //   POST   /api/symbols/:symbol/enabled  → { enabled } toggle
+//   POST   /api/symbols/:symbol/sides    → { allowLong?, allowShort? } per-side switches (Batch B)
 //   GET    /api/settings                 → global settings
 //   PUT    /api/settings                 → partial settings update (validated)
 //   POST   /api/kill-switch              → { armed } → settings.kill_switch
@@ -47,8 +48,21 @@ function isNonNegNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
-/** Validate + coerce a raw body into a SymbolConfig; returns an error string if invalid. */
-function parseSymbolConfig(raw: Record<string, unknown>): { cfg: SymbolConfig } | { error: string } {
+/** Shorts are intraday only — the one cross-field rule for the per-side switches (Batch B). */
+const SHORT_REQUIRES_MIS_ERROR = "allowShort requires product MIS (shorts are intraday only)";
+
+/**
+ * Validate + coerce a raw body into a SymbolConfig; returns an error string if invalid.
+ *
+ * Batch B — `allowLong` / `allowShort` are optional booleans. When omitted they keep the
+ * symbol's STORED values (`existing`), or the fail-safe defaults for a new symbol (long ON,
+ * short OFF). The effective result is validated: a CNC symbol cannot have short enabled (this
+ * also rejects flipping a short-enabled symbol to CNC without turning short off).
+ */
+function parseSymbolConfig(
+  raw: Record<string, unknown>,
+  existingFor: (symbol: string) => SymbolConfig | undefined,
+): { cfg: SymbolConfig } | { error: string } {
   const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
   if (symbol.length === 0) return { error: "symbol required" };
   if (!isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
@@ -58,16 +72,28 @@ function parseSymbolConfig(raw: Record<string, unknown>): { cfg: SymbolConfig } 
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
     if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
   }
+  for (const key of ["allowLong", "allowShort"] as const) {
+    if (raw[key] !== undefined && typeof raw[key] !== "boolean") {
+      return { error: `${key} must be a boolean` };
+    }
+  }
+  const existing = existingFor(symbol);
+  const allowLong = (raw.allowLong as boolean | undefined) ?? existing?.allowLong ?? true;
+  const allowShort = (raw.allowShort as boolean | undefined) ?? existing?.allowShort ?? false;
+  const product = raw.product as Product;
+  if (allowShort && product !== "MIS") return { error: SHORT_REQUIRES_MIS_ERROR };
   return {
     cfg: {
       symbol,
       enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
-      product: raw.product as Product,
+      product,
       qty: raw.qty,
       slPct: raw.slPct as number,
       targetPct: raw.targetPct as number,
       bandLowerPct: raw.bandLowerPct as number,
       bandUpperPct: raw.bandUpperPct as number,
+      allowLong,
+      allowShort,
     },
   };
 }
@@ -190,7 +216,7 @@ export async function handleDashboardApi(
     if (method === "POST") {
       const raw = await readJson(req);
       if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
-      const parsed = parseSymbolConfig(raw);
+      const parsed = parseSymbolConfig(raw, (sym) => symbolsRepo.get(db, sym));
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
       symbolsRepo.upsert(db, parsed.cfg);
       return Response.json({ ok: true, symbol: parsed.cfg.symbol });
@@ -210,6 +236,50 @@ export async function handleDashboardApi(
     }
     symbolsRepo.setEnabled(db, symbol, raw.enabled);
     return Response.json({ ok: true, symbol, enabled: raw.enabled });
+  }
+
+  // ── per-side switches (Batch B) ────────────────────────────────────────────
+  //
+  // POST /api/symbols/:symbol/sides { allowLong?: boolean, allowShort?: boolean }
+  //   200 → switches written + audit row 'sides_changed:long=<0|1>,short=<0|1>'
+  //   400 → no switch given / non-boolean / short on a CNC symbol
+  //   404 → unknown symbol
+  // An open position is NOT blocked by a switch change: the switches gate NEW entries only;
+  // existing positions keep their protective orders and exit normally.
+  const sidesMatch = pathname.match(/^\/api\/symbols\/([^/]+)\/sides$/);
+  if (sidesMatch && method === "POST") {
+    const symbol = decodeURIComponent(sidesMatch[1]!);
+    const raw = await readJson(req);
+    if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+    const sides: { allowLong?: boolean; allowShort?: boolean } = {};
+    for (const key of ["allowLong", "allowShort"] as const) {
+      if (raw[key] === undefined) continue;
+      if (typeof raw[key] !== "boolean") {
+        return Response.json({ ok: false, error: `${key} must be a boolean` }, { status: 400 });
+      }
+      sides[key] = raw[key] as boolean;
+    }
+    if (sides.allowLong === undefined && sides.allowShort === undefined) {
+      return Response.json({ ok: false, error: "allowLong and/or allowShort (boolean) required" }, { status: 400 });
+    }
+    const cfg = symbolsRepo.get(db, symbol);
+    if (!cfg) return Response.json({ ok: false, error: "unknown_symbol" }, { status: 404 });
+    const allowLong = sides.allowLong ?? cfg.allowLong !== false;
+    const allowShort = sides.allowShort ?? cfg.allowShort === true;
+    if (allowShort && cfg.product !== "MIS") {
+      return Response.json({ ok: false, error: SHORT_REQUIRES_MIS_ERROR }, { status: 400 });
+    }
+    db.transaction(() => {
+      symbolsRepo.setSides(db, symbol, sides);
+      auditRepo.append(
+        db,
+        "decision",
+        JSON.stringify({ symbol, allowLong, allowShort }),
+        "SIDES_CHANGE",
+        `sides_changed:long=${allowLong ? 1 : 0},short=${allowShort ? 1 : 0}`,
+      );
+    })();
+    return Response.json({ ok: true, symbol, allowLong, allowShort });
   }
 
   const symbolMatch = pathname.match(/^\/api\/symbols\/([^/]+)$/);
