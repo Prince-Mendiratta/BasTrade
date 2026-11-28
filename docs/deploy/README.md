@@ -14,7 +14,7 @@ by the Bun/TS core on `:8080`) to the **new TanStack Start control plane** (Node
 
 ```
                          ┌────────────────────────────────────────────┐
- TradingView  ──POST──►  │  Caddy  (public TLS @ bastrade.prin.se :443) │
+ TradingView  ──POST──►  │  Caddy  (public TLS @ bastrade.princem.si :443) │
  Browser      ──GET──►   │                                              │
                          │   /webhook*  /health*  ─► 127.0.0.1:8080     │  core daemon  (Bun/TS)
                          │   everything else      ─► 127.0.0.1:3000     │  dashboard    (Node/TanStack Start)
@@ -27,7 +27,7 @@ by the Bun/TS core on `:8080`) to the **new TanStack Start control plane** (Node
   `/webhook`, exposes `/health`, and serves the core REST API the dashboard consumes.
 - **Dashboard** (`:3000`, new): TanStack Start app. SSRs the operator UI and talks to
   the core via a **server-only** core-client (the browser never reaches `:8080`).
-- **Caddy**: terminates TLS for `bastrade.prin.se` and splits traffic by path.
+- **Caddy**: terminates TLS for `bastrade.princem.si` and splits traffic by path.
 
 Both processes bind to **loopback only**; Caddy is the sole public entry point.
 
@@ -64,7 +64,7 @@ seeded with the operator account. Do **not** overwrite or re-seed them.
 | File | Install target | Purpose |
 |------|----------------|---------|
 | `bastrade-web.service` | `/etc/systemd/system/bastrade-web.service` | runs `node server.mjs` as `prince`, env from `web/.env`, `Restart=always` |
-| `Caddyfile`            | `/etc/caddy/Caddyfile` | path-split routing for `bastrade.prin.se` |
+| `Caddyfile`            | `/etc/caddy/Caddyfile` | path-split routing for `bastrade.princem.si` |
 
 The systemd unit uses the absolute fnm-managed Node path
 (`/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node`).
@@ -102,8 +102,8 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # expect
 sudo systemctl reload caddy
 
 # 4.5 Verify end-to-end through the public domain.
-curl -sSL -o /dev/null -w 'dash %{http_code}\n'    https://bastrade.prin.se/         # 200 (login)
-curl -sS  -o /dev/null -w 'health %{http_code}\n'  https://bastrade.prin.se/health   # 200 (CORE)
+curl -sSL -o /dev/null -w 'dash %{http_code}\n'    https://bastrade.princem.si/         # 200 (login)
+curl -sS  -o /dev/null -w 'health %{http_code}\n'  https://bastrade.princem.si/health   # 200 (CORE)
 # /webhook stays pointed at the core — do NOT send a synthetic trade alert to test it.
 ```
 
@@ -123,7 +123,7 @@ on `:8080` serves everything again. This is a single Caddy change; trading is un
 sudo cp /etc/caddy/Caddyfile.bak.<timestamp> /etc/caddy/Caddyfile
 #     ... or write the known-good fallback explicitly:
 sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
-bastrade.prin.se {
+bastrade.princem.si {
 	reverse_proxy 127.0.0.1:8080
 }
 EOF
@@ -132,7 +132,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # expect
 sudo systemctl reload caddy
 
 # 5.2 Confirm the core's dashboard is back.
-curl -sSL -o /dev/null -w 'dash %{http_code}\n' https://bastrade.prin.se/   # 200 from CORE
+curl -sSL -o /dev/null -w 'dash %{http_code}\n' https://bastrade.princem.si/   # 200 from CORE
 
 # 5.3 (optional) Stop the web service while you investigate.
 sudo systemctl disable --now bastrade-web
