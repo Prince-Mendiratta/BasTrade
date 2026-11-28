@@ -11,12 +11,16 @@ author/maintain the TradingView indicators that *generate* the signals.
 - `docs/specs/design-spec.md` — the technical design (architecture, decision engine, contract, data model, gauntlet, NFRs, build phases, broker).
 - `docs/specs/trading-decisions.md` — the trading rules signed off by the end user (the trader).
 
-## Locked rules (v1)
-Equity only · long-only · entry-only · MIS + CNC · fixed shares/symbol · **MARKET** entry · SL 1% / target 2%
-(per symbol) · exits only via SL/target (+ intraday EOD square-off) — **TradingView never sends sell signals** ·
-**day-lockout after a stop-loss exit** (target exits may re-enter) · one position/symbol + global max-open cap ·
-daily max-loss (₹) halt · **total capital re-confirmed each morning** · per-symbol price-band guard ·
-**idempotency key** (`symbol+action+barTime`) for dedup.
+## Locked rules (v2: long + short)
+Equity only · entry-only · **BUY opens a LONG, SELL opens a SHORT** (SELL never closes a long; TradingView
+never sends exits) · per-symbol `allowLong` (default on) / `allowShort` (default **off**) · **shorts MIS only** ·
+MIS + CNC longs · fixed shares/symbol · **MARKET** entry (order types live ONLY in `src/execution/orderPolicy.ts`) ·
+SL 1% / target 2% (per symbol; a short's stop is above the fill, target below) · exits only via SL/target
+(+ intraday EOD square-off / buy-back) · **day-lockout after a stop-loss exit, per symbol, either side**
+(target exits may re-enter) · one position/symbol (either side; an opposite alert is skipped) + global
+max-open cap · daily max-loss (₹) halt · **total capital re-confirmed each morning** · per-symbol price-band
+guard · **idempotency key** (`symbol+action+barTime`) for dedup · wire TradingView **indicator alert
+conditions** (KK v9 Condition 3 BUY / Condition 4 SELL), **never strategy order-fill alerts**.
 
 ## Architecture principle
 A **pure Decision Engine** (`src/engine`): `decide(signal, market, symbolConfig, settings, openPositions, day) -> Decision`
