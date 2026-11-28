@@ -366,7 +366,7 @@
     </li>
     <li>
       <h3>Choose which stocks are on</h3>
-      <p>Switch each stock on or off for today. For each stock you also set the number of shares, the stop-loss %, the target %, intraday or delivery, and practice or live. <span class="badge-new">New in v2</span> You also choose whether that stock may go long, short, or both.</p>
+      <p>Switch each stock on or off for today. For each stock you also set the number of shares, the stop-loss %, the target %, intraday or delivery (use intraday for now, see <a href="#deciding">Still being decided</a>), and practice or live. <span class="badge-new">New in v2</span> You also choose whether that stock may go long, short, or both.</p>
       <p class="where">Symbols page, <span class="btn-label">Enable</span> or <span class="btn-label">Disable</span> each row.</p>
     </li>
   </ol>
@@ -522,7 +522,7 @@
     <div class="card">
       <h3>BUY alert → open a long</h3>
       <p>The system buys your fixed shares. You make money if the price goes <strong>up</strong>.</p>
-      <p>Works for intraday (MIS) and delivery (CNC) stocks.</p>
+      <p>Can be intraday (MIS) or delivery (CNC). For now, use intraday only: delivery positions are not yet protected overnight (see <a href="#deciding">Still being decided</a>).</p>
     </div>
     <div class="card">
       <h3>SELL alert → open a short</h3>
@@ -618,7 +618,7 @@
           <li>The stop-loss and target are cancelled.</li>
           <li>The result is booked to today's P&amp;L.</li>
         </ol>
-        <p class="after">No lock. A delivery (CNC) long is not squared off.</p>
+        <p class="after">No lock. A delivery (CNC) long is not squared off, and is not yet protected overnight.</p>
       </div>
     </div>
   </div>
@@ -633,7 +633,7 @@
 <!-- 6 ─────────────────────────────────────────────── -->
 <section id="safety" aria-labelledby="safety-h">
   <h2 id="safety-h">6. Safety rails</h2>
-  <p class="in-short"><b>In short</b> Six rails limit how much can go wrong in one day. They only stop new entries. Open trades always keep their stop-loss and target.</p>
+  <p class="in-short"><b>In short</b> Six rails limit how much can go wrong in one day. They only stop new entries. Open trades keep their stop-loss and target through the day.</p>
 
   <div class="rails">
     <div class="rail">
@@ -665,7 +665,7 @@
     </div>
     <div class="rail">
       <h3>Kill switch</h3>
-      <p>One switch in Settings. Turn it off and every new alert is skipped at once. Open trades still keep their stop-loss and target, so nothing is left unprotected.</p>
+      <p>One switch in Settings. Turn it off and every new alert is skipped at once. Open trades still keep their stop-loss and target; switching it off never removes them.</p>
       <div class="eg"><b>Use it when:</b> the market is behaving strangely, or you simply want a day off.</div>
     </div>
   </div>
@@ -815,13 +815,14 @@
 <!-- 9 ─────────────────────────────────────────────── -->
 <section id="deciding" aria-labelledby="dec-h">
   <h2 id="dec-h">9. Still being decided</h2>
-  <p class="in-short"><b>In short</b> Three things may still change. None of them changes the checklist on this page.</p>
+  <p class="in-short"><b>In short</b> Four things may still change. None of them changes the checklist on this page.</p>
 
   <div class="callout">
     <h3>Open questions</h3>
     <ol>
       <li><strong>Order types under the new NSE rule.</strong> From April 2026, NSE does not allow plain "market" orders from automated trading systems, and the stop-loss-market order is probably affected too. So the entry may change from a market order to a <strong>limit order with a small price buffer</strong>, for example a buy limit a few paise above the current price for a long, or a sell limit a few paise below for a short. The stop-loss may similarly become a stop-loss-limit order. The rules stay the same; only the way each order is sent to Angel One changes. One side effect: a limit order might not fill in a very fast move.</li>
-      <li><strong>Fixed 1% / 2% exits, or ATR exits.</strong> Your strategy uses its own ATR-based exits (stop at 1.5 × ATR, target at 3 × ATR). BasTrade currently uses fixed percentages. The one 30-day test so far (KALYANKJIL, longs only) came out in favour of the fixed exits, but it was only 5 to 6 trades and did not include charges, so it does not settle the question. Wider tests are needed.</li>
+      <li><strong>Fixed 1% / 2% exits, or the strategy's ATR exits.</strong> In June we ran your strategy's long signals on 7 stocks through BasTrade's fixed rules, on real Angel One prices, after charges. The fixed exits lost <span class="num">₹3,430</span> over 173 trades, losing on 5 of the 7 stocks: the 2% target was rarely reached within the day, so most trades closed at 3:15. Your strategy's own longs, with ATR exits and longer holds, made money on all 7. This leans towards the ATR exits, but the samples are small and long only, fills are idealised, and most of the loss is one stock (KALYANKJIL) whose price roughly halved during the test.</li>
+      <li><strong>Overnight protection for delivery (CNC) positions.</strong> Today the stop-loss and target are day orders, so Angel One cancels them at the close. A delivery position would then carry overnight with no stop-loss. This is being worked on. Until it is fixed, please keep every stock on intraday (MIS).</li>
       <li><strong>Which stocks, and the default limits.</strong> The stock list, shares per stock, total capital, the daily loss limit, the max open positions, and which stocks may go short. These are your call.</li>
     </ol>
   </div>
@@ -845,7 +846,7 @@
     <div><dt>Target</dt><dd>The exit that takes profit. Default 2% above the fill for a long, 2% below for a short.</dd></div>
     <div><dt>One cancels the other</dt><dd>The stop-loss and target are a pair. When one fills, the other is cancelled.</dd></div>
     <div><dt>Intraday (MIS)</dt><dd>A trade opened and closed the same day.</dd></div>
-    <div><dt>Delivery (CNC)</dt><dd>A long held overnight in your demat account. Not squared off. Shorts cannot be delivery.</dd></div>
+    <div><dt>Delivery (CNC)</dt><dd>A long held overnight in your demat account. Not squared off. Shorts cannot be delivery. For now its stop-loss and target do not carry overnight, so use intraday only (see "Still being decided").</dd></div>
     <div><dt>Square-off</dt><dd>Closing an intraday trade at the current price at the end of the day.</dd></div>
     <div><dt>LTP / current price</dt><dd>Last traded price, taken from the live price feed from Angel One.</dd></div>
     <div><dt>Live price feed from Angel One</dt><dd>The stream of up-to-the-second prices the system keeps open all day, so it never has to stop and ask for a price.</dd></div>
