@@ -22,6 +22,8 @@ const EXPECTED_TABLES = [
   "angel_session",
   // Phase 4 / Batch I.1 — PaperBroker's own order book.
   "paper_orders",
+  // v2 Batch A — append-only high-resolution trace events.
+  "trace_events",
 ];
 
 describe("openDb", () => {
@@ -156,5 +158,56 @@ describe("positions order-id uniqueness (M5)", () => {
     expect(
       db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions").get()!.n,
     ).toBe(2);
+  });
+});
+
+describe("openDb — v2 observability migration (Batch A)", () => {
+  let dir: string;
+  let dbPath: string;
+  let db: Database | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "bastrade-db-obs-"));
+    dbPath = join(dir, "bastrade.sqlite");
+  });
+  afterEach(() => {
+    db?.close();
+    db = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("adds positions.trace_id + audit_log.trace_id to OLD tables, creates trace_events + indexes", () => {
+    const old = new Database(dbPath);
+    old.exec(
+      `CREATE TABLE positions (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, qty INTEGER NOT NULL,
+         entry_price REAL, entry_order_id TEXT, sl_order_id TEXT, target_order_id TEXT,
+         status TEXT NOT NULL DEFAULT 'open', opened_at TEXT, closed_at TEXT, exit_reason TEXT, pnl REAL
+       );
+       CREATE TABLE audit_log (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, type TEXT NOT NULL,
+         payload TEXT, decision TEXT, reason TEXT
+       );`,
+    );
+    old.close();
+
+    db = openDb(dbPath);
+    const cols = (t: string) =>
+      db!.query<{ name: string }, []>(`PRAGMA table_info(${t})`).all().map((r) => r.name);
+    const idx = (t: string) =>
+      db!.query<{ name: string }, []>(`PRAGMA index_list(${t})`).all().map((r) => r.name);
+
+    expect(cols("positions")).toContain("trace_id");
+    expect(cols("audit_log")).toContain("trace_id");
+    expect(cols("trace_events")).toEqual(["id", "trace_id", "seq", "stage", "ts_us", "dur_us", "attrs"]);
+    expect(idx("positions")).toContain("idx_positions_trace_id");
+    expect(idx("audit_log")).toContain("idx_audit_log_trace_id");
+    expect(idx("trace_events")).toEqual(
+      expect.arrayContaining(["idx_trace_events_trace", "idx_trace_events_stage_ts", "idx_trace_events_ts"]),
+    );
+    // Re-opening is a no-op (idempotent migration).
+    db.close();
+    db = openDb(dbPath);
+    expect(cols("positions").filter((c) => c === "trace_id").length).toBe(1);
   });
 });
