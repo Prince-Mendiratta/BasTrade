@@ -10,6 +10,7 @@
 // call sites terse (`symbolsRepo.get(db, sym)`) without per-request construction.
 
 import type { Database } from "bun:sqlite";
+import { currentTraceId } from "../observability/traceContext.ts";
 import type {
   SymbolConfig,
   Settings,
@@ -87,6 +88,8 @@ export interface AuditRow {
   payload: string | null;
   decision: string | null;
   reason: string | null;
+  /** v2 Batch A — trace id of the flow that wrote the row (null outside a trace / old rows). */
+  trace_id?: string | null;
 }
 
 interface AngelSessionRow {
@@ -994,9 +997,10 @@ export const auditRepo = {
     const latency = latencyMs === null || !Number.isFinite(latencyMs)
       ? null
       : Math.max(0, Math.round(latencyMs));
+    // v2 Batch A — stamp the active trace id (AsyncLocalStorage; null outside a trace).
     db.query(
-      "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(new Date().toISOString(), type, payload, decision, reason, latency);
+      "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms, trace_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(new Date().toISOString(), type, payload, decision, reason, latency, currentTraceId());
   },
 
   getAll(db: Database): AuditRow[] {

@@ -11,6 +11,11 @@
 //
 // The audit_log layer still does its own redaction at the storage boundary; this logger
 // covers the stdout/observability boundary. Belts AND braces.
+//
+// v2 Batch A: every line emitted inside an active trace (see traceContext.ts) carries a
+// `traceId` field automatically, so one alert's log lines can be grepped end to end.
+
+import { currentTraceId } from "./traceContext.ts";
 
 export interface LogSink {
   write(line: string): void;
@@ -76,28 +81,43 @@ export class Logger {
   }
 
   private emit(level: LogLevel, event: string, fields: Record<string, unknown>): void {
-    const safe = this.redact(fields) as Record<string, unknown>;
-    const line = JSON.stringify({ ts: new Date().toISOString(), level, event, ...safe });
+    const safe = redactWith(fields, this.redactSet) as Record<string, unknown>;
+    const traceId = currentTraceId();
+    const line = JSON.stringify(
+      traceId === null
+        ? { ts: new Date().toISOString(), level, event, ...safe }
+        : { ts: new Date().toISOString(), level, event, traceId, ...safe },
+    );
     this.sink.write(line + "\n");
   }
+}
 
-  /** Recursive deep-clone-with-redaction. Returns "***" wherever a redact key matches. */
-  private redact(input: unknown): unknown {
-    if (input === null || input === undefined) return input;
-    if (Array.isArray(input)) return input.map((v) => this.redact(v));
-    if (typeof input === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
-        if (this.redactSet.has(k.toLowerCase())) {
-          out[k] = "***";
-        } else {
-          out[k] = this.redact(v);
-        }
+const DEFAULT_REDACT_SET: ReadonlySet<string> = new Set(DEFAULT_REDACT_KEYS);
+
+/** Recursive deep-clone-with-redaction. Returns "***" wherever a redact key matches. */
+function redactWith(input: unknown, keys: ReadonlySet<string>): unknown {
+  if (input === null || input === undefined) return input;
+  if (Array.isArray(input)) return input.map((v) => redactWith(v, keys));
+  if (typeof input === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (keys.has(k.toLowerCase())) {
+        out[k] = "***";
+      } else {
+        out[k] = redactWith(v, keys);
       }
-      return out;
     }
-    return input;
+    return out;
   }
+  return input;
+}
+
+/**
+ * Key-based redaction with the default secret key set — shared with the tracer so trace
+ * attrs get the same guarantee as log fields.
+ */
+export function redactFields(input: unknown): unknown {
+  return redactWith(input, DEFAULT_REDACT_SET);
 }
 
 // Module-level singleton — keeps emit-sites terse (`getLogger().info(...)`) and lets tests
