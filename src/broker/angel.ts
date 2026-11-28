@@ -13,8 +13,8 @@
 //
 // Tick rounding (design-spec §16): trigger and limit prices are snapped to the symbol's tick
 // (from the resolver) before submission — Angel One rejects off-tick prices. The direction
-// comes from spec.rounding ("nearest" = v1 half-up for longs; the policy rounds a short's stop
-// down and its target up).
+// comes from spec.triggerRounding / spec.limitRounding (absent = "nearest", v1 half-up; the
+// policy rounds a short's stop down and its target up).
 //
 // getLtp delegates to an injected LtpSource (the WebSocket warm cache in production, a
 // stub in tests); the REST path here never fetches LTP on the hot path.
@@ -128,18 +128,19 @@ export class AngelBroker implements Broker {
    *   ordertype    spec.kind (SmartAPI uses the same enum)
    *   transaction  spec.side (BUY | SELL — a SHORT entry is a SELL, its protective orders BUYs)
    *   producttype  MIS → INTRADAY, CNC → DELIVERY
-   *   triggerprice spec.triggerPrice tick-rounded per spec.rounding, else "0"
-   *   price        spec.limitPrice tick-rounded per spec.rounding, else "0"
+   *   triggerprice spec.triggerPrice tick-rounded per spec.triggerRounding, else "0"
+   *   price        spec.limitPrice tick-rounded per spec.limitRounding, else "0"
+   *   (an absent rounding means "nearest" — v1 half-up)
    * Returns the broker-held (rounded) prices so the DB persists what Angel accepted.
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
     const inst = this.resolver.resolve(spec.symbol);
     const trigger = needsTrigger(spec)
-      ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.rounding)
+      ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.triggerRounding ?? "nearest")
       : undefined;
     const limit = needsLimit(spec)
-      ? roundToTickDirected(spec.limitPrice!, inst.tickSize, spec.rounding)
+      ? roundToTickDirected(spec.limitPrice!, inst.tickSize, spec.limitRounding ?? "nearest")
       : undefined;
     const id = await this.place({
       variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",

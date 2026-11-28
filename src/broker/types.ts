@@ -47,11 +47,20 @@ export interface OrderSpec {
   triggerPrice?: number;
   /** Raw limit price (pre-tick-rounding). Required for LIMIT / STOPLOSS_LIMIT; absent otherwise. */
   limitPrice?: number;
-  /** Tick-rounding direction a live broker applies to trigger/limit prices. */
-  rounding: TickRounding;
   /**
-   * K.3 — the routing lane the gauntlet evaluated against (entries only). RoutingBroker honours
-   * it; concrete brokers ignore it. Absent → RoutingBroker resolves the symbol's lane.
+   * Tick-rounding direction a live broker applies to `triggerPrice`. Absent = "nearest" (v1).
+   * Separate from `limitRounding` so an SL-Limit can round its trigger and limit independently.
+   */
+  triggerRounding?: TickRounding;
+  /** Tick-rounding direction a live broker applies to `limitPrice`. Absent = "nearest" (v1). */
+  limitRounding?: TickRounding;
+  /**
+   * The routing lane this order belongs to. RoutingBroker honours it; concrete brokers ignore it.
+   *   • entry — K.3: the lane the gauntlet evaluated against.
+   *   • stop / target / flatten — the POSITION's persisted mode, so a global_paper_mode flip
+   *     between entry and fill can never send a live position's protection to paper (or a
+   *     paper position's to live).
+   * Absent → RoutingBroker resolves the symbol's current lane (legacy callers only).
    */
   mode?: "paper" | "live";
 }

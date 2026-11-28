@@ -69,6 +69,7 @@ interface PositionRow {
   mode: string;
   strategy_id: string | null;
   side: string;
+  flatten_order_id: string | null;
 }
 
 interface DayStateRow {
@@ -601,17 +602,24 @@ export const positionsRepo = {
   /**
    * Close a still-`pending` position that was flattened because its mandatory stop-loss
    * could not be placed (review item C1: never sit naked-and-unprotected). Records the
-   * known entry price + `protect_failed` reason; pnl is left null (the flatten SELL fill
-   * price is not known synchronously — slippage is reconciled later). Only touches a row
-   * still `pending` so a racing real fill cannot be clobbered.
+   * known entry price + `protect_failed` reason; pnl is left null (the flatten fill price is
+   * not known synchronously — slippage is reconciled later). `flattenOrderId` is the flatten
+   * order's id (null if the flatten itself failed) — the reconciler settles by it. Only touches
+   * a row still `pending` so a racing real fill cannot be clobbered.
    */
-  closeUnprotected(db: Database, id: number, entryPrice: number, closedAt: Date): void {
+  closeUnprotected(
+    db: Database,
+    id: number,
+    entryPrice: number,
+    closedAt: Date,
+    flattenOrderId: string | null = null,
+  ): void {
     db.query(
       `UPDATE positions
          SET status = 'closed', exit_reason = 'protect_failed', entry_price = ?,
-             opened_at = COALESCE(opened_at, ?), closed_at = ?
+             opened_at = COALESCE(opened_at, ?), closed_at = ?, flatten_order_id = ?
        WHERE id = ? AND status = 'pending'`,
-    ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), id);
+    ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), flattenOrderId, id);
   },
 
   /**

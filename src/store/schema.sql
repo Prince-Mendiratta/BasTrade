@@ -65,7 +65,11 @@ CREATE TABLE IF NOT EXISTS positions (
   strategy_id     TEXT,
   -- Batch B: which way the position faces. LONG = entered with a BUY (exits SELL); SHORT =
   -- entered with a SELL (exits BUY, MIS only). Pre-shorts rows default to LONG.
-  side            TEXT NOT NULL DEFAULT 'LONG'      -- 'LONG' | 'SHORT'
+  side            TEXT NOT NULL DEFAULT 'LONG',     -- 'LONG' | 'SHORT'
+  -- Batch B review: the flatten order placed when the mandatory stop could not be placed
+  -- (exit_reason='protect_failed'). The reconciler settles the row's P&L from THIS order's fill,
+  -- never from a look-alike order of another position. NULL = no flatten placed / legacy row.
+  flatten_order_id TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

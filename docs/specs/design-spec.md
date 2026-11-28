@@ -179,7 +179,7 @@ Every step's outcome (place or skip + reason) is written to the audit log.
 
 - **symbols**: `symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, allow_long (default 1), allow_short (default 0)`
 - **settings**: `kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret`
-- **positions**: `id, symbol, side(LONG|SHORT, default LONG), qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status(open|closed), opened_at, closed_at, exit_reason(stop_loss|target|eod|manual), pnl`
+- **positions**: `id, symbol, side(LONG|SHORT, default LONG), qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status(open|closed), opened_at, closed_at, exit_reason(stop_loss|target|eod|manual|protect_failed|unfilled), pnl, flatten_order_id` (the protect_failed row's own flatten; the reconciler settles by it). A position's stop / target / flatten always route to the position's persisted `mode`.
 - **day_state**: `date, realized_pnl, deployed_capital, trades_count, halted, capital_confirmed`
 - **day_lockout**: `date, symbol` (PK both) — symbols stopped-out today, blocked from re-entry
 - **idempotency**: `key` (PK) `, ts` — processed signal keys; insert is the dedup gate

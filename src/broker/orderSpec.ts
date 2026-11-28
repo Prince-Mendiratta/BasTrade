@@ -45,7 +45,6 @@ export const v1LongSpec = {
       product,
       side: "BUY",
       kind: "MARKET",
-      rounding: "nearest",
     };
     if (mode !== undefined) spec.mode = mode;
     return spec;
@@ -59,7 +58,6 @@ export const v1LongSpec = {
       product,
       side: "SELL",
       kind: "MARKET",
-      rounding: "nearest",
     };
   },
   stopLoss(symbol: string, qty: number, triggerPrice: number, product: Product): OrderSpec {
@@ -72,7 +70,7 @@ export const v1LongSpec = {
       side: "SELL",
       kind: "STOPLOSS_MARKET",
       triggerPrice,
-      rounding: "nearest",
+      triggerRounding: "nearest",
     };
   },
   target(symbol: string, qty: number, limitPrice: number, product: Product): OrderSpec {
@@ -85,7 +83,7 @@ export const v1LongSpec = {
       side: "SELL",
       kind: "LIMIT",
       limitPrice,
-      rounding: "nearest",
+      limitRounding: "nearest",
     };
   },
 };

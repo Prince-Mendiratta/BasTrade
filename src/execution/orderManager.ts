@@ -207,7 +207,16 @@ export class OrderManager {
 
     // LONG: stop below / target above the fill. SHORT: stop above / target below (side.ts).
     const { slLevel, targetLevel } = protectiveLevels(pos.side, fillPrice, pos.slPct, pos.targetPct);
-    const leg = { symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side };
+    // Route every protective order by the POSITION's persisted mode — never a fresh lookup — so
+    // a global_paper_mode flip between entry and fill cannot move a live position's protection
+    // to paper (leaving it naked at the broker) or a paper position's protection to live.
+    const leg = {
+      symbol: pos.symbol,
+      qty: pos.qty,
+      product: pos.product,
+      positionSide: pos.side,
+      mode: pos.mode,
+    };
 
     // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked position → flatten.
     let sl: { orderId: OrderId; price: number };
@@ -385,16 +394,19 @@ export class OrderManager {
    */
   private async flatten(pos: PositionRecord, fillPrice: number, why: string): Promise<void> {
     const closedAt = this.now();
+    let flattenOrderId: OrderId | null = null;
     try {
-      await this.broker.placeOrder(
+      const placed = await this.broker.placeOrder(
         this.policy.flatten({
           symbol: pos.symbol,
           qty: pos.qty,
           product: pos.product,
           positionSide: pos.side,
+          mode: pos.mode, // the position's lane, never a fresh lookup
           ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
         }),
       );
+      flattenOrderId = placed.orderId;
     } catch (e) {
       auditRepo.append(
         this.db,
@@ -406,7 +418,8 @@ export class OrderManager {
     }
     // Record the position closed (protect_failed) regardless of the SELL outcome so it never
     // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
-    positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt);
+    // Persist the flatten order id so the reconciler settles THIS row from THIS order's fill.
+    positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt, flattenOrderId);
     auditRepo.append(
       this.db,
       "order",

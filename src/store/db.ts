@@ -61,6 +61,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "side", def: "TEXT NOT NULL DEFAULT 'LONG'" },
   { table: "symbols", column: "allow_long", def: "INTEGER NOT NULL DEFAULT 1" },
   { table: "symbols", column: "allow_short", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Batch B review — the protect_failed row's own flatten order (settlement by id).
+  { table: "positions", column: "flatten_order_id", def: "TEXT" },
 ];
 
 /**
