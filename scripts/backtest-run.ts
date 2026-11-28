@@ -1,12 +1,13 @@
 // Batch B3.3 / B3.4 — One-off backtest runner CLI (NOT wired into the production server).
 //
-// Replays the KK-strategy confirmed-BUY (Condition 3) signals through the SAME pure decide()
+// Replays the KK-strategy confirmed-BUY (Condition 3) and — since Batch B — confirmed-SELL
+// (Condition 4, opens a SHORT) signals through the SAME pure decide()
 // engine the live system uses, simulates BasTrade's locked 1% SL / 2% target exits (+ EOD
 // square-off) over the REAL 1-minute Angel candles, and prints a system-vs-strategy report to
 // the console + a markdown/JSON artifact.
 //
 // B3.4 — DATE RANGE: pass --from / --to (or --date for a single day) and the runner replays each
-// in-window trading day that has >= 1 BUY signal with FRESH day-state (capital re-confirmed,
+// in-window trading day that has >= 1 entry signal with FRESH day-state (capital re-confirmed,
 // daily-loss-halt off, lockout cleared, no overnight positions) — exactly like live MIS EOD
 // square-off — then aggregates across days (cross-day equity-curve drawdown, per-day-tagged
 // trade rows). Days with no signals fetch no candles; a day's candle-fetch failure is logged +
@@ -23,7 +24,7 @@
 //   4. For each symbol, fetch the day's 1-minute candles via fetchDayCandles (B1). On failure,
 //      print a clear, actionable error (the likely culprit is the unconfirmed CANDLE_DATA_PATH
 //      / interval-token constant in src/broker/candles.ts).
-//   5. Parse the trade-list export (B3.1) → long-only BUY signals + the strategy baseline.
+//   5. Parse the trade-list export (B3.1) → BUY/SELL entry signals (per --sides) + the strategy baseline.
 //   6. Run the replay (B2) with the trader-confirmed config (1% SL / 2% TP, the per-symbol qty).
 //   7. Build + render the report (B3.2) to the console and write artifacts under ./data/backtest/.
 //
@@ -34,6 +35,8 @@
 //     --trades ./data/backtest/reliance-trades.csv \
 //     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
 //     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest] \
+//     [--sides both|long|short] \ # which directions to replay (default both; each symbol gets
+//                                  #   allowLong/allowShort to match, MIS)
 //     [--fetch-delay-ms 1500]   # pace per-day candle fetches under SmartAPI's rate limit
 //
 //   Multiple symbols: --symbols "RELIANCE,INFY" with --trades "reliance.csv,infy.csv" (one
@@ -52,7 +55,7 @@ import { generateSession } from "../src/broker/session.ts";
 import { totp } from "../src/broker/totp.ts";
 import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
 import { fetchDayCandles, CANDLE_DATA_PATH, type Candle, type CandleInterval } from "../src/broker/candles.ts";
-import { parseTradeList, type DroppedShort, type StrategyTrade } from "../src/backtest/ingest.ts";
+import { parseTradeList, type DroppedShort, type SideFilter, type StrategyTrade } from "../src/backtest/ingest.ts";
 import { type BacktestSignal } from "../src/backtest/replay.ts";
 import { istDateOf, replayMultiDay, type DayCandleFetch } from "../src/backtest/multiday.ts";
 import {
@@ -61,7 +64,7 @@ import {
   renderReportMarkdown,
   type BacktestReport,
 } from "../src/backtest/report.ts";
-import { roundTripCost } from "../src/backtest/costs.ts";
+import { tradeCost } from "../src/backtest/costs.ts";
 import type { ReplayResult } from "../src/backtest/replay.ts";
 import type { Settings, SymbolConfig } from "../src/engine/types.ts";
 
@@ -79,7 +82,8 @@ function dayPnls(result: ReplayResult | null): { trades: number; gross: number; 
     if (o.kind !== "trade") continue;
     trades += 1;
     gross += o.pnl;
-    const cost = roundTripCost({ buyValue: o.entryPrice * o.qty, sellValue: o.exitPrice * o.qty }).total;
+    // Side-aware legs: a short's STT is on its entry sell, its stamp duty on the buy-back.
+    const cost = tradeCost(o.side ?? "LONG", o.entryPrice, o.exitPrice, o.qty).total;
     net += o.pnl - cost;
   }
   return { trades, gross, net };
@@ -103,6 +107,8 @@ interface Args {
   out: string;
   /** Pause (ms) before each candle fetch to stay under SmartAPI's historical rate limit. */
   fetchDelayMs: number;
+  /** Batch B — which directions to replay. */
+  sides: SideFilter;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -132,6 +138,10 @@ function parseArgs(argv: readonly string[]): Args {
   if (from > to) {
     fail(`--from (${from}) must be on or before --to (${to}).`);
   }
+  const sidesRaw = (m.get("sides") ?? "both").toLowerCase();
+  if (sidesRaw !== "both" && sidesRaw !== "long" && sidesRaw !== "short") {
+    fail(`--sides must be one of both | long | short (got "${sidesRaw}").`);
+  }
   if (trades.length !== symbols.length) {
     fail(
       `--trades count (${trades.length}) must match --symbols count (${symbols.length}); ` +
@@ -158,6 +168,7 @@ function parseArgs(argv: readonly string[]): Args {
     // ~3 fast requests then HTTP 403). Pace the per-day fetches; default 1500ms keeps a multi-day
     // run under the limit. Set 0 to disable (e.g. a single-day run).
     fetchDelayMs: num(m.get("fetch-delay-ms"), 1500),
+    sides: sidesRaw as SideFilter,
   };
 }
 
@@ -232,6 +243,7 @@ async function main(): Promise<void> {
     const tradesPath = args.trades[i]!;
 
     // Per-symbol config: trader-confirmed 1% SL / 2% target, MIS, with the supplied qty + band.
+    // Batch B — the side switches follow --sides (shorts require MIS, which this config is).
     configsBySymbol[symbol] = {
       symbol,
       enabled: true,
@@ -242,6 +254,8 @@ async function main(): Promise<void> {
       bandLowerPct: args.band,
       bandUpperPct: args.band,
       paperMode: false,
+      allowLong: args.sides !== "short",
+      allowShort: args.sides !== "long",
     };
 
     // Parse this symbol's trade list (B3.1).
@@ -253,19 +267,23 @@ async function main(): Promise<void> {
     }
     let parsed;
     try {
-      parsed = parseTradeList(csv, { secret: config.webhookSecret, symbol });
+      parsed = parseTradeList(csv, { secret: config.webhookSecret, symbol, sides: args.sides });
     } catch (e) {
       fail(`trade-list parse failed for ${symbol} ("${tradesPath}"): ${msgOf(e)}`);
     }
 
-    // Window everything to [from, to]: BUY signals by their entry day, strategy baseline by its
+    // Window everything to [from, to]: entry signals by their entry day, strategy baseline by its
     // entry day, dropped shorts by their entry day.
     const winSignals = parsed.signals.filter((s) => inWindow(istDateOf(s.barTime), args.from, args.to));
     const winStrat = parsed.strategyTrades.filter((t) => inWindow(istDateOf(t.entryTime), args.from, args.to));
     const winShorts = parsed.droppedShorts.filter((d) => d.entryTime !== "" && inWindow(istDateOf(d.entryTime), args.from, args.to));
+    const winBuys = winSignals.filter((s) => s.action === "BUY").length;
+    const winSells = winSignals.length - winBuys;
     console.log(
-      `[backtest] ${symbol}: ${parsed.longCount} long entries / ${parsed.shortsDropped} shorts total; ` +
-        `in window [${rangeLabel}]: ${winSignals.length} long, ${winShorts.length} short.`,
+      `[backtest] ${symbol}: ${parsed.longCount} long + ${parsed.shortCount} short entries kept ` +
+        `(sides=${args.sides}; dropped: ${parsed.longsDropped} long, ${parsed.shortsDropped} short); ` +
+        `in window [${rangeLabel}]: ${winBuys} BUY, ${winSells} SELL signal(s)` +
+        (winShorts.length > 0 ? `, ${winShorts.length} short(s) excluded.` : "."),
     );
     allSignals = allSignals.concat(winSignals);
     strategyTrades.push(...winStrat);
@@ -286,11 +304,12 @@ async function main(): Promise<void> {
   };
   console.log(
     `[backtest] settings: capital=${args.capital} max-open=${args.maxOpen} ` +
-      `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"})`,
+      `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"}) ` +
+      `sides=${args.sides}`,
   );
 
   // 5. Run the date-range replay (B3.4): one fresh-state single-day replay() per in-window day
-  //    with >= 1 BUY signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
+  //    with >= 1 entry signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
   //    failure is logged + counted and that day's symbol is skipped (the run never aborts).
   console.log(
     `[backtest] replaying through decide() across in-window trading days (fetch pacing ${args.fetchDelayMs}ms)`,
@@ -359,6 +378,7 @@ async function main(): Promise<void> {
     date: rangeLabel,
     symbols: args.symbols,
     maxDailyLoss: args.maxDailyLoss,
+    sides: args.sides,
   });
 
   // 6. Console output + artifacts.

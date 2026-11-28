@@ -1,7 +1,8 @@
 // Batch B2 — Replay harness around the pure decide() engine (ADDITIVE, read-only).
 //
 // "Live trading and backtest replay are two adapters around the same engine" (CLAUDE.md).
-// This module is the BACKTEST adapter: given time-ordered BUY signals + per-symbol 1-minute
+// This module is the BACKTEST adapter: given time-ordered entry signals (BUY = open a LONG,
+// SELL = open a SHORT, Batch B) + per-symbol 1-minute
 // candles + settings + per-symbol config, it reproduces what BasTrade WOULD have done — the
 // entries it would take, the skips (with the engine's exact reason), the SL/target/EOD exits
 // it would book, and the resulting day-state. It calls the REAL `decide()` UNCHANGED and
@@ -25,8 +26,10 @@
 //
 // ── Mirrored orderManager.ts semantics (the engine is pure; bookkeeping lives here) ──────
 // onEntryFilled:   deployedCapital += qty*fill ; tradesCount += 1 ;
-//                  slPrice  = fill*(1 - slPct/100) ; targetPrice = fill*(1 + targetPct/100).
-// onProtectiveFilled: pnl = (exit - entry)*qty ; cost = entry*qty ;
+//                  LONG  slPrice = fill*(1 - slPct/100) ; targetPrice = fill*(1 + targetPct/100)
+//                  SHORT slPrice = fill*(1 + slPct/100) ; targetPrice = fill*(1 - targetPct/100)
+//                  (both via src/engine/side.ts — the same helper the order manager uses).
+// onProtectiveFilled: pnl = LONG (exit - entry)*qty | SHORT (entry - exit)*qty ; cost = entry*qty ;
 //                  deployedCapital -= cost ; realizedPnl += pnl ;
 //                  halted ||= (maxDailyLoss > 0 && realizedPnl <= -maxDailyLoss) ;
 //                  on a STOP-LOSS exit add the symbol to the day lockout (a TARGET does not).
@@ -37,11 +40,13 @@
 // false in the input. See the WHERE-THE-MIRROR-COULD-DRIFT note at the bottom of the file.
 
 import { decide } from "../engine/decide.ts";
+import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import type {
   Decision,
   DayState,
   MarketContext,
   OpenPosition,
+  PositionSide,
   Settings,
   Signal,
   SymbolConfig,
@@ -49,7 +54,8 @@ import type {
 import type { Candle } from "../broker/candles.ts";
 
 /**
- * A BUY signal to replay. Mirrors the on-the-wire {@link Signal} minus the runtime LTP — the
+ * An entry signal to replay (BUY = open a LONG, SELL = open a SHORT). Mirrors the on-the-wire
+ * {@link Signal} minus the runtime LTP — the
  * harness derives the market LTP from candles. `barTime` doubles as the dedup key component
  * AND the virtual clock / candle-lookup key, so it MUST be a parseable timestamp (ISO with an
  * IST offset, matching the candle timestamps, e.g. "2026-05-22T10:00:00+05:30").
@@ -59,7 +65,7 @@ export interface BacktestSignal {
   symbol: string;
   price: number;
   barTime: string;
-  action: "BUY";
+  action: "BUY" | "SELL";
   strategyId?: string | null;
 }
 
@@ -70,6 +76,8 @@ export interface TradeOutcome {
   kind: "trade";
   decision: Decision; // the PLACE decision decide() returned
   symbol: string;
+  /** Batch B — LONG (BUY entry) or SHORT (SELL entry). Absent (hand-built outcomes) = LONG. */
+  side?: PositionSide;
   qty: number;
   entryTime: string; // signal barTime (MARKET fill on the confirmed bar)
   entryPrice: number; // signal reference price (MARKET fill)
@@ -94,7 +102,7 @@ export type ReplayOutcome = TradeOutcome | SkipOutcome;
 export interface ReplayInput {
   /** Trading day "YYYY-MM-DD" (IST) — seeds the DayState.date. */
   date: string;
-  /** BUY signals to replay; processed in the given order (caller sorts chronologically). */
+  /** Entry signals (BUY/SELL) to replay; processed in the given order (caller sorts chronologically). */
   signals: readonly BacktestSignal[];
   /** Per-symbol 1-minute candles for the day, ascending by time. */
   candlesBySymbol: Readonly<Record<string, readonly Candle[]>>;
@@ -114,7 +122,7 @@ export interface ReplayResult {
 }
 
 /**
- * Replay BUY signals through the real decide() and simulate BasTrade's exits over 1-minute
+ * Replay entry signals (BUY → LONG, SELL → SHORT) through the real decide() and simulate BasTrade's exits over 1-minute
  * candles. Pure: same input → same output, no I/O.
  */
 export function replay(input: ReplayInput): ReplayResult {
@@ -158,6 +166,7 @@ export function replay(input: ReplayInput): ReplayResult {
     fill: number;
     qty: number;
     symbol: string;
+    side: PositionSide;
   }
   const active: ActiveTrade[] = [];
 
@@ -185,7 +194,7 @@ export function replay(input: ReplayInput): ReplayResult {
   };
 
   const bookExit = (a: ActiveTrade): void => {
-    const pnl = (a.exit.price - a.fill) * a.qty;
+    const pnl = realizedPnl(a.side, a.fill, a.exit.price, a.qty);
     const cost = a.fill * a.qty;
     const newRealizedPnl = day.realizedPnl + pnl;
     const halted =
@@ -258,9 +267,14 @@ export function replay(input: ReplayInput): ReplayResult {
 
     // ── PLACE → simulate the fill, pre-compute the exit, and open the position. ──
     const order = decision.order;
+    const side = positionSideFor(order.side);
     const fill = bs.price; // MARKET fill on the confirmed bar = the signal reference price
-    const slPrice = fill * (1 - order.slPct / 100);
-    const targetPrice = fill * (1 + order.targetPct / 100);
+    const { slLevel: slPrice, targetLevel: targetPrice } = protectiveLevels(
+      side,
+      fill,
+      order.slPct,
+      order.targetPct,
+    );
 
     // Mirror onEntryFilled: deploy capital + count the trade, and open the position so the
     // one-per-symbol + max-open gates see it for any later (still-open) signal.
@@ -277,12 +291,13 @@ export function replay(input: ReplayInput): ReplayResult {
       targetPrice,
       product: order.product,
       openedAt: now,
+      side,
     };
     openPositions.push(position);
 
     // Walk candles to the first level touched (or EOD square-off). The exit is deterministic
     // from the candles, so we compute it now and BOOK it later when the clock reaches it.
-    const exit = walkToExit(candles, now, slPrice, targetPrice, trailingEndMin, fill);
+    const exit = walkToExit(candles, now, side, slPrice, targetPrice, trailingEndMin, fill);
 
     // Reserve this trade's outcome slot (exit fields filled in at booking time).
     const outcomeIndex = outcomes.length;
@@ -290,6 +305,7 @@ export function replay(input: ReplayInput): ReplayResult {
       kind: "trade",
       decision,
       symbol: order.symbol,
+      side,
       qty: order.qty,
       entryTime: bs.barTime,
       entryPrice: fill,
@@ -308,6 +324,7 @@ export function replay(input: ReplayInput): ReplayResult {
       fill,
       qty: order.qty,
       symbol: order.symbol,
+      side,
     });
   }
 
@@ -334,8 +351,13 @@ interface ExitResult {
  * ── Intrabar tie-break (DOCUMENTED ASSUMPTION) ──────────────────────────────────────────
  * When a single 1-minute candle's [low, high] spans BOTH the stop-loss and the target, we
  * cannot know the intrabar order of ticks, so we resolve CONSERVATIVELY as **stop-loss
- * first** (the worse outcome for a long). This understates wins and overstates losses in the
- * rare straddle case — deliberately pessimistic so the backtest never flatters the system.
+ * first** (the worse outcome, for either side). This understates wins and overstates losses in
+ * the rare straddle case — deliberately pessimistic so the backtest never flatters the system.
+ *
+ * Side mirror (Batch B): a LONG's stop is hit when the candle LOW reaches it and its target
+ * when the HIGH does; a SHORT's stop (above the fill) is hit when the HIGH reaches it and its
+ * target (below the fill) when the LOW does. The EOD square-off (sell-out for a long, buy-back
+ * for a short) is at the last in-session close either way.
  *
  * The entry candle (the bar at the signal minute) IS eligible to exit: a MARKET fill on that
  * bar can still hit a protective level later within the same minute.
@@ -343,6 +365,7 @@ interface ExitResult {
 function walkToExit(
   candles: readonly Candle[],
   entryTime: Date,
+  side: PositionSide,
   slPrice: number,
   targetPrice: number,
   tradingEndMin: number,
@@ -360,8 +383,8 @@ function walkToExit(
 
     lastInSession = c;
 
-    const hitsSl = c.low <= slPrice;
-    const hitsTarget = c.high >= targetPrice;
+    const hitsSl = side === "SHORT" ? c.high >= slPrice : c.low <= slPrice;
+    const hitsTarget = side === "SHORT" ? c.low <= targetPrice : c.high >= targetPrice;
     if (hitsSl) {
       // Tie-break: if BOTH levels are inside this candle, stop-loss wins (conservative).
       return { reason: "stop_loss", price: slPrice, time: c.timestamp };

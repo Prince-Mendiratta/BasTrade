@@ -203,7 +203,11 @@ describe("replay — SHORT entries", () => {
     const r = replay(
       input({
         signals: [sig("BUY", "10:00"), sig("SELL", "10:01")],
-        candlesBySymbol: { AAA: [candle("10:00", 100, 100.5, 99.5, 100), candle("10:01", 100, 100.5, 99.5, 100)] },
+        // The 15:15 candle keeps the long open past 10:01 (the replay books EOD at the LAST
+        // in-session candle, so without it the long would "square off" at 10:01).
+        candlesBySymbol: {
+          AAA: [candle("10:00", 100, 100.5, 99.5, 100), candle("10:01", 100, 100.5, 99.5, 100), candle("15:15", 100, 100.5, 99.5, 100)],
+        },
       }),
     );
     const skip = r.outcomes[1]!;
