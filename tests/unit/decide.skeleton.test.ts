@@ -3,7 +3,7 @@
 //
 // Covers ONLY the skeleton branches of decide():
 //   1. bad secret            → SKIP bad_secret
-//   2. non-BUY action        → SKIP bad_action
+//   2. unknown action        → SKIP bad_action (BUY and SELL are both valid since Batch B)
 //   3. missing/disabled cfg  → SKIP symbol_not_allowed
 //   4. otherwise             → PLACE with the configured OrderIntent
 //
@@ -81,9 +81,10 @@ describe("decide (skeleton)", () => {
     expect(d).toEqual({ type: "SKIP", reason: "bad_secret" });
   });
 
-  it("SKIP bad_action when action is not BUY", () => {
-    // Cast through unknown: v1 only types BUY, but the wire may carry anything.
-    const signal = { ...baseSignal, action: "SELL" } as unknown as Signal;
+  it("SKIP bad_action when action is not BUY or SELL", () => {
+    // Cast through unknown: the engine types BUY | SELL, but the wire may carry anything.
+    // (Batch B: SELL is now a valid action — it opens a SHORT — so use an unknown action.)
+    const signal = { ...baseSignal, action: "EXIT" } as unknown as Signal;
     const d = decide(signal, baseMarket, baseConfig, baseSettings, [], baseDay);
     expect(d).toEqual({ type: "SKIP", reason: "bad_action" });
   });

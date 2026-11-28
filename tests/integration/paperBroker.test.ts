@@ -137,7 +137,9 @@ describe("PaperBroker — STOPLOSS_MARKET + LIMIT fills (I.2)", () => {
   });
   afterEach(() => db.close());
 
-  it("SL at trigger=2475 does NOT fill at 2490 / 2476; fills at 2474 at trigger − slippage", async () => {
+  // Batch B fill model: a stop fills adverse to the WORSE of trigger and LTP (gap-aware), so a
+  // tick AT the trigger fills at trigger − slip and a tick through it (2474) at ltp − slip.
+  it("SL at trigger=2475 does NOT fill at 2490 / 2476; fills at the trigger at trigger − slippage", async () => {
     const broker = makeBroker({ db, ltpSource: ltp });
     const fills: OrderUpdate[] = [];
     broker.onOrderUpdate((u) => {
@@ -152,15 +154,30 @@ describe("PaperBroker — STOPLOSS_MARKET + LIMIT fills (I.2)", () => {
     await flush();
     expect(fills.length).toBe(0);
 
-    // Crossed → fill at trigger − slippage.
-    ltp.setLtp("RELIANCE", 2474);
+    // Touched exactly → fill at trigger − slippage.
+    ltp.setLtp("RELIANCE", 2475);
     await flush();
     expect(fills.length).toBe(1);
     expect(fills[0]!.orderId).toBe(orderId);
     expect(fills[0]!.avgPrice).toBeCloseTo(2475 - SLIPPAGE, 8);
   });
 
-  it("LIMIT at 2550 does NOT fill at 2540; fills at 2551 at limit + slippage", async () => {
+  it("SL at trigger=2475 gapped through by a 2474 tick fills at ltp − slippage (gap-aware)", async () => {
+    const broker = makeBroker({ db, ltpSource: ltp });
+    const fills: OrderUpdate[] = [];
+    broker.onOrderUpdate((u) => {
+      fills.push(u);
+    });
+    await broker.placeStopLoss("RELIANCE", 10, 2475, "MIS");
+    ltp.setLtp("RELIANCE", 2474);
+    await flush();
+    expect(fills.length).toBe(1);
+    expect(fills[0]!.avgPrice).toBeCloseTo(2474 - SLIPPAGE, 8);
+  });
+
+  // Batch B fill model: a limit order never fills better than its limit (v1 filled at
+  // limit + slippage, i.e. in the trader's favour — a confirmed bug).
+  it("LIMIT at 2550 does NOT fill at 2540; a 2551 tick fills AT the limit (2550)", async () => {
     const broker = makeBroker({ db, ltpSource: ltp });
     const fills: OrderUpdate[] = [];
     broker.onOrderUpdate((u) => {
@@ -176,7 +193,7 @@ describe("PaperBroker — STOPLOSS_MARKET + LIMIT fills (I.2)", () => {
     await flush();
     expect(fills.length).toBe(1);
     expect(fills[0]!.orderId).toBe(orderId);
-    expect(fills[0]!.avgPrice).toBeCloseTo(2550 + SLIPPAGE, 8);
+    expect(fills[0]!.avgPrice).toBe(2550);
   });
 });
 

@@ -6,6 +6,15 @@
 // stateful DB insert and lives in the webhook (Task 1.3). Every other step is here, in
 // order — and the ordering matters: a SKIP returns immediately, so an earlier gate
 // shadows every later one.
+//
+// Batch B (v2) — long AND short entries. BUY opens a LONG, SELL opens a SHORT. Final order:
+//    1 bad_secret · 2 bad_action · (3 idempotency, webhook) · 4 symbol_not_allowed ·
+//    4a short_requires_mis · 4b side_not_allowed · 5 stopped_out_today ·
+//    6 capital_not_confirmed · 7 kill_switch_off · 8 outside_hours · 9 position_exists ·
+//   10 max_positions · 11 daily_loss_halt · 12 outside_price_band · 13 insufficient_capital
+// The two side gates sit right after the symbol gate (they are static properties of the
+// symbol's configuration) and before the day lockout. short_requires_mis runs BEFORE
+// side_not_allowed so a SELL on a CNC symbol always reports the more specific reason.
 
 import type { DecideFn } from "./types.ts";
 
@@ -43,10 +52,12 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "bad_secret" };
   }
 
-  // 2. Direction gate — v1 is long-only, entry-only; only BUY is accepted.
-  if (signal.action !== "BUY") {
+  // 2. Direction gate — entry-only: BUY opens a LONG, SELL opens a SHORT. Anything else
+  //    (including an "exit"/"close" verb) is rejected. TradingView never sends exits.
+  if (signal.action !== "BUY" && signal.action !== "SELL") {
     return { type: "SKIP", reason: "bad_action" };
   }
+  const isShort = signal.action === "SELL";
 
   // 3. Idempotency — handled statefully in the webhook (Task 1.3), not in the pure engine.
 
@@ -55,7 +66,20 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "symbol_not_allowed" };
   }
 
-  // 5. Re-entry lock — a stop-loss exit today bars re-entry (target exits do not).
+  // 4a. Shorts are intraday (MIS) only — a delivery (CNC) short cannot be carried overnight.
+  if (isShort && symbolConfig.product !== "MIS") {
+    return { type: "SKIP", reason: "short_requires_mis" };
+  }
+
+  // 4b. Per-symbol side switches. Absent allowLong = ON (existing symbols keep trading long);
+  //     absent allowShort = OFF (fail-safe — shorts are enabled symbol by symbol).
+  const sideAllowed = isShort ? symbolConfig.allowShort === true : symbolConfig.allowLong !== false;
+  if (!sideAllowed) {
+    return { type: "SKIP", reason: "side_not_allowed" };
+  }
+
+  // 5. Re-entry lock — a stop-loss exit today bars re-entry (target exits do not). The lock
+  //    is per SYMBOL, regardless of side: a stopped-out short also blocks a long, and vice versa.
   if (day.stoppedOutToday.includes(symbolConfig.symbol)) {
     return { type: "SKIP", reason: "stopped_out_today" };
   }
@@ -78,7 +102,8 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "outside_hours" };
   }
 
-  // 9. One position per symbol — never stack into an existing open position.
+  // 9. One position per symbol, EITHER side — never stack, and an opposite alert never
+  //    closes or reverses an open position (SELL is not "close my long").
   if (openPositions.some((p) => p.symbol === symbolConfig.symbol)) {
     return { type: "SKIP", reason: "position_exists" };
   }
@@ -103,7 +128,8 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "outside_price_band" };
   }
 
-  // 13. Capital fit — qty × LTP must fit the remaining (un-deployed) capital.
+  // 13. Capital fit — qty × LTP must fit the remaining (un-deployed) capital. Same rule for a
+  //     short: the notional it opens is charged against capital exactly like a long.
   const cost = symbolConfig.qty * market.ltp;
   const remaining = settings.totalCapital - day.deployedCapital;
   if (cost > remaining) {
@@ -128,7 +154,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     type: "PLACE",
     order: {
       symbol: symbolConfig.symbol,
-      side: "BUY",
+      side: signal.action,
       qty: symbolConfig.qty,
       product: symbolConfig.product,
       slPct: symbolConfig.slPct,

@@ -271,9 +271,10 @@ describe("observability — webhook + /api/metrics integration (H.4)", () => {
   });
 
   it("(d) an order-place error increments errors_total", async () => {
-    // Patch the broker to make the next placeMarketBuy throw.
-    const original = broker.placeMarketBuy.bind(broker);
-    broker.placeMarketBuy = async () => {
+    // Patch the broker to make the next entry placement throw. (Batch B: the order manager
+    // places every order through the Broker.placeOrder(spec) seam.)
+    const original = broker.placeOrder.bind(broker);
+    broker.placeOrder = async () => {
       throw new Error("broker boom");
     };
     try {
@@ -285,7 +286,7 @@ describe("observability — webhook + /api/metrics integration (H.4)", () => {
     } catch {
       // If the route bubbles (test app behaviour), the metric increment still happens.
     } finally {
-      broker.placeMarketBuy = original;
+      broker.placeOrder = original;
     }
     expect(getMetrics().snapshot().errors_total).toBeGreaterThanOrEqual(1);
   });

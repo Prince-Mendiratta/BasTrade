@@ -3,7 +3,8 @@
 // Two read-only endpoints (both gated by the dashboard session middleware in webhook.ts):
 //
 //   GET /api/reports/system?from=&to=&mode=             → operator-health snapshot
-//   GET /api/reports/strategy?from=&to=&mode=&symbol=&strategyId=  → per-group P&L rows
+//   GET /api/reports/strategy?from=&to=&mode=&symbol=&strategyId=&side=  → per-group P&L rows
+//                                                                    (+ bySide long/short/total)
 //
 // Both accept `?format=csv` for spreadsheet export. CSV uses CRLF terminators (Excel-friendly)
 // and defensively quotes any value containing comma / quote / newline.
@@ -24,6 +25,8 @@ interface ParsedFilters {
   mode?: "paper" | "live";
   symbol?: string;
   strategyId?: string;
+  /** Batch B — LONG | SHORT (case-insensitive on the URL); anything else = both. */
+  side?: "LONG" | "SHORT";
   format: "json" | "csv";
 }
 
@@ -52,7 +55,19 @@ function parseFilters(url: URL, now: () => Date): ParsedFilters {
 
   const format = params.get("format") === "csv" ? "csv" : "json";
 
-  return { from, to, ...(mode ? { mode } : {}), ...(symbol ? { symbol } : {}), ...(strategyId ? { strategyId } : {}), format };
+  const sideRaw = (params.get("side") ?? "").toUpperCase();
+  const side: "LONG" | "SHORT" | undefined =
+    sideRaw === "LONG" || sideRaw === "SHORT" ? sideRaw : undefined;
+
+  return {
+    from,
+    to,
+    ...(mode ? { mode } : {}),
+    ...(symbol ? { symbol } : {}),
+    ...(strategyId ? { strategyId } : {}),
+    ...(side ? { side } : {}),
+    format,
+  };
 }
 
 /**
@@ -249,6 +264,7 @@ function strategyReportCsv(rows: readonly StrategySummaryRow[]): string {
     "symbol",
     "strategyId",
     "mode",
+    "side",
     "trades",
     "wins",
     "losses",
@@ -265,6 +281,7 @@ function strategyReportCsv(rows: readonly StrategySummaryRow[]): string {
     r.symbol,
     r.strategyId ?? "",
     r.mode,
+    r.side,
     r.trades,
     r.wins,
     r.losses,
@@ -278,6 +295,41 @@ function strategyReportCsv(rows: readonly StrategySummaryRow[]): string {
     r.exposureRupees,
   ]);
   return buildCsv(header, data);
+}
+
+/** Batch B — one side's headline aggregate (or the combined total). */
+export interface SideSummary {
+  trades: number;
+  wins: number;
+  losses: number;
+  /** wins / trades; 0 when trades = 0. */
+  winRate: number;
+  grossPnl: number;
+  netPnl: number;
+}
+
+/** Roll the per-group rows up into long / short / total headline numbers. */
+function summariseBySide(
+  rows: readonly StrategySummaryRow[],
+): { long: SideSummary; short: SideSummary; total: SideSummary } {
+  const acc = (pick: (r: StrategySummaryRow) => boolean): SideSummary => {
+    const sel = rows.filter(pick);
+    const trades = sel.reduce((a, r) => a + r.trades, 0);
+    const wins = sel.reduce((a, r) => a + r.wins, 0);
+    return {
+      trades,
+      wins,
+      losses: sel.reduce((a, r) => a + r.losses, 0),
+      winRate: trades > 0 ? wins / trades : 0,
+      grossPnl: sel.reduce((a, r) => a + r.grossPnl, 0),
+      netPnl: sel.reduce((a, r) => a + r.netPnl, 0),
+    };
+  };
+  return {
+    long: acc((r) => r.side === "LONG"),
+    short: acc((r) => r.side === "SHORT"),
+    total: acc(() => true),
+  };
 }
 
 // ── Public entry ─────────────────────────────────────────────────────────────
@@ -319,6 +371,7 @@ export function handleReportsApi(req: Request, deps: ReportsDeps): Response | nu
       ...(filters.mode ? { mode: filters.mode } : {}),
       ...(filters.symbol ? { symbol: filters.symbol } : {}),
       ...(filters.strategyId ? { strategyId: filters.strategyId } : {}),
+      ...(filters.side ? { side: filters.side } : {}),
     });
     if (filters.format === "csv") {
       return new Response(strategyReportCsv(rows), {
@@ -326,7 +379,7 @@ export function handleReportsApi(req: Request, deps: ReportsDeps): Response | nu
         headers: { "content-type": "text/csv; charset=utf-8" },
       });
     }
-    return Response.json({ rows });
+    return Response.json({ rows, bySide: summariseBySide(rows) });
   }
 
   return new Response("Not found", { status: 404 });

@@ -23,6 +23,8 @@ import type {
   BrokerPosition,
   LtpSource,
   OrderId,
+  OrderSpec,
+  PlacedOrder,
   OrderUpdate,
   OrderUpdateHandler,
   ProtectiveOrderResult,
@@ -87,6 +89,19 @@ export class RoutingBroker implements Broker {
   }
 
   // ── Symbol-routed methods ─────────────────────────────────────────────────
+
+  /**
+   * Batch B — the single order-construction seam. `spec.mode` is authoritative whenever present:
+   * an entry carries the gauntlet's lane (K.3) and a stop / target / flatten carries the
+   * POSITION's persisted mode, so a global_paper_mode flip can never move a position's
+   * protection to the other lane. Only a spec without a mode (legacy callers) falls back to a
+   * fresh resolveMode read.
+   */
+  placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    const lane = spec.mode ?? this.resolveMode(spec.symbol);
+    const broker = lane === "paper" ? this.paper : this.live;
+    return broker.placeOrder(spec);
+  }
 
   placeMarketBuy(
     symbol: string,

@@ -147,6 +147,15 @@ function parseStrategyId(raw: unknown): StrategyIdParse {
   return { kind: "ok", value: raw };
 }
 
+/**
+ * Batch B — `action` is case-insensitive on the wire: "buy" / " Sell " normalise to BUY / SELL
+ * BEFORE the idempotency key is built and before decide() sees it. Anything else is passed
+ * through verbatim so decide() rejects it as bad_action (and the audit shows what arrived).
+ */
+function normaliseAction(raw: unknown): unknown {
+  return typeof raw === "string" ? raw.trim().toUpperCase() : raw;
+}
+
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
 function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
@@ -155,8 +164,8 @@ function parseSignal(body: unknown, strategyId: string | null): Signal {
     symbol: typeof b.symbol === "string" ? b.symbol : "",
     price: typeof b.price === "number" ? b.price : Number(b.price ?? 0),
     barTime: typeof b.barTime === "string" ? b.barTime : String(b.barTime ?? ""),
-    // decide() validates this; cast keeps the wire value (e.g. "SELL") for the gate.
-    action: b.action as "BUY",
+    // decide() validates this (BUY | SELL); the cast keeps any other wire value for the gate.
+    action: normaliseAction(b.action) as Signal["action"],
     strategyId,
   };
 }
@@ -214,7 +223,8 @@ export function createApp(deps: AppDeps): App {
     log.info("webhook_in", { symbol: signal.symbol, barTime: signal.barTime });
 
     // Idempotency gate (§7 step 3) — the one STATEFUL step, kept out of the pure engine.
-    // Key = symbol+action+barTime. Atomic INSERT OR IGNORE; a duplicate short-circuits
+    // Key = symbol+action+barTime, with the NORMALISED action (BUY and SELL on the same bar are
+    // distinct keys; "sell" and "SELL" are the same key). Atomic INSERT OR IGNORE; a duplicate short-circuits
     // here WITHOUT calling decide() or the broker.
     const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
     if (!idempotencyRepo.tryInsert(db, idemKey)) {
@@ -314,7 +324,8 @@ export function createApp(deps: AppDeps): App {
     // the FINAL row of this lifecycle and carries the latency.
     auditRepo.append(db, "decision", auditPayload, decision.type, null);
 
-    // PLACE: place the MARKET BUY and record a `pending` position. The fill (and the
+    // PLACE: place the entry (BUY for a long, SELL for a short — order type per the order-type
+    // policy) and record a `pending` position. The fill (and the
     // protective OCO placement that depends on its price) arrives later via the broker's
     // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
     let entryOrderId: string;

@@ -6,10 +6,74 @@
  * only trading intent.
  */
 
-import type { Product } from "../engine/types.ts";
+import type { PositionSide, Product } from "../engine/types.ts";
 
 /** Opaque string alias for a broker-assigned order id. */
 export type OrderId = string;
+
+// ── Order construction seam (Batch B) ─────────────────────────────────────────────────
+// Every order the system places is described by ONE broker-neutral OrderSpec, produced by the
+// order-type policy (src/execution/orderPolicy.ts) and executed by Broker.placeOrder. Brokers
+// translate a spec verbatim — they never decide WHICH order type to use. That is the seam that
+// lets an order-type change (e.g. MARKET → LIMIT, SL-M → SL-Limit) be a policy-only edit.
+
+/** Transaction side of a single order (not the position's side). */
+export type OrderSide = "BUY" | "SELL";
+
+/** Why the order exists in a position's lifecycle. */
+export type OrderPurpose = "entry" | "stop" | "target" | "flatten";
+
+/** Exchange order type. Mirrors SmartAPI's `ordertype` enum. */
+export type OrderKind = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";
+
+/**
+ * How a live broker must snap a price to the symbol's tick. "nearest" is v1's half-up
+ * rounding; "up"/"down" are directed (see roundToTickDirected).
+ */
+export type TickRounding = "nearest" | "up" | "down";
+
+export interface OrderSpec {
+  purpose: OrderPurpose;
+  /** The side of the POSITION this order opens or protects/closes. */
+  positionSide: PositionSide;
+  symbol: string;
+  /** Positive integer share count. */
+  qty: number;
+  product: Product;
+  /** Transaction side of THIS order. */
+  side: OrderSide;
+  kind: OrderKind;
+  /** Raw trigger level (pre-tick-rounding). Required for STOPLOSS_*; absent otherwise. */
+  triggerPrice?: number;
+  /** Raw limit price (pre-tick-rounding). Required for LIMIT / STOPLOSS_LIMIT; absent otherwise. */
+  limitPrice?: number;
+  /**
+   * Tick-rounding direction a live broker applies to `triggerPrice`. Absent = "nearest" (v1).
+   * Separate from `limitRounding` so an SL-Limit can round its trigger and limit independently.
+   */
+  triggerRounding?: TickRounding;
+  /** Tick-rounding direction a live broker applies to `limitPrice`. Absent = "nearest" (v1). */
+  limitRounding?: TickRounding;
+  /**
+   * The routing lane this order belongs to. RoutingBroker honours it; concrete brokers ignore it.
+   *   • entry — K.3: the lane the gauntlet evaluated against.
+   *   • stop / target / flatten — the POSITION's persisted mode, so a global_paper_mode flip
+   *     between entry and fill can never send a live position's protection to paper (or a
+   *     paper position's to live).
+   * Absent → RoutingBroker resolves the symbol's current lane (legacy callers only).
+   */
+  mode?: "paper" | "live";
+}
+
+/**
+ * What the broker accepted. Prices are the ones the broker actually HOLDS (tick-rounded by
+ * the live adapter), so the DB persists reality rather than the raw float level.
+ */
+export interface PlacedOrder {
+  orderId: OrderId;
+  triggerPrice?: number;
+  limitPrice?: number;
+}
 
 /**
  * Result of placing a protective order. We return the price the broker actually HOLDS,
@@ -40,6 +104,12 @@ export interface OrderUpdate {
   status: OrderUpdateStatus;
   /** Average traded price on a FILLED update; absent/0 otherwise. */
   avgPrice?: number;
+  /**
+   * Batch B — set by PaperBroker's end-of-day square-off so the order manager books the
+   * resulting close as exit_reason 'eod' (no lockout) rather than by which protective order
+   * happened to be force-filled. Absent on ordinary fills.
+   */
+  exitReason?: "eod";
 }
 
 /** A subscriber invoked for every order update. */
@@ -56,9 +126,12 @@ export type OrderUpdateHandler = (update: OrderUpdate) => void | Promise<void>;
  */
 export interface BrokerPosition {
   symbol: string;
+  /** Always positive — the absolute share count. */
   qty: number;
   product: Product;
   mode?: "paper" | "live";
+  /** Batch B — present ('SHORT') for a net-short position; absent means LONG. */
+  side?: PositionSide;
 }
 
 /**
@@ -119,6 +192,18 @@ export interface TickSource extends LtpSource {
  * getLtp is synchronous because it reads from a warm in-memory feed (no I/O on hot path).
  */
 export interface Broker {
+  /**
+   * Batch B — THE order-construction seam. Place exactly the order `spec` describes (built by
+   * the order-type policy). The order manager places every entry, stop, target and flatten
+   * through this method only. Returns the broker order id plus the (tick-rounded) prices the
+   * broker holds. Must reject a spec that lacks a price its `kind` requires.
+   */
+  placeOrder(spec: OrderSpec): Promise<PlacedOrder>;
+
+  // ── v1 LONG-only conveniences ────────────────────────────────────────────────────────
+  // Kept for tools/tests and existing callers. Each is a fixed v1 LONG spec routed through
+  // placeOrder; the order manager no longer calls them (it goes through the policy).
+
   /**
    * Place a market buy order for `qty` shares of `symbol`.
    * `qty` must be a positive integer.

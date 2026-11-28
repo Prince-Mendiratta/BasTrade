@@ -14,8 +14,11 @@ signals, applying a configurable set of risk rules, reliably, fast, and testably
 global configuration via a password-gated dashboard; daily SmartAPI session; full guardrails; an
 execution-replay backtester.
 
-**Out of scope (v1):** F&O, short-selling, exit signals from TradingView, averaging/pyramiding,
-trailing stops, multi-user accounts.
+**In scope since v2 (Batch B, decided by Prince 28 Nov 2026):** intraday (MIS) **short** entries.
+`BUY` opens a long, `SELL` opens a short; each side is switched on per symbol (short defaults OFF).
+
+**Out of scope:** F&O, delivery (CNC) short-selling, exit signals from TradingView, averaging/
+pyramiding, trailing stops, multi-user accounts.
 
 ---
 
@@ -83,7 +86,8 @@ trivially unit-testable, and the hot path is pure in-memory work (→ low latenc
 
 ## 5. The alert contract (TradingView → server)
 
-Entry-only, long-only. Minimal by design (latency + simplicity):
+Entry-only. Since v2 (Batch B) an alert opens **either** a long or a short. Minimal by design
+(latency + simplicity):
 
 ```json
 {
@@ -91,13 +95,34 @@ Entry-only, long-only. Minimal by design (latency + simplicity):
   "symbol":     "{{ticker}}",      // TradingView fills automatically
   "price":      {{close}},         // reference price for the band guard
   "barTime":    "{{time}}",        // signal bar time — the idempotency key component
-  "action":     "BUY",             // only BUY accepted in v1; anything else rejected
+  "action":     "BUY",             // BUY = open a LONG, SELL = open a SHORT (case-insensitive)
   "strategyId": "chained-lr"       // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
 }
 ```
 
+- **`BUY` opens a LONG. `SELL` opens a SHORT.** `SELL` **never** means "close my long" —
+  TradingView still never sends exits; the server manages every exit (stop, target, EOD).
+- `action` is case-insensitive on the wire (`"sell"`, `" Sell "` → `SELL`). Anything other than
+  BUY/SELL is skipped `bad_action`.
+- While a position (either side) is open on the symbol, an alert for that symbol in **either**
+  direction is skipped `position_exists`. An opposite alert never closes or reverses a position.
+- Shorts are intraday (MIS) only; each side must be enabled on the symbol (`allowLong` /
+  `allowShort`; short defaults OFF). See §7.
+
+> ### ⚠️ Wire the INDICATOR's alert conditions — NEVER strategy order-fill alerts
+>
+> Create the TradingView alerts from the **indicator's alert conditions** (KK v9):
+> **Condition 3 — BUY, breakout retest confirmed** (`"action":"BUY"`) and
+> **Condition 4 — SELL, breakdown retest confirmed** (`"action":"SELL"`).
+>
+> **Never** wire a *strategy* "order fills" alert (`{{strategy.order.action}}`). A strategy's
+> "sell" also fires when it **closes a long**, and BasTrade would read that as "open a SHORT" —
+> an unintended short position the moment the strategy exits. (The reverse also holds: a
+> strategy "buy" fires when it covers a short.)
+
 Set the TradingView alert to **"Once Per Bar Close"** so it can't repeat-fire intrabar.
-Everything else (qty, SL%, target%, band%, product) comes from per-symbol config — not the alert.
+Everything else (qty, SL%, target%, band%, product, allowed sides) comes from per-symbol config —
+not the alert.
 
 **`strategyId` (optional, Phase 4)** — a free-form attribution tag the alert can include so the
 Reports tab can group P&L per strategy. Validated at the webhook (length ≤ 32, regex `^[A-Za-z0-9_-]+$`).
@@ -114,11 +139,12 @@ configuration concern, not silently both run — the second is a `duplicate` ski
 | Sizing | fixed shares per symbol | per-symbol `qty` |
 | Stop-loss | fixed %, default **1%** | per-symbol `sl_pct` |
 | Target | fixed %, **2%** | per-symbol `target_pct` |
-| Order type | **MARKET** entry; SL-M stop; LIMIT target | Execution |
+| Order type | **MARKET** entry; SL-M stop; LIMIT target (both sides) — chosen in ONE place | `src/execution/orderPolicy.ts` |
 | Exits | SL or target hit only (+ EOD square-off for MIS) | Execution/OCO |
-| Direction | long only | engine constant |
-| Re-entry | **locked out for the day after a stop-loss** exit; a target exit may re-enter | `day_lockout` |
-| Positions | 1 per symbol + global max-open cap | `settings.max_open_positions` |
+| Direction | `BUY` → long; `SELL` → short (MIS only); per-symbol `allow_long` (default on) / `allow_short` (default **off**) | engine + `symbols` |
+| Short exits | stop = `F·(1+sl%)` (BUY SL-M), target = `F·(1−target%)` (BUY LIMIT), P&L = (entry − exit) × qty, EOD buys back | Execution/OCO |
+| Re-entry | **locked out for the day after a stop-loss** exit — per symbol, **either side** (a stopped-out short blocks a long too); a target exit may re-enter | `day_lockout` |
+| Positions | 1 per symbol (either side) + global max-open cap | `settings.max_open_positions` |
 | Max loss/day | rupee amount → halt new entries | `settings.max_daily_loss` |
 | Total capital | **re-confirmed each morning** before trading | `settings.total_capital` + `day_state.capital_confirmed` |
 | Price-band guard | per-symbol % floor/ceiling vs `price` | `band_lower_pct`, `band_upper_pct` |
@@ -127,27 +153,33 @@ configuration concern, not silently both run — the second is a `duplicate` ski
 ## 7. The decision gauntlet (in order, on every webhook)
 
 1. `secret` valid? → else **reject**
-2. `action == BUY`? → else reject
-3. **idempotency:** atomic insert of key `symbol+action+barTime`; already present? → skip (`duplicate`)
-4. symbol on allow-list **and** enabled? → else skip
-5. symbol **not** stopped-out earlier today? → else skip (`stopped_out_today`)
+2. `action` is `BUY` or `SELL`? → else reject (`bad_action`)
+3. **idempotency:** atomic insert of key `symbol+action+barTime` (normalised action); already present? → skip (`duplicate`)
+4. symbol on allow-list **and** enabled? → else skip (`symbol_not_allowed`)
+   - 4a. `SELL` on a CNC symbol? → skip (`short_requires_mis`) — shorts are intraday only
+   - 4b. this side enabled on the symbol (`allow_long` for BUY, `allow_short` for SELL)? → else skip (`side_not_allowed`)
+5. symbol **not** stopped-out earlier today (either side)? → else skip (`stopped_out_today`)
 6. today's capital **confirmed**? → else skip (`capital_not_confirmed`)
 7. kill-switch **armed**? → else skip
 8. within trading-hours window? → else skip
-9. no existing open position for this symbol? → else skip
+9. no existing open (or pending) position for this symbol, on **either** side? → else skip (`position_exists`)
 10. open-positions count < `max_open_positions`? → else skip
 11. day not halted by `max_daily_loss`? → else skip
 12. **price-band guard:** `floor = price·(1−band_lower%)`, `ceil = price·(1+band_upper%)`; in-memory LTP within `[floor, ceil]`? → else skip
 13. capital check: `qty × LTP` fits remaining `total_capital`? → else skip
-14. → **PLACE**: MARKET BUY `qty` (`product`); on fill price `F`: place SL-M at `F·(1−sl%)` and LIMIT target at `F·(1+target%)` as an OCO pair. Persist position + orders.
+14. → **PLACE**: entry `qty` (`product`) — BUY for a long, SELL for a short; on fill price `F`:
+    - **long:** SELL SL-M at `F·(1−sl%)` and SELL LIMIT target at `F·(1+target%)` as an OCO pair;
+    - **short:** BUY SL-M at `F·(1+sl%)` (tick-rounded down) and BUY LIMIT target at `F·(1−target%)` (tick-rounded up) as an OCO pair.
+    Persist position (with its `side`) + orders. Order types come from the order-type policy
+    (`src/execution/orderPolicy.ts`); a future switch to LIMIT / SL-Limit is a policy-only change.
 
 Every step's outcome (place or skip + reason) is written to the audit log.
 
 ## 8. Data model (`bun:sqlite`)
 
-- **symbols**: `symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct`
+- **symbols**: `symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, allow_long (default 1), allow_short (default 0)`
 - **settings**: `kill_switch, max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, webhook_secret`
-- **positions**: `id, symbol, qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status(open|closed), opened_at, closed_at, exit_reason(stop_loss|target|eod|manual), pnl`
+- **positions**: `id, symbol, side(LONG|SHORT, default LONG), qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status(open|closed), opened_at, closed_at, exit_reason(stop_loss|target|eod|manual|protect_failed|unfilled), pnl, flatten_order_id` (the protect_failed row's own flatten; the reconciler settles by it). A position's stop / target / flatten always route to the position's persisted `mode`.
 - **day_state**: `date, realized_pnl, deployed_capital, trades_count, halted, capital_confirmed`
 - **day_lockout**: `date, symbol` (PK both) — symbols stopped-out today, blocked from re-entry
 - **idempotency**: `key` (PK) `, ts` — processed signal keys; insert is the dedup gate
@@ -252,6 +284,12 @@ mode (with a global override).
   each symbol's mode once and feeds `decide()` the matching pair; OrderManager writes to the
   matching pair on fills and exits. A paper bad-day halt does NOT halt the live lane and
   vice versa, and paper capital does not eat into live's budget.
+- **Paper fill model (never kinder than the market; Batch B).** MARKET fills at LTP ± one
+  adverse slippage step. A SL-M stop fills at the worse of trigger and LTP, plus adverse slippage
+  (gap-aware: long `min(trigger, LTP) − slip`, short `max(trigger, LTP) + slip`). A LIMIT target
+  fills **at its limit**, never better. EOD square-off force-fills the open protective order at
+  LTP and is booked `exit_reason = eod` with **no lockout**. The OCO sibling is cancelled and is
+  never reported as filled. Long = sell out, short = buy back.
 - **Strategy attribution.** The alert contract gains an OPTIONAL `strategyId` field
   (`[A-Za-z0-9_-]{1,32}`) persisted on `positions.strategy_id`. The Reports tab groups
   closed P&L by `(symbol, strategy_id, mode)`. Absent = "default" bucket.

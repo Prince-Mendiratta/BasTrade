@@ -2,11 +2,17 @@
 //
 // Turns a TradingView Strategy Tester "List of Trades" CSV export into the two things the
 // backtest needs:
-//   (a) normalized BasTrade BUY signals — LONG entries only, since BasTrade takes the
-//       confirmed breakout-retest BUY (Condition 3) and is long-only (short trades are
-//       dropped and counted) — as the {@link BacktestSignal}[] the B2 replay consumes; and
-//   (b) the strategy's OWN long round-trips (entry/exit time+price, qty, net P&L) so the
-//       reporter can show a BasTrade-vs-strategy baseline.
+//   (a) normalized BasTrade entry signals — "Entry long" legs as BUY (Condition 3, breakout
+//       retest confirmed) and, since Batch B, "Entry short" legs as SELL (Condition 4,
+//       breakdown retest confirmed) — as the {@link BacktestSignal}[] the B2 replay consumes;
+//       `sides` ("both" default | "long" | "short") filters, and what it drops is counted; and
+//   (b) the strategy's OWN round-trips in the kept direction(s) (entry/exit time+price, qty,
+//       net P&L) so the reporter can show a BasTrade-vs-strategy baseline.
+//
+// NOTE: the export's ENTRY legs are what the indicator's alert conditions fire on. An "Exit
+// short" leg is a BUY to cover and an "Exit long" leg a SELL to close — neither is a BasTrade
+// signal (BasTrade manages its own exits), which is exactly why live alerts must be wired from
+// the indicator's alert conditions, never from strategy order fills.
 //
 // It does no I/O (the runner reads the file and hands us the text) and is not wired into the
 // production server.
@@ -19,7 +25,7 @@
 // Header matching is case-insensitive, whitespace-trimmed, strips a leading UTF-8 BOM, and
 // ignores the currency suffix. The logical columns and their accepted header aliases:
 //   • Trade #  | Trade number                  — round-trip id (pairs Entry with Exit)
-//   • Type                                      — Entry/Exit × long/short (long-only filter)
+//   • Type                                      — Entry/Exit × long/short (side filter)
 //   • Date/Time | Date and time                 — IST timestamp of that leg (entry → barTime)
 //   • Price[ <ccy>] (e.g. "Price INR")          — fill price
 //   • Quantity | Qty | Contracts | Size (qty)   — shares/contracts (strategy baseline only)
@@ -49,15 +55,23 @@ export interface StrategyTrade {
 }
 
 export interface ParseTradeListOptions {
-  /** Webhook shared secret to stamp on each emitted BUY signal (so decide()'s secret gate passes). */
+  /** Webhook shared secret to stamp on each emitted signal (so decide()'s secret gate passes). */
   secret: string;
   /** The instrument symbol these trades belong to (the export has no symbol column). */
   symbol: string;
   /** Optional strategy attribution tag stamped on each signal (metadata only). */
   strategyId?: string | null;
+  /**
+   * Batch B — which directions to emit. "both" (default) emits long entries as BUY and short
+   * entries as SELL; "long" is the v1 long-only filter; "short" keeps only SELLs.
+   */
+  sides?: SideFilter;
 }
 
-/** A SHORT round-trip dropped by the long-only filter, kept only for date-window reporting. */
+/** Which directions the ingest keeps. */
+export type SideFilter = "both" | "long" | "short";
+
+/** A SHORT round-trip dropped by the side filter, kept only for date-window reporting. */
 export interface DroppedShort {
   tradeNo: string;
   /** IST-normalized entry timestamp (empty if the export had no entry leg for the short). */
@@ -65,14 +79,18 @@ export interface DroppedShort {
 }
 
 export interface ParseTradeListResult {
-  /** LONG entries as BasTrade BUY signals, sorted chronologically by entry time. */
+  /** Kept entries as BasTrade signals (long → BUY, short → SELL), sorted chronologically. */
   signals: BacktestSignal[];
-  /** The strategy's own LONG round-trips (the BasTrade-vs-strategy baseline). */
+  /** The strategy's own round-trips in the kept direction(s) (the BasTrade-vs-strategy baseline). */
   strategyTrades: StrategyTrade[];
-  /** Count of LONG round-trips parsed (== signals.length). */
+  /** Count of LONG round-trips kept as signals. */
   longCount: number;
-  /** Count of SHORT round-trips dropped (long-only v1). */
+  /** Batch B — count of SHORT round-trips kept as signals. */
+  shortCount: number;
+  /** Count of SHORT round-trips dropped by the side filter (0 unless sides = "long"). */
   shortsDropped: number;
+  /** Batch B — count of LONG round-trips dropped by the side filter (0 unless sides = "short"). */
+  longsDropped: number;
   /**
    * The SHORT round-trips that were dropped, each with its IST entry time — so a multi-day
    * runner can count how many fell inside a date window. `droppedShorts.length === shortsDropped`.
@@ -131,13 +149,22 @@ export function parseTradeList(
     byTrade.set(leg.tradeNo, slot);
   }
 
+  const sides: SideFilter = opts.sides ?? "both";
+  const keepLong = sides !== "short";
+  const keepShort = sides !== "long";
+
   const strategyTrades: StrategyTrade[] = [];
   const droppedShorts: DroppedShort[] = [];
+  let longsDropped = 0;
   for (const [tradeNo, slot] of byTrade) {
-    if (slot.direction === "short") {
+    if (slot.direction === "short" && !keepShort) {
       // A short round-trip is counted as dropped once (regardless of which legs are present).
       // Keep its IST entry time so a date-windowed runner can count shorts within [from,to].
       droppedShorts.push({ tradeNo, entryTime: slot.entry ? toIstTimestamp(slot.entry.time) : "" });
+      continue;
+    }
+    if (slot.direction === "long" && !keepLong) {
+      longsDropped += 1;
       continue;
     }
     const { entry, exit } = slot;
@@ -146,7 +173,7 @@ export function parseTradeList(
     // cells are offset-less, and a naive parse on the UTC production host would shift them 5.5h.
     strategyTrades.push({
       tradeNo,
-      direction: "long",
+      direction: slot.direction,
       entryTime: toIstTimestamp(entry.time),
       entryPrice: entry.price,
       exitTime: toIstTimestamp(exit?.time ?? entry.time),
@@ -156,9 +183,10 @@ export function parseTradeList(
     });
   }
 
-  // BasTrade signals = the LONG entries, sorted chronologically by entry time. entryTime is
-  // already IST-normalized above, so barTime carries an explicit +05:30 and parses identically
-  // on any host — critically the UTC production host (otherwise: outside_hours → empty backtest).
+  // BasTrade signals = the kept ENTRIES (long → BUY, short → SELL), sorted chronologically by
+  // entry time. entryTime is already IST-normalized above, so barTime carries an explicit
+  // +05:30 and parses identically on any host — critically the UTC production host
+  // (otherwise: outside_hours → empty backtest).
   const signals: BacktestSignal[] = strategyTrades
     .slice()
     .sort((a, b) => new Date(a.entryTime).getTime() - new Date(b.entryTime).getTime())
@@ -167,15 +195,17 @@ export function parseTradeList(
       symbol: opts.symbol,
       price: t.entryPrice,
       barTime: t.entryTime,
-      action: "BUY" as const,
+      action: t.direction === "short" ? ("SELL" as const) : ("BUY" as const),
       strategyId: opts.strategyId ?? null,
     }));
 
   return {
     signals,
     strategyTrades,
-    longCount: strategyTrades.length,
+    longCount: strategyTrades.filter((t) => t.direction === "long").length,
+    shortCount: strategyTrades.filter((t) => t.direction === "short").length,
     shortsDropped: droppedShorts.length,
+    longsDropped,
     droppedShorts,
   };
 }

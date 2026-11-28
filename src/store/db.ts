@@ -55,6 +55,14 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "day_state", column: "paper_deployed_capital", def: "REAL NOT NULL DEFAULT 0" },
   { table: "day_state", column: "paper_trades_count", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "day_state", column: "paper_halted", def: "INTEGER NOT NULL DEFAULT 0" },
+
+  // Batch B — long + short entries. Existing positions become LONG; existing symbols keep
+  // trading long with shorts OFF (fail-safe) until the operator enables them per symbol.
+  { table: "positions", column: "side", def: "TEXT NOT NULL DEFAULT 'LONG'" },
+  { table: "symbols", column: "allow_long", def: "INTEGER NOT NULL DEFAULT 1" },
+  { table: "symbols", column: "allow_short", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Batch B review — the protect_failed row's own flatten order (settlement by id).
+  { table: "positions", column: "flatten_order_id", def: "TEXT" },
 ];
 
 /**

@@ -39,10 +39,22 @@
 //
 // Persistence + snake_case mapping go through the repositories (the one place row-mapping
 // lives). The pure decision engine (decide) is untouched.
+//
+// ── Batch B: long AND short, and the order-type seam ─────────────────────────────────
+// A position has a side (positions.side). intent.side BUY opens a LONG, SELL opens a SHORT.
+// Every side-dependent number comes from src/engine/side.ts (protective levels, P&L sign);
+// every broker order comes from the injected OrderTypePolicy (src/execution/orderPolicy.ts)
+// and is placed via Broker.placeOrder. This class never names an order type or a transaction
+// side, so swapping MARKET → LIMIT / SL-M → SL-Limit is a policy change with no edits here.
+// Shared by both sides, unchanged: capital (qty × fill deployed on fill, released on exit),
+// the per-lane daily-loss halt, and the per-SYMBOL stop-loss lockout (a stopped-out short
+// locks the symbol for both sides).
 
 import type { Database } from "bun:sqlite";
-import type { Broker, OrderId, OrderUpdate } from "../broker/types.ts";
+import type { Broker, OrderId, OrderUpdate, PlacedOrder } from "../broker/types.ts";
 import type { OrderIntent } from "../engine/types.ts";
+import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
+import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import type { PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
@@ -76,6 +88,8 @@ export class OrderManager {
     private readonly db: Database,
     /** Injected clock so opened_at/closed_at and the dated day_state/lockout are deterministic. */
     private readonly now: () => Date = () => new Date(),
+    /** Batch B — which broker order types to use. The ONLY place order types are chosen. */
+    private readonly policy: OrderTypePolicy = CURRENT_ORDER_POLICY,
   ) {}
 
   /**
@@ -84,16 +98,21 @@ export class OrderManager {
    * the real fill price even after a restart). The fill arrives later via handleOrderUpdate.
    */
   async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
-    // K.3 — forward the gauntlet-resolved lane so RoutingBroker doesn't re-resolve under
-    // a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST agree
-    // with intent.mode: the intent's mode chose the broker, and that broker's order-id
+    const side = positionSideFor(intent.side);
+    // K.3 — forward the gauntlet-resolved lane (spec.mode) so RoutingBroker doesn't re-resolve
+    // under a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST
+    // agree with intent.mode: the intent's mode chose the broker, and that broker's order-id
     // prefix is what modeFromOrderId reads. If they disagreed, paper P&L could leak to live.
-    const entryOrderId = await this.broker.placeMarketBuy(
-      intent.symbol,
-      intent.qty,
-      intent.product,
-      intent.mode,
-    );
+    const spec = this.policy.entry({
+      symbol: intent.symbol,
+      qty: intent.qty,
+      product: intent.product,
+      positionSide: side,
+      ...(intent.mode !== undefined ? { mode: intent.mode } : {}),
+      // Lazy: only a LIMIT-entry policy reads it (warm in-memory LTP; throws if cold).
+      quote: () => this.broker.getLtp(intent.symbol),
+    });
+    const { orderId: entryOrderId } = await this.broker.placeOrder(spec);
 
     // Persist the pending position FIRST so a crash between here and the fill leaves a
     // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
@@ -112,6 +131,7 @@ export class OrderManager {
       // J.1 — carry the optional strategy attribution onto positions.strategy_id. Absent
       // (or null) means "default" bucket in the Reports tab.
       strategyId: intent.strategyId ?? null,
+      side,
     });
 
     return { entryOrderId, positionId };
@@ -156,7 +176,7 @@ export class OrderManager {
         );
         return;
       }
-      await this.onProtectiveFilled(byProtective, update.orderId, exitFill);
+      await this.onProtectiveFilled(byProtective, update.orderId, exitFill, update.exitReason === "eod");
       return;
     }
 
@@ -185,13 +205,24 @@ export class OrderManager {
       return;
     }
 
-    const slLevel = fillPrice * (1 - pos.slPct / 100);
-    const targetLevel = fillPrice * (1 + pos.targetPct / 100);
+    // LONG: stop below / target above the fill. SHORT: stop above / target below (side.ts).
+    const { slLevel, targetLevel } = protectiveLevels(pos.side, fillPrice, pos.slPct, pos.targetPct);
+    // Route every protective order by the POSITION's persisted mode — never a fresh lookup — so
+    // a global_paper_mode flip between entry and fill cannot move a live position's protection
+    // to paper (leaving it naked at the broker) or a paper position's protection to live.
+    const leg = {
+      symbol: pos.symbol,
+      qty: pos.qty,
+      product: pos.product,
+      positionSide: pos.side,
+      mode: pos.mode,
+    };
 
-    // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked long → flatten.
-    let sl;
+    // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked position → flatten.
+    let sl: { orderId: OrderId; price: number };
     try {
-      sl = await this.broker.placeStopLoss(pos.symbol, pos.qty, slLevel, pos.product);
+      const placed = await this.broker.placeOrder(this.policy.stop({ ...leg, level: slLevel }));
+      sl = { orderId: placed.orderId, price: heldStopPrice(placed, slLevel) };
     } catch (e) {
       auditRepo.append(
         this.db,
@@ -208,7 +239,8 @@ export class OrderManager {
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number } | null = null;
     try {
-      target = await this.broker.placeTarget(pos.symbol, pos.qty, targetLevel, pos.product);
+      const placed = await this.broker.placeOrder(this.policy.target({ ...leg, level: targetLevel }));
+      target = { orderId: placed.orderId, price: heldTargetPrice(placed, targetLevel) };
     } catch (e) {
       auditRepo.append(
         this.db,
@@ -266,6 +298,7 @@ export class OrderManager {
     pos: PositionRecord,
     filledOrderId: OrderId,
     exitFill: number,
+    eod: boolean = false,
   ): Promise<void> {
     if (pos.entryPrice === null) {
       // An open row must have an entry price; a null is a corrupt row → shout, do not book.
@@ -279,11 +312,15 @@ export class OrderManager {
       return;
     }
 
-    const isStopLoss = filledOrderId === pos.slOrderId;
-    const exitReason = isStopLoss ? "stop_loss" : "target";
-    const siblingOrderId = isStopLoss ? pos.targetOrderId : pos.slOrderId;
+    const isStopOrder = filledOrderId === pos.slOrderId;
+    // Batch B — an end-of-day square-off force-fill (PaperBroker tags it) is booked as 'eod'
+    // with NO lockout, whichever protective order happened to be force-filled.
+    const exitReason = eod ? "eod" : isStopOrder ? "stop_loss" : "target";
+    const isStopLoss = exitReason === "stop_loss";
+    const siblingOrderId = isStopOrder ? pos.targetOrderId : pos.slOrderId;
 
-    const pnl = (exitFill - pos.entryPrice) * pos.qty;
+    // LONG: (exit − entry) × qty. SHORT: (entry − exit) × qty (side.ts).
+    const pnl = realizedPnl(pos.side, pos.entryPrice, exitFill, pos.qty);
     const cost = pos.entryPrice * pos.qty;
     const closedAt = this.now();
     const today = this.today();
@@ -348,7 +385,8 @@ export class OrderManager {
   }
 
   /**
-   * Flatten a just-filled (priced) entry that we could not protect: market-SELL the qty,
+   * Flatten a just-filled (priced) entry that we could not protect: close the qty with the
+   * policy's flatten order (v1: market SELL for a long; market BUY for a short),
    * then atomically close the row `protect_failed`. The flatten SELL is a network call kept
    * outside the close tx; if it ALSO fails we still mark the row closed protect_failed (the
    * reconciler is the backstop) and shout extra-loudly — the worst outcome is a flat-but-
@@ -356,8 +394,19 @@ export class OrderManager {
    */
   private async flatten(pos: PositionRecord, fillPrice: number, why: string): Promise<void> {
     const closedAt = this.now();
+    let flattenOrderId: OrderId | null = null;
     try {
-      await this.broker.placeMarketSell(pos.symbol, pos.qty, pos.product);
+      const placed = await this.broker.placeOrder(
+        this.policy.flatten({
+          symbol: pos.symbol,
+          qty: pos.qty,
+          product: pos.product,
+          positionSide: pos.side,
+          mode: pos.mode, // the position's lane, never a fresh lookup
+          ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
+        }),
+      );
+      flattenOrderId = placed.orderId;
     } catch (e) {
       auditRepo.append(
         this.db,
@@ -369,11 +418,12 @@ export class OrderManager {
     }
     // Record the position closed (protect_failed) regardless of the SELL outcome so it never
     // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
-    positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt);
+    // Persist the flatten order id so the reconciler settles THIS row from THIS order's fill.
+    positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt, flattenOrderId);
     auditRepo.append(
       this.db,
       "order",
-      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, fillPrice, why }),
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, side: pos.side, fillPrice, why }),
       "FLATTEN",
       "protect_failed",
     );
@@ -399,6 +449,19 @@ export class OrderManager {
   private today(): string {
     return this.now().toISOString().slice(0, 10);
   }
+}
+
+/**
+ * The stop level the broker HOLDS (tick-rounded by the live adapter): the trigger for a
+ * stop-type order; the limit if a policy ever protects with a plain limit; else the raw level.
+ */
+function heldStopPrice(placed: PlacedOrder, rawLevel: number): number {
+  return placed.triggerPrice ?? placed.limitPrice ?? rawLevel;
+}
+
+/** The target level the broker HOLDS: the limit for a limit order; else trigger; else raw. */
+function heldTargetPrice(placed: PlacedOrder, rawLevel: number): number {
+  return placed.limitPrice ?? placed.triggerPrice ?? rawLevel;
 }
 
 /** Compact error message for an audit reason string. */
