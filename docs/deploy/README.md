@@ -1,0 +1,155 @@
+# BasTrade — Dashboard Deploy Runbook
+
+How to cut the public dashboard over from the **core's built-in dashboard** (served
+by the Bun/TS core on `:8080`) to the **new TanStack Start control plane** (Node on
+`:3000`), and how to roll back.
+
+> These are the operator's cutover steps. The build batch produced the artifacts in
+> this folder and made the app runnable — it does **not** touch the live system
+> (no Caddy reload, no systemd install, no core restart, no `.env` edits).
+
+---
+
+## 1. Topology (two processes, one domain)
+
+```
+                         ┌────────────────────────────────────────────┐
+ TradingView  ──POST──►  │  Caddy  (public TLS @ bastrade.prin.se :443) │
+ Browser      ──GET──►   │                                              │
+                         │   /webhook*  /health*  ─► 127.0.0.1:8080     │  core daemon  (Bun/TS)
+                         │   everything else      ─► 127.0.0.1:3000     │  dashboard    (Node/TanStack Start)
+                         └────────────────────────────────────────────┘
+                                                          │
+                                  dashboard ──HTTP──► 127.0.0.1:8080  (core REST, server-side only)
+```
+
+- **Core daemon** (`:8080`, unchanged): owns trading — receives TradingView alerts on
+  `/webhook`, exposes `/health`, and serves the core REST API the dashboard consumes.
+- **Dashboard** (`:3000`, new): TanStack Start app. SSRs the operator UI and talks to
+  the core via a **server-only** core-client (the browser never reaches `:8080`).
+- **Caddy**: terminates TLS for `bastrade.prin.se` and splits traffic by path.
+
+Both processes bind to **loopback only**; Caddy is the sole public entry point.
+
+---
+
+## 2. The production build & run model
+
+This TanStack Start build (Vite 8) is **self-hosted on Node**. It does **not** emit a
+Nitro `.output/` bundle. `npm run build` produces:
+
+- `web/dist/client/` — static client assets (hashed JS/CSS, favicon)
+- `web/dist/server/server.js` — a universal **fetch handler** (`{ fetch(req) => Response }`)
+
+`web/server.mjs` is the runnable entry: it imports `dist/server/server.js`, serves
+`dist/client` statically via `srvx`, forwards everything else to the fetch handler, and
+listens on `PORT` (default 3000), bound to `127.0.0.1`.
+
+```bash
+# from web/
+npm ci                # install (uses package-lock.json)
+npm run build         # emits web/dist/{client,server}
+npm start             # == node server.mjs  → http://127.0.0.1:3000
+```
+
+`web/.env` is already configured (operator creds, BETTER_AUTH_SECRET,
+CORE_DASHBOARD_PASSWORD, CORE_BASE_URL=http://127.0.0.1:8080, PORT=3000,
+NODE_ENV=production, AUTH_DB_PATH=./data/auth.db) and `web/data/auth.db` is already
+seeded with the operator account. Do **not** overwrite or re-seed them.
+
+---
+
+## 3. Artifacts in this folder
+
+| File | Install target | Purpose |
+|------|----------------|---------|
+| `bastrade-web.service` | `/etc/systemd/system/bastrade-web.service` | runs `node server.mjs` as `prince`, env from `web/.env`, `Restart=always` |
+| `Caddyfile`            | `/etc/caddy/Caddyfile` | path-split routing for `bastrade.prin.se` |
+
+The systemd unit uses the absolute fnm-managed Node path
+(`/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node`).
+If Node is upgraded, update `ExecStart` to the new absolute path (find it with
+`which node` / `readlink -f "$(which node)"`).
+
+---
+
+## 4. Cutover (operator)
+
+Run from the worktree: `/home/prince/BasTrade/.worktrees/tanstack-control-plane`.
+
+```bash
+cd /home/prince/BasTrade/.worktrees/tanstack-control-plane/web
+
+# 4.1 Build the production bundle (creates web/dist/).
+npm ci
+npm run build
+
+# 4.2 Install + start the web service (binds 127.0.0.1:3000, NOT yet public).
+sudo cp ../docs/deploy/bastrade-web.service /etc/systemd/system/bastrade-web.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now bastrade-web
+systemctl status bastrade-web --no-pager        # expect: active (running)
+
+# 4.3 Verify the dashboard is up locally BEFORE touching Caddy.
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://127.0.0.1:3000/        # 307 -> /login?redirect=%2F
+curl -sSL -o /dev/null -w 'login %{http_code} %{content_type}\n' http://127.0.0.1:3000/  # 200 text/html
+curl -sS -o /dev/null -w 'auth %{http_code}\n' http://127.0.0.1:3000/api/auth/get-session # 200
+
+# 4.4 Flip Caddy (keep a backup of the current config first).
+sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak.$(date +%Y%m%d-%H%M%S)
+sudo cp ../docs/deploy/Caddyfile /etc/caddy/Caddyfile
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # expect: Valid configuration
+sudo systemctl reload caddy
+
+# 4.5 Verify end-to-end through the public domain.
+curl -sSL -o /dev/null -w 'dash %{http_code}\n'    https://bastrade.prin.se/         # 200 (login)
+curl -sS  -o /dev/null -w 'health %{http_code}\n'  https://bastrade.prin.se/health   # 200 (CORE)
+# /webhook stays pointed at the core — do NOT send a synthetic trade alert to test it.
+```
+
+The core daemon is **never stopped or restarted** during cutover; `/webhook` and
+`/health` keep hitting `:8080` throughout.
+
+---
+
+## 5. Rollback (revert to the core's built-in dashboard)
+
+If the new dashboard misbehaves, point Caddy back at the core — its built-in dashboard
+on `:8080` serves everything again. This is a single Caddy change; trading is unaffected.
+
+```bash
+# 5.1 Restore Caddy to "everything -> core" (the pre-cutover config).
+#     Either restore the backup from step 4.4 ...
+sudo cp /etc/caddy/Caddyfile.bak.<timestamp> /etc/caddy/Caddyfile
+#     ... or write the known-good fallback explicitly:
+sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
+bastrade.prin.se {
+	reverse_proxy 127.0.0.1:8080
+}
+EOF
+
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # expect: Valid configuration
+sudo systemctl reload caddy
+
+# 5.2 Confirm the core's dashboard is back.
+curl -sSL -o /dev/null -w 'dash %{http_code}\n' https://bastrade.prin.se/   # 200 from CORE
+
+# 5.3 (optional) Stop the web service while you investigate.
+sudo systemctl disable --now bastrade-web
+```
+
+Because the new dashboard is read-mostly and proxies all writes to the core (which keeps
+all the safety guards), rolling back the Caddy route fully reverts the operator surface
+with no data migration.
+
+---
+
+## 6. Operating the web service
+
+```bash
+systemctl status bastrade-web --no-pager
+journalctl -u bastrade-web -f            # live logs
+sudo systemctl restart bastrade-web      # after a rebuild (npm run build) to pick up new dist/
+```
+
+After deploying new code: `git pull` → `npm ci` → `npm run build` → `sudo systemctl restart bastrade-web`.

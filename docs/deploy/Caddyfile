@@ -1,0 +1,22 @@
+# BasTrade Caddy config — ARTIFACT ONLY (NOT applied by the build batch).
+#
+# This is the exact intended content of /etc/caddy/Caddyfile AFTER cutover.
+# The orchestrator applies it (see docs/deploy/README.md). TLS stays automatic
+# (Caddy provisions/renews the cert for bastrade.prin.se on its own).
+#
+# Routing for bastrade.prin.se:
+#   /webhook*  -> 127.0.0.1:8080   (core daemon — TradingView alerts)
+#   /health*   -> 127.0.0.1:8080   (core daemon — health probe)
+#   everything else -> 127.0.0.1:3000  (the new TanStack Start dashboard)
+#
+# Order matters: the matched core paths are handled first; the bare
+# `reverse_proxy` at the end is the catch-all for the dashboard.
+
+bastrade.prin.se {
+	# Core daemon keeps owning the trading-critical paths.
+	@core path /webhook* /health*
+	reverse_proxy @core 127.0.0.1:8080
+
+	# Everything else is the operator dashboard.
+	reverse_proxy 127.0.0.1:3000
+}

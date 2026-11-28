@@ -1,0 +1,146 @@
+import { useState } from "react";
+import { createFileRoute } from "@tanstack/react-router";
+import { toast } from "sonner";
+import { SettingsView } from "@/components/settings/settings-view";
+import { ConfirmModal } from "@/components/confirm-modal";
+import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
+import { useSettings } from "@/lib/queries";
+import { useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
+import type { SettingsPatchInput } from "@/server/core-mutations";
+
+export const Route = createFileRoute("/_authed/settings")({
+  component: SettingsPage,
+});
+
+function msg(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+function SettingsPage() {
+  const settings = useSettings();
+
+  const saveSettings = useSaveSettings();
+  const toggleKill = useToggleKillSwitch();
+
+  const [rulesError, setRulesError] = useState<string | null>(null);
+
+  // A pending dangerous toggle awaiting confirmation. `kind` selects the copy +
+  // which mutation to fire on confirm. Only the dangerous DIRECTION is confirmed
+  // (global-paper OFF = go live; kill-switch OFF = disarm/halt).
+  const [confirm, setConfirm] = useState<
+    | { kind: "globalPaper"; next: boolean }
+    | { kind: "killSwitch"; next: boolean }
+    | null
+  >(null);
+
+  if (settings.isError) {
+    return <ScreenError error={settings.error} onRetry={() => settings.refetch()} />;
+  }
+
+  function handleSaveRules(patch: SettingsPatchInput) {
+    setRulesError(null);
+    saveSettings.mutate(patch, {
+      onSuccess: () => toast.success("Settings saved."),
+      onError: (e) => setRulesError(msg(e, "Could not save settings.")),
+    });
+  }
+
+  // Global-paper: turning OFF goes LIVE everywhere → confirm. Turning ON (safe)
+  // applies immediately.
+  function handleToggleGlobalPaper(next: boolean) {
+    if (next === false) {
+      setConfirm({ kind: "globalPaper", next });
+      return;
+    }
+    applyGlobalPaper(next);
+  }
+
+  function applyGlobalPaper(next: boolean) {
+    saveSettings.mutate(
+      { globalPaperMode: next },
+      {
+        onSuccess: () => {
+          toast.success(
+            next
+              ? "Global paper mode ON — all orders simulated."
+              : "Global paper mode OFF — LIVE armed.",
+          );
+          setConfirm(null);
+        },
+        onError: (e) => toast.error(msg(e, "Could not change global paper mode.")),
+      },
+    );
+  }
+
+  // Kill switch: ARMED (true) = trading allowed. Disarming (OFF) halts new
+  // entries → confirm. Arming (safe re-enable) applies immediately.
+  function handleToggleKillSwitch(next: boolean) {
+    if (next === false) {
+      setConfirm({ kind: "killSwitch", next });
+      return;
+    }
+    applyKillSwitch(next);
+  }
+
+  function applyKillSwitch(armed: boolean) {
+    toggleKill.mutate(
+      { armed },
+      {
+        onSuccess: () => {
+          toast.success(armed ? "Kill switch armed." : "Kill switch disarmed.");
+          setConfirm(null);
+        },
+        onError: (e) => toast.error(msg(e, "Could not toggle the kill switch.")),
+      },
+    );
+  }
+
+  function onConfirm() {
+    if (!confirm) return;
+    if (confirm.kind === "globalPaper") applyGlobalPaper(confirm.next);
+    else applyKillSwitch(confirm.next);
+  }
+
+  const confirmPending =
+    confirm?.kind === "globalPaper" ? saveSettings.isPending : toggleKill.isPending;
+
+  return (
+    <div className="mx-auto max-w-6xl">
+      {settings.data ? (
+        <SettingsView
+          settings={settings.data}
+          savingRules={saveSettings.isPending}
+          rulesError={rulesError}
+          togglingPaper={saveSettings.isPending}
+          togglingKill={toggleKill.isPending}
+          onSaveRules={handleSaveRules}
+          onToggleGlobalPaper={handleToggleGlobalPaper}
+          onToggleKillSwitch={handleToggleKillSwitch}
+        />
+      ) : (
+        <ScreenSkeleton rows={4} />
+      )}
+
+      <ConfirmModal
+        open={confirm !== null}
+        title={
+          confirm?.kind === "globalPaper"
+            ? "Go LIVE globally?"
+            : "Disarm the kill switch?"
+        }
+        message={
+          confirm?.kind === "globalPaper"
+            ? "Turning global paper mode OFF arms LIVE trading. Any symbol not flagged paper will route the next entry signal to your REAL broker account."
+            : "Disarming the kill switch blocks all new entries until it is re-armed. Open positions are unaffected."
+        }
+        confirmLabel={confirm?.kind === "globalPaper" ? "Go live" : "Disarm"}
+        destructive
+        pending={confirmPending}
+        onConfirm={onConfirm}
+        onOpenChange={(open) => {
+          if (!open) setConfirm(null);
+        }}
+      />
+    </div>
+  );
+}
