@@ -284,6 +284,9 @@ Propagation uses `AsyncLocalStorage` (`src/observability/traceContext.ts`), so c
 **Clock.** Timestamps are epoch microseconds = `performance.timeOrigin + performance.now()`; durations
 come from the monotonic timer only. NTP health (`timedatectl show`, `chronyc tracking`) is checked at boot
 and hourly and recorded as `clock.health` on the `sys:clock` trace; it fails soft if the tools are missing.
+Because the tracer clock is anchored at process start, each check also records `driftUs` (wall clock minus
+tracer clock) and warns (`clock_drift`) above 5 ms: an NTP step after boot biases trace timestamps by that
+much until the next restart.
 
 **Stages.** Hot path: `webhook.received → webhook.parsed (+ tv.delivery) → audit.written →
 idempotency.claimed → session.gate → engine.inputs (+ ltp.tick_age) → decide.start → decide.end →
@@ -307,6 +310,7 @@ handler/decide/broker/to-fill/fill-to-protected durations and the outcome), and 
 which adds `traces.stages` (count/p50/p95/p99/max per stage, default 24 h, clamped 60 s–30 d),
 `traces.recorder` (buffered/dropped/flushed/flushErrors) and `clock`.
 
-**Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned at boot and daily), `TRACE_FLUSH_INTERVAL_MS`
+**Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned daily at 16:00 IST, and at boot only when
+boot is outside 09:00–16:00 IST), `TRACE_FLUSH_INTERVAL_MS`
 (250), `TRACE_BUFFER_MAX` (10 000), `FEED_TICK_SAMPLE_EVERY` (100; 0 disables), `CLOCK_CHECK_INTERVAL_MS`
 (3 600 000).

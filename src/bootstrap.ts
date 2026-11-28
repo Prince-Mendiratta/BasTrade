@@ -304,12 +304,26 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
     // open paper MIS at trading_end — done in src/index.ts, not here.)
     reconcileOnce: async (): Promise<ReconcileOutcome> => {
-      if (!angelSessionRepo.get(db)) return "skipped_no_session";
+      const session = angelSessionRepo.get(db);
+      if (!session) return "skipped_no_session";
+      // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
+      // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
+      // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
+      if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
       await reconcile({ broker: live, db, now, tracer });
       return "ok";
     },
     tracer,
   };
+}
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const istDate = (ms: number): string => new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+
+/** True iff ISO `generatedAt` falls on the same IST calendar date as `now`. Unparseable → false. */
+function isTodayIst(generatedAt: string, now: Date): boolean {
+  const t = Date.parse(generatedAt);
+  return Number.isFinite(t) && istDate(t) === istDate(now.getTime());
 }
 
 /**

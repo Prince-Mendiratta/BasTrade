@@ -20,11 +20,18 @@ import { getMetrics } from "../observability/metrics.ts";
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
- * v2 Batch A — what one reconcile pass did. "skipped_no_session": there is no Angel session
- * yet (before the morning login), so there is nothing to reconcile against — a normal state,
- * not an error. A plain `void` return (legacy / tests) counts as "ok".
+ * v2 Batch A — what one reconcile pass did. Both skips are normal pre-login states, not errors:
+ *   "skipped_no_session"    — no angel_session row at all (a DB that has never logged in);
+ *   "skipped_stale_session" — the row was minted on an earlier IST day (its JWT is dead; the
+ *                             morning login has not happened yet).
+ * A plain `void` return (legacy / tests) counts as "ok".
  */
-export type ReconcileOutcome = "ok" | "skipped_no_session";
+export type ReconcileOutcome = "ok" | "skipped_no_session" | "skipped_stale_session";
+
+const SKIP_REASON: Partial<Record<ReconcileOutcome, string>> = {
+  skipped_no_session: "no_session",
+  skipped_stale_session: "stale_session",
+};
 
 export interface ReconcilerLoopDeps {
   /**
@@ -93,10 +100,11 @@ export class ReconcilerLoop {
     this.running = true;
     try {
       const outcome = await this.deps.reconcileOnce();
-      if (outcome === "skipped_no_session") {
+      const skipReason = outcome ? SKIP_REASON[outcome] : undefined;
+      if (skipReason) {
         // One quiet info note per no-session stretch — not every 5 minutes, never an error.
         if (!this.noSessionNoted) {
-          getLogger().info("reconciler_skipped", { reason: "no_session" });
+          getLogger().info("reconciler_skipped", { reason: skipReason });
           this.noSessionNoted = true;
         }
         return;

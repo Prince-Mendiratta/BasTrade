@@ -77,8 +77,11 @@ const log = getLogger();
 // v2 Batch A — no session yet is a normal pre-login state (one info note); a real failure
 // (session present but the broker call failed) is logged as an error.
 try {
-  if ((await wired.reconcileOnce()) === "skipped_no_session") {
-    log.info("boot_reconciler_skipped", { reason: "no_session" });
+  const outcome = await wired.reconcileOnce();
+  if (outcome !== "ok") {
+    log.info("boot_reconciler_skipped", {
+      reason: outcome === "skipped_no_session" ? "no_session" : "stale_session",
+    });
   }
 } catch (e) {
   log.error("boot_reconciler_error", { message: safeMsg(e) });

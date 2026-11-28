@@ -8,6 +8,10 @@
 // fails soft — a missing tool, a non-zero exit or a spawn error yields nulls, never a throw.
 
 import { nowUs, SYSTEM_TRACE, type TraceRecorder } from "./trace.ts";
+import { getLogger } from "./logger.ts";
+
+/** Warn when the tracer clock has drifted this far from the wall clock (µs). */
+export const DRIFT_WARN_US = 5_000;
 
 /** Runs a command; resolves stdout, or null if the tool is unavailable / failed. */
 export type CommandRunner = (cmd: string[]) => Promise<string | null>;
@@ -21,6 +25,12 @@ export interface ClockHealth {
   /** System − NTP, µs (positive = ahead). Null when no offset source is available. */
   offsetUs: number | null;
   error: string | null;
+  /**
+   * Set by recordClockHealth: wall clock (Date.now) minus the tracer clock (timeOrigin +
+   * performance.now), µs. The tracer clock is anchored at process start, so an NTP step
+   * after boot shows up here as drift; trace timestamps are biased by about this much.
+   */
+  driftUs?: number;
 }
 
 const RUN_TIMEOUT_MS = 2_000;
@@ -95,9 +105,21 @@ export function getLastClockHealth(): ClockHealth | null {
   return lastHealth;
 }
 
-/** Remember `h` and record it as a `clock.health` event on the sys:clock trace. */
-export function recordClockHealth(tracer: TraceRecorder, h: ClockHealth): void {
-  lastHealth = h;
+/**
+ * Remember `h` (plus the measured drift) and record it as a `clock.health` event on the
+ * sys:clock trace. Warns when |drift| > 5 ms. `wallUs` is injectable for tests.
+ */
+export function recordClockHealth(
+  tracer: TraceRecorder,
+  h: ClockHealth,
+  wallUs: number = Date.now() * 1000,
+): ClockHealth {
+  const driftUs = Math.round(wallUs - nowUs());
+  const stored: ClockHealth = { ...h, driftUs };
+  lastHealth = stored;
+  if (Math.abs(driftUs) > DRIFT_WARN_US) {
+    getLogger().warn("clock_drift", { driftUs, warnAboveUs: DRIFT_WARN_US });
+  }
   tracer.record(
     SYSTEM_TRACE.clock,
     "clock.health",
@@ -108,7 +130,9 @@ export function recordClockHealth(tracer: TraceRecorder, h: ClockHealth): void {
       ntpEnabled: h.ntpEnabled,
       ntpSynchronized: h.ntpSynchronized,
       offsetUs: h.offsetUs,
+      driftUs,
       ...(h.error ? { error: h.error } : {}),
     },
   );
+  return stored;
 }
