@@ -24,6 +24,7 @@ import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
+import type { ReconcileOutcome } from "./execution/reconcilerLoop.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
 import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
 import type { AngelSession } from "./store/repositories.ts";
@@ -109,9 +110,10 @@ export interface WiredApp {
   shutdownOrderUpdates: () => void;
   /**
    * Run the startup reconciler (Task 1.11). Production calls this before serving traffic.
-   * Tests can omit it.
+   * Tests can omit it. v2 Batch A: with no Angel session there is nothing to reconcile
+   * against, so it returns "skipped_no_session" without calling the broker.
    */
-  reconcileOnce: () => Promise<void>;
+  reconcileOnce: () => Promise<ReconcileOutcome>;
   /**
    * v2 Batch A — the db-backed trace recorder (already started). The caller stops it on
    * shutdown (final flush) and runs retention/clock maintenance against it.
@@ -301,7 +303,11 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // book). Paper rows live in our own paper_orders table and never need broker-side
     // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
     // open paper MIS at trading_end — done in src/index.ts, not here.)
-    reconcileOnce: () => reconcile({ broker: live, db, now, tracer }),
+    reconcileOnce: async (): Promise<ReconcileOutcome> => {
+      if (!angelSessionRepo.get(db)) return "skipped_no_session";
+      await reconcile({ broker: live, db, now, tracer });
+      return "ok";
+    },
     tracer,
   };
 }

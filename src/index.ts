@@ -74,10 +74,14 @@ const log = getLogger();
 // Bring the DB view in line with the broker before serving traffic. Best-effort: if the broker
 // isn't reachable yet (no session), this throws and we log; the operator then logs in and the
 // next periodic reconciler run (future) or restart will catch up.
+// v2 Batch A — no session yet is a normal pre-login state (one info note); a real failure
+// (session present but the broker call failed) is logged as an error.
 try {
-  await wired.reconcileOnce();
+  if ((await wired.reconcileOnce()) === "skipped_no_session") {
+    log.info("boot_reconciler_skipped", { reason: "no_session" });
+  }
 } catch (e) {
-  log.warn("boot_reconciler_skipped", { message: safeMsg(e) });
+  log.error("boot_reconciler_error", { message: safeMsg(e) });
 }
 
 // If a session was minted on a previous run (persisted in DB), bring the LTP feed up now using
@@ -132,8 +136,11 @@ log.info("boot_listening", { port: server.port });
 // square-off). The PaperBroker no-ops if it's not yet past trading_end.
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
-    await wired.reconcileOnce();
+    // v2 Batch A: a no-session pass now RETURNS "skipped_no_session" instead of throwing, so
+    // the paper EOD square-off below (which needs no Angel session) still runs pre-login.
+    const outcome = await wired.reconcileOnce();
     await wired.paper.runEodSquareOff(new Date());
+    return outcome;
   },
   intervalMs: config.reconcileIntervalMs,
 });

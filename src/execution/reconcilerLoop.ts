@@ -19,12 +19,19 @@ import { getMetrics } from "../observability/metrics.ts";
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
+/**
+ * v2 Batch A — what one reconcile pass did. "skipped_no_session": there is no Angel session
+ * yet (before the morning login), so there is nothing to reconcile against — a normal state,
+ * not an error. A plain `void` return (legacy / tests) counts as "ok".
+ */
+export type ReconcileOutcome = "ok" | "skipped_no_session";
+
 export interface ReconcilerLoopDeps {
   /**
    * One iteration of the reconcile. Production wires this to bootstrap's
    * `wired.reconcileOnce`; tests pass a fake that counts/throws.
    */
-  reconcileOnce: () => Promise<void>;
+  reconcileOnce: () => Promise<ReconcileOutcome | void>;
   intervalMs?: number;
   /** Handler called when reconcileOnce throws. Defaults to console.error. */
   onError?: (e: unknown) => void;
@@ -40,6 +47,8 @@ export class ReconcilerLoop {
   private readonly onError: (e: unknown) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /** True while in a no-session stretch whose single info note has already been logged. */
+  private noSessionNoted = false;
 
   constructor(private readonly deps: ReconcilerLoopDeps) {
     this.intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
@@ -83,7 +92,16 @@ export class ReconcilerLoop {
   private async tick(): Promise<void> {
     this.running = true;
     try {
-      await this.deps.reconcileOnce();
+      const outcome = await this.deps.reconcileOnce();
+      if (outcome === "skipped_no_session") {
+        // One quiet info note per no-session stretch — not every 5 minutes, never an error.
+        if (!this.noSessionNoted) {
+          getLogger().info("reconciler_skipped", { reason: "no_session" });
+          this.noSessionNoted = true;
+        }
+        return;
+      }
+      this.noSessionNoted = false;
       getMetrics().markReconciled();
     } catch (e) {
       this.onError(e);
