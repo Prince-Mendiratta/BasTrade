@@ -23,6 +23,8 @@ import type {
   LtpSource,
   OrderId,
   OrderUpdate,
+  OrderSpec,
+  PlacedOrder,
   OrderUpdateHandler,
   ProtectiveOrderResult,
   TickHandler,
@@ -102,6 +104,15 @@ class SpyLiveBroker implements Broker {
     const id = `live-${this.nextId++}`;
     this.calls.push({ method: "placeTarget", args: [symbol, qty, limitPrice, product, id] });
     return { orderId: id, price: limitPrice };
+  }
+  // Batch B: the Broker port's single order-construction seam (the order manager uses only this).
+  async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    const id = `live-${this.nextId++}`;
+    this.calls.push({ method: "placeOrder", args: [spec, id] });
+    const out: PlacedOrder = { orderId: id };
+    if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) out.limitPrice = spec.limitPrice;
+    return out;
   }
   async cancelOrder(orderId: OrderId): Promise<void> {
     this.calls.push({ method: "cancelOrder", args: [orderId] });

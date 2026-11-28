@@ -12,6 +12,7 @@ import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
+import type { OrderSpec, PlacedOrder } from "../../src/broker/types.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import {
   dayStateRepo,
@@ -62,31 +63,11 @@ function seed(db: Database): void {
  * the webhook-integration layer without standing up the full RoutingBroker + PaperBroker.
  */
 class ModeAwareMockBroker extends MockBroker {
-  override async placeMarketBuy(symbol: string, qty: number, product: "MIS" | "CNC") {
-    const id = await super.placeMarketBuy(symbol, qty, product);
-    return this.maybeTagPaper(symbol, id);
-  }
-  override async placeMarketSell(symbol: string, qty: number, product: "MIS" | "CNC") {
-    const id = await super.placeMarketSell(symbol, qty, product);
-    return this.maybeTagPaper(symbol, id);
-  }
-  override async placeStopLoss(
-    symbol: string,
-    qty: number,
-    triggerPrice: number,
-    product: "MIS" | "CNC",
-  ) {
-    const r = await super.placeStopLoss(symbol, qty, triggerPrice, product);
-    return { ...r, orderId: this.maybeTagPaper(symbol, r.orderId) };
-  }
-  override async placeTarget(
-    symbol: string,
-    qty: number,
-    limitPrice: number,
-    product: "MIS" | "CNC",
-  ) {
-    const r = await super.placeTarget(symbol, qty, limitPrice, product);
-    return { ...r, orderId: this.maybeTagPaper(symbol, r.orderId) };
+  // Batch B: OrderManager places EVERY order (entry, stop, target, flatten) through the single
+  // Broker.placeOrder(spec) seam, so one override tags them all (was: four legacy overrides).
+  override async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    const r = await super.placeOrder(spec);
+    return { ...r, orderId: this.maybeTagPaper(spec.symbol, r.orderId) };
   }
   private maybeTagPaper(symbol: string, originalId: string): string {
     if (symbol === "TCS") {
@@ -392,15 +373,16 @@ describe("K.3 — resolve mode once on the order path", () => {
     paperBroker.setLtp("RELIANCE", 2500);
     liveBroker.setLtp("RELIANCE", 2500);
     // PaperBroker mints "paper-*" order ids in production; emulate that for routing.
-    const originalPaperBuy = paperBroker.placeMarketBuy.bind(paperBroker);
-    paperBroker.placeMarketBuy = async (s, q, p) => {
-      const id = await originalPaperBuy(s, q, p);
+    const originalPaperPlace = paperBroker.placeOrder.bind(paperBroker);
+    paperBroker.placeOrder = async (spec) => {
+      const r = await originalPaperPlace(spec);
+      const id = r.orderId;
       const internal = (paperBroker as unknown as { orders: { id: string }[] }).orders.find(
         (o) => o.id === id,
       );
       const newId = `paper-${id}`;
       if (internal) internal.id = newId;
-      return newId;
+      return { ...r, orderId: newId };
     };
 
     // The race: inject a wrapper that flips global_paper_mode IMMEDIATELY before the
@@ -408,11 +390,13 @@ describe("K.3 — resolve mode once on the order path", () => {
     // could open in production.
     const { RoutingBroker } = await import("../../src/broker/routing.ts");
     const routing = new RoutingBroker({ db, paper: paperBroker, live: liveBroker });
-    const originalRoutingBuy = routing.placeMarketBuy.bind(routing);
-    routing.placeMarketBuy = (symbol, qty, product, mode) => {
+    // Batch B: the order manager places the entry via the Broker.placeOrder(spec) seam (the
+    // spec carries the gauntlet's lane as spec.mode), so the race is injected there.
+    const originalRoutingPlace = routing.placeOrder.bind(routing);
+    routing.placeOrder = (spec) => {
       // Operator flips global paper mode mid-flight (after gauntlet, before placement).
       settingsRepo.update(db, { globalPaperMode: true });
-      return originalRoutingBuy(symbol, qty, product, mode);
+      return originalRoutingPlace(spec);
     };
 
     const fetch = createApp({

@@ -33,6 +33,10 @@ const RELIANCE: SymbolConfig = {
   // .toEqual comparisons match. paperMode=false / paperSlippageTicks=1 mirror the schema.
   paperMode: false,
   paperSlippageTicks: 1,
+  // Batch B: read-back includes the per-side switches (defaults long ON / short OFF), so the
+  // fixture pins them too for the .toEqual round-trip.
+  allowLong: true,
+  allowShort: false,
 };
 
 describe("symbolsRepo", () => {
@@ -145,6 +149,7 @@ describe("positionsRepo", () => {
       targetPrice: 2550,
       product: "MIS",
       openedAt,
+      side: "LONG", // Batch B: positions carry their side (default LONG)
     });
   });
 
