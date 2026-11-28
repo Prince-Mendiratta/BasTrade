@@ -1,0 +1,882 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How BasTrade trades for you</title>
+<meta name="description" content="A plain-language guide to how BasTrade decides, places and closes trades.">
+<style>
+  :root {
+    --bg: #f7f6f1;
+    --paper: #ffffff;
+    --ink: #1a1c17;
+    --muted: #55594f;
+    --line: #dcdcd2;
+    --forest: #163300;
+    --forest-2: #2b5212;
+    --lime: #9fe870;
+    --lime-soft: #e6f8d8;
+    --skip: #9a2f17;
+    --skip-soft: #fbebe5;
+    --warn-soft: #fff5d6;
+    --warn-line: #e5c55a;
+    --radius: 14px;
+    --measure: 46rem;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+    font-size: 18px;
+    line-height: 1.6;
+  }
+  h1, h2, h3, h4 { line-height: 1.25; color: var(--forest); text-wrap: balance; }
+  h1 { font-size: clamp(2rem, 6vw, 3rem); margin: 0 0 .4em; letter-spacing: -0.01em; }
+  h2 { font-size: clamp(1.5rem, 4.4vw, 2rem); margin: 0 0 .3em; scroll-margin-top: 1rem; }
+  h3 { font-size: 1.2rem; margin: 1.6em 0 .4em; }
+  h4 { font-size: 1.05rem; margin: 1.2em 0 .3em; }
+  p, li { max-width: var(--measure); }
+  a { color: var(--forest-2); text-underline-offset: 3px; }
+  a:focus-visible { outline: 3px solid var(--forest); outline-offset: 2px; border-radius: 4px; }
+  strong { color: var(--ink); }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  img { max-width: 100%; height: auto; display: block; }
+
+  /* ---------- layout ---------- */
+  .wrap { max-width: 76rem; margin: 0 auto; padding: 0 1rem; }
+  .layout { display: block; }
+  main { min-width: 0; }
+  section { padding: 2.6rem 0 1rem; border-top: 1px solid var(--line); }
+  section:first-of-type { border-top: 0; }
+  .in-short {
+    display: block;
+    background: var(--lime-soft);
+    border-left: 5px solid var(--forest);
+    border-radius: 0 10px 10px 0;
+    padding: .7rem 1rem;
+    margin: .4rem 0 1.4rem;
+    font-size: 1.05rem;
+    max-width: var(--measure);
+  }
+  .in-short b { color: var(--forest); text-transform: uppercase; letter-spacing: .06em; font-size: .8rem; margin-right: .4rem; }
+
+  /* ---------- header ---------- */
+  header.hero { padding: 1.6rem 0 1rem; }
+  .eyebrow { display: inline-block; font-size: .85rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--forest); background: var(--lime); padding: .2rem .65rem; border-radius: 999px; margin-bottom: 1rem; }
+  .lede { font-size: 1.2rem; color: var(--muted); max-width: 40rem; margin: 0 0 1.4rem; }
+  .hero-img { border-radius: var(--radius); overflow: hidden; border: 1px solid var(--line); background: var(--paper); }
+  .meta { font-size: .9rem; color: var(--muted); margin-top: .8rem; }
+
+  /* ---------- toc ---------- */
+  .toc { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem 1.2rem; margin: 1.4rem 0 0; }
+  .toc h2 { font-size: .85rem; text-transform: uppercase; letter-spacing: .08em; margin: 0 0 .5rem; color: var(--muted); }
+  .toc ol { margin: 0; padding-left: 1.4rem; columns: 2 14rem; column-gap: 2rem; }
+  .toc li { margin: .15rem 0; font-size: .98rem; break-inside: avoid; }
+  .toc a { text-decoration: none; color: var(--ink); }
+  .toc a:hover { text-decoration: underline; }
+
+  @media (min-width: 1100px) {
+    .layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 3rem; align-items: start; }
+    .toc { position: sticky; top: 1rem; margin-top: 2.6rem; }
+    .toc ol { columns: 1; }
+  }
+
+  /* ---------- cards & lists ---------- */
+  .card { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.1rem 1.25rem; margin: 1rem 0; }
+  .card > :first-child { margin-top: 0; }
+  .card > :last-child { margin-bottom: 0; }
+  .never { border-left: 5px solid var(--skip); }
+  .never h3 { color: var(--skip); margin-top: 0; }
+  .never ul { padding-left: 1.2rem; margin: .4rem 0 0; }
+  .never li { margin: .35rem 0; }
+  .grid-2 { display: grid; gap: 1rem; grid-template-columns: 1fr; }
+  @media (min-width: 760px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
+  .figure { margin: 1.4rem 0; }
+  .figure img { max-width: 44rem; width: 100%; border-radius: var(--radius); border: 1px solid var(--line); background: var(--paper); }
+  .figure figcaption { font-size: .9rem; color: var(--muted); margin-top: .5rem; }
+
+  .steps { counter-reset: step; list-style: none; padding: 0; margin: 1rem 0; display: grid; gap: .8rem; }
+  .steps > li { counter-increment: step; position: relative; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem 1.1rem 1rem 4rem; max-width: none; }
+  .steps > li::before { content: counter(step); position: absolute; left: 1rem; top: 1rem; width: 2.2rem; height: 2.2rem; border-radius: 50%; background: var(--forest); color: #fff; font-weight: 700; display: grid; place-items: center; }
+  .steps h3 { margin: .1rem 0 .3rem; font-size: 1.1rem; }
+  .steps p { margin: .2rem 0; }
+  .where { font-size: .92rem; color: var(--muted); }
+  .btn-label { display: inline-block; font-size: .88em; font-weight: 600; background: var(--forest); color: #fff; padding: .02rem .5rem; border-radius: 6px; white-space: nowrap; }
+
+  .badge-new { display: inline-block; font-size: .72rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--forest); background: var(--lime); padding: .12rem .5rem; border-radius: 999px; vertical-align: middle; white-space: nowrap; }
+
+  table { border-collapse: collapse; width: 100%; font-size: .97rem; }
+  th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--forest); font-size: .85rem; text-transform: uppercase; letter-spacing: .04em; }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow-x: auto; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); margin: 1rem 0; }
+  .table-wrap table { min-width: 0; }
+
+  /* ---------- flowchart: journey of an alert ---------- */
+  .flow { margin: 1.6rem 0; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.2rem .8rem 1.4rem; }
+  .flow-legend { display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; font-size: .88rem; color: var(--muted); margin: 0 .2rem 1rem; }
+  .flow-legend span { display: inline-flex; align-items: center; gap: .4rem; }
+  .lg-d { width: 1.1rem; height: 1.1rem; background: var(--paper); border: 2px solid var(--forest); transform: rotate(45deg) scale(.8); display: inline-block; }
+  .lg-s { width: 1.1rem; height: .8rem; background: var(--skip-soft); border: 2px solid var(--skip); border-radius: 3px; display: inline-block; }
+  .lg-n { display: inline-block; }
+
+  .f-row, .f-yes { display: grid; grid-template-columns: minmax(0, 1.3fr) 2.9rem minmax(0, 1fr); align-items: center; }
+  .terminal { grid-column: 1; justify-self: center; text-align: center; font-weight: 700; padding: .7rem 1.1rem; border-radius: 999px; border: 2px solid var(--forest); background: var(--lime-soft); color: var(--forest); max-width: 100%; }
+  .terminal.place { background: var(--forest); color: #fff; font-size: 1.1rem; }
+  .terminal small { display: block; font-weight: 500; font-size: .82rem; opacity: .9; }
+
+  .diamond {
+    grid-column: 1;
+    position: relative;
+    min-height: 7.2rem;
+    display: flex; align-items: center; justify-content: center;
+    text-align: center;
+    padding: 1.1rem 19%;
+    font-weight: 650;
+    font-size: 1rem;
+    line-height: 1.3;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cpolygon points='50,1.5 98.5,50 50,98.5 1.5,50' fill='%23ffffff' stroke='%23163300' stroke-width='2.2' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+  }
+  .diamond.v2 {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'%3E%3Cpolygon points='50,1.5 98.5,50 50,98.5 1.5,50' fill='%23eefbe3' stroke='%23163300' stroke-width='2.2' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+  }
+  .diamond .n { position: absolute; top: .1rem; left: .1rem; font-size: .72rem; font-weight: 800; color: var(--muted); }
+  .diamond .badge-new { position: absolute; top: .05rem; right: 0; font-size: .62rem; padding: .08rem .4rem; }
+
+  .no-arrow { grid-column: 2; position: relative; height: 2px; background: var(--skip); margin-right: 6px; }
+  .no-arrow::after { content: ""; position: absolute; right: -7px; top: -5px; border-left: 8px solid var(--skip); border-top: 6px solid transparent; border-bottom: 6px solid transparent; }
+  .no-arrow span { position: absolute; left: 50%; bottom: 5px; transform: translateX(-50%); font-size: .78rem; font-weight: 800; color: var(--skip); text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }
+
+  .skip { grid-column: 3; background: var(--skip-soft); border: 2px solid var(--skip); border-radius: 10px; padding: .45rem .6rem; font-size: .9rem; line-height: 1.35; }
+  .skip b { display: block; color: var(--skip); font-size: .92rem; }
+  .skip.ignore { border-style: dashed; }
+
+  .f-yes { height: 2.3rem; }
+  .f-yes .stem { grid-column: 1; justify-self: center; width: 2px; height: 100%; background: var(--forest); position: relative; }
+  .f-yes .stem::after { content: ""; position: absolute; bottom: -1px; left: -6px; border-top: 8px solid var(--forest); border-left: 7px solid transparent; border-right: 7px solid transparent; }
+  .f-yes .stem span { position: absolute; left: 10px; top: 50%; transform: translateY(-60%); font-size: .78rem; font-weight: 800; color: var(--forest); text-transform: uppercase; letter-spacing: .04em; }
+
+  .checklist-box { border: 2px dashed var(--forest-2); border-radius: 16px; padding: 2rem .5rem .6rem; margin: .2rem -.2rem; position: relative; background: #fbfdf8; }
+  .checklist-box > .cl-title { position: absolute; top: -.85rem; left: 1rem; background: var(--forest); color: #fff; font-size: .85rem; font-weight: 700; padding: .15rem .7rem; border-radius: 999px; letter-spacing: .03em; }
+
+  @media (max-width: 520px) {
+    .flow { padding: 1rem .45rem 1.2rem; }
+    .f-row, .f-yes { grid-template-columns: minmax(0, 1.4fr) 1.9rem minmax(0, 1fr); }
+    .diamond { font-size: .88rem; padding: 1rem 19%; min-height: 10.6rem; line-height: 1.25; }
+    .terminal { border-radius: 16px; font-size: .88rem; padding: .55rem .7rem; }
+    .terminal.place { font-size: .95rem; }
+    .no-arrow { margin-right: 5px; }
+    .skip { font-size: .85rem; padding: .4rem .45rem; }
+    .skip b { font-size: .88rem; }
+    .no-arrow span { font-size: .7rem; }
+    .checklist-box { padding: 1.9rem .25rem .5rem; margin: .2rem 0; }
+  }
+
+  /* ---------- price ladders ---------- */
+  .ladder-card h3 { margin-top: 0; }
+  .ladder { position: relative; height: 16rem; margin: .6rem 0 .4rem; }
+  .ladder .axis { position: absolute; left: 6.2rem; top: 0; bottom: 0; width: 10px; border-radius: 6px; background: #eceee6; }
+  .ladder .zone { position: absolute; left: 6.2rem; width: 10px; border-radius: 6px; }
+  .zone.win { background: var(--lime); }
+  .zone.loss { background: #e9a796; }
+  .ladder .mark { position: absolute; left: 0; right: 0; display: grid; grid-template-columns: 5.6rem 1.2rem 1fr; align-items: center; gap: .3rem; transform: translateY(-50%); font-size: .95rem; }
+  .mark .price { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .mark .tick { height: 3px; background: currentColor; margin-left: .2rem; }
+  .mark .what { line-height: 1.25; }
+  .mark .what small { display: block; color: var(--muted); font-size: .82rem; }
+  .mark.t { color: #2b6a0a; }
+  .mark.s { color: var(--skip); }
+  .mark.e { color: var(--ink); }
+  .mark .what b { color: inherit; }
+
+  /* ---------- lifecycle chart ---------- */
+  .life { margin: 1.4rem 0; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.2rem 1rem; }
+  .life .box { border: 2px solid var(--forest); border-radius: 12px; padding: .6rem .8rem; text-align: center; background: var(--lime-soft); max-width: 30rem; margin: 0 auto; font-weight: 600; }
+  .life .box small { display: block; font-weight: 400; color: var(--muted); font-size: .88rem; }
+  .life .down { width: 2px; height: 1.6rem; background: var(--forest); margin: 0 auto; position: relative; }
+  .life .down::after { content: ""; position: absolute; bottom: -1px; left: -6px; border-top: 8px solid var(--forest); border-left: 7px solid transparent; border-right: 7px solid transparent; }
+  .outcomes { display: grid; gap: .9rem; grid-template-columns: 1fr; margin-top: .3rem; }
+  @media (min-width: 760px) { .outcomes { grid-template-columns: repeat(3, 1fr); } }
+  .outcome { border-radius: 12px; border: 2px solid; padding: .8rem .9rem; background: var(--paper); }
+  .outcome h4 { margin: 0 0 .4rem; font-size: 1.02rem; }
+  .outcome ol { margin: 0; padding-left: 1.2rem; font-size: .95rem; }
+  .outcome li { margin: .2rem 0; }
+  .outcome .after { margin: .6rem 0 0; font-weight: 700; font-size: .95rem; }
+  .outcome.sl { border-color: var(--skip); background: var(--skip-soft); }
+  .outcome.sl h4, .outcome.sl .after { color: var(--skip); }
+  .outcome.tg { border-color: #3d7d14; background: #f0fbe8; }
+  .outcome.tg h4, .outcome.tg .after { color: #2b6a0a; }
+  .outcome.eod { border-color: #6b6f63; background: #f3f3ee; }
+  .outcome.eod h4, .outcome.eod .after { color: #3d4037; }
+
+  /* ---------- safety rails ---------- */
+  .rails { display: grid; gap: 1rem; grid-template-columns: 1fr; }
+  @media (min-width: 760px) { .rails { grid-template-columns: 1fr 1fr; } }
+  .rail { background: var(--paper); border: 1px solid var(--line); border-top: 5px solid var(--forest); border-radius: var(--radius); padding: 1rem 1.1rem; }
+  .rail h3 { margin: 0 0 .4rem; font-size: 1.1rem; }
+  .rail p { margin: .35rem 0; font-size: .98rem; }
+  .eg { background: var(--bg); border-radius: 8px; padding: .5rem .7rem; font-size: .93rem; margin-top: .6rem; }
+  .eg b { color: var(--forest); }
+
+  /* ---------- examples / timelines ---------- */
+  .example { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.2rem 1.1rem; margin: 1.4rem 0; }
+  .example > h3 { margin-top: 0; }
+  .ex-tag { display: inline-block; font-size: .8rem; font-weight: 700; padding: .15rem .6rem; border-radius: 999px; margin: 0 .3rem .3rem 0; background: var(--bg); border: 1px solid var(--line); }
+  .ex-tag.win { background: #e7f8da; border-color: #b6e48f; color: #2b6a0a; }
+  .ex-tag.loss { background: var(--skip-soft); border-color: #e9b5a6; color: var(--skip); }
+  .timeline { list-style: none; margin: 1rem 0; padding: 0; }
+  .timeline li { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); gap: .9rem; position: relative; max-width: none; }
+  .timeline time { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--forest); text-align: right; padding-top: .5rem; line-height: 1.4; }
+  .timeline .ev { min-width: 0; position: relative; border-left: 2px solid var(--line); padding: .45rem 0 .45rem 1.3rem; }
+  .timeline .ev::before { content: ""; position: absolute; left: -8px; top: .85rem; width: 14px; height: 14px; box-sizing: border-box; border-radius: 50%; background: var(--paper); border: 3px solid var(--forest); }
+  .timeline li.good .ev::before { background: var(--lime); }
+  .timeline li.bad .ev::before { background: #e9a796; border-color: var(--skip); }
+  .timeline li.blocked .ev::before { background: var(--skip); border-color: var(--skip); }
+  .timeline .ev p { margin: .1rem 0; }
+  .timeline .ev .sub { font-size: .92rem; color: var(--muted); }
+  .result { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .6rem; margin-top: 1rem; }
+  .result div { background: var(--bg); border-radius: 10px; padding: .55rem .7rem; }
+  .result span { display: block; font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .result b { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+  .result .pos b { color: #2b6a0a; }
+  .result .neg b { color: var(--skip); }
+  .calc { font-size: .93rem; color: var(--muted); margin-top: .6rem; }
+
+  /* ---------- callouts ---------- */
+  .callout { background: var(--warn-soft); border: 2px solid var(--warn-line); border-radius: var(--radius); padding: 1.1rem 1.2rem; margin: 1.2rem 0; }
+  .callout h3 { margin-top: 0; color: #6a5200; }
+  .callout ol { padding-left: 1.3rem; margin: .4rem 0 0; }
+  .callout li { margin: .6rem 0; }
+  .note { font-size: .92rem; color: var(--muted); }
+
+  /* ---------- glossary ---------- */
+  dl.gloss { display: grid; grid-template-columns: 1fr; gap: 0; margin: 1rem 0; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  dl.gloss > div { padding: .7rem 1rem; border-bottom: 1px solid var(--line); }
+  dl.gloss > div:last-child { border-bottom: 0; }
+  dl.gloss dt { font-weight: 700; color: var(--forest); }
+  dl.gloss dd { margin: .1rem 0 0; font-size: .97rem; max-width: var(--measure); }
+  @media (min-width: 760px) { dl.gloss > div { display: grid; grid-template-columns: 13rem 1fr; gap: 1rem; } dl.gloss dd { margin: 0; } }
+
+  footer { border-top: 1px solid var(--line); margin-top: 2rem; padding: 1.5rem 0 3rem; color: var(--muted); font-size: .92rem; }
+
+  @media (max-width: 520px) {
+    .timeline li { grid-template-columns: 3.4rem minmax(0, 1fr); gap: .6rem; }
+    .timeline time { font-size: .9rem; }
+    .timeline .ev { padding-left: 1rem; }
+    .example { padding: 1rem .8rem; }
+  }
+
+  /* ---------- print ---------- */
+  @media print {
+    body { background: #fff; font-size: 12pt; }
+    .toc { display: none; }
+    .layout { display: block; }
+    section { break-inside: auto; padding-top: 1.2rem; }
+    .card, .rail, .example, .outcome, .callout, .steps > li, .f-row, .ladder-card, .life { break-inside: avoid; }
+    .flow, .example { break-inside: auto; }
+    a { color: inherit; text-decoration: none; }
+    .hero-img, .figure img { max-height: 9cm; width: auto; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <span class="eyebrow">BasTrade · how it works</span>
+  <h1>How BasTrade trades for you</h1>
+  <p class="lede">A plain-language guide to how the system decides on a trade, places it and closes it. No programming knowledge needed.</p>
+  <div class="hero-img">
+    <img src="hero.jpg" width="1280" height="853" alt="A trader relaxing at a desk with a cup of chai while a small assistant neatly files order tickets beside the laptop.">
+  </div>
+  <p class="meta">Version 2 rules, November 2026. Long and short trading is new in this version and is marked <span class="badge-new">New in v2</span>. Every number on this page is a setting you can change.</p>
+</header>
+
+<div class="layout">
+
+<nav class="toc" aria-label="Contents">
+  <h2>On this page</h2>
+  <ol>
+    <li><a href="#what">What BasTrade does</a></li>
+    <li><a href="#morning">Your morning routine</a></li>
+    <li><a href="#journey">The journey of an alert</a></li>
+    <li><a href="#long-short">Long and short</a></li>
+    <li><a href="#ending">How a trade ends</a></li>
+    <li><a href="#safety">Safety rails</a></li>
+    <li><a href="#practice">Practice and live</a></li>
+    <li><a href="#examples">Three worked examples</a></li>
+    <li><a href="#deciding">Still being decided</a></li>
+    <li><a href="#glossary">Glossary</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<!-- 1 ─────────────────────────────────────────────── -->
+<section id="what" aria-labelledby="what-h">
+  <h2 id="what-h">1. What BasTrade does</h2>
+  <p class="in-short"><b>In short</b> It takes your TradingView entry alerts, checks them against your rules, and places the trade at Angel One with its stop-loss and target.</p>
+
+  <p>Your TradingView indicator watches the chart. When it confirms a setup, it sends an <strong>alert</strong>. A <strong>BUY</strong> alert means "go long". A <strong>SELL</strong> alert means "go short". BasTrade receives the alert and runs it through a fixed checklist of your rules. If every check passes, it places a <strong>market order</strong> at Angel One for the fixed number of shares you set for that stock. The moment that order fills, it places your <strong>stop-loss</strong> and <strong>target</strong> together. Whichever one is hit first closes the trade, and the other is cancelled. Any intraday position still open at the end of the day is <strong>squared off</strong>. You never have to watch the screen for an exit.</p>
+
+  <p>TradingView only ever opens trades. It never closes them. Every exit comes from the stop-loss, the target, or the end-of-day square-off.</p>
+
+  <div class="card never">
+    <h3>What it will never do</h3>
+    <ul>
+      <li><strong>Never invent a trade.</strong> No alert from TradingView, no trade. It does not have ideas of its own.</li>
+      <li><strong>Never add to a position.</strong> One position per stock at a time. No averaging down, no pyramiding, no flipping from long to short.</li>
+      <li><strong>Never trade before you confirm today's capital.</strong> Until you confirm it each morning, every alert is skipped.</li>
+      <li><strong>Never ignore the daily loss limit.</strong> Once today's losses reach your limit, it takes no new trades for the rest of the day.</li>
+      <li><strong>Never hold a short overnight.</strong> Shorts are intraday only.</li>
+      <li><strong>Never enter a trade without a stop-loss.</strong> If the stop-loss cannot be placed, it closes the position straight away.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- 2 ─────────────────────────────────────────────── -->
+<section id="morning" aria-labelledby="morning-h">
+  <h2 id="morning-h">2. Your morning routine</h2>
+  <p class="in-short"><b>In short</b> Four quick steps before 9:15. Until the first two are done, the system will not trade.</p>
+
+  <figure class="figure">
+    <img src="morning.jpg" width="1280" height="853" loading="lazy" alt="A desk by a sunlit window with a laptop showing three tick marks and a switch being turned on.">
+  </figure>
+
+  <ol class="steps">
+    <li>
+      <h3>Connect to Angel One</h3>
+      <p>One click. The system logs in to your Angel One account for the day, including the two-step code, and switches on the live price feed from Angel One.</p>
+      <p class="where">Setup page, press <span class="btn-label">Generate session</span>. This has to be done every trading day, because Angel One logins expire overnight.</p>
+    </li>
+    <li>
+      <h3>Confirm today's capital</h3>
+      <p>Type in the total amount the system may use today and confirm it. This makes sure you have looked at the number each morning. Practice and live each have their own capital amount (pick which one you are setting), and one confirmation covers the day.</p>
+      <p class="where">Setup page, press <span class="btn-label">Confirm capital</span>.</p>
+    </li>
+    <li>
+      <h3>Arm trading</h3>
+      <p>Make sure the main trading switch is on. When it is off, every new alert is skipped, but open trades keep their stop-loss and target.</p>
+      <p class="where">Settings page, the <span class="btn-label">Kill switch</span> must be on (armed).</p>
+    </li>
+    <li>
+      <h3>Choose which stocks are on</h3>
+      <p>Switch each stock on or off for today. For each stock you also set the number of shares, the stop-loss %, the target %, intraday or delivery, and practice or live. <span class="badge-new">New in v2</span> You also choose whether that stock may go long, short, or both.</p>
+      <p class="where">Symbols page, <span class="btn-label">Enable</span> or <span class="btn-label">Disable</span> each row.</p>
+    </li>
+  </ol>
+  <p>After that, there is nothing to do during the day. Trades open and close on their own, and everything is recorded on the dashboard, including every skipped alert and the reason it was skipped.</p>
+</section>
+
+<!-- 3 ─────────────────────────────────────────────── -->
+<section id="journey" aria-labelledby="journey-h">
+  <h2 id="journey-h">3. The journey of an alert</h2>
+  <p class="in-short"><b>In short</b> Every alert goes down the same list of yes/no questions, in this exact order. One "no" and the alert is skipped, and the reason is written down.</p>
+
+  <p>The questions run top to bottom. The first one that fails stops the alert there, so the reason you see on the dashboard is always the <em>first</em> check that failed. The whole list takes a tiny fraction of a second.</p>
+
+  <div class="flow" role="figure" aria-label="Flowchart: the checks an alert passes before an order is placed">
+    <div class="flow-legend" aria-hidden="true">
+      <span><i class="lg-d"></i> A question</span>
+      <span><i class="lg-s"></i> Skipped, reason noted</span>
+      <span><span class="badge-new">New in v2</span> New check</span>
+    </div>
+
+    <div class="f-row"><div class="terminal">An alert arrives from TradingView</div></div>
+    <div class="f-yes"><div class="stem"></div></div>
+
+    <div class="f-row">
+      <div class="diamond">Is this a new alert, not a repeat?</div>
+      <div class="no-arrow"><span>No</span></div>
+      <div class="skip ignore"><b>Ignore: duplicate alert</b>The same stock, same direction and same candle was already received once.</div>
+    </div>
+    <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+    <div class="f-row">
+      <div class="diamond">Connected to Angel One today?</div>
+      <div class="no-arrow"><span>No</span></div>
+      <div class="skip"><b>Skip: not connected</b>Morning step 1 was not done, so there is no login and no live price.</div>
+    </div>
+    <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+    <div class="checklist-box">
+      <span class="cl-title">The system's checklist</span>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">1</span>Genuine alert?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: not genuine</b>The alert must carry our secret password. Protects against fake alerts.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">2</span>Is it a BUY or a SELL?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: unknown action</b>BUY opens a long, SELL opens a short. Anything else is refused.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">3</span>Stock approved and switched on?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: stock not allowed</b>Only stocks on your list, switched on, can trade.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond v2"><span class="badge-new">New</span><span class="n">4</span>Is this side allowed for this stock?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: side not allowed</b>Long and short are switched on separately for each stock. Short is off unless you turn it on.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond v2"><span class="badge-new">New</span><span class="n">5</span>If short: is the stock set to intraday?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: short needs intraday</b>Shorts are intraday (MIS) only. A long passes this question straight away.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">6</span>No stop-loss on this stock today?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: stopped out today</b>After a stop-loss, the stock is locked for the rest of the day, for both long and short.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">7</span>Capital confirmed today?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: capital not confirmed</b>Morning step 2 was not done.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">8</span>Trading switched on?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: trading switched off</b>The kill switch is off.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">9</span>Within trading hours (9:15 to 3:15)?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: outside hours</b>Alerts before 9:15 or after 3:15 are not traded.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">10</span>Not already holding this stock (long or short)?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: position exists</b>One position per stock. An opposite alert does not close or flip it.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">11</span>Room for another open position?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: too many positions</b>The limit on open positions across all stocks is reached.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">12</span>Daily loss limit not yet hit?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: daily loss limit</b>Today's booked losses have reached your limit. No new trades today.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">13</span>Price still close to the alert price?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: price moved too far</b>The current price has left the allowed band around the alert price.</div>
+      </div>
+      <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+
+      <div class="f-row">
+        <div class="diamond"><span class="n">14</span>Enough capital left?</div>
+        <div class="no-arrow"><span>No</span></div>
+        <div class="skip"><b>Skip: not enough capital</b>Shares × current price must fit in what is left of today's capital.</div>
+      </div>
+    </div>
+
+    <div class="f-yes"><div class="stem"><span>Yes</span></div></div>
+    <div class="f-row"><div class="terminal place">PLACE the entry order<small>at Angel One, for your fixed shares</small></div></div>
+  </div>
+
+  <p>The moment the entry order fills, the stop-loss and target go in. That part is explained in <a href="#ending">How a trade ends</a>.</p>
+  <p class="note">None of these checks can be switched off one by one. You can change their numbers (hours, limits, band, capital), but the checks themselves always run.</p>
+</section>
+
+<!-- 4 ─────────────────────────────────────────────── -->
+<section id="long-short" aria-labelledby="ls-h">
+  <h2 id="ls-h">4. Long and short <span class="badge-new">New in v2</span></h2>
+  <p class="in-short"><b>In short</b> BUY opens a long, SELL opens a short. Shorts are intraday only, one position per stock, and short is off until you switch it on for a stock.</p>
+
+  <div class="grid-2">
+    <div class="card">
+      <h3>BUY alert → open a long</h3>
+      <p>The system buys your fixed shares. You make money if the price goes <strong>up</strong>.</p>
+      <p>Works for intraday (MIS) and delivery (CNC) stocks.</p>
+    </div>
+    <div class="card">
+      <h3>SELL alert → open a short</h3>
+      <p>The system sells your fixed shares first and buys them back later. You make money if the price goes <strong>down</strong>.</p>
+      <p>Intraday (MIS) only. A short is always bought back the same day.</p>
+    </div>
+  </div>
+
+  <h3>The rules</h3>
+  <ul>
+    <li><strong>A SELL alert always means "open a short".</strong> It never means "close my long". TradingView still never closes trades.</li>
+    <li><strong>Shorts are intraday only.</strong> A SELL alert on a stock set to delivery (CNC) is skipped.</li>
+    <li><strong>One position per stock at a time, either side.</strong> If you are long a stock, a SELL alert on it is ignored. If you are short, a BUY alert is ignored. Nothing is closed or flipped. The open trade carries on to its own stop-loss, target or square-off.</li>
+    <li><strong>Each side is switched on per stock.</strong> Long stays on for the stocks you already have. <strong>Short is off by default</strong>, and you turn it on stock by stock.</li>
+    <li><strong>A stop-loss on either side locks the stock for the day.</strong> A short that is stopped out blocks a long on the same stock later that day, and the other way round.</li>
+    <li>Everything else is shared by both sides: the capital check, the open-position limit, the daily loss limit, the price band and the duplicate check.</li>
+  </ul>
+  <p class="note">Wiring note: only the indicator's two confirmed "retest" alerts should be connected (BUY on the breakout retest, SELL on the breakdown retest). A TradingView <em>strategy</em> order alert must not be used, because its "sell" also fires when the strategy closes a long, and the system would read that as a new short.</p>
+</section>
+
+<!-- 5 ─────────────────────────────────────────────── -->
+<section id="ending" aria-labelledby="end-h">
+  <h2 id="end-h">5. How a trade ends</h2>
+  <p class="in-short"><b>In short</b> Stop-loss and target go in together the moment the entry fills, priced from the actual fill. One hits, the other is cancelled. Intraday trades still open at the end of the day are squared off.</p>
+
+  <figure class="figure">
+    <img src="guards.jpg" width="1280" height="853" loading="lazy" alt="A position on a price line, with one guard below holding a shield for the stop-loss and one guard above holding a flag for the target.">
+  </figure>
+
+  <p>The stop-loss and target are worked out from the <strong>price your entry actually filled at</strong>, not the alert price. If the alert said ₹349.80 but you were filled at ₹350.00, the levels are based on ₹350.00.</p>
+
+  <div class="grid-2">
+    <div class="card ladder-card">
+      <h3>Long (from a BUY)</h3>
+      <p class="note">Entry filled at ₹100.00</p>
+      <div class="ladder" aria-hidden="true">
+        <div class="axis"></div>
+        <div class="zone win" style="top:10%; height:40%"></div>
+        <div class="zone loss" style="top:50%; height:20%"></div>
+        <div class="mark t" style="top:10%"><span class="price">₹102.00</span><span class="tick"></span><span class="what"><b>Target</b><small>2% above, sells to take profit</small></span></div>
+        <div class="mark e" style="top:50%"><span class="price">₹100.00</span><span class="tick"></span><span class="what"><b>Entry fill</b></span></div>
+        <div class="mark s" style="top:70%"><span class="price">₹99.00</span><span class="tick"></span><span class="what"><b>Stop-loss</b><small>1% below, sells to cut loss</small></span></div>
+      </div>
+      <p class="note">Target = fill × 1.02. Stop-loss = fill × 0.99. Both are sell orders.</p>
+    </div>
+    <div class="card ladder-card">
+      <h3>Short (from a SELL) <span class="badge-new">New in v2</span></h3>
+      <p class="note">Entry filled at ₹100.00</p>
+      <div class="ladder" aria-hidden="true">
+        <div class="axis"></div>
+        <div class="zone loss" style="top:30%; height:20%"></div>
+        <div class="zone win" style="top:50%; height:40%"></div>
+        <div class="mark s" style="top:30%"><span class="price">₹101.00</span><span class="tick"></span><span class="what"><b>Stop-loss</b><small>1% above, buys back to cut loss</small></span></div>
+        <div class="mark e" style="top:50%"><span class="price">₹100.00</span><span class="tick"></span><span class="what"><b>Entry fill</b></span></div>
+        <div class="mark t" style="top:90%"><span class="price">₹98.00</span><span class="tick"></span><span class="what"><b>Target</b><small>2% below, buys back to take profit</small></span></div>
+      </div>
+      <p class="note">Stop-loss = fill × 1.01. Target = fill × 0.98. Both are buy-back orders.</p>
+    </div>
+  </div>
+  <p class="note">1% and 2% are the defaults. Each stock can have its own stop-loss % and target %. Prices are rounded to the stock's tick size (usually 5 paise) before they are sent.</p>
+
+  <h3>From fill to exit</h3>
+  <div class="life" role="figure" aria-label="Flowchart: what happens after the entry fills">
+    <div class="box">Entry order fills<small>at the actual fill price</small></div>
+    <div class="down"></div>
+    <div class="box">Stop-loss and target placed together<small>both priced from the fill</small></div>
+    <div class="down"></div>
+    <div class="box">The trade is watched on the live price feed from Angel One<small>whichever comes first ends the trade</small></div>
+    <div class="down"></div>
+    <div class="outcomes">
+      <div class="outcome sl">
+        <h4>Stop-loss is hit</h4>
+        <ol>
+          <li>The stop-loss order fills.</li>
+          <li>The target order is cancelled.</li>
+          <li>The loss is booked to today's P&amp;L.</li>
+        </ol>
+        <p class="after">Stock locked for the rest of the day, both sides.</p>
+      </div>
+      <div class="outcome tg">
+        <h4>Target is hit</h4>
+        <ol>
+          <li>The target order fills.</li>
+          <li>The stop-loss order is cancelled.</li>
+          <li>The profit is booked to today's P&amp;L.</li>
+        </ol>
+        <p class="after">No lock. A fresh alert can enter again.</p>
+      </div>
+      <div class="outcome eod">
+        <h4>End of day, still open (intraday only)</h4>
+        <ol>
+          <li>The position is squared off at the current price.</li>
+          <li>The stop-loss and target are cancelled.</li>
+          <li>The result is booked to today's P&amp;L.</li>
+        </ol>
+        <p class="after">No lock. A delivery (CNC) long is not squared off.</p>
+      </div>
+    </div>
+  </div>
+
+  <ul>
+    <li><strong>TradingView never closes trades.</strong> An exit only ever comes from the stop-loss, the target, or the end-of-day square-off.</li>
+    <li><strong>End of day.</strong> No new entries are taken after 3:15. In practice mode the system squares off open intraday trades itself at 3:15. In live mode, Angel One's own automatic intraday square-off (around 3:20) closes anything still open, and the system records it.</li>
+    <li><strong>No naked positions.</strong> If the stop-loss cannot be placed after a fill, the system closes the position at once rather than leave it unprotected. If only the target fails, the trade stays open with its stop-loss, and the problem is flagged loudly on the dashboard.</li>
+  </ul>
+</section>
+
+<!-- 6 ─────────────────────────────────────────────── -->
+<section id="safety" aria-labelledby="safety-h">
+  <h2 id="safety-h">6. Safety rails</h2>
+  <p class="in-short"><b>In short</b> Six rails limit how much can go wrong in one day. They only stop new entries. Open trades always keep their stop-loss and target.</p>
+
+  <div class="rails">
+    <div class="rail">
+      <h3>Stop-loss lockout</h3>
+      <p>When a stock hits its stop-loss, that stock is locked for the rest of the day. No new long and no new short on it. A target exit or an end-of-day square-off does not lock it.</p>
+      <p>The lock clears the next morning.</p>
+      <div class="eg"><b>Example:</b> a short on a stock stops out at 11:20. A BUY alert on the same stock at 1:40 is skipped, "stopped out today".</div>
+    </div>
+    <div class="rail">
+      <h3>Daily loss limit</h3>
+      <p>The system adds up the profit and loss of every trade closed today. Once the total loss reaches your limit, it takes no new trades for the rest of the day. Trades already open still exit normally.</p>
+      <div class="eg"><b>Example:</b> limit ₹10,000. Today's closed trades add up to <span class="num">−₹10,050</span>. Every new alert is skipped until tomorrow.</div>
+      <p class="note">This counts each trade's P&amp;L before Angel One's charges. Practice and live are counted separately.</p>
+    </div>
+    <div class="rail">
+      <h3>Max open positions</h3>
+      <p>A cap on how many trades can be open at once, across all stocks and both sides.</p>
+      <div class="eg"><b>Example:</b> cap 5. Five trades are open. A sixth alert is skipped, "too many positions", until one closes.</div>
+    </div>
+    <div class="rail">
+      <h3>Price band</h3>
+      <p>Alerts can arrive a moment late. If the current price has moved too far from the alert price, the trade is skipped so you never chase a stale price.</p>
+      <div class="eg"><b>Example:</b> band 0.3% each side. Alert price ₹350.00. Allowed range <span class="num">₹348.95 to ₹351.05</span>. If the current price is ₹351.40, the alert is skipped.</div>
+    </div>
+    <div class="rail">
+      <h3>Capital check</h3>
+      <p>Shares × current price must fit inside today's confirmed capital, minus the money already in open trades.</p>
+      <div class="eg"><b>Example:</b> capital ₹50,000, with ₹40,000 in open trades. ₹10,000 is left. A new trade of 29 × ₹350 = ₹10,150 is skipped, "not enough capital".</div>
+    </div>
+    <div class="rail">
+      <h3>Kill switch</h3>
+      <p>One switch in Settings. Turn it off and every new alert is skipped at once. Open trades still keep their stop-loss and target, so nothing is left unprotected.</p>
+      <div class="eg"><b>Use it when:</b> the market is behaving strangely, or you simply want a day off.</div>
+    </div>
+  </div>
+
+  <h3>Today's default numbers</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Setting</th><th>Default</th><th>Where</th></tr></thead>
+      <tbody>
+        <tr><td>Stop-loss</td><td>1% from the fill</td><td>Per stock</td></tr>
+        <tr><td>Target</td><td>2% from the fill</td><td>Per stock</td></tr>
+        <tr><td>Price band</td><td>0.3% above and below the alert price</td><td>Per stock</td></tr>
+        <tr><td>Trading hours (new entries)</td><td>9:15 to 3:15</td><td>Settings</td></tr>
+        <tr><td>Max open positions</td><td>5</td><td>Settings</td></tr>
+        <tr><td>Daily loss limit</td><td>₹10,000</td><td>Settings</td></tr>
+        <tr><td>Short allowed</td><td>Off</td><td>Per stock <span class="badge-new">New</span></td></tr>
+        <tr><td>Practice mode</td><td>On (for every stock)</td><td>Settings and per stock</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- 7 ─────────────────────────────────────────────── -->
+<section id="practice" aria-labelledby="practice-h">
+  <h2 id="practice-h">7. Practice and live</h2>
+  <p class="in-short"><b>In short</b> Practice uses real live prices but pretend fills, so no money moves. Every stock starts in practice, and you move stocks to live one at a time.</p>
+
+  <figure class="figure">
+    <img src="practice-live.jpg" width="1280" height="853" loading="lazy" alt="On the left a trader practising in a simulator, on the right the same trader at a real desk, joined by stepping stones.">
+  </figure>
+
+  <div class="grid-2">
+    <div class="card">
+      <h3>Practice (paper)</h3>
+      <ul>
+        <li>Runs the same checklist on the same real alerts.</li>
+        <li>Uses the <strong>real live price feed from Angel One</strong>.</li>
+        <li>Fills are <strong>simulated</strong>. No order reaches Angel One and no money moves.</li>
+        <li>Entries and stop-losses are filled one tick (5 paise) worse than the price, so practice does not look better than reality.</li>
+        <li>Has its own capital and its own P&amp;L, kept apart from live. The daily loss limit is counted separately too: practice losses never stop live trading, and live losses never stop practice.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Live</h3>
+      <ul>
+        <li>Real orders at Angel One, with real money.</li>
+        <li>The entry goes in as a market order. Once it fills, a stop-loss order and a target order are placed at Angel One.</li>
+        <li>The trade shows up in your Angel One account exactly as if you had placed it yourself.</li>
+        <li>Real fills can differ slightly from the planned price (slippage), especially on a stop-loss in a fast market.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>Going live, one stock at a time</h3>
+  <ul>
+    <li><strong>New stocks always start in practice.</strong> There is also a master practice switch, on by default, that keeps <em>every</em> stock in practice while it is on.</li>
+    <li>When the practice results on a stock convince you, press <span class="btn-label">Promote to Live</span> on that stock. Only <em>new</em> alerts after that trade real money.</li>
+    <li>You cannot switch a stock while it has an open trade. Wait for it to close first.</li>
+    <li>A stop-loss lock applies across both modes. A practice stop-out locks the stock for live too, for the rest of that day.</li>
+  </ul>
+</section>
+
+<!-- 8 ─────────────────────────────────────────────── -->
+<section id="examples" aria-labelledby="ex-h">
+  <h2 id="ex-h">8. Three worked examples</h2>
+  <p class="in-short"><b>In short</b> A long that hits its target, a short that hits its stop-loss (and then locks the stock), and a long squared off at the end of the day.</p>
+  <p class="note">These are illustrative numbers, not real trades. Each trade is about ₹10,000 in size. At that size, Angel One's charges (brokerage on both legs, STT, exchange fees, stamp duty and GST) come to about ₹25 to ₹30 per round trip, and they come off the P&amp;L.</p>
+
+  <!-- Example 1 -->
+  <article class="example" aria-labelledby="ex1-h">
+    <h3 id="ex1-h">Example 1: a long that hits its target</h3>
+    <span class="ex-tag">Long</span><span class="ex-tag">Intraday (MIS)</span><span class="ex-tag">₹350 stock · 29 shares</span><span class="ex-tag win">Target hit</span>
+    <ol class="timeline">
+      <li><time>10:02</time><div class="ev"><p><strong>BUY alert</strong> arrives. Alert price ₹349.80.</p></div></li>
+      <li class="good"><time>10:02</time><div class="ev"><p><strong>All checks pass.</strong></p>
+        <p class="sub">Price band (0.3%): allowed ₹348.75 to ₹350.85. Current price ₹349.95, inside. Capital needed: 29 × ₹349.95 = ₹10,148.55, which fits.</p></div></li>
+      <li><time>10:02</time><div class="ev"><p><strong>Market buy</strong> of 29 shares fills at <strong>₹350.00</strong>. Money in the trade: 29 × ₹350.00 = ₹10,150.</p></div></li>
+      <li><time>10:02</time><div class="ev"><p><strong>Stop-loss and target placed together</strong>, from the ₹350.00 fill:</p>
+        <p class="sub">Stop-loss ₹350.00 × 0.99 = <strong>₹346.50</strong>. Target ₹350.00 × 1.02 = <strong>₹357.00</strong>.</p></div></li>
+      <li class="good"><time>1:47</time><div class="ev"><p>Price reaches ₹357.00. <strong>Target fills</strong>, 29 shares sold at ₹357.00. The stop-loss is cancelled.</p></div></li>
+      <li><time>1:47</time><div class="ev"><p>No lock. Another BUY alert on this stock later today could open a new trade.</p></div></li>
+    </ol>
+    <div class="result">
+      <div><span>Entry</span><b>₹350.00</b></div>
+      <div><span>Exit (target)</span><b>₹357.00</b></div>
+      <div class="pos"><span>P&amp;L before charges</span><b>+₹203.00</b></div>
+      <div><span>Charges (approx.)</span><b>−₹28</b></div>
+      <div class="pos"><span>Net (approx.)</span><b>+₹175</b></div>
+    </div>
+    <p class="calc">(₹357.00 − ₹350.00) × 29 = ₹7.00 × 29 = +₹203.00</p>
+  </article>
+
+  <!-- Example 2 -->
+  <article class="example" aria-labelledby="ex2-h">
+    <h3 id="ex2-h">Example 2: a short that hits its stop-loss, then the lockout</h3>
+    <span class="ex-tag">Short <span class="badge-new">New in v2</span></span><span class="ex-tag">Intraday (MIS)</span><span class="ex-tag">₹1,200 stock · 8 shares</span><span class="ex-tag loss">Stop-loss hit</span>
+    <ol class="timeline">
+      <li><time>9:48</time><div class="ev"><p><strong>SELL alert</strong> arrives. Alert price ₹1,201.00.</p></div></li>
+      <li class="good"><time>9:48</time><div class="ev"><p><strong>All checks pass</strong>, including the two new ones: short is switched on for this stock, and the stock is set to intraday.</p>
+        <p class="sub">Price band (0.3%): allowed ₹1,197.40 to ₹1,204.60. Current price ₹1,200.50, inside. Capital needed: 8 × ₹1,200.50 = ₹9,604, which fits.</p></div></li>
+      <li><time>9:48</time><div class="ev"><p><strong>Market sell</strong> of 8 shares fills at <strong>₹1,200.00</strong>. Size of the trade: 8 × ₹1,200.00 = ₹9,600.</p></div></li>
+      <li><time>9:48</time><div class="ev"><p><strong>Stop-loss and target placed together</strong>, both as buy-back orders, from the ₹1,200.00 fill:</p>
+        <p class="sub">Stop-loss ₹1,200.00 × 1.01 = <strong>₹1,212.00</strong> (above). Target ₹1,200.00 × 0.98 = <strong>₹1,176.00</strong> (below).</p></div></li>
+      <li class="bad"><time>11:20</time><div class="ev"><p>Price rises to ₹1,212.00. <strong>Stop-loss fills</strong>, 8 shares bought back at ₹1,212.00. The target is cancelled.</p>
+        <p class="sub">The stock is now <strong>locked for the rest of the day</strong>, for both long and short.</p></div></li>
+      <li class="blocked"><time>1:40</time><div class="ev"><p><strong>BUY alert</strong> on the same stock. This would be a long, the opposite side.</p>
+        <p class="sub">Checks 1 to 5 pass (genuine, BUY, approved, long allowed, the short-only question does not apply). Check 6, "No stop-loss on this stock today?", answers <strong>No</strong>.</p>
+        <p><strong>Skipped: stopped out today.</strong> No order is placed. The skip and its reason are recorded.</p></div></li>
+      <li><time>Next day</time><div class="ev"><p>The lock clears in the morning. Alerts on this stock are checked normally again.</p></div></li>
+    </ol>
+    <div class="result">
+      <div><span>Entry (sell)</span><b>₹1,200.00</b></div>
+      <div><span>Exit (buy back)</span><b>₹1,212.00</b></div>
+      <div class="neg"><span>P&amp;L before charges</span><b>−₹96.00</b></div>
+      <div><span>Charges (approx.)</span><b>−₹26</b></div>
+      <div class="neg"><span>Net (approx.)</span><b>−₹122</b></div>
+    </div>
+    <p class="calc">For a short, P&amp;L = (entry − exit) × shares = <span class="num">(₹1,200.00 − ₹1,212.00) × 8</span> = <span class="num">−₹12.00 × 8</span> = <span class="num">−₹96.00</span>. In a fast market a stop-loss can fill a little beyond its level, which would make the loss slightly bigger.</p>
+  </article>
+
+  <!-- Example 3 -->
+  <article class="example" aria-labelledby="ex3-h">
+    <h3 id="ex3-h">Example 3: a long squared off at the end of the day</h3>
+    <span class="ex-tag">Long</span><span class="ex-tag">Intraday (MIS)</span><span class="ex-tag">₹500 stock · 20 shares</span><span class="ex-tag">Square-off</span>
+    <ol class="timeline">
+      <li><time>11:30</time><div class="ev"><p><strong>BUY alert</strong> arrives. Alert price ₹499.60.</p></div></li>
+      <li class="good"><time>11:30</time><div class="ev"><p><strong>All checks pass.</strong></p>
+        <p class="sub">Price band (0.3%): allowed ₹498.10 to ₹501.10. Current price ₹499.85, inside. Capital needed: 20 × ₹499.85 = ₹9,997, which fits.</p></div></li>
+      <li><time>11:30</time><div class="ev"><p><strong>Market buy</strong> of 20 shares fills at <strong>₹500.00</strong>. Money in the trade: ₹10,000.</p></div></li>
+      <li><time>11:30</time><div class="ev"><p><strong>Stop-loss ₹495.00</strong> (1% below) and <strong>target ₹510.00</strong> (2% above) placed together.</p></div></li>
+      <li><time>11:30 to 3:15</time><div class="ev"><p>The price drifts between ₹497 and ₹506 all afternoon. Neither level is touched.</p></div></li>
+      <li><time>3:15</time><div class="ev"><p><strong>End of day.</strong> The trade is squared off: 20 shares sold at the current price, <strong>₹503.40</strong>. The stop-loss and target are cancelled.</p>
+        <p class="sub">In live mode, Angel One's own intraday square-off (around 3:20) does this, so the exit price may differ by a few paise.</p></div></li>
+      <li><time>3:15</time><div class="ev"><p>No lock. The day simply ends.</p></div></li>
+    </ol>
+    <div class="result">
+      <div><span>Entry</span><b>₹500.00</b></div>
+      <div><span>Exit (square-off)</span><b>₹503.40</b></div>
+      <div class="pos"><span>P&amp;L before charges</span><b>+₹68.00</b></div>
+      <div><span>Charges (approx.)</span><b>−₹27</b></div>
+      <div class="pos"><span>Net (approx.)</span><b>+₹41</b></div>
+    </div>
+    <p class="calc">(₹503.40 − ₹500.00) × 20 = ₹3.40 × 20 = +₹68.00</p>
+  </article>
+</section>
+
+<!-- 9 ─────────────────────────────────────────────── -->
+<section id="deciding" aria-labelledby="dec-h">
+  <h2 id="dec-h">9. Still being decided</h2>
+  <p class="in-short"><b>In short</b> Three things may still change. None of them changes the checklist on this page.</p>
+
+  <div class="callout">
+    <h3>Open questions</h3>
+    <ol>
+      <li><strong>Order types under the new NSE rule.</strong> From April 2026, NSE does not allow plain "market" orders from automated trading systems, and the stop-loss-market order is probably affected too. So the entry may change from a market order to a <strong>limit order with a small price buffer</strong>, for example a buy limit a few paise above the current price for a long, or a sell limit a few paise below for a short. The stop-loss may similarly become a stop-loss-limit order. The rules stay the same; only the way each order is sent to Angel One changes. One side effect: a limit order might not fill in a very fast move.</li>
+      <li><strong>Fixed 1% / 2% exits, or ATR exits.</strong> Your strategy uses its own ATR-based exits (stop at 1.5 × ATR, target at 3 × ATR). BasTrade currently uses fixed percentages. The one 30-day test so far (KALYANKJIL, longs only) came out in favour of the fixed exits, but it was only 5 to 6 trades and did not include charges, so it does not settle the question. Wider tests are needed.</li>
+      <li><strong>Which stocks, and the default limits.</strong> The stock list, shares per stock, total capital, the daily loss limit, the max open positions, and which stocks may go short. These are your call.</li>
+    </ol>
+  </div>
+</section>
+
+<!-- 10 ────────────────────────────────────────────── -->
+<section id="glossary" aria-labelledby="gl-h">
+  <h2 id="gl-h">10. Glossary</h2>
+  <p class="in-short"><b>In short</b> The words used on this page, and on the dashboard, in one place.</p>
+
+  <dl class="gloss">
+    <div><dt>Alert</dt><dd>The message your TradingView indicator sends when it confirms a setup. It carries the stock, BUY or SELL, the price, and the candle time.</dd></div>
+    <div><dt>Duplicate alert</dt><dd>The same stock, same direction and same candle arriving a second time. It is ignored, so one setup can never open two trades.</dd></div>
+    <div><dt>The system's checklist</dt><dd>The fixed list of yes/no checks every alert must pass before a trade is placed.</dd></div>
+    <div><dt>Long</dt><dd>Buy first, sell later. Profits when the price rises. Opened by a BUY alert.</dd></div>
+    <div><dt>Short</dt><dd>Sell first, buy back later. Profits when the price falls. Opened by a SELL alert. Intraday only.</dd></div>
+    <div><dt>Entry</dt><dd>The order that opens a trade.</dd></div>
+    <div><dt>Exit</dt><dd>The order that closes a trade: stop-loss, target or square-off.</dd></div>
+    <div><dt>Fill / fill price</dt><dd>When an order is actually executed, and the price it was executed at.</dd></div>
+    <div><dt>Stop-loss (SL)</dt><dd>The exit that cuts a losing trade. Default 1% below the fill for a long, 1% above for a short.</dd></div>
+    <div><dt>Target</dt><dd>The exit that takes profit. Default 2% above the fill for a long, 2% below for a short.</dd></div>
+    <div><dt>One cancels the other</dt><dd>The stop-loss and target are a pair. When one fills, the other is cancelled.</dd></div>
+    <div><dt>Intraday (MIS)</dt><dd>A trade opened and closed the same day.</dd></div>
+    <div><dt>Delivery (CNC)</dt><dd>A long held overnight in your demat account. Not squared off. Shorts cannot be delivery.</dd></div>
+    <div><dt>Square-off</dt><dd>Closing an intraday trade at the current price at the end of the day.</dd></div>
+    <div><dt>LTP / current price</dt><dd>Last traded price, taken from the live price feed from Angel One.</dd></div>
+    <div><dt>Live price feed from Angel One</dt><dd>The stream of up-to-the-second prices the system keeps open all day, so it never has to stop and ask for a price.</dd></div>
+    <div><dt>Market order</dt><dd>Buy or sell at whatever the current price is. Fills almost at once.</dd></div>
+    <div><dt>Limit order</dt><dd>Buy or sell only at a set price or better. Used for the target today, and possibly for entries later (see "Still being decided").</dd></div>
+    <div><dt>Stop-loss-market order</dt><dd>Waits until the price touches a trigger level, then becomes a market order. Used for the stop-loss today.</dd></div>
+    <div><dt>Slippage</dt><dd>The gap between the price you planned and the price you actually got.</dd></div>
+    <div><dt>Tick</dt><dd>The smallest price step for a stock, usually 5 paise.</dd></div>
+    <div><dt>Price band</dt><dd>The allowed range around the alert price. Default 0.3% either side. Outside it, the alert is skipped.</dd></div>
+    <div><dt>Lockout</dt><dd>After a stop-loss, the stock is blocked for new trades (long and short) for the rest of the day.</dd></div>
+    <div><dt>Daily loss limit</dt><dd>The rupee amount of booked losses after which no new trades are taken that day.</dd></div>
+    <div><dt>Max open positions</dt><dd>The most trades that can be open at the same time, across all stocks.</dd></div>
+    <div><dt>Capital (today's)</dt><dd>The total amount you confirm each morning. Every new trade must fit inside what is left of it.</dd></div>
+    <div><dt>Kill switch</dt><dd>The master trading switch. Off means no new trades. Open trades keep their stop-loss and target.</dd></div>
+    <div><dt>Practice (paper)</dt><dd>Real alerts and real prices, simulated fills, no real money.</dd></div>
+    <div><dt>Live</dt><dd>Real orders at Angel One with real money.</dd></div>
+    <div><dt>Promote to Live</dt><dd>The button that moves one stock from practice to live.</dd></div>
+    <div><dt>P&amp;L</dt><dd>Profit and loss. Long: (exit − entry) × shares. Short: (entry − exit) × shares.</dd></div>
+    <div><dt>Charges</dt><dd>Angel One's brokerage plus taxes and fees (STT, exchange fee, SEBI fee, stamp duty, GST). About ₹25 to ₹30 per round trip on a ₹10,000 intraday trade.</dd></div>
+    <div><dt>Round trip</dt><dd>An entry and its exit together.</dd></div>
+    <div><dt>ATR</dt><dd>Average True Range, a measure of how much a stock typically moves. Your strategy's own exits are based on it.</dd></div>
+  </dl>
+</section>
+
+</main>
+</div>
+
+<footer>
+  <p>BasTrade explainer · version 2 rules · November 2026. Every rule here is a setting or a decision that can change on your word. If anything on this page does not match what you see on the dashboard, the dashboard is right and this page needs fixing.</p>
+</footer>
+
+</div>
+</body>
+</html>

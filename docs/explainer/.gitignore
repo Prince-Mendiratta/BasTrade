@@ -1,0 +1,2 @@
+# Source PNGs from the image generator; the page uses the compressed JPEGs.
+*.png
