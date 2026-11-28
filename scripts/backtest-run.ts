@@ -1,0 +1,416 @@
+// Batch B3.3 / B3.4 — One-off backtest runner CLI (NOT wired into the production server).
+//
+// Replays the KK-strategy confirmed-BUY (Condition 3) signals through the SAME pure decide()
+// engine the live system uses, simulates BasTrade's locked 1% SL / 2% target exits (+ EOD
+// square-off) over the REAL 1-minute Angel candles, and prints a system-vs-strategy report to
+// the console + a markdown/JSON artifact.
+//
+// B3.4 — DATE RANGE: pass --from / --to (or --date for a single day) and the runner replays each
+// in-window trading day that has >= 1 BUY signal with FRESH day-state (capital re-confirmed,
+// daily-loss-halt off, lockout cleared, no overnight positions) — exactly like live MIS EOD
+// square-off — then aggregates across days (cross-day equity-curve drawdown, per-day-tagged
+// trade rows). Days with no signals fetch no candles; a day's candle-fetch failure is logged +
+// counted, never aborting the whole run. See src/backtest/multiday.ts.
+//
+// ⚠️ READ-ONLY: this tool mints a session and fetches historical candles. It NEVER places an
+// order, never touches the order manager, the webhook, or the DB. It is a validation harness.
+//
+// ── Pipeline ──────────────────────────────────────────────────────────────────────────────
+//   1. Parse CLI args (symbol(s), date, timeframe, trade-list path, per-symbol qty/SL/TP/band).
+//   2. Mint an Angel session: totp(secret) → generateSession(rest, clientCode, mpin, totp) →
+//      hold the jwt in-memory and feed it to SmartApiRest.getJwt (same auth the server uses).
+//   3. Load the InstrumentResolver from the cached/published scrip master (B1 dependency).
+//   4. For each symbol, fetch the day's 1-minute candles via fetchDayCandles (B1). On failure,
+//      print a clear, actionable error (the likely culprit is the unconfirmed CANDLE_DATA_PATH
+//      / interval-token constant in src/broker/candles.ts).
+//   5. Parse the trade-list export (B3.1) → long-only BUY signals + the strategy baseline.
+//   6. Run the replay (B2) with the trader-confirmed config (1% SL / 2% TP, the per-symbol qty).
+//   7. Build + render the report (B3.2) to the console and write artifacts under ./data/backtest/.
+//
+// ── Usage ───────────────────────────────────────────────────────────────────────────────
+//   bun run scripts/backtest-run.ts \
+//     --symbols RELIANCE \
+//     --from 2026-05-13 --to 2026-06-12 \      # or: --date 2026-06-12 (single day; from=to)
+//     --trades ./data/backtest/reliance-trades.csv \
+//     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
+//     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest] \
+//     [--fetch-delay-ms 1500]   # pace per-day candle fetches under SmartAPI's rate limit
+//
+//   Multiple symbols: --symbols "RELIANCE,INFY" with --trades "reliance.csv,infy.csv" (one
+//   trade-list per symbol, same order). One --trades file with one --symbols entry is the
+//   common case.
+//
+// Required env (same .env the server reads, via src/config.ts): ANGEL_API_KEY,
+// ANGEL_CLIENT_CODE, ANGEL_MPIN, ANGEL_TOTP_SECRET. WEBHOOK_SECRET stamps the signals so the
+// engine's secret gate passes (a backtest is single-tenant; we use the configured secret).
+
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { config } from "../src/config.ts";
+import { SmartApiRest } from "../src/broker/smartApiRest.ts";
+import { generateSession } from "../src/broker/session.ts";
+import { totp } from "../src/broker/totp.ts";
+import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
+import { fetchDayCandles, CANDLE_DATA_PATH, type Candle, type CandleInterval } from "../src/broker/candles.ts";
+import { parseTradeList, type DroppedShort, type StrategyTrade } from "../src/backtest/ingest.ts";
+import { type BacktestSignal } from "../src/backtest/replay.ts";
+import { istDateOf, replayMultiDay, type DayCandleFetch } from "../src/backtest/multiday.ts";
+import {
+  buildReport,
+  renderReportConsole,
+  renderReportMarkdown,
+  type BacktestReport,
+} from "../src/backtest/report.ts";
+import { roundTripCost } from "../src/backtest/costs.ts";
+import type { ReplayResult } from "../src/backtest/replay.ts";
+import type { Settings, SymbolConfig } from "../src/engine/types.ts";
+
+/**
+ * One day's gross AND net realized P&L from its replay outcomes. Net applies the SAME realistic
+ * Angel One intraday cost overlay the report uses (reporting-only — never fed back into decide()).
+ * A null day result (every symbol's candle fetch failed) contributes 0/0.
+ */
+function dayPnls(result: ReplayResult | null): { trades: number; gross: number; net: number } {
+  if (!result) return { trades: 0, gross: 0, net: 0 };
+  let trades = 0;
+  let gross = 0;
+  let net = 0;
+  for (const o of result.outcomes) {
+    if (o.kind !== "trade") continue;
+    trades += 1;
+    gross += o.pnl;
+    const cost = roundTripCost({ buyValue: o.entryPrice * o.qty, sellValue: o.exitPrice * o.qty }).total;
+    net += o.pnl - cost;
+  }
+  return { trades, gross, net };
+}
+
+// ── Arg parsing ─────────────────────────────────────────────────────────────────────────
+interface Args {
+  symbols: string[];
+  /** Inclusive date window (IST), "YYYY-MM-DD". `from === to` for a single day. */
+  from: string;
+  to: string;
+  trades: string[];
+  timeframe: CandleInterval;
+  qty: number;
+  sl: number;
+  target: number;
+  band: number;
+  capital: number;
+  maxOpen: number;
+  maxDailyLoss: number;
+  out: string;
+  /** Pause (ms) before each candle fetch to stay under SmartAPI's historical rate limit. */
+  fetchDelayMs: number;
+}
+
+function parseArgs(argv: readonly string[]): Args {
+  const m = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const val = argv[i + 1] && !argv[i + 1]!.startsWith("--") ? argv[++i]! : "true";
+      m.set(key, val);
+    }
+  }
+  const symbols = splitList(m.get("symbols") ?? "");
+  const trades = splitList(m.get("trades") ?? "");
+  // --date is back-compat for a single day (from === to); --from/--to define a range.
+  const date = m.get("date") ?? "";
+  const from = m.get("from") ?? date;
+  const to = m.get("to") ?? date;
+
+  if (symbols.length === 0 || from === "" || to === "" || trades.length === 0) {
+    fail(
+      "Missing required args. Need --symbols, a date (--date OR --from/--to, YYYY-MM-DD), and --trades (path).\n" +
+        "  single day:  bun run scripts/backtest-run.ts --symbols RELIANCE --date 2026-06-12 --trades ./reliance.csv\n" +
+        "  date range:  bun run scripts/backtest-run.ts --symbols RELIANCE --from 2026-05-13 --to 2026-06-12 --trades ./reliance.csv",
+    );
+  }
+  if (from > to) {
+    fail(`--from (${from}) must be on or before --to (${to}).`);
+  }
+  if (trades.length !== symbols.length) {
+    fail(
+      `--trades count (${trades.length}) must match --symbols count (${symbols.length}); ` +
+        `provide one trade-list file per symbol in the same order.`,
+    );
+  }
+  return {
+    symbols,
+    from,
+    to,
+    trades,
+    timeframe: (m.get("timeframe") ?? "ONE_MINUTE") as CandleInterval,
+    qty: num(m.get("qty"), 1),
+    sl: num(m.get("sl"), 1),
+    target: num(m.get("target"), 2),
+    band: num(m.get("band"), 0.5),
+    capital: num(m.get("capital"), 1_000_000),
+    maxOpen: num(m.get("max-open"), 5),
+    // Daily max-loss halt is a LOCKED v1 rule; default ₹10,000 so the backtest exercises it
+    // honestly (pass --max-daily-loss 0 to disable). Fix #4.
+    maxDailyLoss: num(m.get("max-daily-loss"), 10_000),
+    out: m.get("out") ?? "./data/backtest",
+    // SmartAPI's historical-candle API rate-limits rapid sequential calls (observed: a burst of
+    // ~3 fast requests then HTTP 403). Pace the per-day fetches; default 1500ms keeps a multi-day
+    // run under the limit. Set 0 to disable (e.g. a single-day run).
+    fetchDelayMs: num(m.get("fetch-delay-ms"), 1500),
+  };
+}
+
+/** True if `date` ("YYYY-MM-DD") is inside the inclusive window [from, to]. */
+function inWindow(date: string, from: string, to: string): boolean {
+  return date >= from && date <= to;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function splitList(s: string): string[] {
+  return s.split(",").map((x) => x.trim()).filter((x) => x.length > 0);
+}
+function num(s: string | undefined, dflt: number): number {
+  const n = s === undefined ? NaN : Number(s);
+  return Number.isFinite(n) ? n : dflt;
+}
+function fail(msg: string): never {
+  console.error(`\n[backtest] ERROR: ${msg}\n`);
+  process.exit(1);
+}
+
+// ── Main ────────────────────────────────────────────────────────────────────────────────
+async function main(): Promise<void> {
+  const args = parseArgs(Bun.argv.slice(2));
+
+  // Validate creds up-front so we fail loud before any network work.
+  const { apiKey, clientCode, mpin, totpSecret } = config.angel;
+  if (!apiKey || !clientCode || !mpin || !totpSecret) {
+    fail(
+      "Angel credentials not configured. Set ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_MPIN, " +
+        "ANGEL_TOTP_SECRET in .env (the same vars the server uses).",
+    );
+  }
+
+  const rangeLabel = args.from === args.to ? args.from : `${args.from}..${args.to}`;
+  console.log(`[backtest] symbols=${args.symbols.join(",")} range=${rangeLabel} timeframe=${args.timeframe}`);
+
+  // 1. Mint a session and hold the JWT in-memory (same auth path as src/bootstrap.ts, minus the DB).
+  let jwt = "";
+  const rest = new SmartApiRest({
+    baseUrl: config.angel.restBaseUrl,
+    apiKey,
+    getJwt: () => jwt,
+  });
+  console.log("[backtest] minting Angel session (TOTP login)…");
+  try {
+    const session = await generateSession(rest, clientCode, mpin, totp(totpSecret));
+    jwt = session.jwtToken;
+    console.log(`[backtest] session minted at ${session.generatedAt}`);
+  } catch (e) {
+    fail(`session login failed: ${msgOf(e)}. Check ANGEL_* creds and that this host's IP is registered in the SmartAPI portal.`);
+  }
+
+  // 2. Load the instrument resolver (cached daily on disk; falls back to the published scrip master).
+  console.log("[backtest] loading instrument master (scrip master)…");
+  const resolver = await loadInstrumentResolver({
+    url: config.angel.instrumentMasterUrl,
+    cachePath: config.angel.instrumentMasterCachePath,
+  }).catch((e) => fail(`could not load instrument master: ${msgOf(e)}`));
+
+  // 3. Per symbol: parse its trade list (candles are fetched per-day inside the day loop). We
+  //    window the strategy baseline + dropped-shorts to [from, to] so they line up with the
+  //    BasTrade replay (which only replays in-window days).
+  const configsBySymbol: Record<string, SymbolConfig> = {};
+  let allSignals: BacktestSignal[] = [];
+  const strategyTrades: StrategyTrade[] = [];
+  const droppedShorts: DroppedShort[] = [];
+
+  for (let i = 0; i < args.symbols.length; i++) {
+    const symbol = args.symbols[i]!;
+    const tradesPath = args.trades[i]!;
+
+    // Per-symbol config: trader-confirmed 1% SL / 2% target, MIS, with the supplied qty + band.
+    configsBySymbol[symbol] = {
+      symbol,
+      enabled: true,
+      product: "MIS",
+      qty: args.qty,
+      slPct: args.sl,
+      targetPct: args.target,
+      bandLowerPct: args.band,
+      bandUpperPct: args.band,
+      paperMode: false,
+    };
+
+    // Parse this symbol's trade list (B3.1).
+    let csv: string;
+    try {
+      csv = readFileSync(tradesPath, "utf-8");
+    } catch (e) {
+      fail(`could not read trade-list file "${tradesPath}": ${msgOf(e)}`);
+    }
+    let parsed;
+    try {
+      parsed = parseTradeList(csv, { secret: config.webhookSecret, symbol });
+    } catch (e) {
+      fail(`trade-list parse failed for ${symbol} ("${tradesPath}"): ${msgOf(e)}`);
+    }
+
+    // Window everything to [from, to]: BUY signals by their entry day, strategy baseline by its
+    // entry day, dropped shorts by their entry day.
+    const winSignals = parsed.signals.filter((s) => inWindow(istDateOf(s.barTime), args.from, args.to));
+    const winStrat = parsed.strategyTrades.filter((t) => inWindow(istDateOf(t.entryTime), args.from, args.to));
+    const winShorts = parsed.droppedShorts.filter((d) => d.entryTime !== "" && inWindow(istDateOf(d.entryTime), args.from, args.to));
+    console.log(
+      `[backtest] ${symbol}: ${parsed.longCount} long entries / ${parsed.shortsDropped} shorts total; ` +
+        `in window [${rangeLabel}]: ${winSignals.length} long, ${winShorts.length} short.`,
+    );
+    allSignals = allSignals.concat(winSignals);
+    strategyTrades.push(...winStrat);
+    droppedShorts.push(...winShorts);
+  }
+
+  // 4. Trader-confirmed settings (single-lane LIVE replay; globalPaperMode MUST be false — see replay.ts).
+  const settings: Settings = {
+    killSwitch: true,
+    maxOpenPositions: args.maxOpen,
+    maxDailyLoss: args.maxDailyLoss, // locked v1 daily max-loss halt (fix #4); default ₹10,000
+    totalCapital: args.capital,
+    tradingStart: "09:15",
+    tradingEnd: "15:15",
+    webhookSecret: config.webhookSecret,
+    globalPaperMode: false,
+    paperTotalCapital: 0,
+  };
+  console.log(
+    `[backtest] settings: capital=${args.capital} max-open=${args.maxOpen} ` +
+      `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"})`,
+  );
+
+  // 5. Run the date-range replay (B3.4): one fresh-state single-day replay() per in-window day
+  //    with >= 1 BUY signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
+  //    failure is logged + counted and that day's symbol is skipped (the run never aborts).
+  console.log(
+    `[backtest] replaying through decide() across in-window trading days (fetch pacing ${args.fetchDelayMs}ms)`,
+  );
+  const candleCache = new Map<string, Candle[]>();
+  // One in-process fetch on the broker, with the configured pacing delay applied beforehand.
+  const fetchOnce = async (symbol: string, date: string): Promise<Candle[]> => {
+    if (args.fetchDelayMs > 0) await sleep(args.fetchDelayMs);
+    return fetchDayCandles({ rest, resolver, symbol, date, interval: args.timeframe });
+  };
+  const getDayCandles = async (symbol: string, date: string): Promise<DayCandleFetch> => {
+    const key = `${symbol}_${date}`;
+    const cached = candleCache.get(key);
+    if (cached) return { ok: true, candles: cached };
+    console.log(`[backtest] fetching ${args.timeframe} candles for ${symbol} on ${date}`);
+    let candles: Candle[];
+    try {
+      candles = await fetchOnce(symbol, date);
+    } catch (e) {
+      // Transient rate-limit (observed as HTTP 403/429) -> one retry after a longer pause before
+      // we count it as a failure. Still read-only; just paces the historical API.
+      const first = msgOf(e);
+      console.warn(`[backtest] candle fetch for ${symbol} on ${date} failed (${first}); retrying after a pause`);
+      try {
+        await sleep(Math.max(args.fetchDelayMs, 2000));
+        candles = await fetchOnce(symbol, date);
+      } catch (e2) {
+        const error = msgOf(e2);
+        console.warn(
+          `[backtest] WARNING: candle fetch failed for ${symbol} on ${date}: ${error} - skipping that day's signals, continuing.\n` +
+            `  (If EVERY day fails, verify CANDLE_DATA_PATH "${CANDLE_DATA_PATH}" + interval "${args.timeframe}" in src/broker/candles.ts.)`,
+        );
+        return { ok: false, error };
+      }
+    }
+    candleCache.set(key, candles);
+    if (candles.length === 0) {
+      console.warn(`[backtest] WARNING: 0 candles for ${symbol} on ${date} - holiday/half-day? Treating as fetch failure for that day.`);
+      return { ok: false, error: "0 candles returned (likely a non-trading day)" };
+    }
+    console.log(`[backtest] ${symbol} ${date}: ${candles.length} candles (${candles[0]!.timestamp} .. ${candles.at(-1)!.timestamp})`);
+    return { ok: true, candles };
+  };
+
+  const multi = await replayMultiDay({
+    from: args.from,
+    to: args.to,
+    signals: allSignals,
+    configsBySymbol,
+    settings,
+    capitalConfirmed: true,
+    getDayCandles,
+  });
+  console.log(
+    `[backtest] replayed ${multi.tradingDays} trading day(s); ` +
+      `candle-fetch failures: ${multi.candleFetchFailures.length}` +
+      (multi.candleFetchFailures.length > 0
+        ? ` (${multi.candleFetchFailures.map((f) => `${f.symbol}@${f.date}`).join(", ")})`
+        : ""),
+  );
+
+  const report: BacktestReport = buildReport({
+    replay: multi.merged,
+    strategyTrades,
+    shortsDropped: droppedShorts.length,
+    date: rangeLabel,
+    symbols: args.symbols,
+    maxDailyLoss: args.maxDailyLoss,
+  });
+
+  // 6. Console output + artifacts.
+  const console_ = renderReportConsole(report);
+  console.log("\n" + console_ + "\n");
+
+  // Per-day breakdown line so a multi-day run is auditable at a glance.
+  if (multi.days.length > 0) {
+    console.log("[backtest] per-day breakdown (gross / net after costs):");
+    for (const d of multi.days) {
+      const { trades: taken, gross, net } = dayPnls(d.result);
+      console.log(
+        `  ${d.date}: signals=${d.signalCount} trades=${taken} ` +
+          `dayPnl=₹${gross.toFixed(2)} (gross) / ₹${net.toFixed(2)} (net)` +
+          (d.failedSymbols.length > 0 ? ` failed=[${d.failedSymbols.join(",")}]` : ""),
+      );
+    }
+  }
+
+  mkdirSync(args.out, { recursive: true });
+  const stamp = `${args.from}_${args.to}_${args.symbols.join("-")}`;
+  const mdPath = join(args.out, `report_${stamp}.md`);
+  const jsonPath = join(args.out, `report_${stamp}.json`);
+  // Persist the per-day breakdown + fetch failures alongside the aggregate report in JSON.
+  const jsonArtifact = {
+    ...report,
+    range: { from: args.from, to: args.to },
+    tradingDays: multi.tradingDays,
+    candleFetchFailures: multi.candleFetchFailures,
+    perDay: multi.days.map((d) => {
+      const { trades, gross, net } = dayPnls(d.result);
+      return {
+        date: d.date,
+        symbols: d.symbols,
+        signalCount: d.signalCount,
+        failedSymbols: d.failedSymbols,
+        trades,
+        // `grossPnl` is the idealised pre-cost day P&L (was `netPnl` before the cost overlay);
+        // `netPnl` is now after the realistic Angel One intraday cost overlay.
+        grossPnl: gross,
+        netPnl: net,
+      };
+    }),
+  };
+  writeFileSync(mdPath, renderReportMarkdown(report));
+  writeFileSync(jsonPath, JSON.stringify(jsonArtifact, null, 2));
+  console.log(`[backtest] wrote ${mdPath}`);
+  console.log(`[backtest] wrote ${jsonPath}`);
+}
+
+function msgOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+main().catch((e) => fail(`unexpected failure: ${msgOf(e)}`));
