@@ -204,6 +204,7 @@ loudly) if the session is missing/expired or today's capital is unconfirmed.
   gate; kill-switch; idempotency on webhooks.
 - **Reliability**: persist all state; reconcile against Angel One on startup + periodically; graceful
   handling of missing session, partial fills, and rejected orders (logged + surfaced, never silently dropped).
+- **Observability (v2 Batch A)**: every alert gets a microsecond-resolution trace — see §18.
 
 ## 13. Build phasing (walking skeleton first)
 
@@ -270,3 +271,42 @@ mode (with a global override).
   `GET /api/reports/strategy` (per-group trades, wins, win rate, gross/net P&L, avg win/loss,
   drawdown). Both gated by the dashboard session cookie and both support `?format=csv` for
   spreadsheet export.
+
+## 18. Observability — per-alert tracing (v2 Batch A)
+
+**One trace per alert.** The webhook mints a sortable ULID trace id at receipt and returns it in the
+`x-trace-id` response header. The id is stamped on the position row (`positions.trace_id`), every audit
+row (`audit_log.trace_id`) and every log line (`traceId`) of the flow. Orders link to the trace through
+the position (entry/SL/target order ids), and every broker mark carries its `orderId`. Asynchronous events
+(fills, protective orders, exits, reconciler repairs) resume the trace by looking up the order's position.
+Propagation uses `AsyncLocalStorage` (`src/observability/traceContext.ts`), so call sites stay thin.
+
+**Clock.** Timestamps are epoch microseconds = `performance.timeOrigin + performance.now()`; durations
+come from the monotonic timer only. NTP health (`timedatectl show`, `chronyc tracking`) is checked at boot
+and hourly and recorded as `clock.health` on the `sys:clock` trace; it fails soft if the tools are missing.
+
+**Stages.** Hot path: `webhook.received → webhook.parsed (+ tv.delivery) → audit.written →
+idempotency.claimed → session.gate → engine.inputs (+ ltp.tick_age) → decide.start → decide.end →
+broker.sent → broker.ack|broker.error → position.pending → webhook.response (+ webhook.total)`. `decide()`
+stays pure: the marks bracket it in the webhook. Async: `order.update` (at socket-receipt time;
+`+ order.exchange_lag` when the payload has an exchange time, second resolution), `protect.sl.*`,
+`protect.target.*`, `position.opened`, `oco.cancel.*`, `position.closed`, `flatten.*`, `reconcile.repair`.
+The feed samples `feed.tick_lag` (receipt vs exchange stamp) every Nth tick onto `sys:feed`.
+`dur_us` is the monotonic time since the previous mark on the same handle, or for measure stages
+(`tv.delivery`, `ltp.tick_age`, `webhook.total`, `order.exchange_lag`, `feed.tick_lag`) the measured value.
+
+**Recording never blocks.** A mark is a clock read plus an array push. Events are batch-flushed into the
+append-only `trace_events` table (`trace_id, seq, stage, ts_us, dur_us, attrs`) by a timer, or by a
+deferred flush when the buffer fills; nothing is awaited on the webhook path. The buffer is bounded:
+overflow drops and counts events. SIGTERM flushes. Attrs are redacted at flush time. Measured overhead:
+about 2 µs per alert (budget: well under 100 µs; enforced by `tests/integration/trace.overhead.test.ts`).
+
+**Read API** (core session auth): `GET /api/traces/:id` (ordered timeline with `sinceStartUs` /
+`sincePrevUs`, plus linked audit rows and the position), `GET /api/traces?limit=N` (recent alert traces with
+handler/decide/broker/to-fill/fill-to-protected durations and the outcome), and `GET /api/metrics?window=S`,
+which adds `traces.stages` (count/p50/p95/p99/max per stage, default 24 h, clamped 60 s–30 d),
+`traces.recorder` (buffered/dropped/flushed/flushErrors) and `clock`.
+
+**Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned at boot and daily), `TRACE_FLUSH_INTERVAL_MS`
+(250), `TRACE_BUFFER_MAX` (10 000), `FEED_TICK_SAMPLE_EVERY` (100; 0 disables), `CLOCK_CHECK_INTERVAL_MS`
+(3 600 000).
