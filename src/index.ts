@@ -131,6 +131,8 @@ function shutdown(): void {
   poller?.stop();
   wired.shutdownOrderUpdates();
   reconcilerLoop.stop();
+  // v2 Batch A — final synchronous flush of buffered trace events before exit.
+  wired.tracer.stop();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

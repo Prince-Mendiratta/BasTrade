@@ -51,6 +51,8 @@ import {
   settingsRepo,
   auditRepo,
 } from "../store/repositories.ts";
+import { getTracer, nowUs, type TraceRecorder } from "../observability/trace.ts";
+import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
 
 /**
  * PaperBroker mints order ids prefixed with "paper-"; live brokers (Angel SmartAPI) use
@@ -76,6 +78,8 @@ export class OrderManager {
     private readonly db: Database,
     /** Injected clock so opened_at/closed_at and the dated day_state/lockout are deterministic. */
     private readonly now: () => Date = () => new Date(),
+    /** v2 Batch A — tracer used to resume an alert's trace on asynchronous order updates. */
+    private readonly tracer: TraceRecorder = getTracer(),
   ) {}
 
   /**
@@ -88,12 +92,20 @@ export class OrderManager {
     // a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST agree
     // with intent.mode: the intent's mode chose the broker, and that broker's order-id
     // prefix is what modeFromOrderId reads. If they disagreed, paper P&L could leak to live.
-    const entryOrderId = await this.broker.placeMarketBuy(
-      intent.symbol,
-      intent.qty,
-      intent.product,
-      intent.mode,
-    );
+    mark("broker.sent", { leg: "entry", symbol: intent.symbol, qty: intent.qty, product: intent.product });
+    let entryOrderId: OrderId;
+    try {
+      entryOrderId = await this.broker.placeMarketBuy(
+        intent.symbol,
+        intent.qty,
+        intent.product,
+        intent.mode,
+      );
+    } catch (e) {
+      mark("broker.error", { leg: "entry", message: errMsg(e) });
+      throw e;
+    }
+    mark("broker.ack", { leg: "entry", orderId: entryOrderId });
 
     // Persist the pending position FIRST so a crash between here and the fill leaves a
     // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
@@ -112,7 +124,10 @@ export class OrderManager {
       // J.1 — carry the optional strategy attribution onto positions.strategy_id. Absent
       // (or null) means "default" bucket in the Reports tab.
       strategyId: intent.strategyId ?? null,
+      // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
+      traceId: currentTraceId(),
     });
+    mark("position.pending", { positionId });
 
     return { entryOrderId, positionId };
   }
@@ -124,6 +139,28 @@ export class OrderManager {
    * longer track (already-handled, unknown) is a safe no-op — this keeps OCO idempotent.
    */
   async handleOrderUpdate(update: OrderUpdate): Promise<void> {
+    // v2 Batch A — resume the alert's trace via the position this order belongs to (any
+    // status, any leg), mark the update (at socket-receipt time when known), then run the
+    // existing handling inside that trace so marks, audit rows and logs all carry its id.
+    const link = positionsRepo.traceLinkForOrderId(this.db, update.orderId);
+    if (!link?.traceId) return this.applyOrderUpdate(update);
+    const trace = this.tracer.resume(link.traceId);
+    const rxUs = update.receivedAtUs ?? nowUs();
+    trace.markAt("order.update", rxUs, {
+      orderId: update.orderId,
+      status: update.status,
+      leg: link.leg,
+      positionId: link.positionId,
+      ...(update.avgPrice !== undefined ? { avgPrice: update.avgPrice } : {}),
+      ...(update.exchangeTimeMs !== undefined ? { exchangeTimeMs: update.exchangeTimeMs } : {}),
+    });
+    if (update.exchangeTimeMs !== undefined) {
+      trace.measure("order.exchange_lag", rxUs - update.exchangeTimeMs * 1000, { leg: link.leg });
+    }
+    return runWithTrace(trace, () => this.applyOrderUpdate(update));
+  }
+
+  private async applyOrderUpdate(update: OrderUpdate): Promise<void> {
     if (update.status !== "FILLED") return;
 
     // Is this the fill of a pending ENTRY order?
@@ -190,9 +227,12 @@ export class OrderManager {
 
     // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked long → flatten.
     let sl;
+    mark("protect.sl.sent", { symbol: pos.symbol, qty: pos.qty, trigger: slLevel });
     try {
       sl = await this.broker.placeStopLoss(pos.symbol, pos.qty, slLevel, pos.product);
+      mark("protect.sl.ack", { orderId: sl.orderId, price: sl.price });
     } catch (e) {
+      mark("protect.sl.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -207,9 +247,12 @@ export class OrderManager {
     // 2. Target. If it fails, the position is STILL protected by its SL → keep it open and
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number } | null = null;
+    mark("protect.target.sent", { symbol: pos.symbol, qty: pos.qty, limit: targetLevel });
     try {
       target = await this.broker.placeTarget(pos.symbol, pos.qty, targetLevel, pos.product);
+      mark("protect.target.ack", { orderId: target.orderId, price: target.price });
     } catch (e) {
+      mark("protect.target.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -256,6 +299,7 @@ export class OrderManager {
         });
       }
     })();
+    mark("position.opened", { positionId, entryPrice: fillPrice, slOrderId, targetOrderId });
   }
 
   /**
@@ -291,10 +335,13 @@ export class OrderManager {
     // 1. OCO: cancel the sibling protective order (NETWORK — kept OUTSIDE the tx; idempotent,
     //    best-effort). Guard the race where the sibling is already gone (also-filled/cancelled).
     if (siblingOrderId) {
+      mark("oco.cancel.sent", { orderId: siblingOrderId });
       try {
         await this.broker.cancelOrder(siblingOrderId);
-      } catch {
+        mark("oco.cancel.ack", { orderId: siblingOrderId });
+      } catch (e) {
         // sibling already terminal — nothing to do; the DB close below is the source of truth.
+        mark("oco.cancel.error", { orderId: siblingOrderId, message: errMsg(e) });
       }
     }
 
@@ -345,6 +392,7 @@ export class OrderManager {
         lockoutRepo.add(this.db, today, symbol);
       }
     })();
+    mark("position.closed", { positionId, exitReason, exitPrice: exitFill, pnl });
   }
 
   /**
@@ -356,9 +404,12 @@ export class OrderManager {
    */
   private async flatten(pos: PositionRecord, fillPrice: number, why: string): Promise<void> {
     const closedAt = this.now();
+    mark("flatten.sent", { symbol: pos.symbol, qty: pos.qty, why });
     try {
-      await this.broker.placeMarketSell(pos.symbol, pos.qty, pos.product);
+      const flattenOrderId = await this.broker.placeMarketSell(pos.symbol, pos.qty, pos.product);
+      mark("flatten.ack", { orderId: flattenOrderId });
     } catch (e) {
+      mark("flatten.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -377,6 +428,7 @@ export class OrderManager {
       "FLATTEN",
       "protect_failed",
     );
+    mark("position.closed", { positionId: pos.id, exitReason: "protect_failed", why });
   }
 
   /**

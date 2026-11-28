@@ -92,7 +92,8 @@ Entry-only, long-only. Minimal by design (latency + simplicity):
   "price":      {{close}},         // reference price for the band guard
   "barTime":    "{{time}}",        // signal bar time — the idempotency key component
   "action":     "BUY",             // only BUY accepted in v1; anything else rejected
-  "strategyId": "chained-lr"       // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
+  "strategyId": "chained-lr",      // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
+  "firedAt":    "{{timenow}}"      // OPTIONAL (v2 Batch A) — when TradingView fired the alert
 }
 ```
 
@@ -104,6 +105,15 @@ Reports tab can group P&L per strategy. Validated at the webhook (length ≤ 32,
 Absent or empty → stored as `NULL` (rendered as "default" in reports). The idempotency key is
 UNCHANGED (still `symbol+action+barTime`); two strategies firing on the same symbol/bar is a
 configuration concern, not silently both run — the second is a `duplicate` skip.
+
+**`firedAt` (optional, v2 Batch A)** — TradingView's `{{timenow}}` placeholder: the time the alert
+fired, as an ISO-8601 UTC string (e.g. `"2026-05-23T04:30:00Z"`; an epoch-ms number is also accepted).
+The server records it on the alert's trace and derives `tv.delivery` = (our receipt time − `firedAt`),
+i.e. how long TradingView took to reach us. **`{{timenow}}` has only SECOND resolution** — it is
+truncated to the whole second, so `tv.delivery` is only accurate to about ±1 s (it can even read
+slightly negative). Use it to spot multi-second TradingView delays, never for sub-second tuning; our own
+stages are timed in microseconds. It is **metadata only**: the decision engine ignores it, it is not part
+of the idempotency key, and a missing or unparseable value is ignored (never rejected).
 
 ## 6. Trading rules (locked) → where each lives
 

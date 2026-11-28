@@ -19,6 +19,7 @@
 import WebSocket from "ws";
 import type { LtpSource, TickHandler, TickSource } from "./types.ts";
 import { parseLtpTick } from "./wsTick.ts";
+import { getTracer, nowUs, SYSTEM_TRACE, type TraceRecorder } from "../observability/trace.ts";
 
 const DEFAULT_URL = "wss://smartapisocket.angelone.in/smart-stream";
 const PING_INTERVAL_MS = 10_000;
@@ -49,12 +50,18 @@ export interface LtpFeedDeps {
   reconnectDelayMs?: number;
   /** Correlation id echoed on the subscribe frame. */
   correlationID?: string;
+  /** v2 Batch A — tracer for sampled tick-lag events. Defaults to the (discarding) global. */
+  tracer?: TraceRecorder;
+  /** v2 Batch A — record feed.tick_lag for every Nth tick (default 100; 0 disables). */
+  tickSampleEvery?: number;
 }
 
 interface CachedTick {
   ltp: number;
   /** Local receipt time (ms) — used for the staleness check. */
   receivedAt: number;
+  /** v2 Batch A — local receipt time, epoch µs (high-resolution tick age). */
+  receivedAtUs: number;
 }
 
 export class LtpFeed implements LtpSource, TickSource {
@@ -73,12 +80,17 @@ export class LtpFeed implements LtpSource, TickSource {
   private closed = false;
   /** Injectable clock (ms) for deterministic staleness tests. */
   private now: () => number;
+  private readonly tracer: TraceRecorder;
+  private readonly tickSampleEvery: number;
+  private tickCount = 0;
 
   constructor(private readonly deps: LtpFeedDeps) {
     this.url = deps.url ?? DEFAULT_URL;
     this.maxStalenessMs = deps.maxStalenessMs ?? DEFAULT_MAX_STALENESS_MS;
     this.reconnectDelayMs = deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS;
     this.now = () => Date.now();
+    this.tracer = deps.tracer ?? getTracer();
+    this.tickSampleEvery = deps.tickSampleEvery ?? 100;
     this.tokens = deps.subscriptions.map((s) => s.token);
     for (const s of deps.subscriptions) {
       this.tokenToSymbol.set(s.token, s.symbol);
@@ -163,6 +175,15 @@ export class LtpFeed implements LtpSource, TickSource {
     return tick.ltp;
   }
 
+  /**
+   * v2 Batch A — µs since the cached tick for `symbol` was received, or undefined if none.
+   * Pure observability: it never throws and does not apply the staleness rule.
+   */
+  getTickAgeUs(symbol: string): number | undefined {
+    const tick = this.cache.get(symbol);
+    return tick ? nowUs() - tick.receivedAtUs : undefined;
+  }
+
   /** Stop the feed (no reconnect). */
   close(): void {
     this.closed = true;
@@ -199,6 +220,7 @@ export class LtpFeed implements LtpSource, TickSource {
   }
 
   private onMessage(data: WebSocket.RawData): void {
+    const rxUs = nowUs();
     // Text keepalive echoes ("ping"/"pong") are not binary frames — ignore.
     const buf = toBuffer(data);
     if (!buf) return;
@@ -206,7 +228,14 @@ export class LtpFeed implements LtpSource, TickSource {
     if (!tick) return;
     const symbol = this.tokenToSymbol.get(tick.token);
     if (!symbol) return; // a token we did not subscribe to
-    this.cache.set(symbol, { ltp: tick.ltp, receivedAt: this.now() });
+    this.cache.set(symbol, { ltp: tick.ltp, receivedAt: this.now(), receivedAtUs: rxUs });
+    // v2 Batch A — sampled receive-vs-exchange lag (exchange stamp is ms resolution).
+    if (this.tickSampleEvery > 0 && ++this.tickCount % this.tickSampleEvery === 0 && tick.exchangeTimestamp > 0) {
+      this.tracer.record(SYSTEM_TRACE.feed, "feed.tick_lag", rxUs, rxUs - tick.exchangeTimestamp * 1000, {
+        symbol,
+        exchangeTsMs: tick.exchangeTimestamp,
+      });
+    }
     // Phase 4: fan the tick out to subscribers (PaperBroker). Fire-and-forget — a handler
     // throwing must not poison the cache update above. Handlers can be async; we don't
     // await them here (the WebSocket read loop must stay responsive).

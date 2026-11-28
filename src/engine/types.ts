@@ -16,6 +16,10 @@ export interface Signal {
   // bucket. Validated upstream in the webhook (length ≤ 32, [A-Za-z0-9_-]+); the engine
   // ignores it — it is metadata only.
   strategyId?: string | null;
+  // v2 Batch A — OPTIONAL TradingView `{{timenow}}` (when the alert fired). Recorded on the
+  // trace to measure TradingView → server delivery lag. SECOND resolution only. Metadata
+  // only: the engine ignores it and it is NOT part of the idempotency key.
+  firedAt?: string | null;
 }
 
 /** Per-symbol configuration (the dashboard's Symbols table). */

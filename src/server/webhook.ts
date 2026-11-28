@@ -53,6 +53,8 @@ import { serveStatic } from "./static.ts";
 import { config } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
+import { getTracer, type Trace, type TraceRecorder } from "../observability/trace.ts";
+import { runWithTrace } from "../observability/traceContext.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
 export interface AppDeps {
@@ -91,6 +93,12 @@ export interface AppDeps {
    * selected the poller fallback. Tests omit this when they don't care about the push feed.
    */
   startOrderUpdates?: () => Promise<unknown>;
+  /**
+   * v2 Batch A — high-resolution tracer. Production (bootstrap.ts) passes a db-backed,
+   * batch-flushing recorder; when omitted, the global (discarding) recorder is used so
+   * existing callers pay nothing and leak no timers.
+   */
+  tracer?: TraceRecorder;
 }
 
 export interface App {
@@ -158,7 +166,24 @@ function parseSignal(body: unknown, strategyId: string | null): Signal {
     // decide() validates this; cast keeps the wire value (e.g. "SELL") for the gate.
     action: b.action as "BUY",
     strategyId,
+    // v2 Batch A — optional TradingView {{timenow}}; metadata only (engine ignores it).
+    firedAt: typeof b.firedAt === "string" && b.firedAt !== ""
+      ? b.firedAt
+      : typeof b.firedAt === "number" ? String(b.firedAt) : null,
   };
+}
+
+/**
+ * v2 Batch A — parse `firedAt` to epoch ms (ISO-8601 or epoch-ms number). TradingView's
+ * {{timenow}} has SECOND resolution, so the derived delivery lag is only good to ±1 s.
+ * Unparseable → undefined (recorded verbatim on the trace, never rejected).
+ */
+function firedAtMs(firedAt: string | null | undefined): number | undefined {
+  if (!firedAt) return undefined;
+  if (/^\d{12,}$/.test(firedAt)) return Number(firedAt);
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(firedAt)) return undefined;
+  const t = Date.parse(firedAt);
+  return Number.isFinite(t) ? t : undefined;
 }
 
 export function createApp(deps: AppDeps): App {
@@ -168,13 +193,33 @@ export function createApp(deps: AppDeps): App {
     password: config.dashboardPassword,
     sessionSecret: config.sessionSecret,
   };
-  const orderManager = new OrderManager(broker, db, now);
+  const tracer = deps.tracer ?? getTracer();
+  const orderManager = new OrderManager(broker, db, now, tracer);
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
   // drive. handleOrderUpdate decides entry-fill vs protective-fill and acts accordingly.
   broker.onOrderUpdate((update) => orderManager.handleOrderUpdate(update));
 
+  /**
+   * v2 Batch A — one trace per alert. Mint the ULID at receipt, run the handler inside the
+   * trace context (so audit rows + log lines carry its id), then mark the response and
+   * return the id in `x-trace-id`. Marks are in-memory pushes only; nothing is awaited.
+   */
   async function handleWebhook(req: Request): Promise<Response> {
+    const trace = tracer.newTrace();
+    trace.mark("webhook.received");
+    const res = await runWithTrace(trace, () => handleWebhookTraced(req, trace));
+    trace.mark("webhook.response", {
+      status: res.status,
+      decision: trace.outcome?.decision ?? null,
+      reason: trace.outcome?.reason ?? null,
+    });
+    trace.measure("webhook.total", trace.elapsedUs());
+    res.headers.set("x-trace-id", trace.id);
+    return res;
+  }
+
+  async function handleWebhookTraced(req: Request, trace: Trace): Promise<Response> {
     // H.3 — stamp the webhook lifecycle: the FINAL audit row (PLACE → order; SKIP →
     // decision) records the elapsed ms. Read once at entry; helper closes over t0.
     const t0 = performance.now();
@@ -186,6 +231,8 @@ export function createApp(deps: AppDeps): App {
     try {
       body = await req.json();
     } catch {
+      trace.mark("webhook.parsed", { error: "invalid_json" });
+      trace.setOutcome("ERROR", "invalid_json");
       auditRepo.append(db, "error", null, null, "invalid_json", elapsed());
       log.warn("webhook_invalid_json", {});
       metrics.incError();
@@ -200,6 +247,8 @@ export function createApp(deps: AppDeps): App {
       : undefined;
     const sidParse = parseStrategyId(rawStrategyId);
     if (sidParse.kind === "invalid") {
+      trace.mark("webhook.parsed", { error: "invalid_strategy_id" });
+      trace.setOutcome("ERROR", "invalid_strategy_id");
       auditRepo.append(db, "error", null, null, "invalid_strategy_id", elapsed());
       log.warn("webhook_invalid_strategy_id", {});
       metrics.incError();
@@ -208,16 +257,29 @@ export function createApp(deps: AppDeps): App {
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
 
     const signal = parseSignal(body, strategyId);
+    trace.mark("webhook.parsed", {
+      symbol: signal.symbol,
+      action: signal.action,
+      barTime: signal.barTime,
+      strategyId,
+      firedAt: signal.firedAt ?? null,
+    });
+    const firedMs = firedAtMs(signal.firedAt);
+    if (firedMs !== undefined) trace.measure("tv.delivery", trace.startUs - firedMs * 1000);
     // Audit payload with the shared secret redacted (computed once, reused below).
     const auditPayload = redactedAuditPayload(body);
     auditRepo.append(db, "webhook", auditPayload, null, null);
+    trace.mark("audit.written");
     log.info("webhook_in", { symbol: signal.symbol, barTime: signal.barTime });
 
     // Idempotency gate (§7 step 3) — the one STATEFUL step, kept out of the pure engine.
     // Key = symbol+action+barTime. Atomic INSERT OR IGNORE; a duplicate short-circuits
     // here WITHOUT calling decide() or the broker.
     const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
-    if (!idempotencyRepo.tryInsert(db, idemKey)) {
+    const claimed = idempotencyRepo.tryInsert(db, idemKey);
+    trace.mark("idempotency.claimed", { duplicate: !claimed });
+    if (!claimed) {
+      trace.setOutcome("SKIP", "duplicate");
       auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate", elapsed());
       metrics.incWebhook("duplicate");
       log.info("webhook_decision", { symbol: signal.symbol, reason: "duplicate" });
@@ -228,7 +290,10 @@ export function createApp(deps: AppDeps): App {
     // SkipReason. Without a valid daily SmartAPI session there is no JWT to authorise an
     // order and no feed token for LTP, so we refuse BEFORE calling decide(). The morning
     // POST /api/session establishes it.
-    if (!angelSessionRepo.get(db)) {
+    const hasSession = angelSessionRepo.get(db) !== undefined;
+    trace.mark("session.gate", { ok: hasSession });
+    if (!hasSession) {
+      trace.setOutcome("SKIP", "no_session");
       auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session", elapsed());
       metrics.incWebhook("no_session");
       log.info("webhook_decision", { symbol: signal.symbol, reason: "no_session" });
@@ -240,6 +305,7 @@ export function createApp(deps: AppDeps): App {
     try {
       settings = settingsRepo.get(db);
     } catch {
+      trace.setOutcome("ERROR", "settings_missing");
       auditRepo.append(db, "error", null, null, "settings_missing", elapsed());
       metrics.incError();
       log.error("webhook_settings_missing", {});
@@ -300,10 +366,20 @@ export function createApp(deps: AppDeps): App {
     // entry (placed, awaiting fill) must occupy its symbol so a second alert before the fill
     // cannot place a duplicate entry.
     const openPositions = positionsRepo.getActive(db);
+    const ltpAgeUs = broker.getLtpAgeUs?.(signal.symbol);
+    trace.mark("engine.inputs", { mode: symbolMode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null });
+    if (ltpAgeUs !== undefined) trace.measure("ltp.tick_age", ltpAgeUs, { symbol: signal.symbol });
 
+    // The engine stays pure: tracing brackets the call, never enters it.
+    trace.mark("decide.start");
     const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);
+    trace.mark("decide.end", {
+      decision: decision.type,
+      reason: decision.type === "SKIP" ? decision.reason : null,
+    });
 
     if (decision.type === "SKIP") {
+      trace.setOutcome("SKIP", decision.reason);
       auditRepo.append(db, "decision", auditPayload, "SKIP", decision.reason, elapsed());
       metrics.incWebhook(decision.reason);
       log.info("webhook_decision", { symbol: signal.symbol, reason: decision.reason });
@@ -322,6 +398,7 @@ export function createApp(deps: AppDeps): App {
       ({ entryOrderId } = await orderManager.placeEntry(decision.order));
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
+      trace.setOutcome("ERROR", "place_failed");
       auditRepo.append(db, "error", null, null, `place_failed: ${message}`, elapsed());
       metrics.incError();
       log.error("webhook_place_failed", { symbol: signal.symbol, message });
@@ -335,6 +412,7 @@ export function createApp(deps: AppDeps): App {
       null,
       elapsed(),
     );
+    trace.setOutcome("PLACE", null);
     metrics.incWebhook("placed");
     metrics.incOrderPlaced();
     log.info("webhook_decision", { symbol: signal.symbol, reason: "placed", entryOrderId });

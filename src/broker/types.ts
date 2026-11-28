@@ -40,6 +40,13 @@ export interface OrderUpdate {
   status: OrderUpdateStatus;
   /** Average traded price on a FILLED update; absent/0 otherwise. */
   avgPrice?: number;
+  /**
+   * v2 Batch A — exchange timestamp (epoch ms) when the broker payload carries one
+   * (SmartAPI `exchorderupdatetime` / `exchtime`; SECOND resolution). Observability only.
+   */
+  exchangeTimeMs?: number;
+  /** v2 Batch A — epoch µs when the update came off the socket. Observability only. */
+  receivedAtUs?: number;
 }
 
 /** A subscriber invoked for every order update. */
@@ -205,4 +212,10 @@ export interface Broker {
    * poller) emits these (Task 1.12); MockBroker.markFilled emits them in tests.
    */
   onOrderUpdate(handler: OrderUpdateHandler): () => void;
+
+  /**
+   * v2 Batch A (observability, OPTIONAL) — age in µs of the LTP `getLtp(symbol)` would return,
+   * or undefined if unknown. Read once per webhook to record tick age at decision time.
+   */
+  getLtpAgeUs?(symbol: string): number | undefined;
 }

@@ -66,6 +66,7 @@ interface PositionRow {
   target_order_id: string | null;
   mode: string;
   strategy_id: string | null;
+  trace_id?: string | null;
 }
 
 interface DayStateRow {
@@ -301,6 +302,15 @@ export interface InsertPendingInput {
   mode?: PositionMode;
   /** Optional strategy attribution. */
   strategyId?: string | null;
+  /** v2 Batch A — trace id of the alert that placed the entry (null outside a trace). */
+  traceId?: string | null;
+}
+
+/** v2 Batch A — which leg of a position an order id is, and that position's trace. */
+export interface OrderTraceLink {
+  positionId: number;
+  traceId: string | null;
+  leg: "entry" | "sl" | "target";
 }
 
 /**
@@ -418,10 +428,11 @@ export const positionsRepo = {
   insertPending(db: Database, p: InsertPendingInput): number {
     const mode = p.mode ?? "live";
     const strategyId = p.strategyId ?? null;
+    const traceId = p.traceId ?? null;
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, trace_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, traceId);
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -446,6 +457,24 @@ export const positionsRepo = {
       p.openedAt.toISOString(),
       id,
     );
+  },
+
+  /**
+   * v2 Batch A — map an order id (entry / SL / target, any status) to its position's trace id
+   * and leg, so an asynchronous order update can resume the alert's trace. Index-backed by
+   * the three order-id unique indexes.
+   */
+  traceLinkForOrderId(db: Database, orderId: string): OrderTraceLink | undefined {
+    const row = db
+      .query<{ id: number; trace_id: string | null; entry_order_id: string | null; sl_order_id: string | null }, [string, string, string]>(
+        `SELECT id, trace_id, entry_order_id, sl_order_id FROM positions
+          WHERE entry_order_id = ? OR sl_order_id = ? OR target_order_id = ?
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(orderId, orderId, orderId);
+    if (!row) return undefined;
+    const leg = row.entry_order_id === orderId ? "entry" : row.sl_order_id === orderId ? "sl" : "target";
+    return { positionId: row.id, traceId: row.trace_id, leg };
   },
 
   /** Find a position by its entry order id (any status). Used by the entry-fill handler. */

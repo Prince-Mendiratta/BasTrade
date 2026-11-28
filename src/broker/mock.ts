@@ -34,6 +34,7 @@ import type {
   OrderUpdateHandler,
 } from "./types.ts";
 import type { Product } from "../engine/types.ts";
+import { nowUs } from "../observability/trace.ts";
 
 export type OrderType = "MARKET_BUY" | "MARKET_SELL" | "STOP_LOSS" | "TARGET";
 export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED";
@@ -58,6 +59,8 @@ export class MockBroker implements Broker {
   private nextId = 1;
   private orders: MockOrder[] = [];
   private ltpMap: Map<string, number> = new Map();
+  /** v2 Batch A — epoch µs each LTP was set (tick age). */
+  private ltpSetAtUs: Map<string, number> = new Map();
   private orderUpdateHandlers: OrderUpdateHandler[] = [];
   // Failure-injection flags (test-only): when set, the NEXT call to the matching method
   // rejects (one-shot). Lets tests exercise the no-naked-position protection paths (C1).
@@ -193,6 +196,13 @@ export class MockBroker implements Broker {
    */
   setLtp(symbol: string, price: number): void {
     this.ltpMap.set(symbol, price);
+    this.ltpSetAtUs.set(symbol, nowUs());
+  }
+
+  /** v2 Batch A — age of the last setLtp for `symbol` (µs), or undefined. */
+  getLtpAgeUs(symbol: string): number | undefined {
+    const at = this.ltpSetAtUs.get(symbol);
+    return at === undefined ? undefined : nowUs() - at;
   }
 
   /** Make the NEXT placeStopLoss reject (one-shot) — to test the no-naked-position path. */
