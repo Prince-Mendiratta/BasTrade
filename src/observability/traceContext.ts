@@ -25,7 +25,14 @@ export function currentTraceId(): string | null {
   return als.getStore()?.id ?? null;
 }
 
-/** Mark a stage on the active trace; a silent no-op outside one. */
+/**
+ * Mark a stage on the active trace; a silent no-op outside one. Never throws: tracing must
+ * not be able to change the outcome of the code it observes (e.g. trip a flatten path).
+ */
 export function mark(stage: string, attrs?: TraceAttrs): void {
-  als.getStore()?.mark(stage, attrs);
+  try {
+    als.getStore()?.mark(stage, attrs);
+  } catch {
+    /* observability failure — swallowed by design */
+  }
 }

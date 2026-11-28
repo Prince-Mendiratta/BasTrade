@@ -304,7 +304,9 @@ The feed samples `feed.tick_lag` (receipt vs exchange stamp) every Nth tick onto
 **Recording never blocks.** A mark is a clock read plus an array push. Events are batch-flushed into the
 append-only `trace_events` table (`trace_id, seq, stage, ts_us, dur_us, attrs`) by a timer, or by a
 deferred flush when the buffer fills; nothing is awaited on the webhook path. The buffer is bounded:
-overflow drops and counts events. SIGTERM flushes. Attrs are redacted at flush time. Measured overhead:
+overflow drops and counts events. SIGTERM flushes. Attrs are redacted at flush time; each event is
+serialised on its own, so one unserialisable value skips only that event (`badEvents`), and flush errors
+are logged as `trace_flush_error` at most once a minute. `mark()` never throws into the code it observes. Measured overhead:
 about 2 µs per alert (budget: well under 100 µs; enforced by `tests/integration/trace.overhead.test.ts`).
 
 **Read API** (core session auth): `GET /api/traces/:id` (ordered timeline with `sinceStartUs` /
@@ -312,7 +314,7 @@ about 2 µs per alert (budget: well under 100 µs; enforced by `tests/integratio
 handler/decide/broker/to-fill/fill-to-protected durations and the outcome), and `GET /api/metrics?window=S`,
 which adds `traces.stages` (count/p50/p95/p99/max per stage, default 24 h, clamped 60 s–30 d),
 `traces.rows` / `traces.truncated` (at most 50 000 newest rows are read), `traces.recorder`
-(buffered/dropped/flushed/flushErrors) and `clock`. By default the percentiles exclude `sys:*` traces and
+(buffered/dropped/flushed/flushErrors/badEvents) and `clock`. By default the percentiles exclude `sys:*` traces and
 rejected alerts (`bad_secret`, `invalid_json`, `invalid_strategy_id`); `?include=system,rejected` opts in.
 
 **Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned daily at 16:00 IST, and at boot only when

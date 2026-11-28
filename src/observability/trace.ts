@@ -25,7 +25,7 @@
 // keys via the logger's key-redaction, and the live jwt/feed tokens via util/redact.ts.
 
 import type { Database, Statement } from "bun:sqlite";
-import { redactFields } from "./logger.ts";
+import { getLogger, redactFields } from "./logger.ts";
 import { redactTokens, type RedactableTokens } from "../util/redact.ts";
 
 /** Small flat-ish attribute map attached to a mark. Must be JSON-serialisable. */
@@ -185,10 +185,17 @@ export interface TraceRecorderDeps {
 
 export interface TraceRecorderStats {
   buffered: number;
+  /** Events lost for any reason (buffer full, unserialisable, failed write). */
   dropped: number;
   flushed: number;
+  /** Failed batch writes (closed db, disk full, …). */
   flushErrors: number;
+  /** Events skipped because their attrs could not be serialised (BigInt, cycle, …). */
+  badEvents: number;
 }
+
+/** At most one trace_flush_error log line per this window. */
+const FLUSH_ERROR_LOG_INTERVAL_MS = 60_000;
 
 const INSERT_SQL =
   "INSERT INTO trace_events (trace_id, seq, stage, ts_us, dur_us, attrs) VALUES (?, ?, ?, ?, ?, ?)";
@@ -204,6 +211,8 @@ export class TraceRecorder implements TraceSink {
   private dropped = 0;
   private flushed = 0;
   private flushErrors = 0;
+  private badEvents = 0;
+  private lastErrorLogAt = -Infinity;
   private timer: ReturnType<typeof setInterval> | null = null;
   private deferred: ReturnType<typeof setTimeout> | null = null;
   private insert: Statement | null = null;
@@ -271,22 +280,62 @@ export class TraceRecorder implements TraceSink {
     if (!this.db || this.buffer.length === 0) return 0;
     const batch = this.buffer;
     this.buffer = [];
+
+    // 1. Serialise each event on its own: one bad attrs value (BigInt, a cycle) skips only
+    //    that event, never the whole batch.
+    let tokens: RedactableTokens | null = null;
     try {
-      const tokens = this.tokens?.() ?? null;
+      tokens = this.tokens?.() ?? null;
+    } catch {
+      tokens = null;
+    }
+    const ready: { e: TraceEvent; attrs: string | null }[] = [];
+    for (const e of batch) {
+      try {
+        ready.push({ e, attrs: serialiseAttrs(e.attrs, tokens) });
+      } catch (err) {
+        this.badEvents += 1;
+        this.dropped += 1;
+        this.logFlushError("serialise", err, e.stage);
+      }
+    }
+    if (ready.length === 0) return 0;
+
+    // 2. Write the good ones in ONE transaction.
+    try {
       const insert = this.insert ?? (this.insert = this.db.prepare(INSERT_SQL));
       this.db.transaction(() => {
-        for (const e of batch) {
-          insert.run(e.traceId, e.seq, e.stage, e.tsUs, e.durUs, serialiseAttrs(e.attrs, tokens));
+        for (const { e, attrs } of ready) {
+          insert.run(e.traceId, e.seq, e.stage, e.tsUs, e.durUs, attrs);
         }
       })();
-      this.flushed += batch.length;
-      return batch.length;
-    } catch {
+      this.flushed += ready.length;
+      return ready.length;
+    } catch (err) {
       // Closed DB, disk full, … — observability must never take the trading path down.
       this.insert = null;
       this.flushErrors += 1;
-      this.dropped += batch.length;
+      this.dropped += ready.length;
+      this.logFlushError("write", err);
       return 0;
+    }
+  }
+
+  /** Log a flush problem at most once per minute (the counters carry the totals). */
+  private logFlushError(kind: "serialise" | "write", err: unknown, stage?: string): void {
+    const at = Date.now();
+    if (at - this.lastErrorLogAt < FLUSH_ERROR_LOG_INTERVAL_MS) return;
+    this.lastErrorLogAt = at;
+    try {
+      getLogger().warn("trace_flush_error", {
+        kind,
+        ...(stage !== undefined ? { stage } : {}),
+        message: err instanceof Error ? err.message : String(err),
+        badEvents: this.badEvents,
+        flushErrors: this.flushErrors,
+      });
+    } catch {
+      /* logging must not throw out of flush either */
     }
   }
 
@@ -308,6 +357,7 @@ export class TraceRecorder implements TraceSink {
       dropped: this.dropped,
       flushed: this.flushed,
       flushErrors: this.flushErrors,
+      badEvents: this.badEvents,
     };
   }
 }

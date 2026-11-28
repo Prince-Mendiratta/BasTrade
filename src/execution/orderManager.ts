@@ -230,7 +230,6 @@ export class OrderManager {
     mark("protect.sl.sent", { symbol: pos.symbol, qty: pos.qty, trigger: slLevel });
     try {
       sl = await this.broker.placeStopLoss(pos.symbol, pos.qty, slLevel, pos.product);
-      mark("protect.sl.ack", { orderId: sl.orderId, price: sl.price });
     } catch (e) {
       mark("protect.sl.error", { message: errMsg(e) });
       auditRepo.append(
@@ -243,6 +242,8 @@ export class OrderManager {
       await this.flatten(pos, fillPrice, "stop_loss_place_failed");
       return;
     }
+    // Outside the try: nothing but a failed placeStopLoss may take the flatten path.
+    mark("protect.sl.ack", { orderId: sl.orderId, price: sl.price });
 
     // 2. Target. If it fails, the position is STILL protected by its SL → keep it open and
     //    shout (do not flatten). We persist with the target order id/price absent.
@@ -250,7 +251,6 @@ export class OrderManager {
     mark("protect.target.sent", { symbol: pos.symbol, qty: pos.qty, limit: targetLevel });
     try {
       target = await this.broker.placeTarget(pos.symbol, pos.qty, targetLevel, pos.product);
-      mark("protect.target.ack", { orderId: target.orderId, price: target.price });
     } catch (e) {
       mark("protect.target.error", { message: errMsg(e) });
       auditRepo.append(
@@ -262,6 +262,8 @@ export class OrderManager {
       );
       // target stays null → open WITH sl, no target.
     }
+    // Outside the try: a tracing problem must not be mistaken for a failed target.
+    if (target) mark("protect.target.ack", { orderId: target.orderId, price: target.price });
 
     // 3. Atomic DB commit (C2): promote pending → open + bump deployedCapital/tradesCount.
     const openedAt = this.now();
