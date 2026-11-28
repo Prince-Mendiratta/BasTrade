@@ -1,0 +1,3 @@
+[test]
+# Core suite only. web/ is the Node dashboard with its own Vitest + Playwright suites (run with npm in web/).
+root = "tests"
