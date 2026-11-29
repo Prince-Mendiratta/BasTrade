@@ -81,6 +81,7 @@ describe("TickReplay (RECORDER_DIR ticks.ndjson[.gz])", () => {
     expect(r.pointsBetween("RELIANCE", at("09:14:00"), at("09:16:00"))).toEqual([
       { t: at("09:15:00"), price: 1000 },
       { t: at("09:15:01"), price: 1000.5 },
+      { t: at("09:16:00"), price: 1000.5 }, // the price in force at `to` (a heartbeat re-tick)
     ]);
   });
 });
