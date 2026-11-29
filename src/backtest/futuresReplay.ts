@@ -26,8 +26,16 @@
 //     that minute (what a MARKET order meets), else the close of the latest earlier candle. The
 //     equity replay uses the close at or before; using the open here avoids a minute of look-ahead.
 //   • Fill: signal.price when the alert came from the contract chart (NIFTY1!) AND the traded
-//     contract is the front month NIFTY1! shows. Otherwise (a spot-chart alert, or a roll-window
-//     entry on the next month) the fill is the traded contract's price at the signal minute.
+//     contract is the front month NIFTY1! shows AND its candles are real (live or recorded).
+//     Otherwise the fill is the traded contract's price at the signal minute.
+//   • APPROXIMATE (spot + basis) days (review F1): fill, exits and the band must share ONE series,
+//     or any basis-model error lands straight in P&L. (b) The day's first contract-chart signal
+//     CALIBRATES the front contract's basis: basis = signal.price − spot at that minute, applied to
+//     that day's synthetic candles (so the first fill equals the signal price, and every later
+//     price on that contract is spot + the same real-anchored basis). (a) Without a calibration
+//     point (a spot-chart alert, or a next-month contract inside the roll window) the modelled
+//     basis stays, and the fill comes from the synthetic candle too. A series already in use by an
+//     open position that day is never re-calibrated.
 //   • Band reference: chartContractLtp = the front month's price; underlyingLtp = spot's price.
 //   • marginPerLot = marginPct% × lotSize × LTP, stamped fresh (marginAsOf = the signal time).
 //   • Exits: protectiveLevels(side, fill, intent.exit, tick) — % or points (F2). One candle that
@@ -55,7 +63,7 @@ import type { Candle } from "../broker/candles.ts";
 import type { BacktestSignal } from "./replay.ts";
 import type { DayCandleFetch } from "./multiday.ts";
 import { resolveContract, type BacktestContract } from "./contractResolver.ts";
-import { tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
+import { NSE_TRADING_HOLIDAYS, tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
 
 // ── Data sources ────────────────────────────────────────────────────────────────────────────
 
@@ -69,7 +77,14 @@ export const DATA_SOURCE_LABEL: Record<FutDataSource, string> = {
 };
 
 export type ContractDayFetch =
-  | { ok: true; candles: readonly Candle[]; source: FutDataSource; note?: string }
+  | {
+      ok: true;
+      candles: readonly Candle[];
+      source: FutDataSource;
+      note?: string;
+      /** spot_basis only: the raw spot candles, so the replay can calibrate the basis (F5 review F1). */
+      spot?: readonly Candle[];
+    }
   | { ok: false; error: string };
 
 /**
@@ -95,6 +110,18 @@ export function basisAt(b: BasisModel, spot: number, date: string, expiry: strin
 function snap(px: number, tick: number): number {
   const dp = (tick.toString().split(".")[1] ?? "").length;
   return Number((Math.round(px / tick) * tick).toFixed(dp));
+}
+
+/** Spot candles shifted by a fixed number of points, snapped to the tick. */
+export function spotPlusPoints(spot: readonly Candle[], points: number, tick: number): Candle[] {
+  return spot.map((c) => ({
+    timestamp: c.timestamp,
+    open: snap(c.open + points, tick),
+    high: snap(c.high + points, tick),
+    low: snap(c.low + points, tick),
+    close: snap(c.close + points, tick),
+    volume: c.volume,
+  }));
 }
 
 /** Spot candles shifted by the basis (per candle, from its own open), snapped to the tick. */
@@ -149,7 +176,8 @@ export function makeContractCandleSource(o: CandleSourceOptions) {
           ok: true,
           candles: spotPlusBasis(spot.candles, o.basis, c, date),
           source: "spot_basis",
-          note: `${DATA_SOURCE_LABEL.spot_basis}: ${describeBasis(o.basis)}`,
+          note: `${DATA_SOURCE_LABEL.spot_basis}: modelled basis, ${describeBasis(o.basis)}`,
+          spot: spot.candles,
         };
       }
       errors.push(`spot: ${spot.ok ? "0 candles" : spot.error}`);
@@ -182,6 +210,7 @@ export interface FuturesSymbolSetup {
 export interface FuturesReplayInput {
   from: string;
   to: string;
+  /** Absent = the built-in NSE calendar (futuresCalendar.ts). */
   holidays?: Holidays;
   signals: readonly BacktestSignal[];
   /** Keyed by the alert symbol (e.g. "NIFTY1!"). A signal for any other symbol → symbol_not_allowed. */
@@ -304,7 +333,7 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
   if (input.rollPolicy !== "close-at-cutoff") throw new Error(`unknown rollPolicy ${String(input.rollPolicy)}`);
 
   const s = input.settings;
-  const holidays = input.holidays ?? [];
+  const holidays = input.holidays ?? NSE_TRADING_HOLIDAYS;
   const tradingEndMin = hhmmToMinutes(s.tradingEnd);
   const cutoffMin = hhmmToMinutes(input.rollCutoff ?? s.futExpiryCutoff ?? "15:00");
 
@@ -353,6 +382,24 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
       if (usable.ok) run.sources.push({ contract: c.tradingsymbol, source: usable.source, ...(usable.note ? { note: usable.note } : {}) });
       else run.dataGaps.push({ contract: c.tradingsymbol, error: usable.error });
       return usable;
+    };
+    // Review F1 — calibrate a spot + basis series from a real NIFTY1! price (once per contract per day).
+    const calibrationTried = new Set<string>();
+    const calibrate = async (c: BacktestContract, price: number, at: Date): Promise<void> => {
+      const f = await candlesOf(c);
+      if (!f.ok || f.source !== "spot_basis" || !f.spot || calibrationTried.has(c.tradingsymbol)) return;
+      calibrationTried.add(c.tradingsymbol);
+      if (open.some((l) => l.contract.tradingsymbol === c.tradingsymbol)) return; // series in use
+      const spotPx = priceAt(f.spot, at);
+      if (!Number.isFinite(spotPx) || !Number.isFinite(price)) return;
+      const basis = price - spotPx;
+      const hhmm = new Date(at.getTime() + IST_OFFSET_MINUTES * 60_000).toISOString().slice(11, 16);
+      const note =
+        `${DATA_SOURCE_LABEL.spot_basis}: basis calibrated from the ${hhmm} signal ` +
+        `(${price} − spot ${spotPx} = ${basis.toFixed(1)} pts), held for the day`;
+      cache.set(c.tradingsymbol, { ...f, candles: spotPlusPoints(f.spot, basis, c.tickSize), note });
+      const row = run.sources.find((x) => x.contract === c.tradingsymbol);
+      if (row) row.note = note;
     };
     const spotCache = new Map<string, DayCandleFetch>();
     const spotOf = async (u: string): Promise<DayCandleFetch> => {
@@ -565,6 +612,8 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
         continue;
       }
 
+      // A contract-chart alert's price is a real price of the FRONT contract: calibrate first.
+      if (setup.signalChart === "contract") await calibrate(resolved.front, bs.price, now);
       const tradedF = await candlesOf(resolved.traded);
       if (!tradedF.ok) {
         outcomes.push({ kind: "no_data", symbol: bs.symbol, barTime: bs.barTime, error: `${resolved.traded.tradingsymbol}: ${tradedF.error}` });
@@ -603,7 +652,8 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
 
       const order = decision.order;
       const side = positionSideFor(order.side);
-      const fromSignal = setup.signalChart === "contract" && sameAsFront;
+      // Never mix the real signal price with synthetic exits (review F1).
+      const fromSignal = setup.signalChart === "contract" && sameAsFront && tradedF.source !== "spot_basis";
       const fill = fromSignal ? bs.price : ltp;
       const exit = order.exit ?? { mode: "pct" as const, sl: order.slPct, target: order.targetPct };
       const { slLevel, targetLevel } = protectiveLevels(side, fill, exit, k.tickSize);

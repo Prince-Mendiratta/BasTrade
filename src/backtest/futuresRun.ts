@@ -15,6 +15,8 @@ import { describeBasis } from "./futuresReplay.ts";
 import { FUTURES_COST_SCHEDULES } from "./costs.ts";
 import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
+import { NSE_HOLIDAYS_COMPLETE_UNTIL, NSE_TRADING_HOLIDAYS } from "./futuresCalendar.ts";
+import type { BacktestContract } from "./contractResolver.ts";
 
 /** Spot index tokens on NSE for the band reference and the spot + basis fallback (06 §8). */
 export const SPOT_TOKENS: Record<string, string> = { NIFTY: "99926000", BANKNIFTY: "99926009" };
@@ -51,6 +53,8 @@ export interface FuturesRunConfig {
   spotToken: string | null;
   fetchDelayMs: number;
   out: string;
+  /** True when --holidays replaced the built-in NSE calendar. */
+  holidaysGiven: boolean;
   /** Path of the --fut-config JSON, if any (for the setup listing). */
   futConfigPath: string | null;
 }
@@ -232,7 +236,11 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     marginAsOf: m.get("margin-as-of") ?? DEFAULT_MARGIN_AS_OF,
     basis: parseBasis(m.get("basis")),
     recordedDir: m.get("recorded-dir") ?? null,
-    holidays: (m.get("holidays") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+    // Built-in NSE calendar unless --holidays replaces it (review N1).
+    holidays: m.has("holidays")
+      ? (m.get("holidays") ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "" && s !== "true")
+      : [...NSE_TRADING_HOLIDAYS],
+    holidaysGiven: m.has("holidays"),
     syntheticLotSize: synthLot !== undefined ? numArg(m, "lot-size", NaN) : null,
     syntheticTick: synthTick !== undefined ? numArg(m, "tick", NaN) : null,
     spotToken: m.get("spot-token") ?? SPOT_TOKENS[underlying] ?? null,
@@ -266,9 +274,12 @@ export function futuresSetupLines(c: FuturesRunConfig): [string, string][] {
     ["Band reference", `${cfg.bandRef}`],
     [
       "Fill",
-      c.signalChart === "contract"
-        ? "signal price when the traded contract is NIFTY1!'s front month; else the traded contract's candle open at the signal minute"
-        : "the traded contract's candle open at the signal minute",
+      (c.signalChart === "contract"
+        ? "signal price when the traded contract is NIFTY1!'s front month with real candles; else the traded contract's candle open at the signal minute"
+        : "the traded contract's candle open at the signal minute") +
+        ". On APPROXIMATE (spot + basis) days fill, exits and band share one series: the front contract's basis is calibrated" +
+        " from the day's first contract-chart signal (signal price − spot at that minute); with no calibration point" +
+        " (spot-chart signal, next-month contract) the modelled basis is used and the fill comes from that synthetic candle",
     ],
     ["Roll days", `${c.rollDays} trading days before expiry, expiry day = 1 (0 = never early) ${PENDING}`],
     ["Rollover policy", `${c.rollPolicy} ${PENDING}`],
@@ -277,7 +288,12 @@ export function futuresSetupLines(c: FuturesRunConfig): [string, string][] {
     ["Basis model", `${describeBasis(c.basis)} (used only where contract candles are unavailable)`],
     ["Data sources", `live contract (Angel NFO) → recorded${c.recordedDir ? ` (${c.recordedDir})` : " (none given)"} → spot + basis (spot token ${c.spotToken ?? "none"})`],
     ["Synthetic contracts", `expired months: last-Tuesday rule; lot ${c.syntheticLotSize ?? "nearest live contract's"}, tick ${c.syntheticTick ?? "nearest live contract's"}`],
-    ["Holidays", c.holidays.length > 0 ? c.holidays.join(", ") : "none given (weekends only; a day with 0 candles is skipped)"],
+    [
+      "Holidays",
+      c.holidaysGiven
+        ? `--holidays: ${c.holidays.join(", ") || "none (weekends only)"}`
+        : `built-in NSE calendar (2026: NSE circular of 12 Dec 2025; 2027: only 26 Jan, list not yet published) — ${c.holidays.length} dates`,
+    ],
     ["Capital", `₹${s.totalCapital} (re-confirmed every day)`],
     ["Max open positions", `${s.maxOpenPositions}`],
     ["Daily max loss", `₹${s.maxDailyLoss} (realised P&L only; resets per IST day)`],
@@ -295,4 +311,35 @@ export function futuresSetupLines(c: FuturesRunConfig): [string, string][] {
   ]);
   rows.push(["Slippage", "not modelled (fills at the signal / candle open / exact level)"]);
   return rows;
+}
+
+/**
+ * Known index lot revisions (06-futures.md §4.1): NSE/FAOP/70616 (3 Oct 2025) changed the index
+ * lots; the first monthly expiry with the new lot was 27 Jan 2026.
+ */
+export const INDEX_LOT_REVISIONS: readonly { firstExpiry: string; source: string }[] = [
+  { firstExpiry: "2026-01-27", source: "NSE/FAOP/70616 (06-futures.md §4.1)" },
+];
+
+/** Run-level warnings for the report's banners (review N1, N2). */
+export function futuresRunWarnings(c: FuturesRunConfig, contracts: readonly BacktestContract[]): string[] {
+  const out: string[] = [];
+  const synth = contracts.filter((k) => k.synthetic);
+  if (synth.length > 0 && c.syntheticLotSize === null) {
+    let msg =
+      `Synthetic (expired) contracts ${synth.map((k) => k.tradingsymbol).join(", ")} use today's master lot size ` +
+      `(${synth[0]!.lotSize}) because --lot-size was not given. Check the lot size those months actually had.`;
+    for (const rev of INDEX_LOT_REVISIONS) {
+      if (synth.some((k) => k.expiry < rev.firstExpiry)) {
+        msg += ` The window predates a known index lot revision (${rev.source}; new lot from the ${rev.firstExpiry} expiry), so the lot size is probably WRONG for the earlier months.`;
+      }
+    }
+    out.push(msg);
+  }
+  if (!c.holidaysGiven && c.to > NSE_HOLIDAYS_COMPLETE_UNTIL) {
+    out.push(
+      `The built-in NSE holiday list is complete only through ${NSE_HOLIDAYS_COMPLETE_UNTIL} (the 2027 circular was not published as of 29 Nov 2026; only 26 Jan 2027 is included). Pass --holidays for later dates.`,
+    );
+  }
+  return out;
 }

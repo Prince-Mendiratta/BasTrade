@@ -14,7 +14,7 @@
 
 import { pickIndexFutures } from "../broker/futuresContracts.ts";
 import type { ScripMasterRow } from "../broker/instruments.ts";
-import { monthlyExpiry, tradingDaysToExpiry, type Holidays } from "./futuresCalendar.ts";
+import { NSE_TRADING_HOLIDAYS, monthlyExpiry, tradingDaysToExpiry, type Holidays } from "./futuresCalendar.ts";
 
 export interface BacktestContract {
   exchange: "NFO";
@@ -76,7 +76,7 @@ export function syntheticContracts(o: SyntheticContractsOptions): BacktestContra
   let m = Number(o.from.slice(5, 7));
   const endKey = Number(o.to.slice(0, 4)) * 12 + Number(o.to.slice(5, 7)) + 2;
   while (y * 12 + m <= endKey) {
-    const expiry = monthlyExpiry(y, m, o.holidays ?? []);
+    const expiry = monthlyExpiry(y, m, o.holidays ?? NSE_TRADING_HOLIDAYS);
     if (expiry >= o.from && !known.has(expiry.slice(0, 7))) {
       const tradingsymbol = futTradingsymbol(o.underlying, expiry);
       out.push({
@@ -127,7 +127,7 @@ export function resolveContract(
     .sort((a, b) => (a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0));
   const front = live[0];
   if (!front) return null;
-  const rolled = o.rollDays > 0 && tradingDaysToExpiry(o.date, front.expiry, o.holidays ?? []) <= o.rollDays;
+  const rolled = o.rollDays > 0 && tradingDaysToExpiry(o.date, front.expiry, o.holidays ?? NSE_TRADING_HOLIDAYS) <= o.rollDays;
   const traded = rolled ? live[1] : front;
   if (!traded) return null;
   return { traded, front, rolled };

@@ -58,6 +58,7 @@
 //      --expiry-cutoff 14:30 --carry-buffer-pct 10 --gap-pct 1 --risk-budget daily|off \
 //      --max-basis-pct 2 --margin-max-age-s 600]
 //   Without the futures risk settings every signal SKIPs futures_not_configured (said in the report).
+//   Holidays: the built-in NSE calendar (src/backtest/futuresCalendar.ts) unless --holidays replaces it.
 //   Candles: Angel getCandleData on NFO per (contract, day) → <recorded-dir>/<TRADINGSYMBOL>/<date>.json
 //   (a Candle[] array) → spot index (NSE) + the basis model, labelled APPROXIMATE (spot + basis).
 //   See src/backtest/futuresRun.ts and futuresReplay.ts.
@@ -90,7 +91,7 @@ import { existsSync } from "node:fs";
 import { getCandleData } from "../src/broker/candles.ts";
 import { extractFuturesRows } from "../src/broker/futuresContracts.ts";
 import type { ScripMasterRow } from "../src/broker/instruments.ts";
-import { argMap, futuresSetupLines, parseFuturesArgs } from "../src/backtest/futuresRun.ts";
+import { argMap, futuresRunWarnings, futuresSetupLines, parseFuturesArgs } from "../src/backtest/futuresRun.ts";
 import { parseFuturesTradeList } from "../src/backtest/futuresIngest.ts";
 import { contractsFromMaster, resolveContract, syntheticContracts, type BacktestContract } from "../src/backtest/contractResolver.ts";
 import { makeContractCandleSource, replayFutures } from "../src/backtest/futuresReplay.ts";
@@ -603,6 +604,7 @@ async function mainFutures(): Promise<void> {
     title: `${c.symbol} ${c.from}..${c.to} (${c.config.product})`,
     config: c.config,
     settings: c.settings,
+    warnings: futuresRunWarnings(c, contracts),
   });
   console.log("\n" + renderFuturesReportConsole(report) + "\n");
   mkdirSync(c.out, { recursive: true });

@@ -79,6 +79,7 @@ export interface FuturesReport {
   };
   notConfigured: boolean;
   missingSettings: string[];
+  warnings: string[];
   setup: [string, string][];
 }
 
@@ -89,6 +90,8 @@ export interface BuildFuturesReportInput {
   title: string;
   config: SymbolConfig;
   settings: EngineSettings;
+  /** Run-level warnings (futuresRun.ts:futuresRunWarnings), shown as banners. */
+  warnings?: readonly string[];
 }
 
 const EXIT_REASONS: readonly FutExitReason[] = [
@@ -270,6 +273,7 @@ export function buildFuturesReport(input: BuildFuturesReportInput): FuturesRepor
     },
     notConfigured,
     missingSettings: missing,
+    warnings: [...(input.warnings ?? [])],
     setup: input.setup,
   };
 }
@@ -290,6 +294,7 @@ function banners(r: FuturesReport): string[] {
         `required setting is set. Missing or invalid: ${r.missingSettings.join(", ") || "(see the engine's futuresConfigured)"}.`,
     );
   }
+  out.push(...r.warnings);
   if (r.approximateDays > 0) {
     out.push(`${r.approximateDays} day(s) use APPROXIMATE (spot + basis) prices: contract history was unavailable. See "Data source per day".`);
   }
@@ -310,6 +315,9 @@ const CAVEATS: readonly string[] = [
   "Carry-forward: protection lapses overnight; at the next open a gap through the stop exits at the open (gap_stop, counts for the lockout), through the target at the open (gap_target).",
   "Daily-loss halt and lockout reset per IST day; a carried position's overnight MTM does NOT count toward the halt (trader decision pending, 07 §5 item 9).",
   "Rollover: close-at-cutoff only (no automatic roll). Roll and expiry closes fill at the open of the first candle at the cut-off.",
+  "On the roll day the old-month NRML position stays open until the cut-off, so a next-month entry before the cut-off SKIPs position_exists (one position per underlying).",
+  "APPROXIMATE (spot + basis) days: fill, exits and band share one synthetic series. The basis is calibrated from the day's first contract-chart signal (signal price − spot); otherwise the modelled basis is used.",
+  "Holidays: the backtest uses the built-in NSE calendar, but the LIVE contract resolver still counts weekdays only until R3's calendar lands, so around a holiday the live roll day can differ by one day.",
   "Strategy baseline = TradingView's own net P&L, not re-costed; not apples-to-apples.",
 ];
 
@@ -437,7 +445,9 @@ export function renderFuturesReportConsole(r: FuturesReport): string {
         pad(x.exitReason, 14) +
         pad(`${x.points.toFixed(1)}pt`, 10) +
         pad(money(x.netPnl), 14) +
-        DATA_SOURCE_LABEL[x.entrySource],
+        (x.entrySource === x.exitSource
+          ? DATA_SOURCE_LABEL[x.entrySource]
+          : `${DATA_SOURCE_LABEL[x.entrySource]} → ${DATA_SOURCE_LABEL[x.exitSource]}`),
     );
   }
   L.push("");
