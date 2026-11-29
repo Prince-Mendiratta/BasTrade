@@ -20,6 +20,7 @@ import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { mintCookieValue, SESSION_MAX_AGE_MS } from "../../src/server/auth.ts";
 import { settingsRepo, symbolsRepo, dayStateRepo } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const PASSWORD = "correct horse battery staple";
 const SESSION_SECRET = "test-session-secret";
@@ -48,12 +49,12 @@ describe("dashboard auth + JSON API", () => {
     broker = new MockBroker();
     seed(db);
     broker.setLtp("RELIANCE", 2500);
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
   });
 
   afterEach(() => db.close());
@@ -109,14 +110,16 @@ describe("dashboard auth + JSON API", () => {
     const health = await req("/health");
     expect(health.status).toBe(200);
 
-    // /webhook is guarded by its own shared secret, not the cookie. A bad-secret call still
-    // returns 200 (decision SKIP), proving the auth middleware did not block it with 401.
+    // /webhook is guarded by its own shared secret, not the cookie. A malformed body reaches the
+    // webhook handler (400 invalid_json), proving the cookie middleware did not answer it (401).
+    // (R2: a WRONG secret is itself a 401 from the webhook, so it cannot tell the two apart.)
     const wh = await req("/webhook", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ secret: "wrong", symbol: "RELIANCE", price: 2500, barTime: "t1", action: "BUY" }),
+      body: "{not json",
     });
-    expect(wh.status).toBe(200);
+    expect(wh.status).toBe(400);
+    expect(await wh.json()).toEqual({ ok: false, error: "invalid_json" });
   });
 
   it("login with the correct password sets a cookie that grants access", async () => {

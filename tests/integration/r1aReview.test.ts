@@ -36,6 +36,7 @@ import { createApp } from "../../src/server/webhook.ts";
 import { auditRepo, dayStateRepo, ordersRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { checkMockExitQty } from "../helpers/invariants.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 // R1 follow-up review: I7 (no working exit can close more than is held) after EVERY test.
 afterEach(() => expect(checkMockExitQty(db, broker)).toEqual([]));
@@ -403,18 +404,21 @@ describe("LOW", () => {
     db.query("INSERT OR REPLACE INTO angel_session (id, jwt_token, feed_token, generated_at) VALUES (1, 'j', 'f', ?)").run(NOW.toISOString());
     const tracer = new TraceRecorder({ db, flushIntervalMs: 0 });
     const real = tracer.newTrace.bind(tracer);
-    tracer.newTrace = () => {
-      const t = real();
+    const realResume = tracer.resume.bind(tracer);
+    const broken = <T extends { mark: unknown; measure: unknown }>(t: T): T => {
       t.mark = (stage: string) => {
-        if (stage === "idempotency.claimed" || stage === "session.gate") throw new Error("trace sink broken");
+        // R2: the intake commit and the worker's session gate (it resumes the alert's trace).
+        if (stage === "inbox.committed" || stage === "session.gate" || stage === "inbox.picked") throw new Error("trace sink broken");
       };
       t.measure = () => {
         throw new Error("trace sink broken");
       };
       return t;
     };
+    tracer.newTrace = () => broken(real());
+    tracer.resume = (id: string) => broken(realResume(id));
     const app = createApp({ broker, db, now: () => NOW, tracer, auth: { password: "p", sessionSecret: "s".repeat(32) } });
-    const res = await app.fetch(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: "b1", action: "BUY" }) }));
+    const res = await settledFetch(app, db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: "b1", action: "BUY" }) }));
     expect(res.status).toBe(200);
     expect(of("entry")).toHaveLength(1);
   });

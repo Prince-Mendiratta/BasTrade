@@ -21,6 +21,7 @@ import {
   angelSessionRepo,
   positionsRepo,
 } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const NOW = new Date("2026-05-23T04:30:00.000Z"); // 10:00 IST
@@ -97,12 +98,12 @@ describe("per-mode isolated halt + capital (J.2)", () => {
     seed(db);
     broker.setLtp("RELIANCE", 2500);
     broker.setLtp("TCS", 3500);
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
   });
 
   afterEach(() => db.close());
@@ -399,12 +400,12 @@ describe("K.3 — resolve mode once on the order path", () => {
       return originalRoutingPlace(spec);
     };
 
-    const fetch = createApp({
+    const fetch = settledFetch(createApp({
       broker: routing,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
 
     const res = await fetch(
       new Request("http://localhost/webhook", {

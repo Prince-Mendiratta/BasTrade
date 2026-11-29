@@ -26,6 +26,7 @@ import { parseHolidays } from "../../src/config.ts";
 import { auditRepo, dayStateRepo, ordersRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { checkMockExitQty } from "../helpers/invariants.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const INTENT: OrderIntent = { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" };
 let clock: number;
@@ -314,10 +315,12 @@ describe("B — boot gate", () => {
       broker, db, now: () => new Date(clock), auth: { password: "p", sessionSecret: "s".repeat(32) }, ordertagEcho: { required: true, verified: true },
       ensureLiveEntriesReady: async () => ({ ready: false, reason: "session_stale" }),
     });
-    const post = () => app.fetch(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: `b${Math.random()}`, action: "BUY" }) }));
+    const post = () => settledFetch(app, db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: `b${Math.random()}`, action: "BUY" }) }));
+    // Wave 2 R2 — no longer a 503 (TradingView would resend into the same refusal, then lose it):
+    // the alert is ACCEPTED into the inbox and HELD until live entries are ready (or it goes stale).
     const r1 = await post();
-    expect(r1.status).toBe(503);
-    expect(((await r1.json()) as { error: string }).error).toBe("session_stale");
+    expect(r1.status).toBe(200);
+    expect((await r1.json()) as Record<string, unknown>).toMatchObject({ accepted: true, inbox: "received", held: "session_stale" });
     await post();
     expect(auditRepo.getAll(db).filter((a) => a.reason === "alert:P1:live_refused_session_stale")).toHaveLength(1);
     expect(broker.getOrders()).toHaveLength(0);

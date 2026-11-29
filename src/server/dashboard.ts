@@ -446,7 +446,11 @@ export async function handleDashboardApi(
       // K.2 — surface the paper cap alongside live so the dashboard's capital card can
       // show "current: paper ₹X · live ₹Y" without a second round-trip to /api/settings.
       paperTotalCapital: settings.paperTotalCapital,
-      deployedCapital: day.deployedCapital,
+      // Wave 2 R2 — derived from the live lane's pending + open positions (their capital charge):
+      // what the capital gate uses. It survives the day rollover (CNC carried overnight) and
+      // includes entries not filled yet. The day_state ledger stays as the per-day booking record.
+      deployedCapital: positionsRepo.deployedCapital(db, "live"),
+      paperDeployedCapital: positionsRepo.deployedCapital(db, "paper"),
       tradesCount: day.tradesCount,
       halted: day.halted,
       marketOpen,

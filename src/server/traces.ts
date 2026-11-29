@@ -162,13 +162,23 @@ export function recentTraces(db: Database, limit: number): RecentTrace[] {
   return ids.map((id) => summarise(id, byTrace.get(id) ?? []));
 }
 
+function pickOutcome(a: Attrs | null): Attrs {
+  if (!a) return {};
+  const out: Attrs = {};
+  if (typeof a.decision === "string") out.decision = a.decision;
+  out.reason = typeof a.reason === "string" ? a.reason : null;
+  return out;
+}
+
 function summarise(traceId: string, ev: TraceEventRow[]): RecentTrace {
   const find = (stage: string, pred?: (a: Attrs | null) => boolean): TraceEventRow | undefined =>
     ev.find((e) => e.stage === stage && (!pred || pred(parseAttrs(e.attrs))));
   const received = find("webhook.received");
   const parsed = parseAttrs(find("webhook.parsed")?.attrs ?? null);
   const response = find("webhook.response");
-  const resp = parseAttrs(response?.attrs ?? null);
+  // Wave 2 R2 — the webhook answers "accepted"; the decision is the worker's inbox.done mark.
+  const done = find("inbox.done");
+  const resp = { ...(parseAttrs(response?.attrs ?? null) ?? {}), ...(done ? pickOutcome(parseAttrs(done.attrs)) : {}) };
   const ack = find("broker.ack");
   const entryFill = find("order.update", (a) => a?.leg === "entry" && a?.status === "FILLED");
   const slAck = find("protect.sl.ack");

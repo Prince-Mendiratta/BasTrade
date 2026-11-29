@@ -314,11 +314,175 @@ statement. A row whose flatten is in an earlier day's book is audited once
 - **Live readiness is checked at login.** `POST /api/session` success runs the tag-sequence read at
   once (`live_entries_not_ready: …` is audited if the book is unreadable; the supervisor retries on
   every pass), so the first live alert does not pay two rate-limited REST reads.
-- **A refused live alert is LOST.** A live alert refused by the readiness gate (503
-  `no_session` / `session_stale` / `tag_sequence_unverified`) or the session gate has already
-  consumed its idempotency key, and TradingView does not retry it: the trade for that bar will not
-  happen. A missing / yesterday's session raises P1 `live_refused_session_stale` (once a day) —
-  log in (`POST /api/session`) before 09:15 IST. R2's inbox will make refused alerts replayable.
+- **(Superseded by R2, below.)** Before R2 a live alert refused by the readiness gate (503) was
+  lost. Since R2 it is accepted into the inbox and **held** until live entries are ready, or until
+  it goes stale. A missing / yesterday's session still raises P1 `live_refused_session_stale`
+  (once a day) — log in (`POST /api/session`) before 09:15 IST.
 - **NSE holidays:** set `NSE_HOLIDAYS` to comma-separated IST dates (e.g.
   `NSE_HOLIDAYS=2026-12-25,2027-01-26`; invalid entries are ignored). On those dates the supervisor
   is read-only, exactly as outside 09:15–15:30 Mon–Fri. The full exchange calendar arrives with R3.
+
+## Durable alert intake (Wave 2 R2)
+
+### What the webhook's 200 means now
+
+`POST /webhook` answers **200 = "accepted and durable"**, not "placed". The handler only:
+
+1. caps the body at `WEBHOOK_MAX_BODY_BYTES` (16 KB) → **413** `payload_too_large` (the socket
+   itself refuses anything over 4× that, 64 KB minimum, before buffering it);
+2. parses it → **400** `invalid_json` / `invalid_strategy_id`;
+3. checks the shared secret in constant time, **before anything is stored** → **401**
+   `unauthorized` (a forged alert can no longer burn a real idempotency key or fill the inbox);
+4. commits ONE transaction — the `webhook` audit row, the `alert_inbox` row and the idempotency
+   key (one fsync under WAL + FULL) → **200** `{ok, accepted: true, id, traceId}`; a repeat of the
+   same `symbol:action:barTime` is **200** `{duplicate: true, decision: "SKIP", reason: "duplicate"}`;
+5. if the DB (or the settings row) is unavailable, nothing is stored → **503** `unavailable`.
+   This is the ONLY 5xx, and the only case where we WANT TradingView's resend.
+
+Bodies are generic codes; broker / internal error text is never returned (it stays in
+`audit_log`). **Nothing is written to the DB before the secret is verified** (review M1): a reject
+(400 / 401 / 413) is a log line, a metrics counter (`webhooks_by_reason`) and an in-memory tally;
+once a minute (and on the drain) ONE coalesced audit row per reason is written with
+`{"coalesced": n, from, to}` — reports count it as n. A flood of 1500 junk requests delays a real
+alert's 200 by ~70–160 ms (it was ~5.5 s, past TradingView's 3 s cancel). A business outcome — any SKIP, a broker rejection — is decided later by the worker
+and is visible in `GET /api/inbox`, the audit log and the alert's trace, never as an HTTP error.
+
+Measured on this VM (file DB, WAL + FULL, 150 alerts, `tests/integration/inbox.latency.test.ts`):
+request → 200 median **≈ 3.3 ms** (p95 ≈ 6 ms), one commit per webhook. Before R2 the 200 waited
+for the whole decide + `placeEntry` path: ≈ 20 ms median against an instant mock broker, plus the
+real Angel round trip (100–500 ms, unbounded on a slow call). Receipt → entry POST ack ≈ 8.5 ms
+median (was ≈ 13 ms): two commits before the POST (the intake + the decide/reserve commit).
+
+### The inbox and its states (`alert_inbox`, `GET /api/inbox?limit=`)
+
+| state | meaning | what happens next |
+|---|---|---|
+| `received` | committed by the webhook, not decided yet — or **held** (`held_reason`) | the worker decides it, in arrival order |
+| `processing` | decided PLACE: the pending position + entry intent are committed, the broker call is in flight (or the process died during it) | settled from its position: never re-decided, never re-placed |
+| `done` | finished: `decision` SKIP + `reason`, or PLACE acknowledged (`entry_order_id`) | — |
+| `failed` | PLACE, but the entry definitely never reached the broker (`place_failed`, `entry_failed`, `settings_missing`) | — |
+| `stale` | older than `MAX_ALERT_AGE_S` when the worker reached it | **no order**; audited SKIP `stale` + `alert:P2:alert_stale` |
+
+`GET /api/inbox?limit=N` (session-gated, newest first, N ≤ 500, default 50) returns
+`{counts, worker: {started, inFlight}, rows}`. A row whose `reason` is `entry_unresolved` is a
+`processing` row whose entry outcome R1 has not settled yet (the supervisor resolves it by
+ordertag; see the R1 sections above).
+
+### The worker: serial decide + reserve
+
+One worker drains the inbox in arrival order. For each row it assembles the engine inputs, calls
+the pure `decide()`, and on PLACE commits — in ONE transaction — the pending position (with its
+**capital charge** = qty × the LTP the gauntlet used), the entry's write-ahead intent and the
+inbox row's `processing` mark. Only then does it send the entry; the broker call runs outside the
+serial step, so a slow Angel round trip does not hold up other symbols. Consequences:
+
+- **Concurrent alerts cannot breach the caps** (audit R12): a later alert sees the earlier entry as
+  a pending position (one-per-symbol, max-open) and its capital charge (capital).
+- **Deployed capital is derived**, not the `day_state` counter: Σ capital charge over the lane's
+  pending + open positions (paper and live separately). The old counter restarted at 0 each day, so
+  a CNC position carried overnight dropped out of the capital check (and its exit drove the figure
+  negative). The counter is still kept as the per-day booking record; `/api/status`'s
+  `deployedCapital` / `paperDeployedCapital` now show the derived figures.
+- **What a position charges** (review F1/F2): equity reserves qty × LTP at the decision and, on
+  the fill, max(reservation, REQUESTED qty × fill average) — a partial entry fill does NOT release
+  the unfilled remainder (it can still fill). A future reserves the engine's margin figure (lots ×
+  margin/lot × (1 + buffer)) and keeps it through partial and full fills (never the notional). The
+  engine sees each active row's charge as `OpenPosition.capitalCharge` (its futures margin gate).
+- **Capital is released only at close** (the row leaving pending/open: an exit, a failed entry).
+  A partial EXIT releases nothing; an entry whose remainder is cancelled keeps the full reservation
+  until the position closes. Both err on the safe side (under-using capital, never over-using it).
+- **Decide + reserve is one IMMEDIATE transaction** (review N1): the write lock is taken before the
+  gauntlet reads, so another connection or process cannot commit an entry in between.
+- **Live readiness holds, it does not refuse.** A live alert that arrives before live entries are
+  ready (no session today / tag sequence unverified) stays `received` with `held_reason` and is
+  retried every second; it trades once ready, or goes `stale`. The first hold is audited (`HOLD`).
+  The readiness await blocks the serial queue while it runs (rows are decided one at a time); a
+  "not ready" answer is reused for the rest of the pass. Staleness is checked AGAIN after the await,
+  right before the reservation (review F3).
+- **A broken send never fails a row that may be at the broker** (review F5): an exception in the
+  entry send is classified from the position — failed at the broker → `failed`; acknowledged → `done`;
+  otherwise the row stays `processing` / `entry_unresolved` for R1's supervisor. Such rows are
+  re-checked every second and after every supervisor pass, so they settle as soon as the entry does.
+- **A cold LTP right after a restart is held** (`ltp_cold`) for `LTP_WARMUP_MS` (15 s) after the
+  worker starts, instead of being skipped `outside_price_band` while the feed is still connecting.
+- The `no_session` session gate (no session row at all) and the echo gate
+  (`live_blocked_echo_unverified`) still SKIP, as before.
+
+### Staleness: `MAX_ALERT_AGE_S` — **the trader's decision (default 60 s)**
+
+An inbox row older than `MAX_ALERT_AGE_S` when the worker reaches it — measured from our receipt,
+and also from TradingView's `firedAt` when the alert carries a plausible one — is marked `stale`
+and NOT traded. In normal running the worker reaches a row within milliseconds; the bound matters
+for rows **held** (readiness) or **replayed after a restart**. It answers: "how late may an alert
+still open a position?" The default 60 s is the audit's proposal and needs the trader's sign-off;
+set `MAX_ALERT_AGE_S` in `.env` (minimum 1). If 3 alerts in a row are fresh by our receipt but
+stale by `firedAt` alone, the core raises P1 `fired_at_skew` (once a day): our clock, or
+TradingView's delivery queue, is off — check `timedatectl` / chrony before trusting the bound. The price-band guard still protects against a moved
+price; the age bound protects against acting on a stale intent.
+
+### Boot order (listen-first)
+
+1. **Listen at once.** The app is built with a deferred instrument resolver and the worker NOT
+   started; `Bun.serve` binds immediately (`boot_listening_first`). From here alerts are durably
+   accepted — a slow boot no longer loses them (audit R08). `POST /api/session` answers 503
+   `booting` until the scrip master is loaded.
+2. **Recover** (`runRecovery`):
+   - the scrip master: the download is bounded (30 s); if it fails or times out the **stale on-disk
+     cache** is used with P1 `scrip_master_stale`; only with no usable cache at all is the boot
+     fatal (drain + exit 1, systemd restarts; accepted alerts stay in the inbox);
+   - optional steps, each guarded (a failure is logged, never skips what follows): recorders,
+     maintenance, then — after the boot pass — the LTP feed and the order-update push client;
+   - the boot supervisor pass (R1: reconcile, tag-sequence bump, re-arm, readiness), run through the
+     supervisor loop so a drain waits for it; a broker failure inside it is logged and retried by the
+     loop;
+   - the safety steps — the OrderPoller (when `ANGEL_USE_ORDER_POLLER=1`) and the periodic supervisor
+     loop: a throw here, or any unexpected throw out of recovery, is **fatal**: the worker never
+     starts unsupervised;
+   - a drain that begins during recovery stops it before the feeds / poller / loop, and the worker
+     is not started.
+3. **Start the worker** (`boot_worker_started`): settle `processing` rows from their positions
+   (an entry R1 found by tag → `done`; proven absent → `failed`; still unknown → left for the
+   supervisor), then replay `received` rows oldest first, subject to `MAX_ALERT_AGE_S`.
+
+**Readiness is visible.** `GET /health` returns `{ok, service, instance, ready, ts}`; `ready` is
+true once the worker has started. The status stays **200** while booting on purpose: listen-first
+exists so alerts are ACCEPTED during boot, and a 503 would make a health-checking proxy stop routing
+`/webhook` exactly then. Monitors (R4's watchdog) must read `ready`. If the worker has not started
+`BOOT_NOT_READY_MS` (60 s) after the listener came up, the core logs and audits P1 `boot_not_ready`
+(alerts are being accepted but nothing decides them; they will go stale).
+
+### Graceful SIGTERM drain (`SHUTDOWN_DRAIN_MS`, default 20 s)
+
+`systemctl stop/restart bastrade` now drains instead of exiting at once (audit R16):
+
+1. the worker picks no new rows; the current row and every in-flight entry send finish — the
+   listener keeps **accepting into the inbox** meanwhile (those rows replay on the next boot);
+2. the supervisor loop / poller / maintenance stop; a supervisor pass already running and every
+   fill / exit handler in flight finish (`orderManager.idle`);
+3. the order-update client and the LTP feeds close;
+4. the HTTP listener stops accepting NEW connections (`server.stop(false)`). It does not wait for
+   requests on already-open keep-alive connections (Bun keeps serving those for ~10 s); one cut off
+   mid-way before its commit is a Caddy 502, which TradingView resends — never a lost accepted alert;
+5. the recorders and the tracer flush; `PRAGMA wal_checkpoint(TRUNCATE)`; the DB closes; exit 0.
+
+If the deadline passes, the remaining steps still run (flush, checkpoint, close) and the process
+exits **1** (`drain_worker_timeout` / `drain_background_timeout` in the log). Keep systemd's
+`TimeoutStopSec` above `SHUTDOWN_DRAIN_MS` (the default 90 s is fine). Restart drills K1, K2, K19
+and K24 (`tests/e2e/inboxDrills.test.ts`) cover a kill after the commit, a kill mid-processing,
+an alert burst during boot and a SIGTERM mid-processing.
+
+### New settings (all optional)
+
+| env | default | meaning |
+|---|---|---|
+| `MAX_ALERT_AGE_S` | 60 | staleness bound — **trader's decision** |
+| `WEBHOOK_MAX_BODY_BYTES` | 16384 | POST /webhook body cap (413 above it) |
+| `SHUTDOWN_DRAIN_MS` | 20000 | SIGTERM drain bound |
+| `LTP_WARMUP_MS` | 15000 | after a start, hold cold-LTP alerts this long |
+| `BOOT_NOT_READY_MS` | 60000 | P1 `boot_not_ready` if the worker has not started by then |
+
+### Rollback note
+
+R2 keeps writing the old `idempotency` table in the same commit, so rolling back to pre-R2 code
+keeps the dedup history. Pre-R2 code ignores `alert_inbox`: rows still `received` at the rollback
+are not replayed by it.

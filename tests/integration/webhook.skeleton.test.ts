@@ -14,6 +14,7 @@ import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { dayStateRepo, angelSessionRepo } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 // Matches the pinned clock below (04:30 UTC = 10:00 IST on 2026-05-23).
@@ -49,6 +50,7 @@ describe("POST /webhook (skeleton)", () => {
   let db: Database;
   let broker: MockBroker;
   let fetch: (req: Request) => Promise<Response>;
+  let app: ReturnType<typeof createApp>;
 
   beforeEach(() => {
     db = openDb(":memory:");
@@ -58,7 +60,8 @@ describe("POST /webhook (skeleton)", () => {
     broker.setLtp("RELIANCE", 2500);
     // Pin the clock inside IST trading hours (04:30 UTC = 10:00 IST) so the gauntlet's
     // trading-hours gate is deterministic regardless of when the suite runs.
-    fetch = createApp({ broker, db, now: () => new Date("2026-05-23T04:30:00.000Z") }).fetch;
+    app = createApp({ broker, db, now: () => new Date("2026-05-23T04:30:00.000Z") });
+    fetch = settledFetch(app, db);
   });
 
   afterEach(() => db.close());
@@ -128,7 +131,16 @@ describe("POST /webhook (skeleton)", () => {
 
   it("skips on a bad secret: no order placed, decision audited", async () => {
     const res = await post({ ...validAlert, secret: "wrong" });
-    expect(res.status).toBe(200);
+    // R2 — refused before anything is stored: 401 with a generic body (no inbox row, no key).
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM alert_inbox").get()!.n).toBe(0);
+    // Review M1: no write on the request path; the audit row is coalesced off it (timer / drain).
+    const badSecretRows = () =>
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='decision' AND reason='bad_secret'").get()!.n;
+    expect(badSecretRows()).toBe(0);
+    app.rejects.flush();
+    expect(badSecretRows()).toBe(1);
 
     const orders = broker.getOrders().filter((o) => o.type === "MARKET_BUY");
     expect(orders.length).toBe(0);

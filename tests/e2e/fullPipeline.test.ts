@@ -25,6 +25,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { wireApp } from "../../src/bootstrap.ts";
 import { buildResolver, type ScripMasterRow } from "../../src/broker/instruments.ts";
 import { dayStateRepo, symbolsRepo, settingsRepo } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 // ── Mock SmartAPI HTTP server (login / placeOrder / getPosition / getOrderBook) ─────────────
 
@@ -253,7 +254,8 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     });
     dayStateRepo.ensureToday(wired.db, TODAY);
 
-    const fetch = wired.app.fetch;
+    // R2 — the webhook answers 200 "accepted"; settledFetch waits for the worker's decision.
+    const fetch = settledFetch(wired.app, wired.db);
     const req = (path: string, init?: RequestInit) =>
       fetch(new Request(`http://localhost${path}`, init));
 
@@ -430,7 +432,8 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     // Sanity: ensureDefault (called by wireApp) gave us global_paper_mode=true.
     expect(settingsRepo.get(wired.db).globalPaperMode).toBe(true);
 
-    const fetch = wired.app.fetch;
+    // R2 — the webhook answers 200 "accepted"; settledFetch waits for the worker's decision.
+    const fetch = settledFetch(wired.app, wired.db);
     const req = (path: string, init?: RequestInit) =>
       fetch(new Request(`http://localhost${path}`, init));
 

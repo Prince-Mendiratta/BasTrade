@@ -99,8 +99,8 @@ that stock in the dashboard.
   Prince, who will change it. After that, every alert needs the new secret pasted in.
 - **The secret must not contain `"` or `\`.** Either character would break the message, and the
   alert would be rejected.
-- If you forget to replace the placeholder, BasTrade ignores the alert (`bad_secret`). No order is
-  placed, but the signal is missed.
+- If you forget to replace the placeholder, BasTrade refuses the alert (HTTP 401, logged as
+  `bad_secret`). No order is placed, but the signal is missed.
 - TradingView's alert log has a **"Webhook status"** column. If it shows an error, tell Prince.
 
 ## Futures (later)
@@ -116,7 +116,9 @@ the templates above only on equity charts.
 
 `scripts/tv-emulate.ts` sends exactly the alert TradingView would send. It renders the same
 template files, uses the same `Content-Type: application/json; charset=utf-8`, and expects the same
-HTTP 200 within 3 s. Each run prints the latency, the decision and the `x-trace-id`.
+HTTP 200 within 3 s. Each run prints the latency, the response and the `x-trace-id`. Since Wave 2 R2
+the 200 means "accepted into the inbox" — the decision (PLACE / SKIP + reason) is made by the core's
+worker a moment later; `--follow` reads it from the trace (the `--csv` summary needs `--follow`).
 
 ```sh
 # Start a local NON-PRODUCTION instance with BASTRADE_INSTANCE=test (or dev) on the emulator's
@@ -127,10 +129,10 @@ read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET     # prompts silently
 
 bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action BUY  --price 1245.25
 bun scripts/tv-emulate.ts --duplicate  --symbol RELIANCE --action SELL --price 1245.25   # 2nd → SKIP duplicate
-bun scripts/tv-emulate.ts --bad-secret --symbol RELIANCE --action BUY  --price 1245.25   # → SKIP bad_secret
+bun scripts/tv-emulate.ts --bad-secret --symbol RELIANCE --action BUY  --price 1245.25   # → 401 unauthorized
 bun scripts/tv-emulate.ts --text-plain --symbol RELIANCE --action BUY  --price 1245.25   # Pine text → 400 invalid_json
 bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed 60 --dry-run         # print the plan
-bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed max                 # re-fire back to back
+bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed max --follow        # re-fire back to back
 
 # Follow the alert's trace timeline (logs in to the core API):
 read -rs CORE_DASHBOARD_PASSWORD && export CORE_DASHBOARD_PASSWORD

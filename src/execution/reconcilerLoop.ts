@@ -86,6 +86,7 @@ export class ReconcilerLoop {
 
   /** Begin the periodic loop. Idempotent — a second call while running is a no-op. */
   start(): void {
+    if (this.retired) return; // R2 review L2 — a drain stopped it: never restarted
     if (this.timer || this.chain) return;
     if (this.deps.intervalFor) {
       this.stopped = false;
@@ -101,6 +102,7 @@ export class ReconcilerLoop {
 
   /** Halt the periodic loop. Any tick already in flight runs to completion. */
   stop(): void {
+    this.retired = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -114,6 +116,7 @@ export class ReconcilerLoop {
 
   /** R1b — run a pass now (a feed reconnected: updates may have been missed). Coalesced. */
   kick(): void {
+    if (this.stopped || this.retired) return; // R2 — no new passes once the drain has stopped the loop
     // R1 review 2 (L2) — a kick during a pass is not dropped: the pass reruns once it ends
     // (the reconnect may have happened after that pass took its snapshot).
     if (this.running) {
@@ -124,6 +127,8 @@ export class ReconcilerLoop {
   }
 
   private rerun = false;
+  /** R2 review L2 — set by stop(): start() / runOnce() / kick() are refused afterwards. */
+  private retired = false;
 
   private chain: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -145,11 +150,27 @@ export class ReconcilerLoop {
    * "give me one fresh pass" intent — the timer continues firing).
    */
   async runOnce(): Promise<void> {
+    if (this.retired) return;
     if (this.running) return;
     await this.tick();
   }
 
-  private async tick(): Promise<void> {
+  /** Wave 2 R2 — resolves when no pass is running (the SIGTERM drain waits on it). */
+  async idle(): Promise<void> {
+    while (this.current) await this.current;
+  }
+
+  private current: Promise<void> | null = null;
+
+  private tick(): Promise<void> {
+    const p = this.tickInner().finally(() => {
+      if (this.current === p) this.current = null;
+    });
+    this.current = p;
+    return p;
+  }
+
+  private async tickInner(): Promise<void> {
     this.running = true;
     try {
       const outcome = await this.deps.reconcileOnce();
@@ -169,9 +190,9 @@ export class ReconcilerLoop {
     } finally {
       this.running = false;
     }
-    if (this.rerun) {
+    if (this.rerun && !this.stopped) {
       this.rerun = false;
-      await this.tick();
+      await this.tickInner();
     }
   }
 }

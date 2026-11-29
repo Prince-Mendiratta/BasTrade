@@ -11,7 +11,7 @@
 // the engine handles a missing LTP by skipping with outside_price_band (fail-safe).
 
 import { Database } from "bun:sqlite";
-import type { App } from "./server/webhook.ts";
+import type { App, AppDeps } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
 import { settingsRepo, symbolsRepo } from "./store/repositories.ts";
@@ -34,6 +34,7 @@ import type { AngelSession } from "./store/repositories.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
+import { DeferredResolver } from "./broker/deferredResolver.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -92,6 +93,15 @@ export interface WireConfig {
    * with the session tokens, API key, client code and webhook secret scrubbed.
    */
   rawRecorder?: RawRecorder;
+  /**
+   * Wave 2 R2 — alert inbox / worker options (see AppDeps.inbox). Production (src/index.ts) passes
+   * `autoStart: false`: the listen-first boot starts the worker only after recovery.
+   */
+  inbox?: AppDeps["inbox"];
+  /** TEST-ONLY — REST timing overrides (drills; production uses the SmartApiRest defaults). */
+  rest?: { orderTimeoutMs?: number; readTimeoutMs?: number; readMinIntervalMs?: number };
+  /** TEST-ONLY — crash points for the drills (see AppDeps.faults). */
+  faults?: (point: string) => void;
 }
 
 export interface WiredApp {
@@ -140,6 +150,8 @@ export interface WiredApp {
   setReconnectHandler: (fn: () => void) => void;
   /** R1 re-verify addendum — live-entry readiness (session today + tag sequence verified); never throws. */
   ensureLiveEntriesReady: () => Promise<LiveReadiness>;
+  /** Wave 2 R2 — close every LTP feed this app connected (the SIGTERM drain). Idempotent. */
+  shutdownLtpFeeds: () => void;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -193,6 +205,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     baseUrl: cfg.angel.restBaseUrl,
     apiKey: cfg.angel.apiKey,
     getJwt: () => angelSessionRepo.get(db)?.jwtToken ?? "",
+    ...(cfg.rest ?? {}),
   });
 
   const live = new AngelBroker({
@@ -248,6 +261,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
   const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
 
+  /** R2 — every feed connected, so the drain can close them (R16: the feed was never closed). */
+  const ltpFeeds = new Set<LtpFeed>();
+
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
     if (!session) {
@@ -265,6 +281,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       onReconnect: () => reconnectHandler(),
     });
     await feed.connect();
+    ltpFeeds.add(feed);
     live.setLtpSource(feed);
     // PaperBroker also rides the SAME WebSocket feed — paper does not subscribe its own.
     paper.setLtpSource(feed);
@@ -372,6 +389,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // so a fresh-day workflow (server up → first login) brings BOTH feeds online without
     // a restart. Only wired when the poller fallback is NOT active.
     ...(pushClientEnabled ? { startOrderUpdates } : {}),
+    ...(cfg.inbox ? { inbox: cfg.inbox } : {}),
+    ...(cfg.faults ? { faults: cfg.faults } : {}),
+    // R2 review L4 — the listen-first boot's resolver is deferred: no login until it is loaded.
+    ...(cfg.resolver instanceof DeferredResolver ? { bootReady: () => (cfg.resolver as DeferredResolver).isReady() } : {}),
   });
   const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
 
@@ -406,17 +427,30 @@ export function wireApp(cfg: WireConfig): WiredApp {
         tracer,
         orderManager: app.orderManager,
         supervisor: {
-          ordertagEchoVerified: config.ordertagEchoVerified,
+          // R2 — the same echo flag the live-entry gate uses (an override in tests applies to both).
+          ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
           nakedMaxMs: config.nakedMaxMs,
           inTradingWindow,
         },
       });
+      // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
+      app.worker.notify();
       return "ok";
     },
     tracer,
     ensureLiveEntriesReady,
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
+    },
+    shutdownLtpFeeds: () => {
+      for (const f of ltpFeeds) {
+        try {
+          f.close();
+        } catch {
+          /* closing is best-effort */
+        }
+      }
+      ltpFeeds.clear();
     },
   };
 }

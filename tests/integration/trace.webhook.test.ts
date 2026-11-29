@@ -19,6 +19,7 @@ import { createApp } from "../../src/server/webhook.ts";
 import { dayStateRepo, angelSessionRepo, symbolsRepo, auditRepo } from "../../src/store/repositories.ts";
 import { TraceRecorder, type TraceEventRow } from "../../src/observability/trace.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const NOW = new Date("2026-05-23T04:30:00.000Z"); // 10:00 IST
@@ -52,12 +53,17 @@ function events(db: Database, traceId: string): TraceEventRow[] {
 const attrs = (e: TraceEventRow | undefined): Record<string, unknown> =>
   e?.attrs ? (JSON.parse(e.attrs) as Record<string, unknown>) : {};
 
+// Wave 2 R2 — the request path ends at the durable inbox commit (200 "accepted"); the worker then
+// resumes the SAME trace for the decision and the entry.
 const HOT_PATH_PLACE = [
   "webhook.received",
   "webhook.parsed",
   "tv.delivery",
-  "audit.written",
-  "idempotency.claimed",
+  "secret.checked",
+  "inbox.committed",
+  "webhook.response",
+  "webhook.total",
+  "inbox.picked",
   "session.gate",
   "engine.inputs",
   "ltp.tick_age",
@@ -67,8 +73,7 @@ const HOT_PATH_PLACE = [
   "broker.sent",
   "broker.ack",
   "position.pending",
-  "webhook.response",
-  "webhook.total",
+  "inbox.done",
 ];
 
 describe("trace — one alert end to end", () => {
@@ -76,6 +81,7 @@ describe("trace — one alert end to end", () => {
   let broker: MockBroker;
   let tracer: TraceRecorder;
   let fetch: (req: Request) => Promise<Response>;
+  let app: ReturnType<typeof createApp>;
   let lines: string[];
   let prevLogger: ReturnType<typeof getLogger>;
 
@@ -88,13 +94,14 @@ describe("trace — one alert end to end", () => {
     lines = [];
     prevLogger = getLogger();
     setLogger(new Logger({ sink: { write: (s) => lines.push(s) } }));
-    fetch = createApp({
+    app = createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: "pw", sessionSecret: "s" },
       tracer,
-    }).fetch;
+    });
+    fetch = settledFetch(app, db);
   });
   afterEach(() => {
     setLogger(prevLogger);
@@ -170,7 +177,8 @@ describe("trace — one alert end to end", () => {
     expect(intentMarks.map((a) => a.role)).toEqual(["E", "S", "T"]);
     for (const a of intentMarks) expect(String(a.ordertag)).toMatch(/^B\d{6}[ESTFQ][0-9A-Z]{7}$/);
     expect(attrs(by("broker.sent")).ordertag).toBe(intentMarks[0]!.ordertag);
-    expect(attrs(by("webhook.response"))).toMatchObject({ status: 200, decision: "PLACE" });
+    expect(attrs(by("webhook.response"))).toMatchObject({ status: 200, decision: "ACCEPTED" });
+    expect(attrs(by("inbox.done"))).toMatchObject({ decision: "PLACE", state: "done" });
     expect(by("webhook.total")!.dur_us!).toBeGreaterThan(0);
     expect(by("protect.sl.ack")!.dur_us!).toBeGreaterThanOrEqual(0);
     const updates = ev.filter((e) => e.stage === "order.update").map(attrs);
@@ -200,21 +208,25 @@ describe("trace — one alert end to end", () => {
     expect(ev.map((e) => e.stage)).toEqual([
       "webhook.received",
       "webhook.parsed",
-      "audit.written",
-      "idempotency.claimed",
+      "secret.checked",
+      "inbox.committed",
+      "webhook.response",
+      "webhook.total",
+      "inbox.picked",
       "session.gate",
       "engine.inputs",
       "ltp.tick_age",
       "decide.start",
       "decide.end",
-      "webhook.response",
-      "webhook.total",
+      "inbox.done",
     ]);
     expect(attrs(ev.find((e) => e.stage === "decide.end"))).toMatchObject({
       decision: "SKIP",
       reason: body.reason,
     });
-    expect(attrs(ev.find((e) => e.stage === "webhook.response"))).toMatchObject({
+    // The 200 means "accepted"; the decision is on the worker's inbox.done mark.
+    expect(attrs(ev.find((e) => e.stage === "webhook.response"))).toMatchObject({ status: 200, decision: "ACCEPTED" });
+    expect(attrs(ev.find((e) => e.stage === "inbox.done"))).toMatchObject({
       decision: "SKIP",
       reason: body.reason,
     });
@@ -229,8 +241,8 @@ describe("trace — one alert end to end", () => {
     expect(ev.map((e) => e.stage)).toEqual([
       "webhook.received",
       "webhook.parsed",
-      "audit.written",
-      "idempotency.claimed",
+      "secret.checked",
+      "inbox.committed",
       "webhook.response",
       "webhook.total",
     ]);
@@ -367,17 +379,18 @@ describe("trace — one alert end to end", () => {
       }
     }
     const throwing = new ThrowOnAck({ db, flushIntervalMs: 0 });
+    await app.worker.stop(1000); // one worker per DB: retire beforeEach's before this test's app takes over
     // A FRESH broker: the shared one already has beforeEach's (non-throwing) app subscribed.
     const broker = new MockBroker();
     broker.setLtp("RELIANCE", 2500);
-    const app = createApp({
+    const app2 = createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: "pw", sessionSecret: "s" },
       tracer: throwing,
     });
-    const res = await app.fetch(
+    const res = await settledFetch(app2, db)(
       new Request("http://localhost/webhook", {
         method: "POST",
         body: JSON.stringify({ secret: SECRET, symbol: "RELIANCE", price: 2500, barTime: "ack1", action: "BUY" }),
@@ -427,8 +440,11 @@ describe("trace — one alert end to end", () => {
     expect(ev.map((e) => e.stage)).toEqual([
       "webhook.received",
       "webhook.parsed",
-      "audit.written",
-      "idempotency.claimed",
+      "secret.checked",
+      "inbox.committed",
+      "webhook.response",
+      "webhook.total",
+      "inbox.picked",
       "session.gate",
       "engine.inputs",
       "ltp.tick_age",
@@ -438,8 +454,7 @@ describe("trace — one alert end to end", () => {
       "broker.sent",
       "broker.ack",
       "position.pending",
-      "webhook.response",
-      "webhook.total",
+      "inbox.done",
       "order.update",
       "order.intent",
       "protect.sl.sent",

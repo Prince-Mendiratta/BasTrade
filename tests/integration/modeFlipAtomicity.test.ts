@@ -14,6 +14,7 @@ import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { auditRepo, symbolsRepo } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const PASSWORD = "atomicity-pw";
 const SESSION_SECRET = "atomicity-session";
@@ -45,12 +46,12 @@ describe("K.4 — mode-flip is atomic", () => {
     db = openDb(":memory:");
     broker = new MockBroker();
     seed(db);
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
     const login = await fetch(
       new Request("http://localhost/api/login", {
         method: "POST",

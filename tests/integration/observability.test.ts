@@ -20,6 +20,7 @@ import {
 } from "../../src/store/repositories.ts";
 import { Logger, setLogger } from "../../src/observability/logger.ts";
 import { Metrics, setMetrics, getMetrics } from "../../src/observability/metrics.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret-DO-NOT-LEAK";
 const SESSION_SECRET = "test-session-secret";
@@ -167,12 +168,12 @@ describe("observability — webhook + /api/metrics integration (H.4)", () => {
     setMetrics(new Metrics());
     // Capture stdout via a buffer-sink logger.
     setLogger(new Logger({ sink: { write: (s: string) => logLines.push(s) } }));
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
   });
   afterEach(() => db.close());
 

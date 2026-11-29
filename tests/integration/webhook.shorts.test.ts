@@ -28,6 +28,7 @@ import {
   symbolsRepo,
 } from "../../src/store/repositories.ts";
 import type { LtpSource } from "../../src/broker/types.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const PASSWORD = "shorts-pw";
 const SESSION_SECRET = "shorts-session";
@@ -79,7 +80,7 @@ describe("webhook — SELL opens a SHORT end to end", () => {
     broker = new MockBroker();
     seed(db);
     for (const s of ["RELIANCE", "SBIN", "INFY"]) broker.setLtp(s, s === "RELIANCE" ? 2500 : 700);
-    fetch = createApp({ broker, db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }).fetch;
+    fetch = settledFetch(createApp({ broker, db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }), db);
   });
   afterEach(() => db.close());
 
@@ -250,7 +251,7 @@ describe("dashboard API — allowLong / allowShort + side", () => {
     broker = new MockBroker();
     seed(db);
     broker.setLtp("RELIANCE", 2500);
-    fetch = createApp({ broker, db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }).fetch;
+    fetch = settledFetch(createApp({ broker, db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }), db);
     const login = await fetch(
       new Request("http://localhost/api/login", {
         method: "POST",
@@ -357,7 +358,7 @@ describe("reports — split by side", () => {
   beforeEach(async () => {
     db = openDb(":memory:");
     seed(db);
-    fetch = createApp({ broker: new MockBroker(), db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }).fetch;
+    fetch = settledFetch(createApp({ broker: new MockBroker(), db, now: () => NOW, auth: { password: PASSWORD, sessionSecret: SESSION_SECRET } }), db);
     const login = await fetch(
       new Request("http://localhost/api/login", {
         method: "POST",

@@ -15,6 +15,7 @@ import {
   dayStateRepo,
   angelSessionRepo,
 } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const NOW = new Date("2026-05-23T04:30:00.000Z"); // 10:00 IST
@@ -58,7 +59,7 @@ describe("POST /webhook — strategyId attribution (J.1)", () => {
     seed(db);
     broker.setLtp("RELIANCE", 2500);
     broker.setLtp("TCS", 3500);
-    fetch = createApp({ broker, db, now: () => NOW }).fetch;
+    fetch = settledFetch(createApp({ broker, db, now: () => NOW }), db);
   });
 
   afterEach(() => db.close());

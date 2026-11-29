@@ -26,6 +26,8 @@ const EXPECTED_TABLES = [
   "trace_events",
   // Wave 2 R1a — write-ahead order intents.
   "orders",
+  // Wave 2 R2 — the durable alert inbox.
+  "alert_inbox",
 ];
 
 describe("openDb", () => {

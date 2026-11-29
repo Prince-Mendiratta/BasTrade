@@ -21,6 +21,7 @@ import { createApp } from "../../src/server/webhook.ts";
 import { auditRepo, dayStateRepo, ordersRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { checkMockExitQty } from "../helpers/invariants.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const INTENT: OrderIntent = { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" };
 let clock: number;
@@ -195,7 +196,7 @@ describe("N1(a) — LIVE entries need a verified ordertag echo", () => {
     dayStateRepo.update(db, "2026-11-30", { capitalConfirmed: true });
     db.query("INSERT OR REPLACE INTO angel_session (id, jwt_token, feed_token, generated_at) VALUES (1, 'j', 'f', ?)").run(new Date(clock).toISOString());
     const app = createApp({ broker, db, now: () => new Date(clock), auth: { password: "p", sessionSecret: "s".repeat(32) }, ordertagEcho: { required: requireEcho, verified: verified } });
-    const res = await app.fetch(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: `b${Math.random()}`, action: "BUY" }) }));
+    const res = await settledFetch(app, db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sek", symbol: "RELIANCE", price: 2500, barTime: `b${Math.random()}`, action: "BUY" }) }));
     return (await res.json()) as { decision: string; reason?: string };
   }
   it("refused while echo is unverified (skip reason + P1 once a day)", async () => {

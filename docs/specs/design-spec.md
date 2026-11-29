@@ -121,6 +121,29 @@ Entry-only. Since v2 (Batch B) an alert opens **either** a long or a short. Mini
 > an unintended short position the moment the strategy exits. (The reverse also holds: a
 > strategy "buy" fires when it covers a short.)
 
+### 5.1 The response contract (Wave 2 R2 — durable intake)
+
+**HTTP 200 means "accepted and durable", not "placed".** The webhook authenticates the alert,
+commits it to `alert_inbox` (one transaction with its audit row and idempotency key) and answers at
+once; the serial alert worker then runs the gauntlet and places the entry (§7). TradingView ignores
+the body and cancels after 3 s; it resends on any 5xx except 504 (up to 3 times), so:
+
+| status | body | when | resend? |
+|---|---|---|---|
+| 200 | `{ok: true, accepted: true, id, traceId}` | stored; the worker will decide it | no |
+| 200 | `{ok: true, accepted: false, duplicate: true, id, decision: "SKIP", reason: "duplicate"}` | the same `symbol:action:barTime` is already in the inbox | no |
+| 400 | `{ok: false, error: "invalid_json" \| "invalid_strategy_id"}` | malformed; nothing stored | no |
+| 401 | `{ok: false, error: "unauthorized"}` | wrong / missing secret (checked in constant time BEFORE anything is stored) | no |
+| 413 | `{ok: false, error: "payload_too_large"}` | body over 16 KB | no |
+| 503 | `{ok: false, error: "unavailable"}` | the DB or the settings row is unavailable; nothing stored | **yes (wanted)** |
+
+A business outcome (any SKIP reason, a broker rejection) is never an HTTP error: it is recorded on
+the inbox row (`GET /api/inbox`), in the audit log and on the alert's trace (`inbox.done`). Error
+bodies are generic; broker text is never echoed. Nothing is written to the DB before the secret is verified: rejects are
+counted in memory and audited as one coalesced row per reason per minute (review M1). `GET /health`
+carries `ready` (the worker has started) and stays 200 while booting so intake keeps flowing. The decision a row gets, and the staleness rule
+(`MAX_ALERT_AGE_S`, default 60 s, the trader's decision), are in docs/deploy/README.md.
+
 Set the TradingView alert to **"Once Per Bar Close"** so it can't repeat-fire intrabar.
 Everything else (qty, SL%, target%, band%, product, allowed sides) comes from per-symbol config —
 not the alert.
@@ -163,11 +186,15 @@ characters. Anything else is flagged on the trace (`firedAtInvalid`) and not ech
 | Price-band guard | per-symbol % floor/ceiling vs `price` | `band_lower_pct`, `band_upper_pct` |
 | Dedup | idempotency key = `symbol + action + barTime` | `idempotency` table |
 
-## 7. The decision gauntlet (in order, on every webhook)
+## 7. The decision gauntlet (in order, on every alert)
 
-1. `secret` valid? → else **reject**
+Since Wave 2 R2 steps 1 and 3 run at the webhook (intake), the rest in the alert worker, which
+also applies the staleness bound before step 2, holds live rows until R1's live readiness is met,
+and derives `day.deployedCapital` from the lane's pending + open positions (their `capital_charge`).
+
+1. `secret` valid? → else **reject** (401 at intake; nothing stored)
 2. `action` is `BUY` or `SELL`? → else reject (`bad_action`)
-3. **idempotency:** atomic insert of key `symbol+action+barTime` (normalised action); already present? → skip (`duplicate`)
+3. **idempotency:** the `alert_inbox` row's UNIQUE key `symbol+action+barTime` (normalised action); already present? → skip (`duplicate`)
 4. symbol on allow-list **and** enabled? → else skip (`symbol_not_allowed`)
    - 4a. `SELL` on a CNC symbol? → skip (`short_requires_mis`) — shorts are intraday only
    - 4b. this side enabled on the symbol (`allow_long` for BUY, `allow_short` for SELL)? → else skip (`side_not_allowed`)
@@ -195,7 +222,9 @@ Every step's outcome (place or skip + reason) is written to the audit log.
 - **positions**: `id, symbol, side(LONG|SHORT, default LONG), qty, product, entry_price, sl_price, target_price, entry_order_id, sl_order_id, target_order_id, status(open|closed), opened_at, closed_at, exit_reason(stop_loss|target|eod|manual|protect_failed|unfilled), pnl, flatten_order_id` (the protect_failed row's own flatten; the reconciler settles by it). A position's stop / target / flatten always route to the position's persisted `mode`.
 - **day_state**: `date, realized_pnl, deployed_capital, trades_count, halted, capital_confirmed`
 - **day_lockout**: `date, symbol` (PK both) — symbols stopped-out today, blocked from re-entry
-- **idempotency**: `key` (PK) `, ts` — processed signal keys; insert is the dedup gate
+- **idempotency**: `key` (PK) `, ts` — processed signal keys (kept for rollback; since R2 the inbox is the dedup gate)
+- **alert_inbox** (Wave 2 R2): `id, trace_id, idem_key (UNIQUE), received_at, source_ip, body (secret redacted), symbol, action, bar_time, price, strategy_id, fired_at, state(received|processing|done|failed|stale), decision, reason, mode, position_id, entry_order_id, held_reason, attempts` — the durable intake; a row is the source of truth for its alert across a crash or restart
+- **positions.capital_charge / inbox_id** (Wave 2 R2): the capital the position holds against its lane's cap (equity: qty × reserved LTP, then qty × fill) and the inbox row that opened it
 - **audit_log**: `ts, type(webhook|decision|order|error), payload, decision, reason`
 - **angel_session**: `jwt_token, feed_token, generated_at`
 
@@ -213,7 +242,9 @@ Every step's outcome (place or skip + reason) is written to the audit log.
 FULL is kept: the ~10–12 ms of pre-POST commits is negligible next to TradingView's ~4 s alert
 delivery and Angel's REST latency; the R2 durable alert inbox requires fsync-durable commits
 (with NORMAL a power cut could lose an alert after we already answered 200); and R2 folds the
-3–4 pre-POST commits into one transaction per webhook. Backups must include `-wal`/`-shm` or use
+3–4 pre-POST commits into one transaction per webhook. **R2 measured** (file DB, WAL + FULL): one
+commit before the 200 (request → 200 median ≈ 3.3 ms), two before the entry POST (the intake + the
+decide/reserve commit; receipt → entry ack median ≈ 8.5 ms vs ≈ 13 ms before). Backups must include `-wal`/`-shm` or use
 `VACUUM INTO` (docs/deploy/README.md).
 
 ## 9. Dashboard (password-gated)
@@ -346,10 +377,12 @@ Because the tracer clock is anchored at process start, each check also records `
 tracer clock) and warns (`clock_drift`) above 5 ms: an NTP step after boot biases trace timestamps by that
 much until the next restart.
 
-**Stages.** Hot path: `webhook.received → webhook.parsed (+ tv.delivery) → audit.written →
-idempotency.claimed → session.gate → engine.inputs (+ ltp.tick_age) → decide.start → decide.end →
-broker.sent → broker.ack|broker.error → position.pending → webhook.response (+ webhook.total)`. `decide()`
-stays pure: the marks bracket it in the webhook. Broker marks sit at the `Broker.placeOrder(spec)` call
+**Stages.** Request path (R2): `webhook.received → webhook.parsed (+ tv.delivery) → secret.checked →
+inbox.committed → webhook.response (+ webhook.total)`; the response mark's decision is `ACCEPTED`. The
+alert worker resumes the SAME trace id: `inbox.picked → session.gate → engine.inputs (+ ltp.tick_age) →
+decide.start → decide.end → order.intent → broker.sent → broker.ack|broker.error → position.pending →
+inbox.done` (`inbox.held` while a row waits; `inbox.done` carries the decision, which the trace list's
+outcome reads). `decide()` stays pure: the marks bracket it in the worker. Broker marks sit at the `Broker.placeOrder(spec)` call
 sites in `orderManager.ts` (entry, stop, target, flatten) and carry the spec's `purpose`, order `side`,
 `positionSide`, `kind` and `mode`; `webhook.parsed` and every `position.*` mark carry `side` (LONG/SHORT),
 so a trace shows long vs short at a glance. Async: `order.update` (at socket-receipt time;
