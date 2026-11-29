@@ -155,7 +155,7 @@ describe("fetchStrategyReport", () => {
     const path =
       "/api/reports/strategy?from=2026-06-01&to=2026-06-14&mode=live&symbol=RELIANCE&strategyId=ema-cross";
     const { client, gets } = stubClient({ json: { [path]: { rows: STRATEGY_ROWS } } });
-    const rows = await fetchStrategyReport(client, {
+    const { rows } = await fetchStrategyReport(client, {
       from: "2026-06-01",
       to: "2026-06-14",
       mode: "live",
@@ -172,7 +172,7 @@ describe("fetchStrategyReport", () => {
   test("returns an empty array when the core sends no rows", async () => {
     const path = "/api/reports/strategy?from=2026-06-01&to=2026-06-14";
     const { client } = stubClient({ json: { [path]: {} } });
-    expect(await fetchStrategyReport(client, { from: "2026-06-01", to: "2026-06-14" })).toEqual([]);
+    expect((await fetchStrategyReport(client, { from: "2026-06-01", to: "2026-06-14" })).rows).toEqual([]);
   });
 });
 
