@@ -13,6 +13,8 @@ export function numberFromEnv(raw: string | undefined, fallback: number, min: nu
 
 export const config = {
   port: Number(process.env.PORT ?? 8080),
+  // Bind address. Loopback by default: Caddy is the only public entry point (TLS, routing).
+  host: process.env.BIND_HOST ?? "127.0.0.1",
   dbPath: process.env.DB_PATH ?? "./data/bastrade.db",
   webhookSecret: process.env.WEBHOOK_SECRET ?? "",
   dashboardPassword: process.env.DASHBOARD_PASSWORD ?? "",
