@@ -218,7 +218,7 @@ for (const day of history) {
 console.log(`[seed] today's day_state (${TODAY_ISO})`);
 insDayState.run(TODAY_ISO, 0, 0, 0);
 // Update today with a small open-position deployment so the Home card isn't 0
-const todayDeployment = SYMBOLS[0].refPrice * SYMBOLS[0].qty + SYMBOLS[3].refPrice * SYMBOLS[3].qty;
+const todayDeployment = SYMBOLS[0]!.refPrice * SYMBOLS[0]!.qty + SYMBOLS[3]!.refPrice * SYMBOLS[3]!.qty;
 db.prepare(
   `UPDATE day_state SET paper_deployed_capital = ? WHERE date = ?`,
 ).run(round2(todayDeployment), TODAY_ISO);
@@ -226,8 +226,8 @@ db.prepare(
 // ── Two open paper positions for "today" (so the dashboard shows live activity)
 console.log("[seed] 2 open paper positions for today");
 const openPositions: { sym: SeedSymbol; strategy: string | null; openedMinAgo: number }[] = [
-  { sym: SYMBOLS[0], strategy: "trend-pullback", openedMinAgo: 45 }, // RELIANCE
-  { sym: SYMBOLS[3], strategy: "breakout",       openedMinAgo: 22 }, // HDFCBANK
+  { sym: SYMBOLS[0]!, strategy: "trend-pullback", openedMinAgo: 45 }, // RELIANCE
+  { sym: SYMBOLS[3]!, strategy: "breakout",       openedMinAgo: 22 }, // HDFCBANK
 ];
 const insOpen = db.prepare(
   `INSERT INTO positions (symbol, qty, product, entry_price, sl_price, target_price,

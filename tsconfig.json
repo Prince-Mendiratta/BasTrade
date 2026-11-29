@@ -13,5 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["src", "tests", "types", "scripts/live-canary.ts"]
+  "include": ["src", "tests", "types", "scripts"]
 }
