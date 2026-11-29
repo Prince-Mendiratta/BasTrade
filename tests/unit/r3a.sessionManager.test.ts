@@ -272,3 +272,88 @@ describe("SessionManager — usable (the live-entry readiness input)", () => {
     expect(m.isUsable()).toBe(true);
   });
 });
+
+describe("R3a review H2 — automatic logins are bounded per day; bad credentials stop them at once", () => {
+  const generic = Object.assign(new Error("Something Went Wrong, Please Try After Sometime"), { errorcode: "AB1004" });
+
+  it("a re-mint that keeps failing makes at most maxAttemptsPerDay logins over 200 minutes (P1 once)", async () => {
+    seed("j0", at("09:00"));
+    const m = mgr({
+      login: async () => {
+        logins += 1;
+        throw generic;
+      },
+      retry: { baseMs: 1000, capMs: 300_000, random: () => 0.5 },
+    });
+    await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "j0" });
+    for (let i = 0; i < 200; i++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await m.tick();
+    }
+    expect(logins).toBe(5);
+    expect(kinds().filter((k) => k === "session_mint_attempts_exhausted").length).toBe(1);
+    expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "j0" })).toBe(false);
+    expect(logins).toBe(5);
+  });
+
+  it("a failing auto-mint from 08:45 to 15:30 makes at most maxAttemptsPerDay logins", async () => {
+    clock = at("08:45");
+    const m = mgr({
+      autoMint: { enabled: true, atIst: "08:45" },
+      login: async () => {
+        logins += 1;
+        throw generic;
+      },
+      retry: { baseMs: 5000, capMs: 300_000, random: () => 0.5 },
+    });
+    for (let i = 0; i < 400; i++) {
+      clock = new Date(clock.getTime() + 60_000);
+      await m.tick();
+    }
+    expect(logins).toBe(5);
+  });
+
+  it("successful automatic logins count too (attempts, not failures)", async () => {
+    seed("jwt-0", at("09:00"));
+    const m = mgr({ remint: { cooldownMs: 0, maxPerDay: 100 }, maxAttemptsPerDay: 2 });
+    expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-0" })).toBe(true);
+    expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-1" })).toBe(true);
+    expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-2" })).toBe(false);
+    expect(logins).toBe(2);
+  });
+
+  for (const [what, err] of [
+    ["an invalid-TOTP message", new Error("Invalid totp")],
+    ["AB1000 (invalid credentials)", Object.assign(new Error("Invalid Email Or Password"), { errorcode: "AB1000" })],
+    ["an invalid-MPIN message", new Error("Invalid mpin")],
+  ] as const) {
+    it(`${what} → stop at once: manual-only for the day, P1 session_credentials_rejected`, async () => {
+      seed("jwt-0", at("09:00"));
+      let fail = true;
+      const m = mgr({
+        autoMint: { enabled: true, atIst: "08:45" },
+        login: async () => {
+          logins += 1;
+          if (fail) throw err;
+          return { jwtToken: `jwt-${logins}`, feedToken: "f", generatedAt: "" };
+        },
+      });
+      expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-0" })).toBe(false);
+      expect(logins).toBe(1);
+      expect(kinds()).toContain("session_credentials_rejected");
+      for (let i = 0; i < 30; i++) {
+        clock = new Date(clock.getTime() + 60_000);
+        await m.tick();
+      }
+      expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-0" })).toBe(false);
+      expect(logins).toBe(1);
+      expect(m.status().manualOnly).toBe(true);
+      // The trader fixes the credentials and presses Generate Session: automatic re-mints resume.
+      fail = false;
+      await m.mint("manual");
+      expect(m.status().manualOnly).toBe(false);
+      clock = new Date(clock.getTime() + 120_000);
+      expect(await m.reportAuthError({ code: "AG8001", path: "/x", jwt: `jwt-${logins}` })).toBe(true);
+    });
+  }
+});
