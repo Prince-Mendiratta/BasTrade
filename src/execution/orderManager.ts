@@ -58,7 +58,7 @@ import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.t
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
-import { isSessionAuthError } from "../broker/authErrors.ts";
+import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
@@ -482,9 +482,10 @@ export class OrderManager {
   ): Promise<FollowUpOutcome> {
     let out = await this.sendFollowUp(positionId, spec, sentStage, extra, opts);
     let canReplace = replaceOnce;
-    // R3a review M1 — a session error is a definite "not placed": wait (boundedly) for the re-mint,
-    // then re-place ONCE through the same one-re-place budget. Failing that, the caller's old path runs.
-    if (out.kind === "failed" && canReplace && this.opts.awaitSessionUsable && isSessionAuthError(out.error)) {
+    // R3a review M1 — a GATEWAY token rejection (401 / AG8001-3, the same set as the entry re-queue) is
+    // a definite "not placed": wait (boundedly) for the re-mint, then re-place ONCE through the same
+    // one-re-place budget. AB1010 / AB1011 (post-gateway) keep R1's existing path.
+    if (out.kind === "failed" && canReplace && this.opts.awaitSessionUsable && isGatewayTokenRejection(out.error)) {
       canReplace = false;
       const tag = out.ordertag;
       mark("order.session_retry", { ordertag: tag, purpose: spec.purpose });

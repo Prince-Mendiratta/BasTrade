@@ -153,6 +153,20 @@ export class SessionManager {
     }
   }
 
+  /**
+   * R3a review nit — why a session valid today is not usable: `session_reminting` while a re-mint is
+   * in flight or owed AND will actually be attempted; `session_dead` when none will (re-mint
+   * disabled, the daily caps reached, credentials rejected) — a manual Generate Session is needed.
+   * null when usable (or when there is no session today at all — readiness reports that itself).
+   */
+  unusableReason(): "session_reminting" | "session_dead" | null {
+    if (this.isUsable() || !this.isValidToday()) return null;
+    if (this.inflight) return "session_reminting";
+    const max = Math.max(0, this.deps.maxAttemptsPerDay ?? 5);
+    const willRetry = this.remintEnabled && !this.manualOnly && this.remintsToday < this.maxPerDay && this.attemptsToday < max;
+    return willRetry ? "session_reminting" : "session_dead";
+  }
+
   /** The JWT to send: today's, else "" (an earlier day's token is dead — never sent). */
   jwt(): string {
     return this.current()?.jwtToken ?? "";
@@ -399,5 +413,9 @@ export function isCredentialError(e: unknown): boolean {
   const code = (e as { errorcode?: unknown } | null)?.errorcode;
   if (code === "AB1000" || code === "AB1001" || code === "AB1002") return true;
   const msg = e instanceof Error ? e.message : String(e);
-  return /\b(invalid|incorrect|wrong)\b[^.]*\b(totp|mpin|pin|password|credentials?)\b/i.test(msg);
+  // Both word orders: "Invalid totp" and Angel's documented "Login Id or password is invalid".
+  return (
+    /\b(invalid|incorrect|wrong)\b[^.]*\b(totp|mpin|pin|password|credentials?)\b/i.test(msg) ||
+    /\b(totp|mpin|pin|password|credentials?)\b[^.]*\b(is|are)\s+(invalid|incorrect|wrong)\b/i.test(msg)
+  );
 }

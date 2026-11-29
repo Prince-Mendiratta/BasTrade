@@ -193,14 +193,18 @@ export function checkInbox(db: Database, now: Date, maxAlertAgeS: number): strin
     const all = db
       .query<{ id: number; status: string; entry_order_id: string | null }, [number]>("SELECT id, status, entry_order_id FROM positions WHERE inbox_id = ? ORDER BY id")
       .all(r.id);
-    // R3a review — a 'failed' position never reached the broker (its entry was refused / proven
-    // absent). An alert re-queued after a gateway token rejection (auth_requeued) legitimately has ONE
-    // such failed attempt before its real one; anything more is a violation.
-    const failed = all.filter((p) => p.status === "failed");
+    // R3a review N1 — strict: an alert has ONE position, except that one the auth re-queue put back
+    // (auth_requeued=1) may have TWO, the EARLIER of which is 'failed' with no broker entry id (the
+    // gateway refused its token). Any other shape is a double decide.
     const positions = all.filter((p) => p.status !== "failed");
-    if (failed.length > 1 + r.auth_requeued) v.push(`I5: alert ${r.id} has ${failed.length} failed attempts (re-queued ${r.auth_requeued})`);
-    if (failed.length > 0 && r.auth_requeued === 1 && failed[0]!.entry_order_id !== null) v.push(`I5: alert ${r.id} re-queued after an entry that reached the broker`);
+    if (all.length > 1 + r.auth_requeued) v.push(`I5: alert ${r.id} has ${all.length} positions (re-queued ${r.auth_requeued})`);
     if (positions.length > 1) v.push(`I5: alert ${r.id} opened ${positions.length} positions`);
+    if (all.length === 2 && r.auth_requeued === 1) {
+      const first = all[0]!;
+      if (first.status !== "failed" || first.entry_order_id !== null) {
+        v.push(`I5: alert ${r.id} re-queued, but its earlier attempt is ${first.status}${first.entry_order_id !== null ? " with a broker entry id" : ""}`);
+      }
+    }
     if (r.state === "received") {
       const age = (now.getTime() - Date.parse(r.received_at)) / 1000;
       if (age > maxAlertAgeS) v.push(`I3: alert ${r.id} is still 'received' at ${age.toFixed(0)} s (> ${maxAlertAgeS} s)`);

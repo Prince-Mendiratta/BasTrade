@@ -303,7 +303,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // (Earlier day only: a generatedAt AHEAD of the injected clock — wall-clock stamp vs a test clock — is not stale.)
     if (isEarlierIstDay(session.generatedAt, now())) return { ready: false, reason: "session_stale" };
     // R3a — a session error was seen and its re-mint is running / owed: hold, do not send.
-    if (!sessionManager.isUsable() && sessionManager.isValidToday()) return { ready: false, reason: "session_reminting" };
+    // R3a review nit — `session_dead` when no re-mint will happen (a manual Generate Session is needed).
+    const unusable = sessionManager.unusableReason();
+    if (unusable !== null) return { ready: false, reason: unusable };
     // R3a — the feeds: the fills must be heard (order-update socket open, or the poller) and the price
     // must be fresh (a tick for THIS symbol within liveFreshTickMs). In-memory checks only.
     if (cfg.feeds?.liveReadiness) {

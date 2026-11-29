@@ -87,6 +87,9 @@ export class FeedManager {
   private orders: WSOrderUpdates | null = null;
   private ordersStarting: Promise<WSOrderUpdates> | null = null;
   private stopped = false;
+  /** R3a review N2 — the newest applySession call (latest wins) and the newest session applied. */
+  private applySeq = 0;
+  private appliedAt: string | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private readonly noTickMs: number;
@@ -226,6 +229,13 @@ export class FeedManager {
   /** A new session: re-auth (or bring up) both sockets. Never throws. */
   async applySession(session: AngelSession): Promise<void> {
     if (this.stopped) return;
+    // R3a review N2 — swaps run detached and can overlap: an OLDER session must never be applied after
+    // a newer one. Drop a session older than the newest applied; and since every await can let a newer
+    // call in, re-check "am I still the latest call?" before each step.
+    if (this.appliedAt !== null && session.generatedAt < this.appliedAt) return;
+    this.appliedAt = session.generatedAt;
+    const seq = ++this.applySeq;
+    const current = (): boolean => !this.stopped && seq === this.applySeq;
     const log = getLogger();
     try {
       if (this.ltp) this.ltp.updateAuth(session);
@@ -233,7 +243,7 @@ export class FeedManager {
     } catch (e) {
       log.warn("feed_apply_session_failed", { stream: "ltp", message: e instanceof Error ? e.message : String(e) });
     }
-    if (this.deps.usePoller) return;
+    if (this.deps.usePoller || !current()) return;
     try {
       if (this.orders) this.orders.updateAuth(session);
       else await this.ensureOrderUpdates();
