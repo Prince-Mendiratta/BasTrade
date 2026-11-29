@@ -12,6 +12,8 @@ describe("r3aConfigFromEnv", () => {
       autoRemintSession: true,
       remintCooldownMs: 60_000,
       remintMaxPerDay: 3,
+      mintMaxAttemptsPerDay: 5,
+      authRequeueEntry: true,
       noSessionAlertAt: "09:10",
       scripRefreshEnabled: true,
       scripRefreshAt: "08:30",
@@ -31,6 +33,8 @@ describe("r3aConfigFromEnv", () => {
       AUTO_REMINT_SESSION: "0",
       SESSION_REMINT_COOLDOWN_MS: "120000",
       SESSION_REMINT_MAX_PER_DAY: "1",
+      SESSION_MINT_MAX_ATTEMPTS_PER_DAY: "2",
+      AUTH_REQUEUE_ENTRY: "0",
       SCRIP_REFRESH_AT: "25:99",
       SCRIP_REFRESH_ENABLED: "0",
       FEED_NO_TICK_RECONNECT_MS: "20000",
@@ -42,6 +46,8 @@ describe("r3aConfigFromEnv", () => {
     expect(c.autoRemintSession).toBe(false);
     expect(c.remintCooldownMs).toBe(120_000);
     expect(c.remintMaxPerDay).toBe(1);
+    expect(c.mintMaxAttemptsPerDay).toBe(2);
+    expect(c.authRequeueEntry).toBe(false);
     expect(c.scripRefreshAt).toBe("08:30");
     expect(c.scripRefreshEnabled).toBe(false);
     expect(c.feedNoTickReconnectMs).toBe(20_000);

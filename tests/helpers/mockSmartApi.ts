@@ -12,7 +12,7 @@
 //   loginByPassword                 — mints "mock-jwt-<n>" / "mock-feed-<n>" (logins counts them)
 //   checkAuth = true                — an authed call whose Bearer is not the CURRENT jwt → AG8001
 //   expireSession()                 — the current jwt stops being accepted (a mid-day expiry)
-//   failNextLogins(n)               — the next n logins fail (bad TOTP)
+//   failNextLogins(n, kind)         — the next n logins fail (transient AB1004, or bad credentials)
 
 export interface MockOrder {
   orderid: string;
@@ -63,6 +63,7 @@ export class MockSmartApi {
   currentJwt: string | null = null;
   readonly authRejects: string[] = [];
   private loginFailures = 0;
+  private loginFailureKind: "transient" | "credentials" = "transient";
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -107,8 +108,10 @@ export class MockSmartApi {
     this.currentJwt = "__expired__";
   }
 
-  failNextLogins(n: number): void {
+  /** The next n logins fail: "transient" (AB1004, retryable) or "credentials" (an invalid TOTP). */
+  failNextLogins(n: number, kind: "transient" | "credentials" = "transient"): void {
     this.loginFailures = n;
+    this.loginFailureKind = kind;
   }
 
   faultNextPlace(kind: "slow" | "drop", delayMs = 500): void {
@@ -152,7 +155,9 @@ export class MockSmartApi {
     if (name === "loginByPassword") {
       if (this.loginFailures > 0) {
         this.loginFailures -= 1;
-        return Response.json({ status: false, message: "Invalid totp", errorcode: "AB1050", data: null });
+        return this.loginFailureKind === "credentials"
+          ? Response.json({ status: false, message: "Invalid totp", errorcode: "AB1050", data: null })
+          : Response.json({ status: false, message: "Something Went Wrong, Please Try After Sometime", errorcode: "AB1004", data: null });
       }
       this.logins += 1;
       this.currentJwt = `mock-jwt-${this.logins}`;
