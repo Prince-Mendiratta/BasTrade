@@ -611,7 +611,16 @@ export class OrderManager {
       );
       return;
     }
-    if (update.status !== "FILLED") return;
+    if (update.status !== "FILLED") {
+      // R1 — a protective leg partly executed (still working, or cancelled after a part filled):
+      // shrink the OTHER leg to what is still held, so it can never close more than we have.
+      if ((update.status === "OPEN" || update.status === "CANCELLED") && (update.filledQty ?? 0) > 0) {
+        await this.withLock(target.positionId, () =>
+          this.partialExit(target.positionId, update.orderId, update.filledQty!, update.avgPrice ?? null),
+        );
+      }
+      return;
+    }
     await this.withLock(target.positionId, async () => {
       // Re-read under the lock: a concurrent delivery may already have closed it.
       const pos = positionsRepo.getById(this.db, target.positionId);
@@ -933,6 +942,11 @@ export class OrderManager {
     auditRepo.append(this.db, "error", JSON.stringify({ positionId, intentId, why }), null, "entry_unknown_absent");
   }
 
+  /** R1 — a protective leg partly executed while nobody was listening: shrink the other leg. */
+  async recordPartialExit(positionId: number, orderId: OrderId, filled: number, avgPrice: number | null): Promise<void> {
+    await this.withLock(positionId, () => this.partialExit(positionId, orderId, filled, avgPrice));
+  }
+
   /** A protective leg filled while nobody was listening (R06): book it exactly as a live fill. */
   async bookProtectiveFill(positionId: number, orderId: OrderId, avgPrice: number): Promise<boolean> {
     return this.withLock(positionId, async () => {
@@ -1221,6 +1235,64 @@ export class OrderManager {
   }
 
   /**
+   * R1 — partial EXIT: protective leg `orderId` has executed `filled` (cumulative) of an OPEN
+   * position. The other leg is MODIFIED down to the quantity still held. A stop that cannot be
+   * modified is cancelled and re-placed at the held size (P1); a target that cannot is cancelled
+   * (the stop still covers the rest). Call under the position lock.
+   */
+  private async partialExit(positionId: number, orderId: OrderId, filled: number, avgPrice: number | null): Promise<void> {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open") return;
+    const isStop = orderId === pos.slOrderId;
+    if (!isStop && orderId !== pos.targetOrderId) return;
+    const leg = ordersRepo.getByBrokerOrderId(this.db, orderId);
+    if (!leg || filled <= leg.filledQty) return; // a duplicate / stale partial
+    ordersRepo.recordLegFill(this.db, leg.id, filled, avgPrice, this.now());
+    const siblingId = isStop ? pos.targetOrderId : pos.slOrderId;
+    const sibling = siblingId ? ordersRepo.getByBrokerOrderId(this.db, siblingId) : undefined;
+    const remaining = pos.qty - filled - (sibling?.filledQty ?? 0);
+    mark("partial.exit", { positionId, orderId, filled, remaining });
+    if (remaining <= 0 || !siblingId) return; // fully executed: the FILLED update closes it
+    const base = { symbol: pos.symbol, qty: remaining, product: pos.product, positionSide: pos.side, mode: pos.mode };
+    const level = isStop ? pos.targetPrice : pos.slPrice;
+    if (level === null) return;
+    const spec = withInstrument(isStop ? this.policy.target({ ...base, level }) : this.policy.stop({ ...base, level }), pos.instrument);
+    try {
+      if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
+      await this.broker.modifyOrder(siblingId, spec);
+      return;
+    } catch (e) {
+      if (e instanceof SimulatedCrash) throw e;
+      mark("partial.exit.modify_error", { positionId, siblingId, message: errMsg(e) });
+    }
+    // Could not shrink the sibling: never leave it oversized.
+    try {
+      await this.broker.cancelOrder(siblingId, { variety: isStop ? "NORMAL" : "STOPLOSS" });
+    } catch (e) {
+      mark("oco.cancel.error", { orderId: siblingId, message: errMsg(e) });
+    }
+    if (isStop) {
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, targetOrderId: siblingId, remaining }), "P1", "alert:P1:partial_exit_target_cancelled");
+      return;
+    }
+    // The STOP was the sibling: re-place it at the held size.
+    const out = await this.placeFollowUp(pos.id, spec, "protect.sl.sent", true);
+    if (out.kind === "placed") {
+      const price = heldStopPrice(out.placed, level);
+      const intentId = out.intentId;
+      const newId = out.placed.orderId;
+      this.db.transaction(() => {
+        ordersRepo.markPlaced(this.db, intentId, newId, this.now());
+        positionsRepo.setLegs(this.db, pos.id, { slOrderId: newId, slPrice: price });
+      })();
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, oldStop: siblingId, newStop: newId, remaining }), "P1", "alert:P1:partial_exit_stop_replaced");
+      return;
+    }
+    auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_unprotected");
+    await this.flattenOpenPosition({ ...pos, qty: remaining }, "partial_exit_stop_replace_failed");
+  }
+
+  /**
    * R1b — a later (partial) entry fill grew an OPEN position from pos.qty to `filled`. The stop
    * and target are MODIFIED to the new quantity (never a second stop). If the stop cannot be
    * grown, the extra quantity is unprotected → flatten exactly that extra (never naked) and keep
@@ -1314,7 +1386,13 @@ export class OrderManager {
     const siblingOrderId = isStopOrder ? pos.targetOrderId : pos.slOrderId;
 
     // LONG: (exit − entry) × qty. SHORT: (entry − exit) × qty (side.ts).
-    const pnl = realizedPnl(pos.side, pos.entryPrice, exitFill, pos.qty);
+    // R1 — the other leg may have executed part of the position earlier (a partial exit): this
+    // fill closes the rest, and the P&L counts both parts.
+    const otherLeg = siblingOrderId ? ordersRepo.getByBrokerOrderId(this.db, siblingOrderId) : undefined;
+    const otherFilled = otherLeg && otherLeg.filledQty > 0 && otherLeg.avgPrice !== null ? otherLeg.filledQty : 0;
+    const pnl =
+      realizedPnl(pos.side, pos.entryPrice, exitFill, pos.qty - otherFilled) +
+      (otherFilled > 0 ? realizedPnl(pos.side, pos.entryPrice, otherLeg!.avgPrice!, otherFilled) : 0);
     const cost = pos.entryPrice * pos.qty;
     const closedAt = this.now();
     const today = this.today();

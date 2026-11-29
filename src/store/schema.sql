@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS orders (
   broker_order_id    TEXT,
   error              TEXT,                          -- last broker error (failed / unknown)
   resolved_via       TEXT,                          -- how an unknown was settled: orderbook | tradebook | absent
+  -- R1: a protective leg's CUMULATIVE executed quantity + average price (partial exit fills).
+  filled_qty         INTEGER,
+  avg_price          REAL,
   trace_id           TEXT,
   created_at         TEXT    NOT NULL,
   updated_at         TEXT    NOT NULL

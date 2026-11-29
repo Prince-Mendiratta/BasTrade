@@ -1396,6 +1396,8 @@ interface OrderIntentRow {
   trace_id: string | null;
   created_at: string;
   updated_at: string;
+  filled_qty?: number | null;
+  avg_price?: number | null;
 }
 
 export interface OrderIntentRecord {
@@ -1422,6 +1424,9 @@ export interface OrderIntentRecord {
   traceId: string | null;
   createdAt: string;
   updatedAt: string;
+  /** R1 — a protective leg's cumulative executed quantity / average price (partial exits). */
+  filledQty: number;
+  avgPrice: number | null;
 }
 
 export interface InsertOrderIntentInput {
@@ -1468,6 +1473,8 @@ function toOrderIntentRecord(r: OrderIntentRow): OrderIntentRecord {
     traceId: r.trace_id,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    filledQty: r.filled_qty ?? 0,
+    avgPrice: r.avg_price ?? null,
   };
 }
 
@@ -1544,6 +1551,16 @@ export const ordersRepo = {
     db.query(
       `UPDATE orders SET state = 'unknown', error = ?, updated_at = ? WHERE id = ? AND state = 'intent'`,
     ).run(error, at.toISOString(), id);
+  },
+
+  /** R1 — record a protective leg's cumulative executed quantity + average price. */
+  recordLegFill(db: Database, id: number, filledQty: number, avgPrice: number | null, at: Date): void {
+    db.query("UPDATE orders SET filled_qty = ?, avg_price = COALESCE(?, avg_price), updated_at = ? WHERE id = ?").run(
+      filledQty,
+      avgPrice,
+      at.toISOString(),
+      id,
+    );
   },
 
   /** Correct the lane once the broker order id proves it (entry with no explicit intent mode). */

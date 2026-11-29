@@ -331,10 +331,19 @@ export class PositionSupervisor {
           positionsAlerted = true;
           continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
         }
+        // R1 — a leg that partly executed while we were away: shrink the other leg first, and
+        // expect the broker to hold only what is left.
+        let exited = 0;
+        for (const leg of [sl, tg]) {
+          if (leg && leg.status === "open" && (leg.filledQty ?? 0) > 0) {
+            await this.mgr.recordPartialExit(id, leg.orderId, leg.filledQty!, leg.avgPrice ?? null);
+            exited += leg.filledQty!;
+          }
+        }
         const held = heldQty(s, pos.symbol, pos.side, pos);
         const attributable = held - this.openQty(s.lane, pos.symbol, pos.side, id);
 
-        if (attributable >= pos.qty) {
+        if (attributable >= pos.qty - exited) {
           // R05 — the broker holds it: never close; re-arm whatever protection is missing.
           const needStop = !sl || sl.status !== "open";
           const needTarget = !tg || tg.status !== "open";

@@ -85,6 +85,9 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "entry_qty", def: "INTEGER" },
   // Wave 2 R1b — a protect_failed row that can no longer be settled automatically ('stale').
   { table: "positions", column: "settle_state", def: "TEXT" },
+  // R1 — partial exit fills: each protective leg's executed quantity + average price.
+  { table: "orders", column: "filled_qty", def: "INTEGER" },
+  { table: "orders", column: "avg_price", def: "REAL" },
 ];
 
 /**

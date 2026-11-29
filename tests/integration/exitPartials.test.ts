@@ -99,3 +99,15 @@ describe("shorts are side-correct", () => {
     expect(row()).toEqual({ status: "closed", exit_reason: "stop_loss", pnl: 4 * 50 + 6 * -25 });
   });
 });
+
+describe("the supervisor shrinks the stop for a target that partly filled while down", () => {
+  it("target 4/10 executed silently → the stop is modified to 6; the row stays open", async () => {
+    const { PositionSupervisor } = await import("../../src/execution/supervisor.ts");
+    const { sl, tg } = await open();
+    broker.fillSilently(tg, 2550, 4);
+    broker.setNetPositions([{ symbol: "RELIANCE", qty: 6, product: "MIS" }]);
+    await new PositionSupervisor({ db, broker, orderManager: mgr, now: () => NOW, alert: () => {} }).runOnce();
+    expect(order(sl).qty).toBe(6);
+    expect(row().status).toBe("open");
+  });
+});
