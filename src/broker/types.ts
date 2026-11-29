@@ -107,6 +107,7 @@ export interface ProtectiveOrderResult {
  * full set lets a handler ignore intermediate/cancel events without crashing.
  */
 export type OrderUpdateStatus = "FILLED" | "CANCELLED" | "REJECTED" | "OPEN";
+// Wave 2 R1b — "OPEN" with filledQty > 0 is a PARTIAL fill of a still-working order.
 
 /**
  * A single order-state change pushed by the broker. In production the Angel One
@@ -136,6 +137,14 @@ export interface OrderUpdate {
    * Angel push payload is unverified, caveat (b)). Lets a fill be matched to its intent row.
    */
   ordertag?: string;
+  /**
+   * Wave 2 R1b — CUMULATIVE executed quantity of the order, when the broker reports it
+   * (filledshares). On "OPEN" it marks a partial fill; on CANCELLED it is what filled before the
+   * cancel. Absent on FILLED → the whole order quantity.
+   */
+  filledQty?: number;
+  /** Wave 2 R1b — the order's total quantity, when reported. */
+  qty?: number;
 }
 
 /** A subscriber invoked for every order update. */
