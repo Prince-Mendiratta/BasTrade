@@ -112,7 +112,7 @@ export interface WireConfig {
   faults?: (point: string) => void;
   // ── Wave 2 R3a — session + feeds ────────────────────────────────────────────────────
   /** SessionManager options (auto-mint default OFF; re-mint on, 60 s cooldown, 3/day). */
-  session?: Pick<SessionManagerDeps, "autoMint" | "remint" | "retry" | "noSessionAlertAt" | "dayEndAt">;
+  session?: Pick<SessionManagerDeps, "autoMint" | "remint" | "retry" | "noSessionAlertAt" | "dayEndAt" | "maxAttemptsPerDay" | "mintStuckMs">;
   /** IST date → exchange open (default Mon–Fri minus NSE_HOLIDAYS). */
   isTradingDay?: (isoDate: string) => boolean;
   /** FeedManager options. */

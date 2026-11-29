@@ -103,6 +103,10 @@ export interface R3aConfig {
   autoRemintSession: boolean;
   remintCooldownMs: number;
   remintMaxPerDay: number;
+  /** SESSION_MINT_MAX_ATTEMPTS_PER_DAY — automatic login attempts (auto-mint + re-mint) per IST day. */
+  mintMaxAttemptsPerDay: number;
+  /** AUTH_REQUEUE_ENTRY — an entry rejected at the gateway for its token is re-queued once. Default ON. */
+  authRequeueEntry: boolean;
   /** NO_SESSION_ALERT_AT — P1 no_session at this IST time on a trading day without a session. */
   noSessionAlertAt: string;
   scripRefreshEnabled: boolean;
@@ -134,6 +138,8 @@ export function r3aConfigFromEnv(env: Record<string, string | undefined>): R3aCo
     autoRemintSession: notOff(env.AUTO_REMINT_SESSION),
     remintCooldownMs: numberFromEnv(env.SESSION_REMINT_COOLDOWN_MS, 60_000, 0),
     remintMaxPerDay: numberFromEnv(env.SESSION_REMINT_MAX_PER_DAY, 3, 0),
+    mintMaxAttemptsPerDay: numberFromEnv(env.SESSION_MINT_MAX_ATTEMPTS_PER_DAY, 5, 0),
+    authRequeueEntry: notOff(env.AUTH_REQUEUE_ENTRY),
     noSessionAlertAt: hhmmFromEnv(env.NO_SESSION_ALERT_AT, "09:10"),
     scripRefreshEnabled: notOff(env.SCRIP_REFRESH_ENABLED),
     scripRefreshAt: hhmmFromEnv(env.SCRIP_REFRESH_AT, "08:30"),

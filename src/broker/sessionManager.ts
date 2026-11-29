@@ -49,6 +49,11 @@ export interface SessionManagerDeps {
   noSessionAlertAt?: string;
   /** No auto-mint (or no_session alert) at or after this IST time. Default 15:30. */
   dayEndAt?: string;
+  /**
+   * R3a review H2 — automatic login ATTEMPTS (auto-mint + re-mint, successful or not) per IST day.
+   * Default 5. A manual Generate Session is not counted. Reaching it → P1, then manual only.
+   */
+  maxAttemptsPerDay?: number;
   /** R3a review H1 — P1 session_mint_stuck when one login stays in flight longer (ms). Default 30 s. */
   mintStuckMs?: number;
 }
@@ -60,6 +65,9 @@ export interface SessionStatus {
   remintsToday: number;
   authErrorsToday: number;
   lastError: string | null;
+  /** R3a review H2 — automatic login attempts today, and whether bad credentials stopped them. */
+  attemptsToday: number;
+  manualOnly: boolean;
   /** ISO time before which no automatic login is attempted (backoff), or null. */
   nextAttemptAt: string | null;
 }
@@ -86,6 +94,9 @@ export class SessionManager {
   private day = "";
   private remintsToday = 0;
   private authErrorsToday = 0;
+  private attemptsToday = 0;
+  /** R3a review H2 — the credentials were rejected: no automatic login until a manual one succeeds. */
+  private manualOnly = false;
   private readonly alertedToday = new Set<string>();
   private lastError: string | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -147,12 +158,19 @@ export class SessionManager {
   private async doMint(reason: MintReason): Promise<AngelSession> {
     const log = getLogger();
     this.rollDay();
+    if (reason !== "manual") this.attemptsToday += 1;
     let raw: AngelSession;
     try {
       raw = await this.deps.login();
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       this.lastError = why;
+      if (isCredentialError(e)) {
+        // R3a review H2 — a changed MPIN / TOTP secret: retrying only hammers Angel from our
+        // registered IP (and risks a client block). Manual only until a Generate Session succeeds.
+        this.manualOnly = true;
+        this.alertOnce("session_credentials_rejected", { reason, why });
+      }
       if (reason !== "manual") {
         this.nextAttemptAt = this.now().getTime() + this.backoff.next();
         if (reason === "remint") this.remintOwed = true;
@@ -169,6 +187,7 @@ export class SessionManager {
     this.lastError = null;
     this.nextAttemptAt = 0;
     this.remintOwed = false;
+    if (reason === "manual") this.manualOnly = false;
     this.backoff.reset();
     if (reason === "remint") this.remintsToday += 1;
     if (reason !== "manual") {
@@ -205,7 +224,10 @@ export class SessionManager {
     // Already superseded: the call raced a re-mint that has since completed.
     if (cur && info.jwt !== "" && cur.jwtToken !== info.jwt) return true;
     if (this.inflight) return this.inflight.then(() => true, () => false);
+    // From here the token is presumed dead: until a new session exists, the session is not usable
+    // (live entries are held), whatever the reason no login happens now.
     if (!this.remintEnabled) {
+      this.remintOwed = true;
       this.alertOnce("session_auth_error", { code: info.code, path: info.path, remint: "disabled" });
       return false;
     }
@@ -215,7 +237,12 @@ export class SessionManager {
       return false;
     }
     if (this.remintsToday >= this.maxPerDay) {
+      this.remintOwed = true;
       this.alertOnce("session_remint_exhausted", { code: info.code, remintsToday: this.remintsToday });
+      return false;
+    }
+    if (!this.canAutoAttempt()) {
+      this.remintOwed = true;
       return false;
     }
     const nowMs = this.now().getTime();
@@ -260,9 +287,11 @@ export class SessionManager {
       const inDay = trading && minute < this.dayEnd;
       const valid = this.isValidToday();
       const due = nowMs >= this.nextAttemptAt;
-      if (this.autoMintEnabled && inDay && minute >= this.autoMintAt && !valid && due) {
+      if (this.autoMintEnabled && inDay && minute >= this.autoMintAt && !valid && due && this.canAutoAttempt()) {
         await this.mint("auto").catch(() => {});
-      } else if (this.remintOwed && due && this.remintEnabled && this.remintsToday < this.maxPerDay && (valid || this.autoMintEnabled)) {
+      } else if (
+        this.remintOwed && due && this.remintEnabled && this.remintsToday < this.maxPerDay && (valid || this.autoMintEnabled) && this.canAutoAttempt()
+      ) {
         await this.mint("remint").catch(() => {});
       }
       if (inDay && minute >= this.noSessionAt && !this.isValidToday()) {
@@ -296,11 +325,24 @@ export class SessionManager {
       remintsToday: this.remintsToday,
       authErrorsToday: this.authErrorsToday,
       lastError: this.lastError,
+      attemptsToday: this.attemptsToday,
+      manualOnly: this.manualOnly,
       nextAttemptAt: this.nextAttemptIso(),
     };
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
+
+  /** R3a review H2 — may an AUTOMATIC login be attempted now (credentials not rejected, budget left)? */
+  private canAutoAttempt(): boolean {
+    if (this.manualOnly) return false;
+    const max = Math.max(0, this.deps.maxAttemptsPerDay ?? 5);
+    if (this.attemptsToday >= max) {
+      this.alertOnce("session_mint_attempts_exhausted", { attemptsToday: this.attemptsToday, lastError: this.lastError });
+      return false;
+    }
+    return true;
+  }
 
   private nextAttemptIso(): string | null {
     return this.nextAttemptAt > this.now().getTime() ? new Date(this.nextAttemptAt).toISOString() : null;
@@ -312,6 +354,8 @@ export class SessionManager {
     this.day = d;
     this.remintsToday = 0;
     this.authErrorsToday = 0;
+    this.attemptsToday = 0;
+    this.manualOnly = false;
     this.alertedToday.clear();
     this.remintOwed = false;
   }
@@ -329,4 +373,16 @@ export class SessionManager {
     this.alertedToday.add(kind);
     this.alert(kind, payload);
   }
+}
+
+/**
+ * R3a review H2 — a login rejected for its CREDENTIALS (retrying cannot help). AB1000–AB1002 are the
+ * documented credential codes (Angel's exceptions table; live capture pending); an invalid-TOTP /
+ * MPIN / password message is matched too, because the TOTP rejection's code is not pinned yet.
+ */
+export function isCredentialError(e: unknown): boolean {
+  const code = (e as { errorcode?: unknown } | null)?.errorcode;
+  if (code === "AB1000" || code === "AB1001" || code === "AB1002") return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /\b(invalid|incorrect|wrong)\b[^.]*\b(totp|mpin|pin|password|credentials?)\b/i.test(msg);
 }

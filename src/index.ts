@@ -90,6 +90,7 @@ const wired = wireApp({
     autoMint: { enabled: config.r3a.autoMintSession, atIst: config.r3a.autoMintAt },
     remint: { enabled: config.r3a.autoRemintSession, cooldownMs: config.r3a.remintCooldownMs, maxPerDay: config.r3a.remintMaxPerDay },
     noSessionAlertAt: config.r3a.noSessionAlertAt,
+    maxAttemptsPerDay: config.r3a.mintMaxAttemptsPerDay,
   },
   feeds: {
     liveReadiness: config.r3a.liveRequiresFeeds,
