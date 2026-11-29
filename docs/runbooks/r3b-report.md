@@ -175,3 +175,39 @@ Also: **`lastEntryTime` is now the EQUITY cut-off only**; futures entries keep t
 **The earlier June 2026 equity results (`docs/trader-update-2026-06-15.md`, KALYANKJIL 30 days) squared off at 15:15 (3:15 PM).** New runs default to the live 15:00 / 14:55; pass `--square-off 15:15` (and `--last-entry 15:15`) to reproduce the June numbers.
 
 Test-file note: the futures decide assertion in `backtest.squareOff.test.ts` needed a fresh margin timestamp (the fixture's margin was 6 h old at 14:58 → `margin_unavailable`); corrected in the implementation commit.
+
+## Review round (FIX_REQUIRED at 6abf391) — finding → fix → test
+
+Commits: `a520f26` (tests first), `b99ba91` (test adjustments, below), `38bcfe4` (fix), `8516b46` (docs). `bun test` ×2: **1904 pass / 0 fail**; typecheck clean; the pinned equity golden output is unchanged.
+
+| Finding | Fix | Test(s) (all pass; fail on the pre-fix code) |
+|---|---|---|
+| **H1** an ACKNOWLEDGED cancel counted as proven → late fill → double exit (R-A: 20 sold on 10) | `cancelProven` (used everywhere a cancel gates a placement): proven ONLY when the order book shows the leg cancelled / rejected / complete. After an ack (or an unreadable book) the book is re-read with a backoff (`cancelConfirm`, default 250 + 750 ms; the REST read limiter paces it). Still working / "cancel pending" → unproven: no `markDone`, no `clearLeg`, the guard keeps counting it, no Q. A leg found COMPLETE is booked as that exit. `MockSmartApi.cancelPending()` / `applyPendingCancels()` model Angel's "cancel pending". | squareOffDrills "H1": STOP pending then fills → stop_loss, 10 sold, no Q; TARGET pending → stop untouched, no Q, exits after the cancel lands; PARTIAL fill after the ack → only 7 sold later |
+| **H2** a throwing supervisor pass skipped the square-off (both lanes) | `WiredApp.supervisorTick()`: the pass, then the square-off in all cases (its own errors logged); the pass's error re-thrown after. `index.ts` uses it. With Angel unreadable the live square-off holds (`squareoff_cancel_unproven`), paper still squares off. | squareOff.wiring "H2: … supervisor pass THROWS (order book outage at 15:00)" |
+| **M1** `squaring` rows were skipped by the supervisor even when naked | `squareOffOwnsProtection`: the supervisor skips a squaring row only if it has a stop pointer or a role-Q exit in flight; otherwise it is handled like any held row (re-arm, naked deadline). Plus (fix round) the stop is re-armed in the same tick after any failed / unknown round. | "M1: squaring with NO working exit and NO stop (killed after a refused exit, before the re-arm) → the supervisor re-arms"; "3 failing rounds … never naked between rounds" |
+| **M2** the deadline flip `squaring → gave_up` left no stop | the missed branch calls `ensureStopAfterSquareOff`: held > 0, no stop, no exit in flight → stop re-armed now through the guard (P1 `squareoff_missed_stop_rearmed`) | "M2 (scratch R-B): squareOffTime 15:09, exit refused twice → working stop at 15:10"; "M2: the missed branch re-arms EXPLICITLY …" |
+| **M3** pending MIS entries not cancelled | = deferred #1 (fix round, `a8311e4`) | the three "working MIS entries" drills |
+| **L1** overnight live MIS booked `manual`, null P&L | a MIS row opened on an earlier IST day, flat now → `eod` + P1 `mis_overnight_eod_unpriced` (P&L null: Angel's trade book has today only — take it from the contract note); runbook "Down across the close" | "L1: a live MIS row still open from YESTERDAY …" |
+| **L2** `NSE_HOLIDAYS` for 2027 could not stop the coverage P1 | env `NSE_CALENDAR_COMPLETE_UNTIL` (a valid date later than the built-in one) declares coverage; the P1's `fix` text names both settings; runbook + `.env.example` | calendar "NSE_CALENDAR_COMPLETE_UNTIL declares coverage …"; "the coverage alert tells the operator exactly which two settings to make" |
+| **L3** the backtest ignored `NSE_HOLIDAYS` | every backtest default (`futuresCalendar` helpers, `contractResolver`, `futuresReplay`, the futures CLI) uses live's merged calendar (`nseHolidays()` = built-in + `NSE_HOLIDAYS`) | backtest.squareOff "L3: the futures CLI's default holidays include NSE_HOLIDAYS" |
+| **L4** a trade of unknown product could corroborate / price our exit | `sameProduct(…, strict)`: STRICT for `exitPriceFromTrades`, `untrackedExitVwap`, the N2 net-agreement and the protect_failed manual match; lenient kept for blocking (N3) and the G1 hold | tradeProduct "L4: … an untracked SELL whose product is unknown → not corroborated (P1), never closed at that price" |
+| **L5** missing bounds | API: both square-off times ≥ 09:15; `lastEntryTime` strictly before `squareOffTime`. Futures CLI: `--last-entry` (futLastEntry) ≤ `--square-off` (futLastEntry is not a stored setting yet — F4) | eodSettings "L5 …"; backtest.squareOff "L5: the futures CLI refuses a last entry after the square-off" |
+| **L6** header said "'done' is never re-run" | comment now says a done day re-runs only when a MIS row turns up open again (late entry fill) | — (comment) |
+| **L7** `resendFlattenCheck` summed all products | filters by the row's product; a re-send refused because the product is not held raises `ResendRefusedError` → no stop re-armed against a flat position (P1 `squareoff_not_held`; the supervisor settles the row) | "L7: a square-off proven absent is NOT re-sent when only the trader's own CNC shares are held" |
+| `.env.example` | `NSE_HOLIDAYS` documented as an addition on top of the built-in calendar; `NSE_CALENDAR_COMPLETE_UNTIL`; a note that the EOD times are dashboard settings, not env | — |
+
+**Reviewer scratch (`bun test /tmp/r3b-review/race.test.ts -t REVIEW`, left untouched):**
+
+| Repro | At 6abf391 | Now |
+|---|---|---|
+| R-A stop cancel acked but pending, then fills | **20 sold** on a 10-share long, row closed, broker −10 | **flipped:** no Q sent (`failed: 1` = cancel_unproven), 10 sold, row `stop_loss`, invariants `[]` |
+| R-B 15:09, exit refused, then 15:10 | no stop after the missed flip | stop working at 15:10 (already flipped by the fix round's same-tick re-arm, `a8311e4`; the missed-branch re-arm now guarantees it) |
+| R-C naked between failed rounds | ~45 s with no stop | stop working at every tick (flipped in `a8311e4`) |
+| R-D supervisor during squaring after a failed exit | no stop | stop working (flipped in `a8311e4`; M1 also covers the no-stop case) |
+
+**Test adjustments in `b99ba91` (explained):**
+- The M1 / M2 drills from `a520f26` reached "squaring, no stop, no exit" by refusing the stop too. With the same-tick re-arm, a refused stop falls back to R1's flatten (also never naked), so that state is unreachable that way. The drills now reach it through a kill at `before_send.S` (between the refused exit and its re-arm), which is the real gap.
+- The wiring tests used fake leg ids. After H1, a cancel must be proven from the book, so they now place real paper stop / target orders.
+- 19 R1 manual-trade fixtures (`addExternalTrade`) now carry `product: "MIS"`. Every Angel trade has a `producttype`, so a trade with NO product is now "unknown", which never corroborates or prices an exit (L4).
+
+**Cost of H1:** a cancel that stays "cancel pending" adds about 1 s of re-reads (paced by the REST limiter) before the round gives up. No production read happens on the webhook hot path.
