@@ -94,7 +94,11 @@ describe("futures replay — MIS squares off at futSquareOffTime", () => {
 
 describe("engine — lastEntryTime is the EQUITY cut-off; futures keep futLastEntry", () => {
   it("a FUT entry at 14:58 with futLastEntry 15:00 is not refused by an equity lastEntryTime of 14:55", () => {
-    const d = runFut({ market: { now: new Date("2026-12-01T14:58:00+05:30") }, settings: { lastEntryTime: "14:55", futLastEntry: "15:00" } });
+    const now = new Date("2026-12-01T14:58:00+05:30");
+    const over = { market: { now }, instrument: { marginAsOf: now.getTime() - 60_000 } };
+    const d = runFut({ ...over, settings: { lastEntryTime: "14:55", futLastEntry: "15:00" } });
     expect(d.type).toBe("PLACE");
+    // … and futLastEntry still bounds the futures window.
+    expect(runFut({ ...over, settings: { lastEntryTime: "15:00", futLastEntry: "14:55" } })).toEqual({ type: "SKIP", reason: "outside_hours" });
   });
 });

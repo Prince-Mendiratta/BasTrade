@@ -121,7 +121,8 @@ export class SquareOffWatchdog {
     // NRML in a contract expiring today: never flattened here (F8), but paged at the time.
     if (segment === "FUT" && tradingDay) this.expiringCarry(lane, date, hhmm, settings);
 
-    const all = this.openMis(lane, segment);
+    // R3b fix — PENDING MIS rows too: an entry still working is cancelled (never into the cut-off).
+    const all = [...this.openMis(lane, segment), ...this.openMis(lane, segment, "pending")];
     const cands: Candidate[] = [];
     for (const pos of all) {
       const w = squareOffWindow(segment, settings, segment === "FUT" && pos.instrument?.expiry === date);
@@ -160,11 +161,19 @@ export class SquareOffWatchdog {
     let gaveUp = 0;
     for (const c of cands) {
       if (c.late) this.alertOnce(`eod_late:${c.pos.id}`, "P2", "eod_late", { positionId: c.pos.id, symbol: c.pos.symbol, openedAt: c.pos.openedAt });
+      if (c.pos.status === "pending") {
+        const e = await this.mgr.squareOffPending(c.pos.id);
+        if (e === "unproven") this.alert("P1", "squareoff_entry_cancel_unproven", { positionId: c.pos.id, symbol: c.pos.symbol });
+        if (e === "unresolved") this.alertOnce(`squareoff_entry_unresolved:${c.pos.id}:${date}`, "P1", "squareoff_entry_unresolved", { positionId: c.pos.id, symbol: c.pos.symbol });
+        if (e === "closed") report.closed += 1;
+        if (e !== "opened") continue;
+        // Part-filled: square the filled quantity off in this same run.
+      }
       const out = await this.mgr.squareOffPosition(c.pos.id, { maxAttempts: this.maxAttempts });
       this.record(c, out, report, date);
       if (out.kind === "gave_up" || (out.kind === "skipped" && out.why === "gave_up")) gaveUp += 1;
     }
-    const left = this.openMis(lane, segment).filter((p) => cands.some((c) => c.pos.id === p.id));
+    const left = [...this.openMis(lane, segment), ...this.openMis(lane, segment, "pending")].filter((p) => cands.some((c) => c.pos.id === p.id));
     if (left.length === 0) eodRunRepo.set(this.db, date, lane, segment, "done", this.now());
     else if (gaveUp > 0 && gaveUp === left.length) eodRunRepo.set(this.db, date, lane, segment, "failed", this.now());
   }
@@ -210,12 +219,12 @@ export class SquareOffWatchdog {
     }
   }
 
-  /** Open MIS rows of the lane and segment (FUT = a futures contract snapshot). */
-  private openMis(lane: PositionMode, segment: EodSegment): PositionRecord[] {
+  /** Open (or pending) MIS rows of the lane and segment (FUT = a futures contract snapshot). */
+  private openMis(lane: PositionMode, segment: EodSegment, status: "open" | "pending" = "open"): PositionRecord[] {
     const kind = segment === "FUT" ? "= 'FUT'" : "IS NOT 'FUT'";
     return this.db
-      .query<{ id: number }, [string]>(`SELECT id FROM positions WHERE status = 'open' AND product = 'MIS' AND mode = ? AND inst_kind ${kind} ORDER BY id`)
-      .all(lane)
+      .query<{ id: number }, [string, string]>(`SELECT id FROM positions WHERE status = ? AND product = 'MIS' AND mode = ? AND inst_kind ${kind} ORDER BY id`)
+      .all(status, lane)
       .map((r) => positionsRepo.getById(this.db, r.id)!)
       .filter((p) => !!p);
   }

@@ -16,6 +16,7 @@ import { FUTURES_COST_SCHEDULES } from "./costs.ts";
 import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
 import { NSE_HOLIDAYS_COMPLETE_UNTIL, NSE_TRADING_HOLIDAYS } from "./futuresCalendar.ts";
+import { DEFAULT_FUT_SQUARE_OFF_TIME } from "../execution/eodTimes.ts";
 import type { BacktestContract } from "./contractResolver.ts";
 
 /** Spot index tokens on NSE for the band reference and the spot + basis fallback (06 §8). */
@@ -205,8 +206,11 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     webhookSecret: "", // the runner stamps the configured secret
     globalPaperMode: false,
     paperTotalCapital: 0,
+    // R3b — MIS futures square off when live would: --square-off, default the live 15:10.
+    futSquareOffTime: m.get("square-off") ?? DEFAULT_FUT_SQUARE_OFF_TIME,
     ...fut,
   };
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.futSquareOffTime!)) bad(`--square-off must be HH:MM (got "${settings.futSquareOffTime}")`);
 
   const rollDays = numArg(m, "roll-days", 3);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
@@ -266,7 +270,7 @@ export function futuresSetupLines(c: FuturesRunConfig): [string, string][] {
     ["Trade list", `${c.tradesPath}`],
     ["TradingView qty unit", `${c.qtyUnit} (verify once on a real export)`],
     ["Sides", `${c.sides} (allowLong ${cfg.allowLong}, allowShort ${cfg.allowShort})`],
-    ["Holding", `${cfg.product === "NRML" ? "carry-forward (NRML)" : "intraday (MIS), squared off at tradingEnd"} ${PENDING}`],
+    ["Holding", `${cfg.product === "NRML" ? "carry-forward (NRML)" : `intraday (MIS), squared off at ${s.futSquareOffTime ?? s.tradingEnd} IST (--square-off; live default 15:10)`} ${PENDING}`],
     ["Lots", `${cfg.lots} per trade; units = lots × the contract's lot size`],
     ["Exit", `${exit} ${PENDING}`],
     ["Band", `±${cfg.bandLowerPct}% / ±${cfg.bandUpperPct}%`],

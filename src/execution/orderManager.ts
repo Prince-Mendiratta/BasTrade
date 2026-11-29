@@ -1577,6 +1577,23 @@ export class OrderManager {
       // 3. Write-ahead: from here the row is being squared off.
       positionsRepo.setEodState(this.db, positionId, "squaring", true);
 
+      // 3b. R3b fix — never go into Angel's cut-off with a working MIS entry: an entry remainder
+      //     still working on this OPEN row is cancelled (proven) first; whatever it filled
+      //     meanwhile grows the row (and its legs), and is squared off below with the rest.
+      if (pos.qty < pos.entryQty) {
+        const entryId = this.entryOrderIdOf(pos.id);
+        const o = entryId ? await this.readOrder(pos.mode, entryId) : undefined;
+        if (entryId && (!o || o.status === "open")) {
+          const gone = await this.cancelProven(entryId, "NORMAL", pos.mode);
+          if (!gone.proven) return { kind: "cancel_unproven", orderId: entryId };
+          this.markEntryDone(pos.id, "cancelled for the end-of-day square-off");
+          auditRepo.append(this.db, "order", JSON.stringify({ positionId, entryOrderId: entryId, filled: gone.filledQty ?? null }), "CANCEL", "squareoff_entry_cancelled");
+          if (gone.filledQty !== undefined && gone.filledQty > pos.qty) await this.entryFillEvent(pos.id, gone.avgPrice, gone.filledQty, "CANCELLED");
+          pos = positionsRepo.getById(this.db, positionId)!;
+          if (pos.status !== "open") return { kind: "closed" };
+        }
+      }
+
       // 4. Unknown legs may be live: find and cancel them first (R1's rules), then any other
       //    working stop / target of ours that is not a current leg.
       await this.sweepUnknownLegs(pos, ["S", "T"], null);
@@ -1632,10 +1649,61 @@ export class OrderManager {
         auditRepo.append(this.db, "order", JSON.stringify({ positionId, qty: held, orderId: out.placed.orderId }), "SQUAREOFF", "squareoff_sent");
         return { kind: "placed", orderId: out.placed.orderId, qty: held };
       }
+      // R3b fix — NO naked window between rounds: a failed or unknown exit re-arms the stop NOW,
+      // through the guard (an unknown exit still counts there, so a stop is refused while the exit
+      // may be in flight — the position then has "an exit in flight" instead). The next round
+      // repeats cancel → exit.
+      await this.rearmAfterFailedRound(positionId);
       if (out.kind === "unresolved") return { kind: "unresolved", reason: `${out.reason}: ${errMsg(out.error)}` };
       auditRepo.append(this.db, "error", JSON.stringify({ positionId, qty: held, message: errMsg(out.error) }), null, "squareoff_failed");
       return { kind: "failed", message: errMsg(out.error) };
     });
+  }
+
+  /** Re-arm the stop of a held row whose square-off round did not get an exit working (under the lock). */
+  private async rearmAfterFailedRound(positionId: number): Promise<void> {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open" || pos.slOrderId || this.heldQty(pos) <= 0) return;
+    const r = await this.rearmUnlocked(pos, { stop: true, target: false });
+    auditRepo.append(this.db, "error", JSON.stringify({ positionId, rearmed: r.rearmed, held: r.held, flattened: r.flattened }), "P1", r.rearmed > 0 ? "alert:P1:squareoff_stop_rearmed" : "alert:P1:squareoff_stop_not_rearmed");
+  }
+
+  /**
+   * R3b fix — a PENDING MIS row at the square-off (its entry still working, or part-filled with
+   * the fill not seen yet): cancel the entry (proven) under the lock. Nothing filled → closed
+   * 'unfilled' (its reservation released). Part-filled → the fill is processed (the row opens,
+   * protected) and the caller squares it off in the same run.
+   */
+  async squareOffPending(positionId: number): Promise<"closed" | "opened" | "unproven" | "unresolved" | "skipped"> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos) return "closed";
+      if (pos.status === "open") return "opened";
+      if (pos.status !== "pending") return "closed";
+      if (pos.product !== "MIS") return "skipped";
+      const entryId = this.entryOrderIdOf(positionId);
+      if (!entryId) return "unresolved"; // the entry's outcome is R1's (the supervisor resolves it by tag)
+      const gone = await this.cancelProven(entryId, "NORMAL", pos.mode);
+      if (!gone.proven) return "unproven";
+      this.markEntryDone(positionId, "cancelled for the end-of-day square-off");
+      const filled = gone.filledQty ?? 0;
+      auditRepo.append(this.db, "order", JSON.stringify({ positionId, entryOrderId: entryId, filled }), "CANCEL", "squareoff_entry_cancelled");
+      if (filled > 0) {
+        await this.entryFillEvent(positionId, gone.avgPrice, filled, "CANCELLED");
+        return positionsRepo.getById(this.db, positionId)!.status === "open" ? "opened" : "closed";
+      }
+      this.db
+        .query("UPDATE positions SET status = 'closed', exit_reason = 'unfilled', pnl = NULL, closed_at = ? WHERE id = ? AND status = 'pending'")
+        .run(this.now().toISOString(), positionId);
+      mark("position.closed", { positionId, side: pos.side, mode: pos.mode, exitReason: "unfilled", pnl: null });
+      return "closed";
+    });
+  }
+
+  /** The entry intent is no longer working at the broker. */
+  private markEntryDone(positionId: number, note: string): void {
+    const e = ordersRepo.latestForRole(this.db, positionId, "E");
+    if (e) ordersRepo.markDone(this.db, e.id, this.now(), note);
   }
 
   /**

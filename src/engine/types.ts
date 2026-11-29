@@ -160,8 +160,9 @@ export interface Settings {
    * docs/runbooks/square-off.md). The store always fills these; a literal without them keeps the
    * pre-R3b behaviour (decide() then ends the entry window at tradingEnd).
    *
-   * "HH:MM" IST: no new entry after this (inclusive). The entry window ends at the EARLIER of
-   * tradingEnd and this. Default 14:55. Malformed → every entry SKIPs outside_hours (fail closed).
+   * "HH:MM" IST: no new EQUITY entry after this (inclusive; futures use futLastEntry). The entry
+   * window ends at the EARLIER of tradingEnd and this. Default 14:55. Malformed → every equity
+   * entry SKIPs outside_hours (fail closed).
    */
   lastEntryTime?: string;
   /**
