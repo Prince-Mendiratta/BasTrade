@@ -39,6 +39,45 @@ export interface ContractSnapshot extends InstrumentKey {
   tickSize: number;
 }
 
+/**
+ * Wave 2 F2 — the resolved contract the engine evaluates a FUT entry against, plus the market
+ * inputs only the caller can know. The CALLER (webhook / replay) builds it; the engine never
+ * resolves, fetches or caches anything. Every optional field fails closed when it is needed and
+ * absent.
+ */
+export interface InstrumentContext extends ContractSnapshot {
+  /** Exchange margin for ONE lot in ₹ (SPAN + exposure), from the caller's off-hot-path cache. */
+  marginPerLot?: number;
+  /** When `marginPerLot` was fetched (epoch ms). Absent or older than futMarginMaxAgeS → stale. */
+  marginAsOf?: number;
+  /** LTP of the underlying index (bandRef = "spot"). */
+  underlyingLtp?: number;
+  /** LTP of the contract the alert chart shows, e.g. NIFTY1! (bandRef = "chart_contract"). */
+  chartContractLtp?: number;
+}
+
+/** Which price the band guard compares the alert price against (per symbol). */
+export type BandRef = "traded" | "chart_contract" | "spot";
+
+/** Whether the daily ₹ risk budget gate (risk_budget) is enforced. */
+export type RiskBudgetMode = "daily" | "off";
+
+// ── Exits (Wave 2 F2) ───────────────────────────────────────────────────────────────
+
+/** How a symbol's stop and target are expressed: a % of the fill, or absolute index points. */
+export type ExitMode = "pct" | "points";
+
+/**
+ * The exit spec carried on a futures OrderIntent. `sl` / `target` are percentages when
+ * mode = "pct" (exactly slPct / targetPct) and absolute price points when mode = "points".
+ * Levels are always derived from the ACTUAL fill (src/engine/side.ts:protectiveLevels).
+ */
+export interface ExitSpec {
+  mode: ExitMode;
+  sl: number;
+  target: number;
+}
+
 /** The entry action on the wire. BUY = open a LONG; SELL = open a SHORT. Never an exit. */
 export type Action = "BUY" | "SELL";
 
@@ -86,6 +125,20 @@ export interface SymbolConfig {
   // means OFF (fail-safe: shorts are enabled symbol by symbol). Shorts also require MIS.
   allowLong?: boolean;
   allowShort?: boolean;
+  // ── Wave 2 F2 — index futures. ALL optional: a symbol with none of these set is equity and
+  // decides byte-identically to v2. For FUT, `product` MIS = intraday, NRML = carry-forward.
+  /** Instrument kind. Absent = "EQ". */
+  kind?: ContractKind;
+  /** FUT: the index the alert symbol maps to (e.g. "NIFTY" for "NIFTY1!"). Absent = symbol. */
+  underlying?: string;
+  /** FUT: fixed lots per trade (positive integer). `qty` is ignored for FUT. */
+  lots?: number;
+  /** Absent = "pct" (slPct / targetPct). "points" uses slPoints / targetPoints (FUT only). */
+  exitMode?: ExitMode;
+  slPoints?: number;
+  targetPoints?: number;
+  /** Band reference. Absent = "traded" for EQ; REQUIRED for FUT (the signal chart is undecided). */
+  bandRef?: BandRef;
 }
 
 /** Global settings. */
@@ -104,10 +157,51 @@ export interface Settings {
   paperTotalCapital: number;
 }
 
+/**
+ * Wave 2 F2 — futures risk settings. ALL optional and FAIL-CLOSED: until every required one is
+ * configured, a FUT symbol SKIPs `futures_not_configured` (futures are off by default). Equity
+ * never reads them.
+ *
+ * Kept OUT of `Settings` on purpose: the store's SETTINGS_COLUMNS is a mapped type over
+ * `keyof Settings`, so optional keys there would break it before the store has columns for them.
+ * `decide()` takes `Settings & FuturesRiskSettings`, which every existing caller already satisfies;
+ * the store batch can fold these into `Settings` once it persists them.
+ */
+export interface FuturesRiskSettings {
+  /** Max Σ notional of open FUT + the new one, as a multiple of confirmed capital. Required. */
+  futLeverageCap?: number;
+  /** Max ₹ loss at the stop for ONE trade (lots × lotSize × stop distance). Required. */
+  maxRiskPerTrade?: number;
+  /** Absent = "daily" (enforced; needs maxDailyLoss > 0). "off" disables risk_budget only. */
+  riskBudgetMode?: RiskBudgetMode;
+  /** ₹ of exchange margin futures may use, across open FUT positions. Required. */
+  futMarginBudget?: number;
+  /** "HH:MM" IST: last FUT entry (the FUT window ends at the EARLIER of this and tradingEnd). Required. */
+  futLastEntry?: string;
+  /** "HH:MM" IST: no new entry in a contract on its expiry day after this time. Required. */
+  futExpiryCutoff?: string;
+  /** NRML only: % added to the margin charge for overnight margin revisions. Required for NRML. */
+  futCarryMarginBufferPct?: number;
+  /** NRML only: overnight gap allowance as % of LTP; risk/unit = max(stop, gap). Required for NRML. */
+  futOvernightGapPct?: number;
+  /** Max age of InstrumentContext.marginPerLot in seconds. Absent = 600. */
+  futMarginMaxAgeS?: number;
+  /**
+   * bandRef spot / chart_contract only: max |traded LTP − reference LTP| as % of the reference
+   * (a sanity bound on the traded tick, which sizes the trade). Absent = 2 (NSE's LPP band).
+   */
+  futMaxBasisPct?: number;
+}
+
+/** What `decide()` reads: the persisted settings plus the (optional) futures risk settings. */
+export type EngineSettings = Settings & FuturesRiskSettings;
+
 /** Market snapshot the engine needs. Kept as data so the engine stays pure. */
 export interface MarketContext {
-  ltp: number; // last traded price (from the warm ticker)
+  ltp: number; // last traded price (from the warm ticker); FUT: of the TRADED contract
   now: Date; // injected clock (real, or virtual during backtest)
+  /** Wave 2 F2 — the resolved contract for a FUT symbol (required for FUT; EQ ignores it). */
+  instrument?: InstrumentContext;
 }
 
 export interface OpenPosition {
@@ -120,6 +214,16 @@ export interface OpenPosition {
   openedAt: Date;
   /** Batch B — LONG or SHORT. Absent = LONG (pre-shorts callers). */
   side?: PositionSide;
+  // ── Wave 2 F2 — all optional; absent = an equity position keyed by its symbol.
+  /** The underlying (FUT: e.g. "NIFTY"). Absent = symbol. Lockout / one-position match on it. */
+  underlying?: string;
+  /** Absent = "EQ". Only FUT rows count toward the margin and notional gates. */
+  kind?: ContractKind;
+  lotSize?: number;
+  /** ₹ this position holds against capital: margin (incl. buffer) for FUT, notional for EQ. */
+  capitalCharge?: number;
+  /** ₹ loss if the stop fills (FUT NRML: including the overnight gap allowance). */
+  riskAtStop?: number;
 }
 
 export interface DayState {
@@ -154,7 +258,19 @@ export type SkipReason =
   | "max_positions"
   | "daily_loss_halt"
   | "outside_price_band"
-  | "insufficient_capital";
+  | "insufficient_capital"
+  // ── Wave 2 F2 (futures) ──
+  | "futures_not_configured" // FUT symbol, but the futures risk settings / symbol fields are incomplete
+  | "invalid_exit_config" // exit mode / % / points unusable (or points on an EQ symbol)
+  | "contract_unresolved" // FUT with no (or an invalid / expired / mismatched) contract snapshot
+  | "expiry_cutoff" // the contract expires today and it is past futExpiryCutoff
+  | "band_ref_unavailable" // bandRef spot / chart_contract, but that LTP is missing
+  | "band_ref_invalid" // an EQ symbol with a bandRef other than traded (or absent)
+  | "margin_unavailable" // marginPerLot missing / stale, or an open FUT has no capitalCharge
+  | "insufficient_margin" // margin charge exceeds the remaining futures margin budget
+  | "notional_cap" // Σ FUT notional would exceed futLeverageCap × confirmed capital
+  | "risk_per_trade" // ₹ loss at the stop exceeds maxRiskPerTrade
+  | "risk_budget"; // realised loss + open risk + this risk would exceed maxDailyLoss
 
 export interface OrderIntent {
   symbol: string;
@@ -179,6 +295,16 @@ export interface OrderIntent {
   // the order manager snapshots the equity contract itself (or falls back to the legacy
   // symbol-resolved path when it has no instrument source).
   instrument?: ContractSnapshot;
+  // ── Wave 2 F2 — set ONLY for FUT intents (an EQ intent has none of these keys). `qty` stays in
+  // UNITS = lots × lotSize.
+  lots?: number;
+  lotSize?: number;
+  /** ₹ margin reserved for this entry: lots × marginPerLot × (1 + buffer). */
+  capitalCharge?: number;
+  /** ₹ loss at the stop the gauntlet sized against (persist it as positions.risk_at_stop). */
+  riskAtStop?: number;
+  /** The exit spec; for mode "pct" sl / target equal slPct / targetPct. */
+  exit?: ExitSpec;
 }
 
 /** What the pure engine returns. */
@@ -194,7 +320,7 @@ export type DecideFn = (
   signal: Signal,
   market: MarketContext,
   symbolConfig: SymbolConfig | undefined,
-  settings: Settings,
+  settings: EngineSettings,
   openPositions: readonly OpenPosition[],
   day: DayState,
 ) => Decision;

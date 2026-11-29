@@ -15,8 +15,37 @@
 // The two side gates sit right after the symbol gate (they are static properties of the
 // symbol's configuration) and before the day lockout. short_requires_mis runs BEFORE
 // side_not_allowed so a SELL on a CNC symbol always reports the more specific reason.
+//
+// Wave 2 F2 — index futures (symbolConfig.kind = "FUT"). An EQ symbol with none of the F2 fields
+// decides byte-identically (pinned by tests/unit/decide.futures.golden.test.ts). FUT additions:
+//   4c futures_not_configured (also: an unknown kind) · 4d invalid_exit_config ·
+//   4d' band_ref_invalid (EQ with a non-traded bandRef) · 4e contract_unresolved  (after 4)
+//   4a short_requires_mis → EQ only (a FUT short is allowed under MIS and NRML)
+//   5 lockout and 9 one-position → FUT: matched by the symbol OR its underlying (EQ: symbol, as before)
+//   8 outside_hours → FUT ends at the earlier of tradingEnd and futLastEntry
+//   8a expiry_cutoff → the contract expires today and (NRML, at any time | MIS, past futExpiryCutoff)
+//   12 band → against bandRef (band_ref_unavailable when that LTP is missing); with a non-traded
+//      bandRef the traded LTP must also sit within futMaxBasisPct (default 2%) of the reference
+//   13 FUT replaces the notional capital fit with the leverage gates:
+//      margin_unavailable · insufficient_margin · insufficient_capital · notional_cap ·
+//      risk_per_trade · risk_budget
+//   14 PLACE → qty = lots × lotSize, plus the contract snapshot, sizing and exit spec.
 
-import type { DecideFn } from "./types.ts";
+import type { DecideFn, ExitSpec } from "./types.ts";
+import {
+  bandReferenceLtp,
+  basisWithinBound,
+  contractResolved,
+  exitSpecOf,
+  futuresConfigured,
+  istDate,
+  knownKind,
+  sizeFutures,
+  snapshotOf,
+  strictHhmm,
+  underlyingOf,
+} from "./futures.ts";
+import { futuresRiskGate } from "./futuresRisk.ts";
 
 /**
  * Time-of-day in the Asia/Kolkata (IST) timezone, as minutes since midnight.
@@ -66,8 +95,37 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "symbol_not_allowed" };
   }
 
+  const isFut = symbolConfig.kind === "FUT";
+
+  // 4c. Futures are OFF until the futures risk settings and the symbol's futures fields are all
+  //     configured (fail closed). Equity never reads them. An UNKNOWN kind (not absent / EQ / FUT)
+  //     is refused here too — it must never fall into the equity path.
+  if (!knownKind(symbolConfig.kind) || (isFut && !futuresConfigured(symbolConfig, settings))) {
+    return { type: "SKIP", reason: "futures_not_configured" };
+  }
+
+  // 4d. The exit spec must be usable: % or points (points: FUT only, for now).
+  const exit: ExitSpec | null = exitSpecOf(symbolConfig, isFut);
+  if (exit === null) {
+    return { type: "SKIP", reason: "invalid_exit_config" };
+  }
+
+  // 4d'. Equity has no band reference but its own traded LTP: a spot / chart_contract (or unknown)
+  //      bandRef on an EQ symbol is refused, so the band can never skip the price that sizes the
+  //      trade. Absent or "traded" is unchanged. (FUT validates bandRef at 4c.)
+  if (!isFut && symbolConfig.bandRef !== undefined && symbolConfig.bandRef !== "traded") {
+    return { type: "SKIP", reason: "band_ref_invalid" };
+  }
+
+  // 4e. A FUT entry needs the caller's resolved contract snapshot (never resolved here).
+  const instrument = market.instrument;
+  if (isFut && !contractResolved(instrument, symbolConfig, istDate(market.now))) {
+    return { type: "SKIP", reason: "contract_unresolved" };
+  }
+
   // 4a. Shorts are intraday (MIS) only — a delivery (CNC) short cannot be carried overnight.
-  if (isShort && symbolConfig.product !== "MIS") {
+  //     EQUITY only: a futures short is legitimate under MIS and NRML (carry-forward).
+  if (!isFut && isShort && symbolConfig.product !== "MIS") {
     return { type: "SKIP", reason: "short_requires_mis" };
   }
 
@@ -80,7 +138,13 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
 
   // 5. Re-entry lock — a stop-loss exit today bars re-entry (target exits do not). The lock
   //    is per SYMBOL, regardless of side: a stopped-out short also blocks a long, and vice versa.
-  if (day.stoppedOutToday.includes(symbolConfig.symbol)) {
+  //    F2: a FUT symbol matches by the symbol OR its underlying (a lockout may be stored under
+  //    "NIFTY"). EQ matches by symbol only, exactly as before F2.
+  const underlying = underlyingOf(symbolConfig);
+  if (
+    day.stoppedOutToday.includes(symbolConfig.symbol) ||
+    (isFut && day.stoppedOutToday.includes(underlying))
+  ) {
     return { type: "SKIP", reason: "stopped_out_today" };
   }
 
@@ -97,14 +161,32 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // 8. Trading-hours window (IST). Bounds are inclusive on both ends.
   const nowMin = istMinutesOfDay(market.now);
   const startMin = hhmmToMinutes(settings.tradingStart);
-  const endMin = hhmmToMinutes(settings.tradingEnd);
+  const eqEndMin = hhmmToMinutes(settings.tradingEnd);
+  // F2: a FUT entry window ends at the EARLIER of tradingEnd and futLastEntry (validated at 4c).
+  const endMin = isFut ? Math.min(eqEndMin, strictHhmm(settings.futLastEntry) as number) : eqEndMin;
   if (nowMin < startMin || nowMin > endMin) {
     return { type: "SKIP", reason: "outside_hours" };
   }
 
+  // 8a. Expiry day (IST) of the contract: no NRML (carry-forward) entry at all — it could only be
+  //     carried into settlement — and no MIS entry after futExpiryCutoff.
+  if (
+    isFut &&
+    instrument?.expiry === istDate(market.now) &&
+    (symbolConfig.product === "NRML" || nowMin > (strictHhmm(settings.futExpiryCutoff) as number))
+  ) {
+    return { type: "SKIP", reason: "expiry_cutoff" };
+  }
+
   // 9. One position per symbol, EITHER side — never stack, and an opposite alert never
   //    closes or reverses an open position (SELL is not "close my long").
-  if (openPositions.some((p) => p.symbol === symbolConfig.symbol)) {
+  //    F2: a FUT symbol also matches by underlying (another NIFTY contract is still NIFTY). EQ
+  //    matches by symbol only, exactly as before F2 (a stray `underlying` on a row changes nothing).
+  if (
+    openPositions.some(
+      (p) => p.symbol === symbolConfig.symbol || (isFut && (p.underlying ?? p.symbol) === underlying),
+    )
+  ) {
     return { type: "SKIP", reason: "position_exists" };
   }
 
@@ -119,13 +201,61 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   }
 
   // 12. Price-band guard. Fail-safe: a non-finite reference price or LTP can NEVER trade.
-  if (!Number.isFinite(signal.price) || !Number.isFinite(market.ltp)) {
+  //     F2: the TRADED LTP must be valid even when the band uses another reference — it sizes
+  //     the trade — and a FUT LTP must be positive.
+  if (!Number.isFinite(signal.price) || !Number.isFinite(market.ltp) || (isFut && !(market.ltp > 0))) {
     return { type: "SKIP", reason: "outside_price_band" };
+  }
+  //     F2: compare against bandRef (absent = the traded LTP, as before). Missing → fail closed.
+  const refLtp = bandReferenceLtp(symbolConfig.bandRef, market);
+  if (refLtp === null) {
+    return { type: "SKIP", reason: "band_ref_unavailable" };
   }
   const floor = signal.price * (1 - symbolConfig.bandLowerPct / 100);
   const ceil = signal.price * (1 + symbolConfig.bandUpperPct / 100);
-  if (market.ltp < floor || market.ltp > ceil) {
+  if (refLtp < floor || refLtp > ceil) {
     return { type: "SKIP", reason: "outside_price_band" };
+  }
+  //     F2 (FUT): with a non-traded reference the band never saw the TRADED LTP, which sizes the
+  //     trade — bound it against the reference (a bad tick / wrong-token LTP must not size it).
+  if (isFut && (symbolConfig.bandRef ?? "traded") !== "traded" && !basisWithinBound(market.ltp, refLtp, settings)) {
+    return { type: "SKIP", reason: "outside_price_band" };
+  }
+
+  // K.3 — the routing lane (see step 14).
+  const mode: "paper" | "live" =
+    settings.globalPaperMode || symbolConfig.paperMode === true ? "paper" : "live";
+
+  // 13 (FUT). Leverage gates replace the notional capital fit; then PLACE with lots × lotSize.
+  //     A FUT symbol ALWAYS returns from this block: it can never reach the equity capital check.
+  if (isFut) {
+    if (instrument === undefined) {
+      return { type: "SKIP", reason: "contract_unresolved" }; // unreachable after 4e; defensive
+    }
+    const sizing = sizeFutures(symbolConfig, settings, instrument, market.ltp, exit);
+    const blocked = futuresRiskGate(sizing, instrument, settings, openPositions, day, market.now);
+    if (blocked !== null) {
+      return { type: "SKIP", reason: blocked };
+    }
+    return {
+      type: "PLACE",
+      order: {
+        symbol: symbolConfig.symbol,
+        side: signal.action,
+        qty: sizing.units,
+        product: symbolConfig.product,
+        slPct: symbolConfig.slPct,
+        targetPct: symbolConfig.targetPct,
+        strategyId: signal.strategyId ?? null,
+        mode,
+        instrument: snapshotOf(instrument),
+        lots: sizing.lots,
+        lotSize: sizing.lotSize,
+        capitalCharge: sizing.capitalCharge,
+        riskAtStop: sizing.riskAtStop,
+        exit,
+      },
+    };
   }
 
   // 13. Capital fit — qty × LTP must fit the remaining (un-deployed) capital. Same rule for a
@@ -147,8 +277,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // against. Stamping it on the intent lets RoutingBroker route by the gauntlet's lane,
   // closing the global_paper_mode race window between gauntlet and broker placement. Mirrors
   // src/broker/routing.ts:resolveMode so a future tweak to the rule must update both places.
-  const mode: "paper" | "live" =
-    settings.globalPaperMode || symbolConfig.paperMode === true ? "paper" : "live";
+  // (`mode` is computed just before step 13 so the FUT branch shares it.)
 
   return {
     type: "PLACE",
