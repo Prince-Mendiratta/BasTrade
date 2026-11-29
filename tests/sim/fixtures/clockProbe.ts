@@ -2,7 +2,9 @@
 // the guard lives in src/sim/clockPreload.ts) and report what every patched time source sees.
 import { SimClock, installSimClock } from "../../../src/sim/clock.ts";
 
-const realNow = (): number => performance.timeOrigin + performance.now();
+const realPerf = performance.now.bind(performance);
+const realOrigin = performance.timeOrigin;
+const realNow = (): number => realOrigin + realPerf();
 const clock = SimClock.fromEnv(process.env);
 // Wait for the epoch so the probe runs inside the first segment.
 while (realNow() < clock.spec.wallEpochMs) await new Promise((r) => setTimeout(r, 5));
