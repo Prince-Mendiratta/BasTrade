@@ -74,6 +74,8 @@ export interface WSOrderUpdatesDeps {
    * a quiet feed no longer churns the connection every 30 s (audit R18).
    */
   pingIntervalMs?: number;
+  /** R3a review H1 — an upgrade not answered within this (ms) is a failed attempt. Default 10 s. */
+  handshakeTimeoutMs?: number;
   /** R3a — consecutive rejected handshakes before onAuthSuspect. Default 2. */
   authSuspectAfter?: number;
   /** R3a — the handshake keeps being rejected (likely a dead token). Once per episode. */
@@ -122,6 +124,8 @@ export class WSOrderUpdates {
   private readonly staleTimeoutMs: number;
   private readonly pingIntervalMs: number;
   private readonly authSuspectAfter: number;
+  private readonly handshakeTimeoutMs: number;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly onEvent: (e: WSOrderUpdatesEvent) => void;
   private readonly debug: boolean;
   private readonly backoff: Backoff;
@@ -157,6 +161,7 @@ export class WSOrderUpdates {
     this.staleTimeoutMs = deps.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
     this.pingIntervalMs = Math.max(5, deps.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.authSuspectAfter = Math.max(1, deps.authSuspectAfter ?? 2);
+    this.handshakeTimeoutMs = Math.max(10, deps.handshakeTimeoutMs ?? 10_000);
     this.onEvent = deps.onEvent ?? (() => {});
     this.backoff = new Backoff({
       baseMs: deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS,
@@ -186,9 +191,21 @@ export class WSOrderUpdates {
       this.reconnectTimer = null;
     }
     this.clearStaleTimer();
+    this.clearHandshakeTimer();
     this.stopPing();
     this.detach();
-    this.firstOpen = null;
+    // R3a review H1 — never leave start()'s promise pending forever.
+    if (this.firstOpen) {
+      this.firstOpen.reject(new Error("WSOrderUpdates: stopped before the first connection opened"));
+      this.firstOpen = null;
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
 
   /**
@@ -265,9 +282,27 @@ export class WSOrderUpdates {
       },
     });
     this.ws = ws;
+    // R3a review H1 — an upgrade the server never answers is a failed attempt, not a forever-connecting socket.
+    this.clearHandshakeTimer();
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws !== ws || this.state !== "connecting") return;
+      const err = new Error(`WSOrderUpdates: handshake timeout after ${this.handshakeTimeoutMs} ms`);
+      this.lastError = err.message;
+      this.rejections = 0;
+      this.detach();
+      this.onEvent({ type: "error", error: err });
+      if (this.firstOpen) {
+        this.firstOpen.reject(err);
+        this.firstOpen = null;
+      }
+      this.scheduleReconnect();
+    }, this.handshakeTimeoutMs);
+    (this.handshakeTimer as { unref?: () => void }).unref?.();
 
     ws.on("open", () => {
       if (this.ws !== ws) return;
+      this.clearHandshakeTimer();
       // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
       this.backoff.reset();
       this.state = "open";
@@ -344,6 +379,7 @@ export class WSOrderUpdates {
 
     ws.on("close", () => {
       if (this.ws !== ws) return; // a replaced socket (hot-swap / stale reconnect)
+      this.clearHandshakeTimer();
       this.clearStaleTimer();
       this.stopPing();
       this.ws = null;

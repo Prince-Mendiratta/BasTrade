@@ -78,6 +78,8 @@ export interface LtpFeedDeps {
   pingIntervalMs?: number;
   /** R3a — no inbound frame for this long → the socket is presumed half-open. Default 30 s. */
   livenessTimeoutMs?: number;
+  /** R3a review H1 — an upgrade not answered within this (ms) is a failed attempt. Default 10 s. */
+  handshakeTimeoutMs?: number;
   /** R3a — consecutive rejected handshakes before onAuthSuspect. Default 2. */
   authSuspectAfter?: number;
   /** R3a — the handshake keeps being rejected (likely a dead token). Called once per episode. */
@@ -132,7 +134,11 @@ export class LtpFeed implements LtpSource, TickSource {
   private readonly pingIntervalMs: number;
   private readonly livenessTimeoutMs: number;
   private readonly authSuspectAfter: number;
+  private readonly handshakeTimeoutMs: number;
   private readonly backoff: Backoff;
+  /** R3a review H1 — ONE first-connect deferred per feed: settled by any open, a failure, a timeout or close(). */
+  private firstOpen: { resolve: () => void; reject: (e: unknown) => void } | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   /** key ("exchangeType:token") → symbol, in subscription order. */
   private keyToSymbol = new Map<string, string>();
   private symbolToKey = new Map<string, string>();
@@ -172,6 +178,7 @@ export class LtpFeed implements LtpSource, TickSource {
     this.pingIntervalMs = Math.max(5, deps.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.livenessTimeoutMs = Math.max(10, deps.livenessTimeoutMs ?? DEFAULT_LIVENESS_MS);
     this.authSuspectAfter = Math.max(1, deps.authSuspectAfter ?? 2);
+    this.handshakeTimeoutMs = Math.max(10, deps.handshakeTimeoutMs ?? 10_000);
     this.backoff = new Backoff({
       baseMs: deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS,
       capMs: deps.maxReconnectDelayMs ?? Math.max(DEFAULT_MAX_RECONNECT_MS, deps.reconnectDelayMs ?? 0),
@@ -188,7 +195,19 @@ export class LtpFeed implements LtpSource, TickSource {
   connect(): Promise<void> {
     this.closed = false;
     this.started = true;
-    return this.open();
+    const p = new Promise<void>((resolve, reject) => {
+      this.firstOpen = { resolve, reject };
+    });
+    this.open();
+    return p;
+  }
+
+  private settleFirst(err?: unknown): void {
+    const f = this.firstOpen;
+    if (!f) return;
+    this.firstOpen = null;
+    if (err === undefined) f.resolve();
+    else f.reject(err);
   }
 
   /**
@@ -311,6 +330,8 @@ export class LtpFeed implements LtpSource, TickSource {
     this.closed = true;
     this.state = "closed";
     this.stopPing();
+    this.clearHandshakeTimer();
+    this.settleFirst(new Error("LtpFeed: closed before the first connection opened"));
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -333,95 +354,109 @@ export class LtpFeed implements LtpSource, TickSource {
     }
   }
 
-  /** Internal connect used by both the initial connect() and reconnect (no closed reset). */
-  private open(): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      // A reconnect may have raced with close(); bail if we have since been closed.
-      if (this.closed) {
-        resolve();
-        return;
-      }
-      this.state = "connecting";
-      const ws = new WebSocket(this.url, {
-        headers: {
-          // Raw jwt, NO "Bearer" prefix (research §6).
-          Authorization: this.auth.jwtToken,
-          "x-api-key": this.deps.apiKey,
-          "x-client-code": this.deps.clientCode,
-          "x-feed-token": this.auth.feedToken,
-        },
-      });
-      this.ws = ws;
-      let settled = false;
+  /**
+   * Internal connect used by both the initial connect() and reconnect (no closed reset). The outcome
+   * of the FIRST connection settles connect()'s deferred (review H1): an open resolves it — whichever
+   * socket opens; a failure, a handshake timeout or close() rejects it. Later attempts never block.
+   */
+  private open(): void {
+    // A reconnect may have raced with close(); bail if we have since been closed.
+    if (this.closed) return;
+    this.state = "connecting";
+    const ws = new WebSocket(this.url, {
+      headers: {
+        // Raw jwt, NO "Bearer" prefix (research §6).
+        Authorization: this.auth.jwtToken,
+        "x-api-key": this.deps.apiKey,
+        "x-client-code": this.deps.clientCode,
+        "x-feed-token": this.auth.feedToken,
+      },
+    });
+    this.ws = ws;
+    // R3a review H1 — an upgrade the server never answers must not stay "connecting" forever.
+    this.clearHandshakeTimer();
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws !== ws || this.state !== "connecting") return;
+      const err = new Error(`LtpFeed: handshake timeout after ${this.handshakeTimeoutMs} ms`);
+      this.lastError = err.message;
+      this.rejections = 0;
+      this.detach();
+      this.settleFirst(err);
+      this.scheduleReconnect();
+    }, this.handshakeTimeoutMs);
+    (this.handshakeTimer as { unref?: () => void }).unref?.();
 
-      ws.on("open", () => {
-        if (this.ws !== ws) return;
-        this.state = "open";
-        this.openSince = this.now();
-        this.lastError = null;
-        this.rejections = 0;
-        this.authSuspect = false;
-        this.backoff.reset();
-        this.lastInboundAt = this.now();
-        this.sendSubscription(1, this.subs);
-        this.startPing();
-        if (this.openedOnce) {
-          this.reconnects += 1;
+    ws.on("open", () => {
+      if (this.ws !== ws) return;
+      this.clearHandshakeTimer();
+      this.state = "open";
+      this.openSince = this.now();
+      this.lastError = null;
+      this.rejections = 0;
+      this.authSuspect = false;
+      this.backoff.reset();
+      this.lastInboundAt = this.now();
+      this.sendSubscription(1, this.subs);
+      this.startPing();
+      if (this.openedOnce) {
+        this.reconnects += 1;
+        try {
+          this.deps.onReconnect?.();
+        } catch {
+          /* a hook must not break the feed */
+        }
+      }
+      this.openedOnce = true;
+      this.settleFirst();
+    });
+
+    ws.on("message", (data: WebSocket.RawData) => {
+      if (this.ws !== ws) return;
+      this.lastInboundAt = this.now();
+      this.onMessage(data);
+    });
+    ws.on("pong", () => {
+      if (this.ws === ws) this.lastInboundAt = this.now();
+    });
+
+    ws.on("close", () => {
+      if (this.ws !== ws) return; // a replaced socket (hot-swap / forced reconnect)
+      this.clearHandshakeTimer();
+      this.stopPing();
+      this.ws = null;
+      // Unintentional drop → reconnect + re-subscribe.
+      if (!this.closed) this.scheduleReconnect();
+    });
+
+    ws.on("error", (err) => {
+      if (this.ws !== ws) return;
+      const msg = errorText(err);
+      this.lastError = msg;
+      if (HANDSHAKE_REJECTED_RE.test(msg)) {
+        this.rejections += 1;
+        if (this.rejections >= this.authSuspectAfter && !this.authSuspect) {
+          this.authSuspect = true;
           try {
-            this.deps.onReconnect?.();
+            this.deps.onAuthSuspect?.(msg);
           } catch {
             /* a hook must not break the feed */
           }
         }
-        this.openedOnce = true;
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      });
-
-      ws.on("message", (data: WebSocket.RawData) => {
-        if (this.ws !== ws) return;
-        this.lastInboundAt = this.now();
-        this.onMessage(data);
-      });
-      ws.on("pong", () => {
-        if (this.ws === ws) this.lastInboundAt = this.now();
-      });
-
-      ws.on("close", () => {
-        if (this.ws !== ws) return; // a replaced socket (hot-swap / forced reconnect)
-        this.stopPing();
-        this.ws = null;
-        // Unintentional drop → reconnect + re-subscribe.
-        if (!this.closed) this.scheduleReconnect();
-      });
-
-      ws.on("error", (err) => {
-        if (this.ws !== ws) return;
-        const msg = errorText(err);
-        this.lastError = msg;
-        if (HANDSHAKE_REJECTED_RE.test(msg)) {
-          this.rejections += 1;
-          if (this.rejections >= this.authSuspectAfter && !this.authSuspect) {
-            this.authSuspect = true;
-            try {
-              this.deps.onAuthSuspect?.(msg);
-            } catch {
-              /* a hook must not break the feed */
-            }
-          }
-        } else {
-          this.rejections = 0;
-        }
-        // Surface the FIRST connect failure to the caller; later errors trigger reconnect
-        // via the close handler.
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      });
+      } else {
+        this.rejections = 0;
+      }
+      // Surface the FIRST connect failure to the caller; later errors trigger reconnect via the close
+      // handler (the feed keeps retrying in the background either way).
+      this.settleFirst(err);
     });
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
 
   /** Detach the current socket (its events are ignored from now on) and terminate it. */
@@ -450,7 +485,7 @@ export class LtpFeed implements LtpSource, TickSource {
       this.waitForSession();
       return;
     }
-    this.open().catch(() => this.scheduleReconnect());
+    this.open();
   }
 
   private sendSubscription(action: 0 | 1, list: readonly FeedSubscription[]): void {
@@ -548,7 +583,7 @@ export class LtpFeed implements LtpSource, TickSource {
         this.waitForSession();
         return;
       }
-      this.open().catch(() => this.scheduleReconnect());
+      this.open();
     }, this.deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS);
     (this.reconnectTimer as { unref?: () => void }).unref?.();
   }
@@ -578,9 +613,8 @@ export class LtpFeed implements LtpSource, TickSource {
       this.reconnectTimer = null;
       if (this.closed) return;
       // open() re-runs the handshake → subscribe (re-subscription). It does NOT reset the
-      // `closed` flag, so a concurrent close() wins. Swallow the reject; the close handler
-      // will schedule another attempt.
-      this.open().catch(() => this.scheduleReconnect());
+      // `closed` flag, so a concurrent close() wins; a failure schedules the next attempt.
+      this.open();
     }, delay);
   }
 }

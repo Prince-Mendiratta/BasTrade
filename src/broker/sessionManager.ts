@@ -49,6 +49,8 @@ export interface SessionManagerDeps {
   noSessionAlertAt?: string;
   /** No auto-mint (or no_session alert) at or after this IST time. Default 15:30. */
   dayEndAt?: string;
+  /** R3a review H1 — P1 session_mint_stuck when one login stays in flight longer (ms). Default 30 s. */
+  mintStuckMs?: number;
 }
 
 export interface SessionStatus {
@@ -75,6 +77,8 @@ export class SessionManager {
   private readonly backoff: Backoff;
 
   private inflight: Promise<AngelSession> | null = null;
+  private mintStartedAt = 0;
+  private stuckAlerted = false;
   private lastMintAt: number | null = null;
   private nextAttemptAt = 0;
   /** A re-mint is owed (refused by the cooldown, or the login failed): tick() retries it. */
@@ -131,6 +135,8 @@ export class SessionManager {
   /** Log in, persist, hot-swap. Single-flight: a call while one runs joins it. */
   mint(reason: MintReason): Promise<AngelSession> {
     if (this.inflight) return this.inflight;
+    this.mintStartedAt = this.now().getTime();
+    this.stuckAlerted = false;
     const p = this.doMint(reason).finally(() => {
       if (this.inflight === p) this.inflight = null;
     });
@@ -173,10 +179,15 @@ export class SessionManager {
       }
     }
     log.info("session_minted", { reason });
-    try {
-      await this.deps.onSession?.(session, reason);
-    } catch (e) {
+    // R3a review H1 — the persisted row IS the mint. The socket hot-swap runs DETACHED: a handshake
+    // that hangs must never keep the mint (and so every live entry) in flight.
+    const swapFailed = (e: unknown): void =>
       log.error("session_swap_failed", { reason, message: e instanceof Error ? e.message : String(e) });
+    try {
+      const r = this.deps.onSession?.(session, reason);
+      if (r && typeof (r as Promise<void>).then === "function") (r as Promise<void>).then(undefined, swapFailed);
+    } catch (e) {
+      swapFailed(e);
     }
     return session;
   }
@@ -229,7 +240,16 @@ export class SessionManager {
 
   /** The scheduler step (auto-mint, owed re-mint, the 09:10 alarm). start() runs it on a timer. */
   async tick(): Promise<void> {
-    if (this.ticking || this.inflight) return;
+    if (this.inflight) {
+      const stuckMs = this.deps.mintStuckMs ?? 30_000;
+      const ms = this.now().getTime() - this.mintStartedAt;
+      if (!this.stuckAlerted && ms > stuckMs) {
+        this.stuckAlerted = true;
+        this.alert("session_mint_stuck", { ms });
+      }
+      return;
+    }
+    if (this.ticking) return;
     this.ticking = true;
     try {
       this.rollDay();

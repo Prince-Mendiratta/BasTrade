@@ -30,10 +30,10 @@ import { getLogger } from "../observability/logger.ts";
 export type FeedStream = "ltp" | "orders";
 
 type FeedTuning = Partial<
-  Pick<LtpFeedDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "livenessTimeoutMs" | "maxStalenessMs" | "tickSampleEvery" | "authSuspectAfter">
+  Pick<LtpFeedDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "livenessTimeoutMs" | "maxStalenessMs" | "tickSampleEvery" | "authSuspectAfter" | "handshakeTimeoutMs">
 >;
 type OrderTuning = Partial<
-  Pick<WSOrderUpdatesDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "staleTimeoutMs" | "authSuspectAfter">
+  Pick<WSOrderUpdatesDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "staleTimeoutMs" | "authSuspectAfter" | "handshakeTimeoutMs">
 >;
 
 export interface FeedManagerDeps {

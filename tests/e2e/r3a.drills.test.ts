@@ -425,4 +425,39 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
     }
     stopTicks = () => {};
   });
+
+  it("H1 — a hung LTP handshake during Generate Session: the route answers, the session is usable, the alert waits on the price", async () => {
+    const hole = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, open() {} } });
+    try {
+      core = new Core({
+        angel: { apiKey: "k", clientCode: "C1", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl, wsUrl: `ws://127.0.0.1:${hole.port}/` },
+        feeds: {
+          liveReadiness: true,
+          liveFreshTickMs: 5_000,
+          marketOpen: () => true,
+          watchdogIntervalMs: 0,
+          subscriptionPollMs: 0,
+          feedOptions: { reconnectDelayMs: 50, maxReconnectDelayMs: 100, handshakeTimeoutMs: 200 },
+          orderUpdateOptions: { reconnectDelayMs: 10, maxReconnectDelayMs: 60, handshakeTimeoutMs: 200 },
+        },
+      });
+      const c = core;
+      await c.loginDashboard();
+      const t0 = performance.now();
+      await c.generateSession();
+      expect(performance.now() - t0).toBeLessThan(3_000);
+      expect(c.wired.sessionManager.isUsable()).toBe(true);
+      expect(auditRepo.getAll(c.db).some((r) => (r.reason ?? "").startsWith("ltp_feed_failed"))).toBe(true);
+      // A second click while the LTP socket still cannot connect is bounded as well (never stuck).
+      const t1 = performance.now();
+      await c.generateSession();
+      expect(performance.now() - t1).toBeLessThan(3_000);
+      await c.confirmCapital();
+      await waitFor(() => c.wired.feedManager.orderStreamReady(), 3000, "the order-update socket");
+      expect(await c.wired.ensureLiveEntriesReady("RELIANCE")).toEqual({ ready: false, reason: "ltp_unhealthy" });
+      invariants(c);
+    } finally {
+      hole.stop(true);
+    }
+  });
 });
