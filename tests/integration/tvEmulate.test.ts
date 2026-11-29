@@ -16,7 +16,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
@@ -113,7 +113,14 @@ beforeEach(() => {
   seed(db);
   broker.setLtp("RELIANCE", 1245.25);
   tracer = new TraceRecorder({ db, flushIntervalMs: 0 });
-  appInstance = createApp({ broker, db, now: () => NOW, tracer, auth: { password: PASSWORD, sessionSecret: "sess" } });
+  appInstance = createApp({
+    broker,
+    db,
+    now: () => NOW,
+    tracer,
+    auth: { password: PASSWORD, sessionSecret: "sess" },
+    instance: "test",
+  });
   received = [];
   lines = [];
 });
@@ -156,6 +163,12 @@ describe("parseArgs", () => {
   it("requires exactly one mode", () => {
     expect(() => parseArgs(["--symbol", "SBIN"])).toThrow(UsageError);
     expect(() => parseArgs(["--one", "--duplicate"])).toThrow(UsageError);
+  });
+
+  it("M1: --speed / --sides outside --csv are rejected, not silently ignored", () => {
+    expect(() => parseArgs(["--one", "--speed", "2"])).toThrow(UsageError);
+    expect(() => parseArgs(["--duplicate", "--sides", "long"])).toThrow(/--csv/);
+    expect(parseArgs(["--one", "--dry-run"]).dryRun).toBe(true); // --dry-run is honoured in every mode
   });
 
   it("rejects a bad action / price / speed", () => {
@@ -222,7 +235,7 @@ describe("--one", () => {
 
   it("fails (non-ok) when the response exceeds the latency budget", async () => {
     const slowFetch = (async (input: string | URL | Request) => {
-      if (String(input).endsWith("/health")) return Response.json({ ok: true, service: "bastrade" });
+      if (String(input).endsWith("/health")) return Response.json({ ok: true, service: "bastrade", instance: "test" });
       await new Promise((r) => setTimeout(r, 60));
       return Response.json({ ok: true, decision: "PLACE" }, { headers: { "x-trace-id": "T1" } });
     }) as unknown as typeof fetch;
@@ -280,6 +293,41 @@ describe("other modes", () => {
     expect(broker.getOrders()).toEqual([]);
   });
 
+  it("M1: --one --dry-run prints the body and contacts nothing (not even /health)", async () => {
+    const calls: string[] = [];
+    const f = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return Response.json({});
+    }) as unknown as typeof fetch;
+    for (const mode of ["one", "duplicate", "bad-secret", "text-plain"] as const) {
+      const report = await runEmulator(opts({ mode, dryRun: true }), deps({ fetch: f }));
+      expect(report.ok).toBe(true);
+      expect(report.sends).toEqual([]);
+      expect(report.planned.length).toBe(mode === "duplicate" ? 2 : 1);
+    }
+    expect(calls).toEqual([]);
+    expect(received).toEqual([]);
+    expect(lines.join("\n")).toContain("DRY RUN");
+    noSecretPrinted();
+  });
+
+  it("nit: a secret of ANY length is scrubbed from output (even 2 chars)", async () => {
+    const f = join(tmp, "short-secret.txt");
+    writeFileSync(f, "Zq\n");
+    await runEmulator(opts({ secretFile: f }), deps({ env: {} }));
+    expect(received.length).toBe(1);
+    for (const l of lines) expect(l).not.toContain("Zq");
+  });
+
+  it('nit: a secret containing " or \\ is refused (it would break the JSON body)', async () => {
+    for (const bad of ['ab"cd', "ab\\cd"]) {
+      const f = join(tmp, "bad-secret.txt");
+      writeFileSync(f, bad);
+      await expect(runEmulator(opts({ secretFile: f }), deps({ env: {} }))).rejects.toThrow(/must not contain/);
+    }
+    expect(received).toEqual([]);
+  });
+
   it("--text-plain --action SELL uses Condition 4's message", async () => {
     await runEmulator(opts({ mode: "text-plain", action: "SELL" }), deps({ env: {} }));
     expect(received[0]!.body).toContain("SELL CONFIRMED | RELIANCE");
@@ -334,30 +382,67 @@ describe("--csv", () => {
     // First alert PLACEs; the SELL is skipped position_exists (one position per symbol).
     expect(report.sends[0]!.json).toMatchObject({ decision: "PLACE" });
     expect(report.sends[1]!.json).toMatchObject({ decision: "SKIP", reason: "position_exists" });
+    // M3 — an end-of-run summary.
+    expect(report.summary).toEqual({ placed: 1, skipped: { position_exists: 1 }, errors: 0 });
+    expect(report.warnings).toEqual([]);
+    const out = lines.join("\n");
+    expect(out).toMatch(/PLACE 1/);
+    expect(out).toMatch(/position_exists 1/);
     noSecretPrinted();
+  });
+
+  it("M3: a replay that is ALL skips does not look like a clean success", async () => {
+    const report = await runEmulator(
+      { ...opts({ symbol: "NOTCONFIGURED" }), mode: "csv", csv: csvFile(), speed: Number.POSITIVE_INFINITY },
+      deps(),
+    );
+    expect(report.sends.length).toBe(2);
+    expect(report.summary).toEqual({ placed: 0, skipped: { symbol_not_allowed: 2 }, errors: 0 });
+    expect(report.warnings.length).toBeGreaterThan(0);
+    const out = lines.join("\n");
+    expect(out).toContain("WARNING");
+    expect(lines[lines.length - 1]).not.toContain("OK");
   });
 });
 
 describe("safety", () => {
-  const spy = (): { calls: string[]; fetch: typeof fetch } => {
-    const calls: string[] = [];
-    const f = (async (input: string | URL | Request) => {
+  /** A fetch stub: records EVERY call (incl. /health) and answers /health with `healthBody`. */
+  const spy = (healthBody: unknown = { ok: true, service: "bastrade", instance: "test" }) => {
+    const calls: { url: string; method: string; redirect: string | undefined }[] = [];
+    const f = (async (input: string | URL | Request, init?: RequestInit) => {
       const u = String(input instanceof Request ? input.url : input);
-      if (u.endsWith("/health")) return Response.json({ ok: true, service: "bastrade" });
-      calls.push(u);
+      calls.push({ url: u, method: init?.method ?? "GET", redirect: init?.redirect });
+      if (u.endsWith("/health")) return Response.json(healthBody);
       return Response.json({ ok: true, decision: "SKIP", reason: "outside_hours" }, { headers: { "x-trace-id": "T" } });
     }) as unknown as typeof fetch;
-    return { calls, fetch: f };
+    return { calls, posts: () => calls.filter((c) => c.method === "POST"), fetch: f };
   };
 
-  for (const prodUrl of [
+  // ── B3 layer 1: the address guard (normalised host + DNS + local interfaces) ──────────────
+  const localV4 = Object.values(networkInterfaces())
+    .flat()
+    .filter((a): a is NonNullable<typeof a> => !!a && a.family === "IPv4")
+    .map((a) => a.address);
+  const PROD_URLS = [
     "https://bastrade.princem.si/webhook",
     "https://BASTRADE.princem.si:443/webhook",
+    "https://bastrade.princem.si./webhook", // trailing dot
     "http://20.219.30.202/webhook",
-    "http://127.0.0.1:8080/webhook", // the production core daemon's loopback bind
+    "http://[::ffff:20.219.30.202]/webhook", // IPv4-mapped IPv6
+    "http://127.0.0.1:8080/webhook", // the production core daemon listens on *:8080
+    "http://127.0.0.2:8080/webhook", // all of 127/8 is loopback
     "http://localhost:8080/webhook",
-  ]) {
-    it(`refuses ${prodUrl} without --i-know-this-is-prod (nothing sent)`, async () => {
+    "http://localhost.:8080/webhook",
+    "http://[::1]:8080/webhook",
+    "http://[::ffff:127.0.0.1]:8080/webhook",
+    "http://0.0.0.0:8080/webhook",
+    "http://[::]:8080/webhook",
+    "https://127.0.0.1/webhook", // local :443 is Caddy, the public front
+    `http://${hostname()}:8080/webhook`, // this machine's own name
+    ...localV4.map((a) => `http://${a}:8080/webhook`), // every interface (eth0, docker bridges, …)
+  ];
+  for (const prodUrl of PROD_URLS) {
+    it(`B3: refuses ${prodUrl} without --i-know-this-is-prod (nothing contacted)`, async () => {
       const s = spy();
       await expect(runEmulator(opts({ url: prodUrl }), deps({ fetch: s.fetch }))).rejects.toThrow(
         /--i-know-this-is-prod/,
@@ -366,32 +451,61 @@ describe("safety", () => {
     });
   }
 
-  it("sends to production only with --i-know-this-is-prod", async () => {
-    const s = spy();
+  // ── B3 layer 2: identity allowlist via /health `instance` ─────────────────────────────────
+  for (const [label, body] of [
+    ["no instance field (today's live core)", { ok: true, service: "bastrade" }],
+    ['instance "prod"', { ok: true, service: "bastrade", instance: "prod" }],
+    ["an unknown instance", { ok: true, service: "bastrade", instance: "staging" }],
+  ] as const) {
+    it(`B3: refuses a target whose /health reports ${label} — nothing POSTed`, async () => {
+      const s = spy(body);
+      await expect(runEmulator(opts({ url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: s.fetch }))).rejects.toThrow(
+        /instance/,
+      );
+      expect(s.posts()).toEqual([]);
+    });
+  }
+
+  it('B3: sends to a non-prod-address target that reports instance "dev"', async () => {
+    const s = spy({ ok: true, service: "bastrade", instance: "dev" });
+    const report = await runEmulator(opts({ url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: s.fetch }));
+    expect(report.ok).toBe(true);
+    expect(s.posts().length).toBe(1);
+  });
+
+  it("sends to production only with --i-know-this-is-prod (and still requires service=bastrade)", async () => {
+    const s = spy({ ok: true, service: "bastrade", instance: "prod" });
     const report = await runEmulator(
       opts({ url: "https://bastrade.princem.si/webhook", iKnowThisIsProd: true }),
       deps({ fetch: s.fetch }),
     );
     expect(report.ok).toBe(true);
-    expect(s.calls).toEqual(["https://bastrade.princem.si/webhook"]);
+    expect(s.posts().map((c) => c.url)).toEqual(["https://bastrade.princem.si/webhook"]);
+
+    const other = spy({ hello: "world" });
+    await expect(
+      runEmulator(opts({ url: "https://bastrade.princem.si/webhook", iKnowThisIsProd: true }), deps({ fetch: other.fetch })),
+    ).rejects.toThrow(/not a BasTrade server/);
+    expect(other.posts()).toEqual([]);
   });
 
   it("refuses a target whose /health is not BasTrade (wrong port / unrelated service) — nothing POSTed", async () => {
-    const posts: string[] = [];
-    const other = (async (input: string | URL | Request, init?: RequestInit) => {
-      if ((init?.method ?? "GET") === "POST") posts.push(String(input));
-      return new Response("<!doctype html><title>something else</title>", { status: 200 });
-    }) as unknown as typeof fetch;
-    await expect(runEmulator(opts({ url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: other }))).rejects.toThrow(
+    const s = spy("<!doctype html>");
+    await expect(runEmulator(opts({ url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: s.fetch }))).rejects.toThrow(
       /not a BasTrade server/,
     );
-    expect(posts).toEqual([]);
+    expect(s.posts()).toEqual([]);
   });
 
   it("refuses an unreachable target before sending", async () => {
-    await expect(runEmulator(opts({ url: "http://127.0.0.1:1/webhook" }), deps())).rejects.toThrow(
-      /not a BasTrade server|unreachable/,
-    );
+    await expect(runEmulator(opts({ url: "http://127.0.0.1:1/webhook" }), deps())).rejects.toThrow(/unreachable/);
+  });
+
+  it("B2: every fetch uses redirect: manual", async () => {
+    const s = spy();
+    await runEmulator(opts({ follow: true, url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: s.fetch }));
+    expect(s.calls.length).toBeGreaterThan(2);
+    for (const c of s.calls) expect(c.redirect).toBe("manual");
   });
 
   it("the default URL is not the production core port", () => {
@@ -399,7 +513,7 @@ describe("safety", () => {
     expect(new URL(o.url).port).not.toBe("8080");
   });
 
-  it("--dry-run to a production URL is allowed (nothing is sent)", async () => {
+  it("--dry-run to a production URL is allowed (nothing is contacted)", async () => {
     const s = spy();
     const f = join(tmp, "one.csv");
     writeFileSync(f, "Trade #,Type,Date/Time,Price INR,Quantity\n1,Entry long,2026-05-23 10:00,100,1\n");
@@ -409,5 +523,97 @@ describe("safety", () => {
     );
     expect(report.ok).toBe(true);
     expect(s.calls).toEqual([]);
+  });
+});
+
+// ── B2 / M2 with REAL listeners: a redirector in front of a sink ───────────────────────────────
+describe("redirects and the --follow origin (real 127.0.0.1 listeners)", () => {
+  let sink: ReturnType<typeof Bun.serve>;
+  let sinkHits: string[];
+  let redirector: ReturnType<typeof Bun.serve> | undefined;
+
+  beforeEach(() => {
+    sinkHits = [];
+    sink = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0, // the OS picks a free ephemeral port
+      async fetch(req) {
+        sinkHits.push(`${req.method} ${new URL(req.url).pathname} ${await req.text()}`);
+        return Response.json({ ok: true, service: "bastrade", instance: "test", decision: "PLACE" });
+      },
+    });
+  });
+  afterEach(() => {
+    sink.stop(true);
+    redirector?.stop(true);
+    redirector = undefined;
+  });
+
+  /** A listener that answers some paths itself and 307s the rest to the sink. */
+  function startRedirector(own: (path: string) => Response | null): string {
+    redirector = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        return own(path) ?? new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${sink.port}${path}` } });
+      },
+    });
+    return `http://127.0.0.1:${redirector.port}/webhook`;
+  }
+
+  it("B2: a redirected /health is a hard failure — the sink receives nothing", async () => {
+    const target = startRedirector(() => null);
+    await expect(runEmulator(opts({ url: target }), deps())).rejects.toThrow(/redirected; nothing sent/);
+    expect(sinkHits).toEqual([]);
+  });
+
+  it("B2: a redirected webhook POST is NOT followed — the secret never reaches the sink", async () => {
+    const target = startRedirector((p) => (p === "/health" ? Response.json({ service: "bastrade", instance: "test" }) : null));
+    const report = await runEmulator(opts({ url: target }), deps());
+    expect(report.ok).toBe(false);
+    expect(report.failures.join(" ")).toMatch(/redirected/);
+    expect(sinkHits).toEqual([]);
+    noSecretPrinted();
+  });
+
+  it("B2/M2: a redirected /api/login is NOT followed — the password never reaches the sink", async () => {
+    const target = startRedirector((p) =>
+      p === "/health"
+        ? Response.json({ service: "bastrade", instance: "test" })
+        : p === "/webhook"
+          ? Response.json({ ok: true, decision: "PLACE" }, { headers: { "x-trace-id": "01TRACE" } })
+          : null,
+    );
+    const report = await runEmulator(opts({ url: target, follow: true }), deps());
+    expect(report.ok).toBe(false);
+    expect(report.failures.join(" ")).toMatch(/redirected/);
+    expect(sinkHits).toEqual([]);
+    expect(lines.join("\n")).not.toContain(PASSWORD);
+  });
+
+  it("M2: --core-url that is not a (non-prod) BasTrade is refused BEFORE any alert is sent", async () => {
+    const notBastrade = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("hello") });
+    try {
+      await expect(
+        runEmulator(opts({ follow: true, coreUrl: `http://127.0.0.1:${notBastrade.port}` }), deps()),
+      ).rejects.toThrow(/not a BasTrade server/);
+      expect(received).toEqual([]);
+    } finally {
+      notBastrade.stop(true);
+    }
+  });
+
+  it("M2: --core-url pointing at production is refused without --i-know-this-is-prod", async () => {
+    // A STUB fetch: even a regressed emulator must never be able to reach the real core on :8080.
+    const calls: string[] = [];
+    const stub = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return Response.json({ ok: true, service: "bastrade", instance: "test" });
+    }) as unknown as typeof fetch;
+    await expect(
+      runEmulator(opts({ follow: true, coreUrl: "http://127.0.0.1:8080" }), deps({ fetch: stub })),
+    ).rejects.toThrow(/--i-know-this-is-prod/);
+    expect(calls).toEqual([]);
   });
 });

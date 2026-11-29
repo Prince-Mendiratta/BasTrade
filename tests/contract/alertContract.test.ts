@@ -242,7 +242,20 @@ describe("through createApp", () => {
       expect(titles.some((t) => t?.includes("Breakdown Retest Confirmed"))).toBe(true); // Condition 4
     });
 
-    it("KNOWN GAP (pinned): every current Pine message is plain text → invalid_json, no order", async () => {
+    it("KNOWN GAP B1 (pinned): script.pine is a strategy(), so its alertcondition()s cannot raise alerts at all", () => {
+      // TradingView ignores alertcondition() in a strategy script: Condition 3 / Condition 4 never
+      // appear in the alert dialog. The alert source is being decided (setup doc banner). When the
+      // trader's script changes (an indicator() twin, or alert() calls), update this test.
+      const code = pine
+        .split("\n")
+        .filter((l) => !/^\s*\/\//.test(l))
+        .join("\n");
+      expect(code).toMatch(/^\s*strategy\s*\(/m);
+      expect(code).not.toMatch(/^\s*indicator\s*\(/m);
+      expect(messages.filter((m) => m.kind === "alertcondition").length).toBeGreaterThan(0);
+    });
+
+    it("KNOWN GAP (pinned): every current Pine message is ALSO plain text → invalid_json, no order", async () => {
       for (const m of messages) {
         const rendered = renderTvTemplate(m.message, {
           ticker: "RELIANCE",
@@ -269,6 +282,27 @@ describe("through createApp", () => {
       expect(doc.toLowerCase()).toContain("once per bar close");
       expect(doc.toLowerCase()).toContain("order fills"); // the never-use-strategy-fills warning
       expect(doc).toContain(SECRET_PLACEHOLDER);
+    });
+
+    it("B1: the setup doc carries the PENDING alert-source banner at the top", () => {
+      const doc = readFileSync(join(ROOT, "docs", "specs", "tradingview-alert-setup.md"), "utf8");
+      const head = doc.split("\n").slice(0, 12).join("\n");
+      expect(head).toContain("PENDING");
+      expect(head).toMatch(/strategy/i);
+    });
+
+    it("nits: the doc warns about secret characters and exact ticker matching", () => {
+      const doc = readFileSync(join(ROOT, "docs", "specs", "tradingview-alert-setup.md"), "utf8");
+      expect(doc).toMatch(/must not contain[^\n]*`"`[^\n]*`\\`/);
+      expect(doc).toContain("M&M");
+      expect(doc).toContain("M_M");
+    });
+
+    it("nit: no doc or example puts a secret / password inline on the command line", () => {
+      for (const f of ["docs/specs/tradingview-alert-setup.md", "README.md", "scripts/tv-emulate.ts"]) {
+        const text = readFileSync(join(ROOT, f), "utf8");
+        expect(text).not.toMatch(/\b(TV_EMULATE_SECRET|CORE_DASHBOARD_PASSWORD|DASHBOARD_PASSWORD)=[^\s$]/);
+      }
     });
   });
 
