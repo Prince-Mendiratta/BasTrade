@@ -15,6 +15,7 @@ import { describe, it, expect } from "bun:test";
 import { hostname, networkInterfaces } from "node:os";
 import WsClient, { WebSocketServer } from "ws";
 import { blockedInTests } from "../../src/util/netTarget.ts";
+import { LtpFeed } from "../../src/broker/feed.ts";
 
 const MARK = Symbol.for("bastrade.networkGuard");
 const INNER_FETCH = Symbol.for("bastrade.networkGuard.innerFetch");
@@ -146,6 +147,13 @@ describe("the preloaded guard", () => {
     expect(() => new WsClient("wss://tns.angelone.in/smart-order-update")).toThrow(/Network blocked in tests/);
     expect(() => new WsClient("ws://localhost:8080/")).toThrow(/Network blocked in tests/);
     expect(() => new WsClient(new URL("wss://bastrade.princem.si/"))).toThrow(/Network blocked in tests/);
+  });
+
+  it("SOURCE modules importing ws are guarded too: LtpFeed on its default Angel URL is blocked", async () => {
+    requireGuard();
+    const feed = new LtpFeed({ jwtToken: "j", apiKey: "k", clientCode: "c", feedToken: "f", subscriptions: [], reconnectDelayMs: 60_000 });
+    await expect(feed.connect()).rejects.toThrow("Network blocked in tests: wss://smartapisocket.angelone.in/smart-stream");
+    feed.close();
   });
 
   it("an ephemeral-port loopback HTTP server still works through fetch", async () => {

@@ -61,6 +61,17 @@ bun run dev              # http://localhost:8080/health
 bun test                 # unit + integration + e2e (built TDD)
 ```
 
+Every `bun test` run preloads `tests/setup/networkGuard.ts` (registered in `bunfig.toml`). It
+makes `fetch`, the global `WebSocket` and the `ws` client throw `Network blocked in tests: <url>`
+for any of these:
+
+- production (`bastrade.princem.si`, `20.219.30.202`);
+- Angel One (`*.angelone.in`, `*.angelbroking.com`);
+- the VM's local services: :8080, :80 and :443 on any local address, and :3000 and :8787 on any
+  host.
+
+Tests run their own servers on OS-picked loopback ports, which stay allowed.
+
 ### TradingView alerts and the emulator
 
 The exact text to paste into the TradingView alert dialog lives in

@@ -41,11 +41,19 @@
 // (TradingView's fill time), which is close to — but not exactly — the signal bar's open time.
 
 import { readFileSync } from "node:fs";
-import { networkInterfaces } from "node:os";
 import { isIP } from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { join } from "node:path";
 import { parseTradeList, type SideFilter } from "../src/backtest/ingest.ts";
+import {
+  LOCAL_PROD_PORTS,
+  PROD_IP,
+  effectivePort,
+  isLocalAddress,
+  isProdHost,
+  localInterfaceAddresses,
+  normaliseHost,
+} from "../src/util/netTarget.ts";
 
 // ── The contract ─────────────────────────────────────────────────────────────────────────────
 
@@ -311,50 +319,15 @@ export function parseArgs(argv: readonly string[]): EmulatorOptions {
 
 // ── Safety layer 1: the address guard ────────────────────────────────────────────────────────
 //
-// Production on the VM is reachable far beyond "localhost:8080": the core listens on *:8080, so
-// every loopback address, every interface address (eth0, docker bridges, tailscale…) and the
+// Production on the VM is reachable far beyond "localhost:8080": the core listened on *:8080 (it now
+// binds 127.0.0.1 via BIND_HOST, but the guard stays address-based), so every loopback address, every
+// interface address (eth0, docker bridges, tailscale…) and the
 // machine's own hostname reach it; Caddy fronts it on :80/:443. We normalise the hostname,
 // resolve it, and treat the target as production if ANY address is local on a production port,
 // or is the static IP, or the host is the public name.
 
-const PROD_HOST = "bastrade.princem.si";
-const PROD_IP = "20.219.30.202";
-/** Ports that reach production when the address is local: the core (*:8080) and Caddy (80/443). */
-const LOCAL_PROD_PORTS = new Set(["8080", "80", "443"]);
-
-/** Lower-case, drop [brackets], trailing dots and %zone, and unwrap IPv4-mapped IPv6. */
-export function normaliseHost(raw: string): string {
-  let h = raw.trim().toLowerCase();
-  if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
-  h = h.replace(/\.+$/, "");
-  h = h.replace(/%.*$/, "");
-  const mapped = /^(?:(?:0{1,4}:){5}|::)ffff:(.+)$/.exec(h);
-  if (mapped) {
-    const tail = mapped[1]!;
-    if (isIP(tail) === 4) return tail;
-    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-    if (hex) {
-      const hi = parseInt(hex[1]!, 16);
-      const lo = parseInt(hex[2]!, 16);
-      return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
-    }
-  }
-  return h;
-}
-
-function localAddresses(): Set<string> {
-  const out = new Set<string>();
-  for (const list of Object.values(networkInterfaces())) {
-    for (const a of list ?? []) out.add(normaliseHost(a.address));
-  }
-  return out;
-}
-
-function isLocalAddress(addr: string, locals: Set<string>): boolean {
-  if (isIP(addr) === 4) return addr.startsWith("127.") || addr === "0.0.0.0" || locals.has(addr);
-  if (isIP(addr) === 6) return addr === "::1" || addr === "::" || /^fe[89ab]/.test(addr) || locals.has(addr);
-  return false;
-}
+// (Normalisation + local-address logic is shared with the test-suite network guard:
+// src/util/netTarget.ts.)
 
 export type Lookup = (host: string) => Promise<string[]>;
 const defaultLookup: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((r) => r.address);
@@ -363,8 +336,8 @@ const defaultLookup: Lookup = async (host) => (await dnsLookup(host, { all: true
 export async function isProductionTarget(raw: string, lookup: Lookup = defaultLookup): Promise<boolean> {
   const u = new URL(raw);
   const host = normaliseHost(u.hostname);
-  if (host === PROD_HOST || host.endsWith(`.${PROD_HOST}`)) return true;
-  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  if (isProdHost(host)) return true;
+  const port = effectivePort(u);
   let addrs: string[];
   if (isIP(host)) addrs = [host];
   else {
@@ -374,7 +347,7 @@ export async function isProductionTarget(raw: string, lookup: Lookup = defaultLo
       throw new Error(`cannot resolve ${host} (${e instanceof Error ? e.message : String(e)}); nothing sent`);
     }
   }
-  const locals = localAddresses();
+  const locals = localInterfaceAddresses();
   return addrs.map(normaliseHost).some((a) => a === PROD_IP || (LOCAL_PROD_PORTS.has(port) && isLocalAddress(a, locals)));
 }
 

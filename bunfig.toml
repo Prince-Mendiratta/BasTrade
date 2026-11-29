@@ -1,3 +1,6 @@
 [test]
 # Core suite only. web/ is the Node dashboard with its own Vitest + Playwright suites (run with npm in web/).
 root = "tests"
+# Suite-wide network safety net: blocks production, Angel One and the VM's local service ports
+# for every test (see tests/setup/networkGuard.ts).
+preload = ["./tests/setup/networkGuard.ts"]
