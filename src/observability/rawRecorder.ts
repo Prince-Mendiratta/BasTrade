@@ -422,6 +422,8 @@ export class RawRecorder {
  */
 export function wrapWithWebhookRecorder(app: App, recorder: RawRecorder, path = "/webhook"): App {
   return {
+    // Every other App member (e.g. the R1 order manager the supervisor shares) is passed through.
+    ...app,
     fetch(req: Request): Promise<Response> {
       if (req.method !== "POST" || new URL(req.url).pathname !== path) return app.fetch(req);
       const recvTsUs = nowUs();

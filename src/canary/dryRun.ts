@@ -31,12 +31,13 @@ export async function runDryRun(o: DryRunOptions): Promise<{ reports: CanaryRepo
   const mock = await startMockAngel(o.mockOptions ?? {});
   const reports: CanaryReport[] = [];
   try {
-    const { rest: loginRest } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => "" });
+    // The in-process mock has no rate limit: no read spacing in a dry run (a live run keeps 1 req/s).
+    const { rest: loginRest } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => "", readMinIntervalMs: 0 });
     const session = await generateSession(loginRest, MOCK_CREDS.clientCode, MOCK_CREDS.mpin, "000000");
     const resolver = buildResolver(mock.scripRows);
     o.log(`[canary] DRY RUN against the in-process mock SmartAPI (${mock.restUrl}); clock pinned to ${DRY_RUN_NOW.toISOString()}`);
     for (const mode of o.modes) {
-      const { rest, captures } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => session.jwtToken });
+      const { rest, captures } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => session.jwtToken, readMinIntervalMs: 0 });
       const report = await runCanary(
         {
           mode,

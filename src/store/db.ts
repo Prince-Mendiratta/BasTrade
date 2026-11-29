@@ -66,6 +66,36 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // v2 Batch A — trace id linkage (positions → async events; audit rows → their flow).
   { table: "positions", column: "trace_id", def: "TEXT" },
   { table: "audit_log", column: "trace_id", def: "TEXT" },
+  // Wave 2 F1 — the contract snapshot on positions, the instrument key on paper orders. All
+  // nullable with no default: pre-F1 rows read as "legacy" (follow-ups re-resolve the symbol).
+  { table: "positions", column: "inst_kind", def: "TEXT" },
+  { table: "positions", column: "inst_underlying", def: "TEXT" },
+  { table: "positions", column: "inst_exchange", def: "TEXT" },
+  { table: "positions", column: "inst_token", def: "TEXT" },
+  { table: "positions", column: "inst_tradingsymbol", def: "TEXT" },
+  { table: "positions", column: "inst_expiry", def: "TEXT" },
+  { table: "positions", column: "inst_lot_size", def: "INTEGER" },
+  { table: "positions", column: "inst_tick_size", def: "REAL" },
+  { table: "paper_orders", column: "exchange", def: "TEXT" },
+  { table: "paper_orders", column: "symboltoken", def: "TEXT" },
+  // Wave 2 R1a — the client ordertag on paper orders (the `orders` table itself is new, so
+  // schema.sql's CREATE TABLE IF NOT EXISTS creates it whole on an old DB).
+  { table: "paper_orders", column: "ordertag", def: "TEXT" },
+  // Wave 2 R1b — the entry order's requested quantity (qty = held quantity after partial fills).
+  { table: "positions", column: "entry_qty", def: "INTEGER" },
+  // Wave 2 R1b — a protect_failed row that can no longer be settled automatically ('stale').
+  { table: "positions", column: "settle_state", def: "TEXT" },
+  // R1 — partial exit fills: each protective leg's executed quantity + average price.
+  { table: "orders", column: "filled_qty", def: "INTEGER" },
+  { table: "orders", column: "avg_price", def: "REAL" },
+  // R1 review 2 — the supervisor's first flat sighting of an open row.
+  { table: "positions", column: "flat_seen_at", def: "TEXT" },
+  // R1 review (part 1, H1) — when the supervisor first saw a leg MISSING from the order book.
+  { table: "positions", column: "leg_missing_at", def: "TEXT" },
+  // R1 re-verify — since when a held position has had no working stop.
+  { table: "positions", column: "naked_since", def: "TEXT" },
+  // R1 last pass (G1b) — the deployed-capital delta a close applied (a re-open reverses it).
+  { table: "positions", column: "close_deployed_delta", def: "REAL" },
 ];
 
 /**
@@ -76,12 +106,25 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
  * CREATE ... IF NOT EXISTS makes this idempotent.
  */
 const INDEX_MIGRATIONS: string[] = [
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
+  // R1 review — the order-id indexes are plain lookups now (a duplicate must never make an ack
+  // throw); the old UNIQUE ones are dropped on existing DBs.
+  "DROP INDEX IF EXISTS idx_positions_entry_order_id",
+  "DROP INDEX IF EXISTS idx_positions_sl_order_id",
+  "DROP INDEX IF EXISTS idx_positions_target_order_id",
+  "CREATE INDEX IF NOT EXISTS idx_positions_entry_order_id_lookup  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS idx_positions_sl_order_id_lookup     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS idx_positions_target_order_id_lookup ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
   // v2 Batch A — trace lookups (trace view joins its position + audit rows by trace id).
   "CREATE INDEX IF NOT EXISTS idx_positions_trace_id ON positions(trace_id) WHERE trace_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS idx_audit_log_trace_id ON audit_log(trace_id) WHERE trace_id IS NOT NULL",
+  // Wave 2 R1a — the flatten_order_id fallback in traceLinkForOrderId (and the reconciler's
+  // settlement) is index-backed like the other order-id lookups.
+  "CREATE INDEX IF NOT EXISTS idx_positions_flatten_order_id ON positions(flatten_order_id) WHERE flatten_order_id IS NOT NULL",
+  // Wave 2 R1b — the R1a unique broker-id index (never released) is replaced by a plain lookup
+  // index: a duplicate id must never make recording an acknowledged order throw.
+  "DROP INDEX IF EXISTS idx_orders_broker_order_id",
+  // Wave 2 R1a — paper order lookup by client tag (after the column is ensured on old DBs).
+  "CREATE INDEX IF NOT EXISTS idx_paper_orders_ordertag ON paper_orders(ordertag) WHERE ordertag IS NOT NULL",
 ];
 
 function migrate(db: Database): void {
@@ -102,8 +145,50 @@ function migrate(db: Database): void {
   }
 }
 
+/** Wave 2 R1b — how long a connection waits on a lock before SQLITE_BUSY (ms). */
+export const BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Wave 2 R1b (R14, pulled forward from R2) — durability + latency pragmas.
+ *   • journal_mode=WAL: a commit appends to the -wal file instead of rewriting a rollback
+ *     journal (one fsync instead of several, readers never block the writer). Persistent: the
+ *     DB file stays in WAL mode. BACKUPS must now copy bastrade.db together with -wal/-shm, or
+ *     use `VACUUM INTO` (see docs/deploy/README.md). closeDb() checkpoints on graceful shutdown.
+ *   • synchronous=FULL: every commit is fsynced — a committed write-ahead order intent survives
+ *     a power loss. DECIDED (lead, 2026-11-29) — keep FULL. Measured on the production VM's disk
+ *     (file DB, 400 iterations): one commit 3.1 ms median / 5.2 ms p95 under WAL+FULL vs
+ *     0.016 ms under WAL+NORMAL (vs 12.6 ms under the old rollback journal); placeEntry 6.7–7.0 ms
+ *     vs 0.10 ms. Why FULL anyway: the ~10–12 ms of pre-POST commits is negligible next to
+ *     TradingView's ~4 s delivery and Angel's REST latency; R2's durable alert inbox needs a
+ *     fsync-durable commit (with NORMAL a power cut could lose an alert we already answered 200
+ *     to); and R2 folds the 3–4 pre-POST commits into one transaction per webhook (→ 1–2 fsyncs).
+ *   • busy_timeout: a second connection (a backup, a CLI) waits instead of failing a money write.
+ * ":memory:" DBs keep their in-memory journal.
+ */
+function applyPragmas(db: Database, path: string): void {
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  if (path !== ":memory:" && path !== "") {
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = FULL");
+  }
+}
+
+/**
+ * Wave 2 R1b — graceful close: fold the WAL back into the main file (TRUNCATE checkpoint) so
+ * a plain copy of the DB file is complete, then close. Never throws.
+ */
+export function closeDb(db: Database): void {
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    /* not in WAL mode, or busy — closing is still correct */
+  }
+  db.close();
+}
+
 export function openDb(path: string): Database {
   const db = new Database(path);
+  applyPragmas(db, path);
   // Safe on an existing DB: schema.sql uses CREATE TABLE IF NOT EXISTS (idempotent).
   db.exec(SCHEMA_SQL);
   // Then bring any pre-existing tables up to the current column set (additive only).

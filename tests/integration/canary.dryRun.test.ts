@@ -105,9 +105,10 @@ describe("runCanary safety paths", () => {
 
   async function setup(mockOpts: Parameters<typeof startMockAngel>[0] = {}, signal?: AbortSignal) {
     mock = await startMockAngel(mockOpts);
-    const { rest: loginRest } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => "" });
+    // The in-process mock has no rate limit (R1's SmartApiRest spaces reads 1 req/s by default).
+    const { rest: loginRest } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => "", readMinIntervalMs: 0 });
     const session = await generateSession(loginRest, MOCK_CREDS.clientCode, MOCK_CREDS.mpin, "123456");
-    const { rest, captures } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => session.jwtToken });
+    const { rest, captures } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => session.jwtToken, readMinIntervalMs: 0 });
     const resolver = buildResolver(mock.scripRows);
     return {
       rest,

@@ -82,8 +82,9 @@ beforeAll(() => {
         });
       }
 
-      // /getPosition / /getOrderBook — empty for the happy-path e2e.
-      if (url.pathname.endsWith("/getPosition") || url.pathname.endsWith("/getOrderBook")) {
+      // /getPosition / /getOrderBook / /getTradeBook — empty for the happy-path e2e. (R1 review:
+      // live entries wait until the order + trade books were read for today's ordertags.)
+      if (url.pathname.endsWith("/getPosition") || url.pathname.endsWith("/getOrderBook") || url.pathname.endsWith("/getTradeBook")) {
         return Response.json({ status: true, message: "SUCCESS", errorcode: "", data: [] });
       }
 
@@ -212,6 +213,8 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
   it("end-to-end: login → session → capital → LTP tick → webhook → fill → SL+target placed → duplicate skipped", async () => {
     // Build the WHOLE app via the production wiring against the mock servers.
     const wired = wireApp({
+      // The post-canary world: Angel's ordertag echo is verified, so the live lane is open.
+      ordertagEcho: { required: true, verified: true },
       dbPath: ":memory:",
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
       angel: {
@@ -393,6 +396,8 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
   // route paper. /api/positions surfaces the active row tagged mode='paper'.
   it("default global paper mode: webhook routes paper (no live placeOrder); tick fills; SL+target route paper", async () => {
     const wired = wireApp({
+      // The post-canary world: Angel's ordertag echo is verified, so the live lane is open.
+      ordertagEcho: { required: true, verified: true },
       dbPath: ":memory:",
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
       angel: {

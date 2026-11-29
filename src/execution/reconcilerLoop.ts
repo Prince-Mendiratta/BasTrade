@@ -40,6 +40,11 @@ export interface ReconcilerLoopDeps {
    */
   reconcileOnce: () => Promise<ReconcileOutcome | void>;
   intervalMs?: number;
+  /**
+   * Wave 2 R1b — a time-varying cadence (e.g. 15 s in market hours, 5 min otherwise). When set it
+   * replaces `intervalMs`; the next delay is computed after every tick.
+   */
+  intervalFor?: (now: Date) => number;
   /** Handler called when reconcileOnce throws. Defaults to console.error. */
   onError?: (e: unknown) => void;
 }
@@ -49,6 +54,18 @@ export interface ReconcilerLoopDeps {
  * one out-of-band tick (for boot priming or operator pokes). Multiple overlapping
  * triggers are coalesced — only ONE reconcile ever runs at a time.
  */
+/**
+ * Wave 2 R1b — the supervisor cadence: every 15 s in NSE market hours (09:00–15:35 IST, Mon–Fri),
+ * every 5 min otherwise.
+ */
+export function supervisorInterval(now: Date): number {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  const day = ist.getUTCDay();
+  const hhmm = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const market = day >= 1 && day <= 5 && hhmm >= 9 * 60 && hhmm <= 15 * 60 + 35;
+  return market ? 15_000 : 5 * 60_000;
+}
+
 export class ReconcilerLoop {
   private readonly intervalMs: number;
   private readonly onError: (e: unknown) => void;
@@ -69,7 +86,12 @@ export class ReconcilerLoop {
 
   /** Begin the periodic loop. Idempotent — a second call while running is a no-op. */
   start(): void {
-    if (this.timer) return;
+    if (this.timer || this.chain) return;
+    if (this.deps.intervalFor) {
+      this.stopped = false;
+      this.scheduleNext();
+      return;
+    }
     this.timer = setInterval(() => {
       // Skip if the previous tick is still running.
       if (this.running) return;
@@ -83,6 +105,37 @@ export class ReconcilerLoop {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.stopped = true;
+    if (this.chain) {
+      clearTimeout(this.chain);
+      this.chain = null;
+    }
+  }
+
+  /** R1b — run a pass now (a feed reconnected: updates may have been missed). Coalesced. */
+  kick(): void {
+    // R1 review 2 (L2) — a kick during a pass is not dropped: the pass reruns once it ends
+    // (the reconnect may have happened after that pass took its snapshot).
+    if (this.running) {
+      this.rerun = true;
+      return;
+    }
+    void this.tick();
+  }
+
+  private rerun = false;
+
+  private chain: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
+
+  private scheduleNext(): void {
+    if (this.stopped || !this.deps.intervalFor) return;
+    const delay = Math.max(1, this.deps.intervalFor(new Date()));
+    this.chain = setTimeout(() => {
+      this.chain = null;
+      const run = this.running ? Promise.resolve() : this.tick();
+      void run.finally(() => this.scheduleNext());
+    }, delay);
   }
 
   /**
@@ -115,6 +168,10 @@ export class ReconcilerLoop {
       this.onError(e);
     } finally {
       this.running = false;
+    }
+    if (this.rerun) {
+      this.rerun = false;
+      await this.tick();
     }
   }
 }

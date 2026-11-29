@@ -28,7 +28,40 @@ export interface SmartApiRestDeps {
   clientLocalIp?: string;
   clientPublicIp?: string;
   macAddress?: string;
+  /**
+   * Wave 2 R1a — hard timeout (ms) for order MUTATIONS (placeOrder / modifyOrder / cancelOrder).
+   * Default 3000. A timed-out order is AMBIGUOUS (it may exist at the broker): the caller resolves
+   * it by ordertag — this client never retries it.
+   */
+  orderTimeoutMs?: number;
+  /** Wave 2 R1a — hard timeout (ms) for every other call (reads, login). Default 5000. */
+  readTimeoutMs?: number;
+  /**
+   * R1 review 2 (H3) — minimum spacing (ms) between calls to the SAME rate-limited read endpoint
+   * (getOrderBook / getTradeBook / getPosition / getHolding: 1 req/s each), shared by every caller
+   * of this client (supervisor, resolver, poller). Default 1000.
+   */
+  readMinIntervalMs?: number;
 }
+
+/** R1 review 2 (H3) — the read endpoints Angel rate-limits to about 1 request per second. */
+const RATE_LIMITED_READS: ReadonlySet<string> = new Set([
+  "/rest/secure/angelbroking/order/v1/getOrderBook",
+  "/rest/secure/angelbroking/order/v1/getTradeBook",
+  "/rest/secure/angelbroking/order/v1/getPosition",
+  "/rest/secure/angelbroking/portfolio/v1/getHolding",
+]);
+
+/** Default hard timeouts (Wave 2 R1a). */
+export const DEFAULT_ORDER_TIMEOUT_MS = 3000;
+export const DEFAULT_READ_TIMEOUT_MS = 5000;
+
+/** Order-mutation endpoints — the ones under the order timeout. */
+const ORDER_MUTATION_PATHS: ReadonlySet<string> = new Set([
+  "/rest/secure/angelbroking/order/v1/placeOrder",
+  "/rest/secure/angelbroking/order/v1/modifyOrder",
+  "/rest/secure/angelbroking/order/v1/cancelOrder",
+]);
 
 /**
  * Thrown when SmartAPI returns a business error: HTTP 200 with `status:false` and an
@@ -45,6 +78,30 @@ export class BrokerError extends Error {
   }
 }
 
+/**
+ * Error codes after which the request MAY have taken effect at the broker: the hard timeout, a
+ * transport failure (reset / refused — we cannot tell which), an unreadable or empty response,
+ * and a gateway 5xx. For an order these mean "outcome unknown": resolve by ordertag, never
+ * re-POST blindly. Everything else (a business `status:false`, a 4xx, a local validation error,
+ * a plain Error) is a DEFINITE failure.
+ */
+const AMBIGUOUS_CODES: ReadonlySet<string> = new Set([
+  "TIMEOUT",
+  "NETWORK",
+  "INVALID_JSON",
+  "EMPTY_RESPONSE",
+  // R1a review M2 — Angel's generic server-side failures ("Something went wrong, please try
+  // after sometime" and kin): the order may have been accepted, so they are NOT a rejection.
+  "AB1004",
+  "AB2000",
+  "AB2001",
+]);
+
+export function isAmbiguousBrokerError(e: unknown): boolean {
+  if (!(e instanceof BrokerError)) return false;
+  return AMBIGUOUS_CODES.has(e.errorcode) || /^HTTP_5\d\d$/.test(e.errorcode);
+}
+
 /** The SmartAPI envelope shape (research §8). `data` varies per endpoint. */
 export interface SmartApiEnvelope<T> {
   status: boolean;
@@ -55,6 +112,8 @@ export interface SmartApiEnvelope<T> {
 
 export class SmartApiRest {
   private readonly fetchImpl: typeof fetch;
+  /** Per-endpoint next allowed send time (ms, performance clock). */
+  private readonly nextSlot = new Map<string, number>();
 
   constructor(private readonly deps: SmartApiRestDeps) {
     this.fetchImpl = deps.fetchImpl ?? fetch;
@@ -65,13 +124,24 @@ export class SmartApiRest {
    * envelope's `data`. Throws BrokerError on `status:false`. `authed` controls whether
    * the Authorization bearer is sent (login itself is unauthed).
    */
-  async post<T>(path: string, body: unknown, opts: { authed?: boolean } = {}): Promise<T> {
+  async post<T>(path: string, body: unknown, opts: { authed?: boolean; timeoutMs?: number } = {}): Promise<T> {
     const authed = opts.authed ?? true;
-    const res = await this.fetchImpl(`${this.deps.baseUrl}${path}`, {
-      method: "POST",
-      headers: this.headers(authed),
-      body: JSON.stringify(body),
-    });
+    await this.rateLimit(path);
+    // Wave 2 R1a — every call has a hard deadline covering the response headers AND the body.
+    // One attempt only: nothing here ever re-sends a request.
+    const timeoutMs = opts.timeoutMs ?? this.timeoutMsFor(path);
+    const signal = AbortSignal.timeout(timeoutMs);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.deps.baseUrl}${path}`, {
+        method: "POST",
+        headers: this.headers(authed),
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (e) {
+      throw transportError(path, e, signal, timeoutMs);
+    }
 
     // Transport-level failure (non-2xx). The SDK swallows these; we surface them.
     if (!res.ok) {
@@ -84,7 +154,9 @@ export class SmartApiRest {
     let parsed: unknown;
     try {
       parsed = await res.json();
-    } catch {
+    } catch (e) {
+      // A body that stalled past the deadline is a TIMEOUT, not a parse error.
+      if (signal.aborted) throw transportError(path, e, signal, timeoutMs);
       throw new BrokerError("INVALID_JSON", `SmartAPI ${path} returned a non-JSON body (HTTP ${res.status})`);
     }
     if (parsed === null || typeof parsed !== "object") {
@@ -98,6 +170,24 @@ export class SmartApiRest {
       );
     }
     return envelope.data;
+  }
+
+  /** Reserve this endpoint's next slot and wait for it (no-op for order mutations / login). */
+  private async rateLimit(path: string): Promise<void> {
+    if (!RATE_LIMITED_READS.has(path)) return;
+    const gap = this.deps.readMinIntervalMs ?? 1000;
+    if (gap <= 0) return;
+    const now = performance.now();
+    const slot = Math.max(now, this.nextSlot.get(path) ?? 0);
+    this.nextSlot.set(path, slot + gap);
+    if (slot > now) await new Promise((r) => setTimeout(r, slot - now));
+  }
+
+  /** The hard timeout applied to `path`: the order timeout for order mutations, else the read timeout. */
+  timeoutMsFor(path: string): number {
+    return ORDER_MUTATION_PATHS.has(path)
+      ? (this.deps.orderTimeoutMs ?? DEFAULT_ORDER_TIMEOUT_MS)
+      : (this.deps.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS);
   }
 
   private headers(authed: boolean): Record<string, string> {
@@ -116,4 +206,13 @@ export class SmartApiRest {
     }
     return h;
   }
+}
+
+/** Map a fetch / body-read rejection to a typed BrokerError: TIMEOUT when our deadline fired, else NETWORK. */
+function transportError(path: string, e: unknown, signal: AbortSignal, timeoutMs: number): BrokerError {
+  if (signal.aborted || (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError"))) {
+    return new BrokerError("TIMEOUT", `SmartAPI ${path} timed out after ${timeoutMs} ms`);
+  }
+  const msg = e instanceof Error ? e.message : String(e);
+  return new BrokerError("NETWORK", `SmartAPI ${path} transport failure: ${msg}`);
 }

@@ -1,0 +1,178 @@
+// The restart-drill invariants (audit 05 §6), checked against the DB and the mock broker's state.
+// Returns human-readable violations; a drill passes when the list is empty.
+//
+//   I1  every broker net position has exactly one DB `open` row with a WORKING stop (or flat)
+//   I2  every working broker order with our tag maps to a DB intent that is a live leg
+//   I3  (inbox — arrives with R2; not applicable yet)
+//   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
+//   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
+//   I6  every stop-loss exit has its lockout row
+//   I7  (R1 review 2) no working exit-side order can close more than its position still holds
+
+import type { Database } from "bun:sqlite";
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
+import { dayStateRepo, lockoutRepo, ordersRepo } from "../../src/store/repositories.ts";
+import type { MockSmartApi } from "./mockSmartApi.ts";
+
+interface Row {
+  id: number;
+  symbol: string;
+  side: string;
+  qty: number;
+  status: string;
+  entry_price: number | null;
+  entry_order_id: string | null;
+  sl_order_id: string | null;
+  target_order_id: string | null;
+  exit_reason: string | null;
+  pnl: number | null;
+  closed_at: string | null;
+}
+
+export function checkInvariants(db: Database, api: MockSmartApi, today: string): string[] {
+  const v: string[] = [];
+  const rows = db.query<Row, []>("SELECT * FROM positions WHERE mode = 'live'").all();
+  const open = rows.filter((r) => r.status === "open");
+  const working = api.working();
+
+  // I1
+  const net = [...api.net().values()].filter((n) => n.qty !== 0);
+  for (const n of net) {
+    const side = n.qty > 0 ? "LONG" : "SHORT";
+    const mine = open.filter((r) => r.symbol === n.symbol && r.side === side);
+    if (mine.length !== 1) {
+      v.push(`I1: broker holds ${n.qty} ${n.symbol}, DB has ${mine.length} open row(s)`);
+      continue;
+    }
+    const r = mine[0]!;
+    // A legitimate partial exit: compare against what the row still HOLDS.
+    const held = r.qty - ordersRepo.exitedQty(db, r.id);
+    if (held !== Math.abs(n.qty)) v.push(`I1: ${n.symbol} broker ${Math.abs(n.qty)} vs row held ${held}`);
+    if (!working.some((o) => o.orderid === r.sl_order_id)) v.push(`I1: position ${r.id} (${n.symbol}) has no working stop`);
+  }
+  for (const r of open) {
+    if (!net.some((n) => n.symbol === r.symbol)) v.push(`I1: open row ${r.id} but the broker is flat on ${r.symbol}`);
+  }
+
+  // I2
+  for (const o of working) {
+    if (!o.ordertag || !parseOrdertag(o.ordertag)) continue;
+    const intent = ordersRepo.getByOrdertag(db, o.ordertag);
+    if (!intent) {
+      v.push(`I2: working ${o.orderid} (${o.ordertag}) has no intent`);
+      continue;
+    }
+    const r = rows.find((x) => x.id === intent.positionId);
+    const live = r && (r.status === "open" || r.status === "pending") && [r.entry_order_id, r.sl_order_id, r.target_order_id].includes(o.orderid);
+    if (!live) v.push(`I2: working ${o.orderid} (${o.ordertag}) is not a live leg`);
+  }
+
+  // I4
+  const day = dayStateRepo.get(db, today);
+  const realized = rows
+    .filter((r) => r.status === "closed" && r.pnl !== null && (r.closed_at ?? "").startsWith(today))
+    .reduce((s, r) => s + r.pnl!, 0);
+  if (Math.abs((day?.realizedPnl ?? 0) - realized) > 1e-6) v.push(`I4: realized ${day?.realizedPnl} vs Σ closed ${realized}`);
+  const deployed = open.reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0); // entry × filled
+  if (Math.abs((day?.deployedCapital ?? 0) - deployed) > 1e-6) v.push(`I4: deployed ${day?.deployedCapital} vs Σ open ${deployed}`);
+
+  // I5
+  const perPos = new Map<number, { E: number; S: number; T: number }>();
+  for (const o of api.orders) {
+    const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+    if (!t) continue;
+    const c = perPos.get(t.seq) ?? { E: 0, S: 0, T: 0 };
+    if (t.role === "E") c.E += 1;
+    if (t.role === "S" && o.status === "open") c.S += 1;
+    if (t.role === "T" && o.status === "open") c.T += 1;
+    perPos.set(t.seq, c);
+  }
+  for (const [id, c] of perPos) {
+    if (c.E > 1) v.push(`I5: position ${id} has ${c.E} entry orders`);
+    if (c.S > 1) v.push(`I5: position ${id} has ${c.S} working stops`);
+    if (c.T > 1) v.push(`I5: position ${id} has ${c.T} working targets`);
+  }
+
+  // I7 — working exit-side remaining qty ≤ the position's held qty
+  for (const o of working) {
+    const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+    if (!t || t.role === "E") continue;
+    const r = rows.find((x) => x.id === t.seq);
+    if (!r) continue;
+    if (t.role === "X") {
+      // An excess flatten: bounded by the entry's executed qty − the row's qty − other X.
+      const e = api.orders.find((x) => x.orderid === r.entry_order_id);
+      const otherX = api.orders
+        .filter((x) => x.orderid !== o.orderid && x.ordertag && parseOrdertag(x.ordertag)?.role === "X" && parseOrdertag(x.ordertag)?.seq === r.id)
+        .reduce((n, x) => n + (x.status === "open" ? x.quantity : x.filled), 0);
+      const room = (e?.filled ?? 0) - r.qty - otherX;
+      if (o.quantity - o.filled > room) v.push(`I7: excess ${o.orderid} can close ${o.quantity - o.filled}, position ${r.id} excess ${room}`);
+      continue;
+    }
+    const held = r.status === "open" ? r.qty - ordersRepo.exitedQty(db, r.id) : 0;
+    const left = o.quantity - o.filled;
+    if (left > held) v.push(`I7: ${o.orderid} (${o.ordertype}) can close ${left}, position ${r.id} holds ${held}`);
+  }
+
+  // I6
+  const locked = new Set(lockoutRepo.listSymbols(db, today));
+  for (const r of rows) {
+    if (r.exit_reason === "stop_loss" && (r.closed_at ?? "").startsWith(today) && !locked.has(r.symbol)) {
+      v.push(`I6: stop-loss exit of ${r.symbol} without a lockout`);
+    }
+  }
+  return v;
+}
+
+/**
+ * I7 for MockBroker-based tests (the OCO-slot model of the central exit-capacity guard): for every
+ * open / pending position, Σ unfilled working STOP qty + Σ flatten ≤ held, and the same for TARGETs
+ * (one stop + one target may coexist as an OCO pair; a flatten consumes both slots).
+ */
+export function checkMockExitQty(db: Database, broker: import("../../src/broker/mock.ts").MockBroker): string[] {
+  const v: string[] = [];
+  const rows = db.query<{ id: number; qty: number; status: string }, []>("SELECT id, qty, status FROM positions WHERE status IN ('open','pending')").all();
+  for (const p of rows) {
+    const exited = ordersRepo.listForPosition(db, p.id).reduce((n, i) => n + (i.role === "E" ? 0 : i.filledQty), 0);
+    // A pending row holds what its entry already filled (e.g. a stop held while unresolved).
+    const entryId = db.query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?").get(p.id)?.e;
+    const entryFilled = entryId && broker.getOrders().some((o) => o.id === entryId) ? broker.filledOf(entryId) : 0;
+    const held = (p.status === "open" ? p.qty : entryFilled) - exited;
+    const slot = { S: 0, T: 0, F: 0 };
+    for (const o of broker.getOrders()) {
+      if (o.status !== "OPEN" || !o.ordertag) continue;
+      const t = parseOrdertag(o.ordertag);
+      if (!t || t.seq !== p.id || t.role === "E" || t.role === "X") continue;
+      // Executed part: what the broker reports, or what our books recorded from the updates.
+      const recorded = ordersRepo.getByOrdertag(db, o.ordertag)?.filledQty ?? 0;
+      const left = o.qty - Math.max(broker.filledOf(o.id), recorded);
+      if (t.role === "S") slot.S += left;
+      else if (t.role === "T") slot.T += left;
+      else slot.F += left;
+    }
+    if (slot.S + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} stop slot ${slot.S} + flatten ${slot.F} > held ${held}`);
+    if (slot.T + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} target slot ${slot.T} + flatten ${slot.F} > held ${held}`);
+  }
+  // I7 for role X (R1 re-verify addendum): Σ excess flattens (working or executed) ≤ the entry's
+  // executed qty − the position's own qty; and no position's exits may execute more than its entry
+  // did (a reverse position). Needs the mock's executed entry qty (skipped when the test drove
+  // the entry by synthetic updates only, i.e. the mock shows 0 executed).
+  const all = db.query<{ id: number; qty: number; status: string; e: string | null }, []>("SELECT id, qty, status, entry_order_id AS e FROM positions").all();
+  for (const p of all) {
+    if (!p.e || !broker.getOrders().some((o) => o.id === p.e)) continue;
+    const entryFilled = broker.filledOf(p.e);
+    if (entryFilled === 0) continue;
+    let x = 0;
+    let executed = 0;
+    for (const o of broker.getOrders()) {
+      const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+      if (!t || t.seq !== p.id || t.role === "E") continue;
+      executed += broker.filledOf(o.id);
+      if (t.role === "X") x += o.status === "OPEN" || o.status === "FILLED" ? o.qty : broker.filledOf(o.id);
+    }
+    const excess = entryFilled - (p.status === "pending" ? 0 : p.qty);
+    if (x > excess) v.push(`I7: position ${p.id} excess flattens ${x} > entry ${entryFilled} − qty ${p.qty}`);
+    if (executed > entryFilled) v.push(`I7: position ${p.id} exits executed ${executed} > entry ${entryFilled} (reverse)`);
+  }
+  return v;
+}

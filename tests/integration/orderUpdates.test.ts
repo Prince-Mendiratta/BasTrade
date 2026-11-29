@@ -173,7 +173,8 @@ describe("WSOrderUpdates handshake + message mapping (G.2)", () => {
     });
     await waitFor(() => f.emitted.length >= 1);
     // v2 Batch A: the client stamps socket-receipt time (epoch µs) on every emitted update.
-    expect(f.emitted[0]).toEqual({ orderId: "o-1", status: "FILLED", avgPrice: 2500.5, receivedAtUs: expect.any(Number) });
+    // R1b: the cumulative filled quantity (filledshares) is carried too.
+    expect(f.emitted[0]).toEqual({ orderId: "o-1", status: "FILLED", avgPrice: 2500.5, filledQty: 10, receivedAtUs: expect.any(Number) });
   });
 
   it("maps CANCELLED and REJECTED statuses (no avgPrice)", async () => {

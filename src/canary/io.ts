@@ -15,6 +15,11 @@ export interface CapturingRestDeps {
   apiKey: string;
   getJwt: () => string;
   fetchImpl?: typeof fetch;
+  /**
+   * Spacing between reads of the same endpoint (SmartApiRest's 1 req/s limiter, default 1000 ms).
+   * Only the in-process dry-run mock sets 0; a live canary keeps Angel's limit.
+   */
+  readMinIntervalMs?: number;
 }
 
 /**
@@ -57,7 +62,13 @@ export function makeCapturingRest(deps: CapturingRestDeps): { rest: SmartApiRest
     }
     return res;
   }) as typeof fetch;
-  const rest = new SmartApiRest({ baseUrl: deps.baseUrl, apiKey: deps.apiKey, getJwt: deps.getJwt, fetchImpl: capturing });
+  const rest = new SmartApiRest({
+    baseUrl: deps.baseUrl,
+    apiKey: deps.apiKey,
+    getJwt: deps.getJwt,
+    fetchImpl: capturing,
+    ...(deps.readMinIntervalMs !== undefined ? { readMinIntervalMs: deps.readMinIntervalMs } : {}),
+  });
   return { rest, captures };
 }
 

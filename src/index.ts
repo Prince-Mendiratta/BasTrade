@@ -18,8 +18,9 @@ import { assertAuthConfigured } from "./server/auth.ts";
 import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
+import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
-import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
+import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
 import { startObservabilityMaintenance } from "./observability/maintenance.ts";
@@ -179,9 +180,13 @@ const reconcilerLoop = new ReconcilerLoop({
     await wired.paper.runEodSquareOff(new Date());
     return outcome;
   },
-  intervalMs: config.reconcileIntervalMs,
+  // R1b — the PositionSupervisor cadence: 15 s in market hours (IST), 5 min otherwise;
+  // RECONCILE_INTERVAL_MS still forces a fixed interval when set explicitly.
+  ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
 });
 reconcilerLoop.start();
+// A feed reconnect may have hidden fills or exits: converge now instead of at the next tick.
+wired.setReconnectHandler(() => reconcilerLoop.kick());
 
 // Graceful-ish shutdown: stop the order-update client + reconciler loop, then exit.
 // Bun.serve auto-cleans.
@@ -200,6 +205,8 @@ function finishShutdown(): void {
   obsMaintenance.stop();
   // v2 Batch A — final synchronous flush of buffered trace events before exit.
   wired.tracer.stop();
+  // Wave 2 R1b — fold the WAL back into bastrade.db so the file alone is a complete copy.
+  closeDb(wired.db);
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

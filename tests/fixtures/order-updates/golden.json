@@ -1,0 +1,55 @@
+{
+  "note": "Golden Angel order-update messages. 'nested' = the documented SmartAPI smart-order-update shape (top-level user-id / status-code / order-status AB00-AB11 / error-message, the order under orderData). 'flat' = the shape the v1 mapper was written against (order fields at the top level). Both are UNVERIFIED against a live capture; the live canary pins the real one.",
+  "cases": [
+    {
+      "name": "nested AB00 connection ack (empty orderData) is not an order update",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB00", "error-message": "", "orderData": {} },
+      "expected": null
+    },
+    {
+      "name": "nested AB01 open, nothing filled, is not forwarded",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB01", "error-message": "", "orderData": { "orderid": "261130000000101", "orderstatus": "open", "status": "open", "quantity": "10", "filledshares": "0", "unfilledshares": "10", "averageprice": 0, "ordertag": "B261130E0000010", "transactiontype": "BUY", "tradingsymbol": "RELIANCE-EQ", "symboltoken": "2885", "exchange": "NSE" } },
+      "expected": null
+    },
+    {
+      "name": "nested AB05 complete → FILLED with avg price, cumulative fill, tag",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB05", "error-message": "", "orderData": { "orderid": "261130000000101", "orderstatus": "complete", "status": "complete", "quantity": "10", "filledshares": "10", "unfilledshares": "0", "averageprice": 2500.5, "ordertag": "B261130E0000010", "transactiontype": "BUY", "tradingsymbol": "RELIANCE-EQ", "symboltoken": "2885", "exchange": "NSE", "exchorderupdatetime": "30-Nov-2026 10:00:01" } },
+      "expected": { "orderId": "261130000000101", "status": "FILLED", "avgPrice": 2500.5, "filledQty": 10, "qty": 10, "ordertag": "B261130E0000010", "exchangeTimeMs": 1796013001000 }
+    },
+    {
+      "name": "nested partial fill (still open, 4 of 10 filled) → OPEN carrying the filled quantity",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB01", "error-message": "", "orderData": { "orderid": "261130000000102", "orderstatus": "open", "status": "open", "quantity": "10", "filledshares": "4", "unfilledshares": "6", "averageprice": "2499.95", "ordertag": "B261130E0000020" } },
+      "expected": { "orderId": "261130000000102", "status": "OPEN", "avgPrice": 2499.95, "filledQty": 4, "qty": 10, "ordertag": "B261130E0000020" }
+    },
+    {
+      "name": "nested cancelled after a partial fill → CANCELLED keeping the filled quantity and price",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB02", "error-message": "", "orderData": { "orderid": "261130000000102", "orderstatus": "cancelled", "status": "cancelled", "quantity": "10", "filledshares": "4", "unfilledshares": "6", "averageprice": "2499.95", "ordertag": "B261130E0000020" } },
+      "expected": { "orderId": "261130000000102", "status": "CANCELLED", "avgPrice": 2499.95, "filledQty": 4, "qty": 10, "ordertag": "B261130E0000020" }
+    },
+    {
+      "name": "nested AB03 rejected → REJECTED",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB03", "error-message": "RMS: margin exceeds", "orderData": { "orderid": "261130000000103", "orderstatus": "rejected", "status": "rejected", "quantity": "10", "filledshares": "0", "averageprice": 0, "ordertag": "B261130S0000010" } },
+      "expected": { "orderId": "261130000000103", "status": "REJECTED", "filledQty": 0, "qty": 10, "ordertag": "B261130S0000010" }
+    },
+    {
+      "name": "nested with no orderstatus falls back to the AB code (AB05 → FILLED)",
+      "raw": { "user-id": "***", "status-code": "200", "order-status": "AB05", "error-message": "", "orderData": { "orderid": "261130000000104", "quantity": "5", "filledshares": "5", "averageprice": "100" } },
+      "expected": { "orderId": "261130000000104", "status": "FILLED", "avgPrice": 100, "filledQty": 5, "qty": 5 }
+    },
+    {
+      "name": "flat complete (v1 shape) still maps",
+      "raw": { "orderid": "o-1", "orderstatus": "complete", "averageprice": "2500.5" },
+      "expected": { "orderId": "o-1", "status": "FILLED", "avgPrice": 2500.5 }
+    },
+    {
+      "name": "flat partial fill maps to OPEN with the filled quantity",
+      "raw": { "orderid": "o-2", "orderstatus": "open", "quantity": "10", "filledshares": "3", "averageprice": "99.5", "ordertag": "B261130E0000030" },
+      "expected": { "orderId": "o-2", "status": "OPEN", "avgPrice": 99.5, "filledQty": 3, "qty": 10, "ordertag": "B261130E0000030" }
+    },
+    {
+      "name": "flat trigger pending (stop working) is not forwarded",
+      "raw": { "orderid": "o-3", "orderstatus": "trigger pending", "quantity": "10", "filledshares": "0" },
+      "expected": null
+    }
+  ]
+}

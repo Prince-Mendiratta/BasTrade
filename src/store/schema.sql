@@ -74,15 +74,47 @@ CREATE TABLE IF NOT EXISTS positions (
   -- (fills, protective orders, exits, reconciler repairs) find their trace through this row.
   -- Index idx_positions_trace_id is created in db.ts INDEX_MIGRATIONS (after the column is
   -- ensured on old DBs), NOT here — an index on a not-yet-migrated column would fail boot.
-  trace_id        TEXT
+  trace_id        TEXT,
+  -- Wave 2 F1: the contract this position traded, frozen at entry. Every follow-up order (stop,
+  -- target, flatten) is placed by (inst_exchange, inst_token) — never by re-resolving `symbol`,
+  -- which after a futures roll maps to a different contract. EQ rows get today's resolver values
+  -- at insert; pre-F1 rows stay NULL (legacy: follow-ups re-resolve the symbol as in v1).
+  inst_kind          TEXT,                          -- 'EQ' | 'FUT'
+  inst_underlying    TEXT,                          -- EQ: the symbol; FUT: e.g. 'NIFTY'
+  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO'
+  inst_token         TEXT,                          -- SmartAPI symboltoken
+  inst_tradingsymbol TEXT,                          -- e.g. 'RELIANCE-EQ', 'NIFTY29DEC26FUT'
+  inst_expiry        TEXT,                          -- FUT only, YYYY-MM-DD
+  inst_lot_size      INTEGER,                       -- units per lot (EQ: 1)
+  inst_tick_size     REAL,                          -- RUPEES (the scrip master stores paise)
+  -- Wave 2 R1b: the quantity the ENTRY ORDER asked for. `qty` is what is actually held once the
+  -- position opens (a partial fill opens with the filled part and grows). NULL on old rows = qty.
+  entry_qty          INTEGER,
+  -- Wave 2 R1b: 'stale' = a protect_failed row the supervisor can no longer settle (its flatten is
+  -- in a previous day's order book): audited once and then left for the operator, not re-logged.
+  settle_state       TEXT,
+  -- R1 review 2 (C1): when the supervisor first saw the broker FLAT on this open row. A row is
+  -- closed as an external exit only on a SECOND consecutive flat pass (and corroborated).
+  flat_seen_at       TEXT,
+  -- R1 review (part 1, H1): when a leg was first seen missing from the book (re-armed only on a
+  -- second consecutive miss, or a terminal status).
+  leg_missing_at     TEXT,
+  -- R1 re-verify N1(b): since when the broker has held this position with NO working stop. Past
+  -- NAKED_MAX_MS the supervisor flattens it (never naked beats a stranded position).
+  naked_since        TEXT,
+  -- R1 last pass (G1b): what closing this row actually subtracted from the day's deployed capital
+  -- (the close clamps at 0), so a re-open adds back exactly that.
+  close_deployed_delta REAL
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
 -- hypothetical duplicate into a loud failure and make the hot-path lookups index-backed
 -- (getByEntryOrderId / getOpenByProtectiveOrderId) instead of full scans.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL;
+-- R1 review: NOT unique — a duplicate id must never make recording an acknowledged order throw
+-- (the leg would be live and untracked). Duplicates are P1-audited where ids are recorded.
+CREATE INDEX IF NOT EXISTS idx_positions_entry_order_id_lookup  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_positions_sl_order_id_lookup     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_positions_target_order_id_lookup ON positions(target_order_id) WHERE target_order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS day_state (
   date              TEXT PRIMARY KEY,               -- YYYY-MM-DD
@@ -146,8 +178,57 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   fill_price    REAL,                                -- set on markFilled
   placed_at     TEXT NOT NULL,
   filled_at     TEXT,
-  mode_at_place TEXT NOT NULL DEFAULT 'paper'        -- always 'paper' (stored for clarity)
+  mode_at_place TEXT NOT NULL DEFAULT 'paper',       -- always 'paper' (stored for clarity)
+  -- Wave 2 F1: the instrument key the spec carried (NULL for a legacy symbol-only spec).
+  exchange      TEXT,
+  symboltoken   TEXT,
+  -- Wave 2 R1a: the spec's client ordertag, echoed on the paper order book and fill updates so
+  -- the ordertag lookup path is exercised hermetically (index in db.ts INDEX_MIGRATIONS).
+  ordertag      TEXT
 );
+
+-- Wave 2 R1a: write-ahead order intents (audit 05 §4.2). One row per PHYSICAL order, committed
+-- BEFORE the broker call, so an order whose REST outcome is lost (timeout, reset, crash between
+-- POST and record) can be found again by its ordertag instead of being re-sent.
+--   state  intent   committed, broker call in flight (or the process died during it)
+--          placed   the broker acknowledged it (broker_order_id set) — or it was found by tag
+--          failed   definitely not at the broker (a rejection, or proven absent after a lookup)
+--          unknown  ambiguous outcome (timeout / reset / unreadable / 5xx) and not yet resolved
+--   (R1b adds the working/filled/cancelled lifecycle via the adopt-first fill handler.)
+CREATE TABLE IF NOT EXISTS orders (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  position_id        INTEGER,                       -- positions.id (the ordertag's id part)
+  role               TEXT    NOT NULL,              -- E entry | S stop | T target | F flatten | Q square-off
+  attempt            INTEGER NOT NULL DEFAULT 0,    -- 0 first placement; +1 per re-place of the leg
+  ordertag           TEXT    NOT NULL,              -- 15 chars, see src/execution/ordertag.ts
+  mode               TEXT    NOT NULL,              -- 'paper' | 'live' — the lane it was routed to
+  symbol             TEXT    NOT NULL,
+  inst_exchange      TEXT,                          -- the instrument key sent (NULL = legacy symbol spec)
+  inst_token         TEXT,
+  side               TEXT    NOT NULL,              -- BUY | SELL (this order's transaction side)
+  position_side      TEXT    NOT NULL,              -- LONG | SHORT (the position it opens/protects)
+  qty                INTEGER NOT NULL,
+  kind               TEXT    NOT NULL,              -- MARKET | LIMIT | STOPLOSS_MARKET | STOPLOSS_LIMIT
+  product            TEXT    NOT NULL,              -- MIS | CNC | NRML
+  trigger_price      REAL,                          -- requested (raw, pre-tick-rounding)
+  limit_price        REAL,
+  state              TEXT    NOT NULL DEFAULT 'intent',
+  broker_order_id    TEXT,
+  error              TEXT,                          -- last broker error (failed / unknown)
+  resolved_via       TEXT,                          -- how an unknown was settled: orderbook | tradebook | absent
+  -- R1: a protective leg's CUMULATIVE executed quantity + average price (partial exit fills).
+  filled_qty         INTEGER,
+  avg_price          REAL,
+  trace_id           TEXT,
+  created_at         TEXT    NOT NULL,
+  updated_at         TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ordertag ON orders(ordertag);
+-- NOT unique on purpose: a constraint failure inside the commit that records an ACK would abort
+-- the money path after the order is already live. Lookups take the newest row.
+CREATE INDEX IF NOT EXISTS idx_orders_broker_order_id_lookup ON orders(broker_order_id) WHERE broker_order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orders_position ON orders(position_id, role, attempt);
+CREATE INDEX IF NOT EXISTS idx_orders_open_state ON orders(state) WHERE state IN ('intent', 'unknown');
 
 -- v2 Batch A: append-only high-resolution trace events. One row per stage mark. Written in
 -- batches off the hot path by src/observability/trace.ts; pruned after TRACE_RETENTION_DAYS.

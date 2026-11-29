@@ -51,6 +51,8 @@ import type {
   BrokerOrder,
   BrokerOrderStatus,
   BrokerPosition,
+  BrokerTrade,
+  ReadOpts,
   OrderId,
   OrderSpec,
   PlacedOrder,
@@ -66,6 +68,7 @@ import {
   type PaperOrderRecord,
 } from "../store/repositories.ts";
 import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
+import { BrokerError } from "./smartApiRest.ts";
 
 export interface PaperBrokerDeps {
   db: Database;
@@ -136,6 +139,10 @@ export class PaperBroker implements Broker {
       triggerPrice: spec.triggerPrice ?? null,
       limitPrice: spec.limitPrice ?? null,
       placedAt: this.now(),
+      // Wave 2 F1 — paper keeps the instrument key too (NULL for a legacy symbol-only spec).
+      exchange: spec.instrument?.exchange ?? null,
+      symboltoken: spec.instrument?.token ?? null,
+      ordertag: spec.ordertag ?? null,
     });
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
@@ -173,6 +180,18 @@ export class PaperBroker implements Broker {
     return { orderId: r.orderId, price: limitPrice };
   }
 
+  /** Wave 2 R1b — modify a working paper order in place (qty / prices). */
+  async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
+    assertWellFormedSpec(spec);
+    if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, spec.triggerPrice ?? null, spec.limitPrice ?? null)) {
+      throw new BrokerError("PAPER_NOT_WORKING", `PaperBroker: cannot modify ${orderId} (not open)`);
+    }
+    const out: PlacedOrder = { orderId };
+    if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) out.limitPrice = spec.limitPrice;
+    return out;
+  }
+
   async cancelOrder(orderId: OrderId): Promise<void> {
     // Idempotent: markCancelled is a no-op on a row already cancelled / complete / unknown.
     paperOrdersRepo.markCancelled(this.db, orderId);
@@ -189,7 +208,7 @@ export class PaperBroker implements Broker {
    * table (rows with mode='paper' AND status='open') so the per-mode RoutingBroker merge
    * shows paper and live positions side by side. Pending paper rows are NOT positions yet.
    */
-  async listOpenPositions(): Promise<BrokerPosition[]> {
+  async listOpenPositions(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerPosition[]> {
     interface Row {
       symbol: string;
       qty: number;
@@ -209,7 +228,7 @@ export class PaperBroker implements Broker {
   }
 
   /** Map paper_orders to the normalised BrokerOrder shape, status mapped identically to AngelBroker. */
-  async listOrders(): Promise<BrokerOrder[]> {
+  async listOrders(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerOrder[]> {
     const rows = paperOrdersRepo.listAll(this.db);
     return rows.map((o) => {
       const status: BrokerOrderStatus =
@@ -222,8 +241,28 @@ export class PaperBroker implements Broker {
         status,
       };
       if (o.fillPrice !== null) out.avgPrice = o.fillPrice;
+      if (o.exchange && o.symboltoken && (o.exchange === "NSE" || o.exchange === "BSE" || o.exchange === "NFO")) {
+        out.instrument = { exchange: o.exchange, token: o.symboltoken };
+      }
+      if (o.ordertag !== null) out.ordertag = o.ordertag;
+      if (o.triggerPrice !== null) out.triggerPrice = o.triggerPrice;
+      if (o.limitPrice !== null) out.limitPrice = o.limitPrice;
+      out.filledQty = o.status === "complete" ? o.qty : 0;
       return out;
     });
+  }
+
+  /** Wave 2 R1a — the paper trade book: every completed paper order as one execution. */
+  async listTrades(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerTrade[]> {
+    return paperOrdersRepo
+      .listAll(this.db)
+      .filter((o) => o.status === "complete")
+      .map((o) => {
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        if (o.fillPrice !== null) t.price = o.fillPrice;
+        if (o.ordertag !== null) t.ordertag = o.ordertag;
+        return t;
+      });
   }
 
   onOrderUpdate(handler: OrderUpdateHandler): () => void {
@@ -311,6 +350,7 @@ export class PaperBroker implements Broker {
     if (!paperOrdersRepo.markFilled(this.db, order.id, fillPrice, this.now())) return;
     const update: OrderUpdate = { orderId: order.id, status: "FILLED", avgPrice: fillPrice };
     if (exitReason !== undefined) update.exitReason = exitReason;
+    if (order.ordertag !== null) update.ordertag = order.ordertag; // R1a — echo the client tag
     await this.emitOrderUpdate(update);
   }
 

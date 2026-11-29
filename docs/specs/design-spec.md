@@ -199,6 +199,23 @@ Every step's outcome (place or skip + reason) is written to the audit log.
 - **audit_log**: `ts, type(webhook|decision|order|error), payload, decision, reason`
 - **angel_session**: `jwt_token, feed_token, generated_at`
 
+### 8.1 SQLite durability (Wave 2 R1b — decided)
+
+`openDb` sets `journal_mode=WAL`, `synchronous=FULL` and `busy_timeout=5000` on file DBs
+(`src/store/db.ts`), and `closeDb` runs `PRAGMA wal_checkpoint(TRUNCATE)` on graceful shutdown.
+
+| Setting (measured on the production VM, file DB) | one commit, median (p95) | `placeEntry`, median |
+|---|---|---|
+| rollback journal + FULL (before) | 12.6 ms | 25.1 ms |
+| **WAL + FULL (chosen)** | **3.1 ms (5.2 ms)** | **6.7–7.0 ms** |
+| WAL + NORMAL | 0.016 ms (0.025 ms) | 0.10 ms |
+
+FULL is kept: the ~10–12 ms of pre-POST commits is negligible next to TradingView's ~4 s alert
+delivery and Angel's REST latency; the R2 durable alert inbox requires fsync-durable commits
+(with NORMAL a power cut could lose an alert after we already answered 200); and R2 folds the
+3–4 pre-POST commits into one transaction per webhook. Backups must include `-wal`/`-shm` or use
+`VACUUM INTO` (docs/deploy/README.md).
+
 ## 9. Dashboard (password-gated)
 
 - **Home / Status**: session-valid indicator + **[Generate session]** (TOTP); **today's capital** confirm field; **KILL-SWITCH**; today's orders / open positions / realized P&L vs daily-loss cap; market clock.

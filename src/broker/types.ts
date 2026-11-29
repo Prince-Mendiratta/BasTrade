@@ -6,7 +6,31 @@
  * only trading intent.
  */
 
-import type { PositionSide, Product } from "../engine/types.ts";
+import type { InstrumentKey, PositionSide, Product } from "../engine/types.ts";
+
+/**
+ * R1a review M6 — options for a broker READ. `timeoutMs` overrides the REST read timeout (the
+ * unknown-order resolver uses ~2 s so a lookup cannot stretch the naked window).
+ */
+/**
+ * The instrument an order trades: its key, plus (follow-up orders) the position's stored
+ * tradingsymbol + tick so a scrip-master miss cannot block protecting a position we hold.
+ */
+export interface InstrumentRef extends InstrumentKey {
+  tradingsymbol?: string;
+  /** Rupees. */
+  tickSize?: number;
+}
+
+export interface ReadOpts {
+  timeoutMs?: number;
+  /**
+   * R1 final (G1) — listOpenPositions only: a `data:null` position book is UNREADABLE (throw)
+   * rather than flat. The supervisor sets it while the lane has open rows: Angel returns null
+   * both for an empty account and on a glitch, and only the former may be read as flat.
+   */
+  nullIsUnreadable?: boolean;
+}
 
 /** Opaque string alias for a broker-assigned order id. */
 export type OrderId = string;
@@ -63,6 +87,20 @@ export interface OrderSpec {
    * Absent → RoutingBroker resolves the symbol's current lane (legacy callers only).
    */
   mode?: "paper" | "live";
+  /**
+   * Wave 2 F1 — the exact contract to trade. Entry: the intent's instrument. Stop / target /
+   * flatten: the POSITION's snapshot — never a re-resolved symbol (after a futures roll the
+   * symbol maps to a different contract). Live brokers place by this key; absent = a legacy
+   * equity spec, resolved from `symbol` as in v1.
+   */
+  instrument?: InstrumentRef;
+  /**
+   * Wave 2 R1a — the client order tag (src/execution/ordertag.ts), ≤ 20 alphanumerics. The order
+   * manager stamps one on every order after committing the order's intent row, so an order whose
+   * REST outcome is ambiguous can be found in the order book. Angel sends it as `ordertag`; paper
+   * and mock echo it. Absent on legacy/tool specs.
+   */
+  ordertag?: string;
 }
 
 /**
@@ -93,6 +131,7 @@ export interface ProtectiveOrderResult {
  * full set lets a handler ignore intermediate/cancel events without crashing.
  */
 export type OrderUpdateStatus = "FILLED" | "CANCELLED" | "REJECTED" | "OPEN";
+// Wave 2 R1b — "OPEN" with filledQty > 0 is a PARTIAL fill of a still-working order.
 
 /**
  * A single order-state change pushed by the broker. In production the Angel One
@@ -117,6 +156,19 @@ export interface OrderUpdate {
   exchangeTimeMs?: number;
   /** v2 Batch A — epoch µs when the update came off the socket. Observability only. */
   receivedAtUs?: number;
+  /**
+   * Wave 2 R1a — the order's client tag when the broker echoes it (paper and mock always do; the
+   * Angel push payload is unverified, caveat (b)). Lets a fill be matched to its intent row.
+   */
+  ordertag?: string;
+  /**
+   * Wave 2 R1b — CUMULATIVE executed quantity of the order, when the broker reports it
+   * (filledshares). On "OPEN" it marks a partial fill; on CANCELLED it is what filled before the
+   * cancel. Absent on FILLED → the whole order quantity.
+   */
+  filledQty?: number;
+  /** Wave 2 R1b — the order's total quantity, when reported. */
+  qty?: number;
 }
 
 /** A subscriber invoked for every order update. */
@@ -139,6 +191,13 @@ export interface BrokerPosition {
   mode?: "paper" | "live";
   /** Batch B — present ('SHORT') for a net-short position; absent means LONG. */
   side?: PositionSide;
+  /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
+  instrument?: InstrumentKey;
+  /**
+   * Wave 2 R1b — a DELIVERY row with a negative net: today's sale of HOLDINGS (a CNC long being
+   * exited), NOT a short. `qty` is the quantity sold; `side` is absent.
+   */
+  holdingSale?: true;
 }
 
 /**
@@ -160,6 +219,34 @@ export interface BrokerOrder {
   /** Average traded price on a completed order; absent/0 otherwise. */
   avgPrice?: number;
   /** Phase 4: set by RoutingBroker when merging paper + live order books. */
+  mode?: "paper" | "live";
+  /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
+  instrument?: InstrumentKey;
+  /** Wave 2 R1a — the client tag, when the broker reports it (Angel: unverified, caveat (a)). */
+  ordertag?: string;
+  /** Wave 2 R1a — the trigger / limit the broker holds (lets an adopted order record its price). */
+  triggerPrice?: number;
+  limitPrice?: number;
+  /** Wave 2 R1b — cumulative executed quantity (filledshares), when reported. */
+  filledQty?: number;
+  /** R1 review — when the broker accepted the order (epoch ms), when reported. */
+  placedAtMs?: number;
+}
+
+/**
+ * Wave 2 R1a — one execution from the broker's trade book, normalised. Used to cross-check an
+ * order whose outcome is unknown and that the order book does not show.
+ */
+export interface BrokerTrade {
+  orderId: OrderId;
+  symbol: string;
+  side: "BUY" | "SELL";
+  /** Executed quantity of this fill. */
+  qty: number;
+  price?: number;
+  instrument?: InstrumentKey;
+  /** The client tag, when the trade book reports it (Angel: unverified). */
+  ordertag?: string;
   mode?: "paper" | "live";
 }
 
@@ -261,7 +348,7 @@ export interface Broker {
    * Cancel an open order by its id.
    * Resolves when the cancellation request has been acknowledged.
    */
-  cancelOrder(orderId: OrderId): Promise<void>;
+  cancelOrder(orderId: OrderId, opts?: { variety?: "NORMAL" | "STOPLOSS" }): Promise<void>;
 
   /**
    * Return the last traded price for `symbol` from the warm in-memory feed.
@@ -277,7 +364,7 @@ export interface Broker {
    * Implementations must reflect actual net long exposure (real positions held),
    * not merely pending/unfilled orders.
    */
-  listOpenPositions(): Promise<BrokerPosition[]>;
+  listOpenPositions(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerPosition[]>;
 
   /**
    * Return the broker's order book — every order placed (or visible) for this session today,
@@ -285,8 +372,32 @@ export interface Broker {
    * whether DB-tracked order ids are still live (status "open") and to settle protect_failed
    * rows from a SELL fill's avgPrice. The AngelBroker calls getOrderBook (rate-limited 1/s);
    * the MockBroker maps its in-memory list.
+   *
+   * Wave 2 R1a — `mode` (RoutingBroker only) reads just that lane's book, so resolving a live
+   * order never depends on the paper book (and vice versa). Concrete brokers ignore it; the
+   * same holds for listOpenPositions(mode).
    */
-  listOrders(): Promise<BrokerOrder[]>;
+  listOrders(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerOrder[]>;
+
+  /**
+   * Wave 2 R1a (OPTIONAL) — today's trade book (executions). Used to cross-check an order whose
+   * outcome is unknown and that the order book does not show. `mode` (RoutingBroker only) reads
+   * just that lane; concrete brokers ignore it.
+   */
+  listTrades?(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerTrade[]>;
+
+  /**
+   * Wave 2 R1b (OPTIONAL) — modify a WORKING order in place to `spec` (the full new order: same
+   * kind/side, new qty and/or prices). Used to grow a stop/target as a partial entry fill grows,
+   * so the position is never covered by two stops at once. Rejects if the order is not working.
+   */
+  modifyOrder?(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder>;
+
+  /**
+   * Wave 2 R1b (OPTIONAL) — delivery holdings (settled + T1), as CNC LONG positions. A CNC
+   * position bought on an earlier day lives here, not in the day's net positions.
+   */
+  listHoldings?(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerPosition[]>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

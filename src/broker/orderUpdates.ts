@@ -66,6 +66,8 @@ export interface WSOrderUpdatesDeps {
   staleTimeoutMs?: number;
   /** Test hook: called whenever a connection/error/state event happens. */
   onEvent?: (event: WSOrderUpdatesEvent) => void;
+  /** Wave 2 R1b — called on every successful RE-connect (updates may have been missed). */
+  onReconnect?: () => void;
 }
 
 export type WSOrderUpdatesEvent =
@@ -89,9 +91,12 @@ export class WSOrderUpdates {
   private readonly debug: boolean;
   /** Terminal-state map for the one-way guard (mirrors OrderPoller.emitted). */
   private readonly terminal = new Set<OrderId>();
+  /** R1b — (orderId|status|filledQty) keys already delivered successfully (partials included). */
+  private readonly delivered = new Set<string>();
 
   private ws: WebSocket | null = null;
   private stopped = false;
+  private openedOnce = false;
   private backoff: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,6 +160,14 @@ export class WSOrderUpdates {
       // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
       this.backoff = this.reconnectDelayMs;
       this.onEvent({ type: "open" });
+      if (this.openedOnce) {
+        try {
+          this.deps.onReconnect?.();
+        } catch {
+          /* a hook must not break the feed */
+        }
+      }
+      this.openedOnce = true;
       this.resetStaleTimer();
       if (this.firstOpen) {
         this.firstOpen.resolve();
@@ -170,7 +183,7 @@ export class WSOrderUpdates {
       if (this.debug) {
         process.stderr.write(`[orderUpdates] raw: ${raw}\n`);
       }
-      this.handleMessage(raw, rxUs);
+      void this.ingest(raw, rxUs);
     });
 
     ws.on("error", (err) => {
@@ -225,7 +238,17 @@ export class WSOrderUpdates {
     }
   }
 
-  private async handleMessage(raw: string, rxUs?: number): Promise<void> {
+  /**
+   * Parse + forward one raw message. Public so tests (and a future replay tool) can drive the
+   * mapping and the guard without a socket.
+   *
+   * Wave 2 R1b — the guard records an update as handled only AFTER the handler resolved: a
+   * handler that throws (DB busy, a transient error) leaves it unmarked, so a redelivery — or the
+   * supervisor's order-book pass — still gets to handle it. De-duplication is by
+   * (orderId, status, filledQty), so successive PARTIAL fills are each delivered; nothing is
+   * delivered for an order after its terminal update.
+   */
+  async ingest(raw: string, rxUs?: number): Promise<void> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -236,57 +259,102 @@ export class WSOrderUpdates {
     const update = mapOrderUpdate(parsed);
     if (!update) return;
 
-    // One-way guard: once we've emitted a terminal status for an orderId, never re-emit.
-    // (Downstream handleOrderUpdate is also idempotent, but stopping here keeps the audit
-    // log clean and matches OrderPoller's behaviour.)
     if (this.terminal.has(update.orderId)) return;
-    this.terminal.add(update.orderId);
+    const key = `${update.orderId}|${update.status}|${update.filledQty ?? ""}`;
+    if (this.delivered.has(key)) return;
     if (rxUs !== undefined) update.receivedAtUs = rxUs;
 
     try {
       await this.deps.broker.emitOrderUpdate(update);
     } catch (e) {
-      // Defensive: emitOrderUpdate must not crash the WS loop. Log via onEvent.
+      // Not marked: a redelivery is processed again. Must not crash the WS loop.
       this.onEvent({ type: "error", error: e });
+      return;
     }
+    this.delivered.add(key);
+    if (update.status !== "OPEN") this.terminal.add(update.orderId);
+    if (this.delivered.size > 10_000) this.delivered.clear(); // bounded; terminal set still guards
   }
 }
 
+/** Wave 2 R1b — the documented AB order-status codes → the order's status word (fallback only). */
+const AB_STATUS: Record<string, string> = {
+  AB01: "open",
+  AB02: "cancelled",
+  AB03: "rejected",
+  AB04: "open", // modified
+  AB05: "complete",
+  AB06: "open", // after-market order received
+  AB07: "cancelled", // after-market order cancelled
+  AB08: "open", // after-market order modified
+  AB09: "open", // open pending
+  AB10: "open", // trigger pending
+  AB11: "open", // modify pending
+};
+
+/** A finite number from a number or numeric string, else undefined. */
+function num(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
 /**
- * Pure: parse a raw SmartAPI WSOrderUpdates JSON object to our normalised OrderUpdate.
- * Returns null for non-terminal statuses (we only forward terminals) or for messages
- * missing an orderid. Kept exported + isolated so a unit test pins each field-name
- * variant — when the live capture lands, this is the ONE function to tweak.
+ * Pure: parse one raw SmartAPI order-update JSON message to our normalised OrderUpdate, or null.
  *
- * Field-name resolution (best-effort, pending §3 live verification):
- *   orderId      ← orderid | orderId
- *   status       ← orderstatus | status | orderStatus
- *   avgPrice     ← averageprice | avgPrice
- * Statuses we recognise: complete → FILLED, cancelled → CANCELLED, rejected → REJECTED.
- * Anything else (open, trigger pending, validation pending, …) → null (no emit).
+ * Wave 2 R1b — BOTH shapes are accepted (neither is verified against a live capture yet; the live
+ * canary pins the real one — tests/fixtures/order-updates/golden.json holds each):
+ *   nested  { "user-id", "status-code", "order-status": "AB00".."AB11", "error-message",
+ *             "orderData": { orderid, orderstatus, quantity, filledshares, averageprice, ordertag, … } }
+ *           — Angel's documented smart-order-update shape. AB00 (connection ack, empty orderData)
+ *           is not an order update.
+ *   flat    the same order fields at the top level (the v1 assumption).
+ *
+ * Forwarded:
+ *   complete → FILLED · cancelled → CANCELLED · rejected → REJECTED (each with filledQty when the
+ *   message carries filledshares; avgPrice when positive) · a still-working order with
+ *   filledshares > 0 → OPEN + filledQty (a PARTIAL fill). A working order with nothing filled
+ *   (open, trigger pending, modified, …) → null.
+ * Field names: orderid|orderId · orderstatus|status|orderStatus (else the AB code) ·
+ * averageprice|avgPrice · filledshares · quantity · ordertag · exchorderupdatetime|exchtime.
  */
 export function mapOrderUpdate(raw: unknown): OrderUpdate | null {
   if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
+  const top = raw as Record<string, unknown>;
+  const nestedData = top.orderData;
+  const isNested = nestedData !== undefined && nestedData !== null && typeof nestedData === "object";
+  const r = (isNested ? nestedData : top) as Record<string, unknown>;
 
   const orderIdField = r.orderid ?? r.orderId;
   if (typeof orderIdField !== "string" || orderIdField.length === 0) return null;
 
-  const statusField = r.orderstatus ?? r.status ?? r.orderStatus;
+  let statusField = r.orderstatus ?? r.status ?? r.orderStatus;
+  if (typeof statusField !== "string" || statusField === "") {
+    const code = isNested ? top["order-status"] : undefined;
+    statusField = typeof code === "string" ? AB_STATUS[code] : undefined;
+  }
   if (typeof statusField !== "string") return null;
-  const wireStatus = toWireStatus(statusField);
-  if (!wireStatus) return null;
+
+  const filled = num(r.filledshares);
+  const filledQty = filled !== undefined && filled >= 0 ? Math.trunc(filled) : undefined;
+  let wireStatus = toWireStatus(statusField);
+  if (!wireStatus) {
+    // A still-working order: forwarded only as a PARTIAL fill.
+    if (filledQty === undefined || filledQty <= 0) return null;
+    wireStatus = "OPEN";
+  }
 
   const update: OrderUpdate = { orderId: orderIdField, status: wireStatus };
 
-  if (wireStatus === "FILLED") {
-    const priceField = r.averageprice ?? r.avgPrice;
-    const avg =
-      typeof priceField === "number" ? priceField : priceField === undefined ? NaN : Number(priceField);
-    if (Number.isFinite(avg) && avg > 0) {
-      update.avgPrice = avg;
-    }
-  }
+  const avg = num(r.averageprice ?? r.avgPrice);
+  if (avg !== undefined && avg > 0 && wireStatus !== "REJECTED") update.avgPrice = avg;
+  if (filledQty !== undefined) update.filledQty = filledQty;
+  const qty = num(r.quantity);
+  if (qty !== undefined && qty > 0) update.qty = Math.trunc(qty);
+  if (typeof r.ordertag === "string" && r.ordertag !== "") update.ordertag = r.ordertag;
 
   // v2 Batch A — exchange timestamp (observability only). Prefer the exchange's own
   // order-update time; fall back to exchtime. Absent / unparseable → no field.

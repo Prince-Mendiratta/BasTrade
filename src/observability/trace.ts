@@ -142,21 +142,35 @@ export class Trace {
     this.startUs = monoToEpochUs(this.startMono);
   }
 
+  // R1a review — every recording method swallows a sink failure: tracing must never be able to
+  // change the outcome of the code it observes.
   mark(stage: string, attrs?: TraceAttrs): void {
-    const mono = performance.now();
-    const durUs = this.lastMono === null ? null : Math.round((mono - this.lastMono) * 1000);
-    this.lastMono = mono;
-    this.sink.record(this.id, stage, monoToEpochUs(mono), durUs, attrs ?? null);
+    try {
+      const mono = performance.now();
+      const durUs = this.lastMono === null ? null : Math.round((mono - this.lastMono) * 1000);
+      this.lastMono = mono;
+      this.sink.record(this.id, stage, monoToEpochUs(mono), durUs, attrs ?? null);
+    } catch {
+      /* observability failure — swallowed by design */
+    }
   }
 
   /** Record a stage at an explicit epoch-µs timestamp (e.g. socket receipt time). */
   markAt(stage: string, tsUs: number, attrs?: TraceAttrs): void {
-    this.sink.record(this.id, stage, Math.round(tsUs), null, attrs ?? null);
+    try {
+      this.sink.record(this.id, stage, Math.round(tsUs), null, attrs ?? null);
+    } catch {
+      /* observability failure — swallowed by design */
+    }
   }
 
   /** Record a measured duration (µs) as its own stage. */
   measure(stage: string, durUs: number, attrs?: TraceAttrs): void {
-    this.sink.record(this.id, stage, nowUs(), Math.round(durUs), attrs ?? null);
+    try {
+      this.sink.record(this.id, stage, nowUs(), Math.round(durUs), attrs ?? null);
+    } catch {
+      /* observability failure — swallowed by design */
+    }
   }
 
   /** Note the webhook outcome (read when the response mark is written). */

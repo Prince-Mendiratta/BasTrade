@@ -18,6 +18,8 @@ import type {
   DayState,
   Product,
   PositionSide,
+  ContractSnapshot,
+  InstrumentExchange,
 } from "../engine/types.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
@@ -72,6 +74,15 @@ interface PositionRow {
   side: string;
   flatten_order_id: string | null;
   trace_id?: string | null;
+  inst_kind?: string | null;
+  inst_underlying?: string | null;
+  inst_exchange?: string | null;
+  inst_token?: string | null;
+  inst_tradingsymbol?: string | null;
+  inst_expiry?: string | null;
+  inst_lot_size?: number | null;
+  inst_tick_size?: number | null;
+  entry_qty?: number | null;
 }
 
 interface DayStateRow {
@@ -330,7 +341,11 @@ export interface InsertPendingInput {
   symbol: string;
   qty: number;
   product: Product;
-  entryOrderId: string;
+  /**
+   * The entry's broker order id. Wave 2 R1a: null when the row is written AHEAD of the broker
+   * call (write-ahead) — attachEntryOrder sets it on the ack (or when the order is found by tag).
+   */
+  entryOrderId: string | null;
   slPct: number;
   targetPct: number;
   /** Optional — defaults to 'live'. */
@@ -341,6 +356,8 @@ export interface InsertPendingInput {
   side?: PositionSide;
   /** v2 Batch A — trace id of the alert that placed the entry (null outside a trace). */
   traceId?: string | null;
+  /** Wave 2 F1 — the contract the entry trades (null/absent = legacy, symbol-resolved). */
+  instrument?: ContractSnapshot | null;
 }
 
 /** v2 Batch A — which leg of a position an order id is, and that position's trace. */
@@ -358,6 +375,8 @@ export interface OrderTraceLink {
  * WITH its (mandatory) stop-loss and no target (review item C1) — sl* are therefore always set.
  */
 export interface PromoteToOpenInput {
+  /** Wave 2 R1b — the quantity actually filled (held); defaults to the row's qty. */
+  qty?: number;
   entryPrice: number;
   slPrice: number;
   targetPrice: number | null;
@@ -386,6 +405,65 @@ export interface PositionRecord {
   strategyId: string | null;
   /** Batch B — drives exit order sides, protective-level direction and the P&L sign. */
   side: PositionSide;
+  /**
+   * Wave 2 F1 — the contract this position traded (every follow-up order uses its key). Null
+   * for a pre-F1 row or one placed without an instrument source: follow-ups then re-resolve
+   * the symbol exactly as v1 did.
+   */
+  instrument: ContractSnapshot | null;
+  /** Wave 2 R1b — the held protective prices (null until open). */
+  slPrice: number | null;
+  targetPrice: number | null;
+  /** Wave 2 R1b — what the entry order asked for (qty is what is held; they differ on a partial fill). */
+  entryQty: number;
+  traceId: string | null;
+  flattenOrderId: string | null;
+  closedAt: string | null;
+  openedAt: string | null;
+}
+
+const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
+
+/**
+ * The stored snapshot, or null when the row has none. A partially written snapshot (some
+ * identity column missing) also reads as null — and is never "repaired" with guesses.
+ */
+function toSnapshot(row: PositionRow): ContractSnapshot | null {
+  const kind = row.inst_kind;
+  const complete = !!(
+    row.inst_exchange && INST_EXCHANGES.has(row.inst_exchange) && row.inst_token && row.inst_tradingsymbol &&
+    row.inst_underlying && row.inst_lot_size != null && row.inst_tick_size != null
+  );
+  // R1a review LOW — a FUTURES row MUST carry its whole contract: re-resolving its symbol would
+  // trade the CURRENT contract, not the held one. Fail loudly rather than guess.
+  if (kind === "FUT" && !complete) {
+    throw new Error(`positionsRepo: position id=${row.id} has a partial FUT snapshot (corrupt row)`);
+  }
+  if (
+    (kind !== "EQ" && kind !== "FUT") ||
+    !row.inst_exchange ||
+    !INST_EXCHANGES.has(row.inst_exchange) ||
+    !row.inst_token ||
+    !row.inst_tradingsymbol ||
+    !row.inst_underlying ||
+    row.inst_lot_size === null ||
+    row.inst_lot_size === undefined ||
+    row.inst_tick_size === null ||
+    row.inst_tick_size === undefined
+  ) {
+    return null;
+  }
+  const s: ContractSnapshot = {
+    kind,
+    underlying: row.inst_underlying,
+    exchange: row.inst_exchange as InstrumentExchange,
+    token: row.inst_token,
+    tradingsymbol: row.inst_tradingsymbol,
+    lotSize: row.inst_lot_size,
+    tickSize: row.inst_tick_size,
+  };
+  if (row.inst_expiry) s.expiry = row.inst_expiry;
+  return s;
 }
 
 function toPositionRecord(row: PositionRow): PositionRecord {
@@ -403,10 +481,30 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     mode: row.mode as PositionMode,
     strategyId: row.strategy_id,
     side: toSide(row.side),
+    instrument: toSnapshot(row),
+    slPrice: row.sl_price,
+    targetPrice: row.target_price,
+    entryQty: row.entry_qty ?? row.qty,
+    traceId: row.trace_id ?? null,
+    flattenOrderId: row.flatten_order_id,
+    closedAt: row.closed_at,
+    openedAt: row.opened_at,
   };
 }
 
-export type ExitReason = "stop_loss" | "target" | "eod" | "manual" | "protect_failed" | "unfilled";
+export type ExitReason =
+  | "stop_loss"
+  | "target"
+  | "eod"
+  | "manual"
+  | "protect_failed"
+  | "unfilled"
+  // Wave 2 R1a — status 'failed': the entry never reached the broker (definite rejection, or
+  // proven absent after an ambiguous outcome). Not an active, open or closed position.
+  | "entry_failed"
+  // Wave 2 R1b — status 'orphan': a position the broker held that no row explained, flattened
+  // by the orphan policy (the row exists to give its flatten order a tag).
+  | "orphan";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
@@ -475,10 +573,32 @@ export const positionsRepo = {
     const strategyId = p.strategyId ?? null;
     const side = p.side ?? "LONG";
     const traceId = p.traceId ?? null;
+    const i = p.instrument ?? null;
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, side, traceId);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
+                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      p.symbol,
+      p.qty,
+      p.product,
+      p.entryOrderId,
+      p.slPct,
+      p.targetPct,
+      mode,
+      strategyId,
+      side,
+      traceId,
+      i?.kind ?? null,
+      i?.underlying ?? null,
+      i?.exchange ?? null,
+      i?.token ?? null,
+      i?.tradingsymbol ?? null,
+      i?.expiry ?? null,
+      i?.lotSize ?? null,
+      i?.tickSize ?? null,
+      p.qty,
+    );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -491,10 +611,12 @@ export const positionsRepo = {
   promoteToOpen(db: Database, id: number, p: PromoteToOpenInput): void {
     db.query(
       `UPDATE positions
-         SET entry_price = ?, sl_price = ?, target_price = ?,
+         SET entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
+             entry_price = ?, sl_price = ?, target_price = ?,
              sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open'
        WHERE id = ? AND status = 'pending'`,
     ).run(
+      p.qty ?? null,
       p.entryPrice,
       p.slPrice,
       p.targetPrice,
@@ -520,8 +642,9 @@ export const positionsRepo = {
       side: string;
     };
     const cols = "id, trace_id, entry_order_id, sl_order_id, target_order_id, side";
-    // Index-backed (the three order-id unique indexes). flatten_order_id has no index, so it
-    // is a separate fallback query — OR-ing it in would turn every lookup into a table scan.
+    // Index-backed (the three order-id unique indexes). flatten_order_id is a separate fallback
+    // query on its own partial index (idx_positions_flatten_order_id, R1a) — it is rare, and
+    // keeping it out of the OR keeps the hot lookup on the unique indexes.
     const row =
       db
         .query<Row, [string, string, string]>(
@@ -543,6 +666,143 @@ export const positionsRepo = {
             ? "target"
             : "flatten";
     return { positionId: row.id, traceId: row.trace_id, leg, side: row.side === "SHORT" ? "SHORT" : "LONG" };
+  },
+
+  /**
+   * Wave 2 R1a — the entry order was acknowledged (or found by its ordertag): record its broker id
+   * on the write-ahead row and the lane the id belongs to. Only touches a still-`pending` row
+   * that has no entry id yet, so it can never re-point an existing position.
+   */
+  attachEntryOrder(db: Database, id: number, entryOrderId: string, mode: PositionMode): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE positions SET entry_order_id = ?, mode = ?
+          WHERE id = ? AND status = 'pending' AND entry_order_id IS NULL`,
+      )
+      .run(entryOrderId, mode, id);
+    return changes === 1;
+  },
+
+  /**
+   * Wave 2 R1a — the entry is definitely NOT at the broker (rejected, or proven absent after an
+   * ambiguous outcome): status 'failed', exit_reason 'entry_failed'. Invisible to every active /
+   * open / closed view (as if no row had been written, the pre-R1a behaviour). Only touches a
+   * still-`pending` row without an entry id.
+   */
+  markEntryFailed(db: Database, id: number, at: Date): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE positions SET status = 'failed', exit_reason = 'entry_failed', closed_at = ?
+          WHERE id = ? AND status = 'pending' AND entry_order_id IS NULL`,
+      )
+      .run(at.toISOString(), id);
+    return changes === 1;
+  },
+
+  /**
+   * Wave 2 R1b — a later partial fill grew an OPEN position: the new held quantity and the
+   * broker's cumulative average price. Only an open row, only upwards.
+   */
+  growFill(db: Database, id: number, qty: number, entryPrice: number): boolean {
+    const { changes } = db
+      .query("UPDATE positions SET qty = ?, entry_price = ? WHERE id = ? AND status = 'open' AND qty < ?")
+      .run(qty, entryPrice, id, qty);
+    return changes === 1;
+  },
+
+  /** Wave 2 R1b — point an OPEN row at its (re-armed) legs. */
+  setLegs(
+    db: Database,
+    id: number,
+    legs: { slOrderId?: string; slPrice?: number; targetOrderId?: string; targetPrice?: number },
+  ): void {
+    db.query(
+      `UPDATE positions SET sl_order_id = COALESCE(?, sl_order_id), sl_price = COALESCE(?, sl_price),
+              target_order_id = COALESCE(?, target_order_id), target_price = COALESCE(?, target_price)
+        WHERE id = ? AND status = 'open'`,
+    ).run(legs.slOrderId ?? null, legs.slPrice ?? null, legs.targetOrderId ?? null, legs.targetPrice ?? null, id);
+  },
+
+  /** R1 review 2 — a leg was cancelled and not replaced: its pointer must not linger. */
+  clearLeg(db: Database, id: number, leg: "stop" | "target"): void {
+    db.query(
+      leg === "stop"
+        ? "UPDATE positions SET sl_order_id = NULL WHERE id = ? AND status = 'open'"
+        : "UPDATE positions SET target_order_id = NULL WHERE id = ? AND status = 'open'",
+    ).run(id);
+  },
+
+  /** R1 review 2 (C1) — the supervisor's flat sighting (null clears it). */
+  setFlatSeen(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET flat_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  /** R1 re-verify N1(b) — since when a held position has had NO working stop (null clears). */
+  setNakedSince(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET naked_since = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  getNakedSince(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT naked_since AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
+  setLegMissing(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET leg_missing_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  getLegMissing(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT leg_missing_at AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
+  getFlatSeen(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT flat_seen_at AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
+  /** Wave 2 R1b — close an OPEN row for an exit we did not see as a leg fill. */
+  closeOpen(db: Database, id: number, reason: ExitReason, pnl: number | null, closedAt: Date, flattenOrderId: string | null): void {
+    db.query(
+      `UPDATE positions SET status = 'closed', exit_reason = ?, pnl = ?, closed_at = ?,
+              flatten_order_id = COALESCE(?, flatten_order_id)
+        WHERE id = ? AND status = 'open'`,
+    ).run(reason, pnl, closedAt.toISOString(), flattenOrderId, id);
+  },
+
+  /**
+   * R1 final (G1b) — undo a supervisor 'manual' close of a row the broker turned out to still hold:
+   * back to 'open' with the close fields and the supervisor's clocks cleared. Only a 'closed'
+   * 'manual' row; returns whether it changed.
+   */
+  reopen(db: Database, id: number): boolean {
+    const r = db
+      .query(
+        `UPDATE positions SET status = 'open', exit_reason = NULL, pnl = NULL, closed_at = NULL,
+                flat_seen_at = NULL, leg_missing_at = NULL, naked_since = NULL
+          WHERE id = ? AND status = 'closed' AND exit_reason = 'manual'`,
+      )
+      .run(id);
+    return r.changes > 0;
+  },
+
+  /** Wave 2 R1b — a row for an orphan position being flattened (gives its order a tag). */
+  insertOrphan(
+    db: Database,
+    o: { symbol: string; side: PositionSide; qty: number; product: Product; mode: PositionMode; at: Date },
+  ): number {
+    db.query(
+      `INSERT INTO positions (symbol, qty, product, status, exit_reason, mode, side, opened_at, closed_at, entry_qty)
+       VALUES (?, ?, ?, 'orphan', 'orphan', ?, ?, ?, ?, ?)`,
+    ).run(o.symbol, o.qty, o.product, o.mode, o.side, o.at.toISOString(), o.at.toISOString(), o.qty);
+    return db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get()!.id;
+  },
+
+  setFlattenOrder(db: Database, id: number, flattenOrderId: string): void {
+    db.query("UPDATE positions SET flatten_order_id = ? WHERE id = ?").run(flattenOrderId, id);
+  },
+
+  /** Find a position by id (any status). */
+  getById(db: Database, id: number): PositionRecord | undefined {
+    const row = db.query<PositionRow, [number]>("SELECT * FROM positions WHERE id = ?").get(id);
+    return row ? toPositionRecord(row) : undefined;
   },
 
   /** Find a position by its entry order id (any status). Used by the entry-fill handler. */
@@ -669,13 +929,16 @@ export const positionsRepo = {
     entryPrice: number,
     closedAt: Date,
     flattenOrderId: string | null = null,
+    /** Wave 2 R1b — the quantity that actually filled and was flattened (default: the row's qty). */
+    qty: number | null = null,
   ): void {
     db.query(
       `UPDATE positions
          SET status = 'closed', exit_reason = 'protect_failed', entry_price = ?,
+             entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
              opened_at = COALESCE(opened_at, ?), closed_at = ?, flatten_order_id = ?
        WHERE id = ? AND status = 'pending'`,
-    ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), flattenOrderId, id);
+    ).run(entryPrice, qty, closedAt.toISOString(), closedAt.toISOString(), flattenOrderId, id);
   },
 
   /**
@@ -1152,6 +1415,382 @@ export const auditRepo = {
 
 // ── paper_orders (Phase 4 / Batch I.1) ──────────────────────────────────────────────
 //
+// ── orders (Wave 2 R1a — write-ahead order intents) ──────────────────────────
+
+/** E entry · S stop · T target · F flatten · Q square-off (mirrors src/execution/ordertag.ts). */
+export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X";
+/** `done` (R1 review) — the order is no longer working at the broker (filled / cancelled). */
+export type OrderIntentState = "intent" | "placed" | "failed" | "unknown" | "done";
+/** How an `unknown` intent was settled. */
+export type OrderResolvedVia = "orderbook" | "tradebook" | "shape" | "absent";
+
+interface OrderIntentRow {
+  id: number;
+  position_id: number | null;
+  role: string;
+  attempt: number;
+  ordertag: string;
+  mode: string;
+  symbol: string;
+  inst_exchange: string | null;
+  inst_token: string | null;
+  side: string;
+  position_side: string;
+  qty: number;
+  kind: string;
+  product: string;
+  trigger_price: number | null;
+  limit_price: number | null;
+  state: string;
+  broker_order_id: string | null;
+  error: string | null;
+  resolved_via: string | null;
+  trace_id: string | null;
+  created_at: string;
+  updated_at: string;
+  filled_qty?: number | null;
+  avg_price?: number | null;
+}
+
+export interface OrderIntentRecord {
+  id: number;
+  positionId: number | null;
+  role: OrderIntentRole;
+  attempt: number;
+  ordertag: string;
+  mode: PositionMode;
+  symbol: string;
+  instExchange: string | null;
+  instToken: string | null;
+  side: "BUY" | "SELL";
+  positionSide: PositionSide;
+  qty: number;
+  kind: string;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  state: OrderIntentState;
+  brokerOrderId: string | null;
+  error: string | null;
+  resolvedVia: OrderResolvedVia | null;
+  traceId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** R1 — a protective leg's cumulative executed quantity / average price (partial exits). */
+  filledQty: number;
+  avgPrice: number | null;
+}
+
+export interface InsertOrderIntentInput {
+  positionId: number | null;
+  role: OrderIntentRole;
+  attempt: number;
+  ordertag: string;
+  mode: PositionMode;
+  symbol: string;
+  instrument: { exchange: string; token: string } | null;
+  side: "BUY" | "SELL";
+  positionSide: PositionSide;
+  qty: number;
+  kind: string;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  traceId: string | null;
+  at: Date;
+}
+
+function toOrderIntentRecord(r: OrderIntentRow): OrderIntentRecord {
+  return {
+    id: r.id,
+    positionId: r.position_id,
+    role: r.role as OrderIntentRole,
+    attempt: r.attempt,
+    ordertag: r.ordertag,
+    mode: r.mode as PositionMode,
+    symbol: r.symbol,
+    instExchange: r.inst_exchange,
+    instToken: r.inst_token,
+    side: r.side === "SELL" ? "SELL" : "BUY",
+    positionSide: toSide(r.position_side),
+    qty: r.qty,
+    kind: r.kind,
+    product: r.product as Product,
+    triggerPrice: r.trigger_price,
+    limitPrice: r.limit_price,
+    state: r.state as OrderIntentState,
+    brokerOrderId: r.broker_order_id,
+    error: r.error,
+    resolvedVia: r.resolved_via as OrderResolvedVia | null,
+    traceId: r.trace_id,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    filledQty: r.filled_qty ?? 0,
+    avgPrice: r.avg_price ?? null,
+  };
+}
+
+export const ordersRepo = {
+  /** Commit an intent (state 'intent') BEFORE the broker call. Returns the row id. */
+  insertIntent(db: Database, p: InsertOrderIntentInput): number {
+    const at = p.at.toISOString();
+    db.query(
+      `INSERT INTO orders
+         (position_id, role, attempt, ordertag, mode, symbol, inst_exchange, inst_token, side, position_side,
+          qty, kind, product, trigger_price, limit_price, state, trace_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?)`,
+    ).run(
+      p.positionId,
+      p.role,
+      p.attempt,
+      p.ordertag,
+      p.mode,
+      p.symbol,
+      p.instrument?.exchange ?? null,
+      p.instrument?.token ?? null,
+      p.side,
+      p.positionSide,
+      p.qty,
+      p.kind,
+      p.product,
+      p.triggerPrice,
+      p.limitPrice,
+      p.traceId,
+      at,
+      at,
+    );
+    return db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get()!.id;
+  },
+
+  /**
+   * The broker has the order: 'placed' + its id. Allowed from 'intent' or 'unknown' (adoption by
+   * tag); `via` records how an unknown was resolved.
+   */
+  markPlaced(db: Database, id: number, brokerOrderId: string, at: Date, via: OrderResolvedVia | null = null): void {
+    // R1 review nit — a broker id another intent already holds is loud, never a throw.
+    const other = db
+      .query<{ id: number }, [string, number]>("SELECT id FROM orders WHERE broker_order_id = ? AND id != ? LIMIT 1")
+      .get(brokerOrderId, id);
+    if (other) {
+      auditRepo.append(db, "error", JSON.stringify({ intentId: id, otherIntentId: other.id, brokerOrderId }), "P1", "alert:P1:duplicate_broker_order_id");
+    }
+    db.query(
+      `UPDATE orders SET state = 'placed', broker_order_id = ?, resolved_via = COALESCE(?, resolved_via), updated_at = ?
+        WHERE id = ? AND state IN ('intent', 'unknown')`,
+    ).run(brokerOrderId, via, at.toISOString(), id);
+  },
+
+  /** Definitely not at the broker: 'failed' (+ the error; via 'absent' after a lookup). */
+  markFailed(
+    db: Database,
+    id: number,
+    error: string,
+    at: Date,
+    via: OrderResolvedVia | null = null,
+    brokerOrderId: string | null = null,
+  ): void {
+    db.query(
+      `UPDATE orders SET state = 'failed', error = ?, resolved_via = COALESCE(?, resolved_via),
+              broker_order_id = COALESCE(?, broker_order_id), updated_at = ?
+        WHERE id = ? AND state IN ('intent', 'unknown')`,
+    ).run(error, via, brokerOrderId, at.toISOString(), id);
+  },
+
+  /** An `unknown` stays unknown after a lookup that proved nothing: record why. */
+  noteUnresolved(db: Database, id: number, detail: string, at: Date): void {
+    // Not a state change: updated_at is left alone (it marks real changes the supervisor reacts to).
+    void at;
+    db.query("UPDATE orders SET error = ? WHERE id = ? AND state = 'unknown'").run(detail, id);
+  },
+
+  /** Ambiguous outcome: 'unknown' (+ the error). Only from 'intent'. */
+  markUnknown(db: Database, id: number, error: string, at: Date): void {
+    db.query(
+      `UPDATE orders SET state = 'unknown', error = ?, updated_at = ? WHERE id = ? AND state = 'intent'`,
+    ).run(error, at.toISOString(), id);
+  },
+
+  /**
+   * R1 review 2 (C2) — quantity of a position already executed by its EXIT legs (every stop /
+   * target / flatten attempt, a replaced stop included). Held quantity = filled entry − this.
+   */
+  exitedQty(db: Database, positionId: number): number {
+    return (
+      db
+        .query<{ n: number | null }, [number]>(
+          // X (excess flatten) is not part of the position's quantity.
+          "SELECT SUM(COALESCE(filled_qty, 0)) AS n FROM orders WHERE position_id = ? AND role IN ('S','T','F','Q')",
+        )
+        .get(positionId)?.n ?? 0
+    );
+  },
+
+  /** R1 review 2 — the exit legs' executed parts (for P&L after partial exits). */
+  exitFills(db: Database, positionId: number): { intentId: number; brokerOrderId: string | null; qty: number; avgPrice: number }[] {
+    return db
+      .query<{ id: number; b: string | null; q: number; a: number }, [number]>(
+        "SELECT id, broker_order_id AS b, filled_qty AS q, avg_price AS a FROM orders WHERE position_id = ? AND role IN ('S','T','F','Q') AND filled_qty > 0 AND avg_price IS NOT NULL",
+      )
+      .all(positionId)
+      .map((r) => ({ intentId: r.id, brokerOrderId: r.b, qty: r.q, avgPrice: r.a }));
+  },
+
+  /** R1 review — the order is no longer working at the broker (filled / cancelled / rejected). */
+  markDone(db: Database, id: number, at: Date, note: string): void {
+    db.query(
+      "UPDATE orders SET state = 'done', error = COALESCE(error, ?), updated_at = ? WHERE id = ? AND state IN ('placed', 'unknown', 'intent')",
+    ).run(note, at.toISOString(), id);
+  },
+
+  /** R1 review — a position closed: its placed exit legs are no longer ours to work (unknowns stay watched). */
+  markExitsDone(db: Database, positionId: number, at: Date): void {
+    db.query(
+      "UPDATE orders SET state = 'done', updated_at = ? WHERE position_id = ? AND role IN ('S','T') AND state = 'placed'",
+    ).run(at.toISOString(), positionId);
+  },
+
+  /** R1 review 2 — the leg's quantity after a modify (what the broker now holds for it). */
+  /**
+   * R1 final (H) — an order we judged absent / finished (failed, done) or never resolved (unknown)
+   * turns up WORKING at the broker: back to 'placed' with its broker id, flagged in `error`, so
+   * the exit-capacity guard and the invariants count it again.
+   */
+  resurrect(db: Database, id: number, brokerOrderId: string, at: Date): void {
+    db.query(
+      // updated_at is NOT bumped: this is bookkeeping from the snapshot itself, not a change the
+      // supervisor's freshness rule must wait out.
+      `UPDATE orders SET state = 'placed', broker_order_id = COALESCE(broker_order_id, ?),
+              error = 'resurrected: ' || COALESCE(error, '')
+        WHERE id = ? AND state IN ('failed', 'done', 'unknown')`,
+    ).run(brokerOrderId, id);
+    void at;
+  },
+
+  /** R1 final (G1b) — a leg marked done at a close is in fact still working: back to 'placed'. */
+  revive(db: Database, id: number, at: Date): void {
+    db.query("UPDATE orders SET state = 'placed', updated_at = ? WHERE id = ? AND state = 'done'").run(at.toISOString(), id);
+  },
+
+  setQty(db: Database, id: number, qty: number, at: Date): void {
+    db.query("UPDATE orders SET qty = ?, updated_at = ? WHERE id = ?").run(qty, at.toISOString(), id);
+  },
+
+  /** Touch an intent (a leg changed) so the supervisor treats its position as fresh. */
+  touch(db: Database, id: number, at: Date): void {
+    db.query("UPDATE orders SET updated_at = ? WHERE id = ?").run(at.toISOString(), id);
+  },
+
+  /** The latest change to any intent of a position (ISO), or null. */
+  lastChangeAt(db: Database, positionId: number): string | null {
+    return db.query<{ t: string | null }, [number]>("SELECT MAX(updated_at) AS t FROM orders WHERE position_id = ?").get(positionId)?.t ?? null;
+  },
+
+  /** R1 — record a protective leg's cumulative executed quantity + average price. */
+  recordLegFill(db: Database, id: number, filledQty: number, avgPrice: number | null, at: Date): void {
+    db.query("UPDATE orders SET filled_qty = ?, avg_price = COALESCE(?, avg_price), updated_at = ? WHERE id = ?").run(
+      filledQty,
+      avgPrice,
+      at.toISOString(),
+      id,
+    );
+  },
+
+  /** Correct the lane once the broker order id proves it (entry with no explicit intent mode). */
+  setMode(db: Database, id: number, mode: PositionMode): void {
+    db.query("UPDATE orders SET mode = ? WHERE id = ?").run(mode, id);
+  },
+
+  getById(db: Database, id: number): OrderIntentRecord | undefined {
+    const r = db.query<OrderIntentRow, [number]>("SELECT * FROM orders WHERE id = ?").get(id);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  getByOrdertag(db: Database, ordertag: string): OrderIntentRecord | undefined {
+    const r = db.query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE ordertag = ?").get(ordertag);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  getByBrokerOrderId(db: Database, brokerOrderId: string): OrderIntentRecord | undefined {
+    const r = db
+      .query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE broker_order_id = ? ORDER BY id DESC LIMIT 1")
+      .get(brokerOrderId);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  /** Every intent of a position, in placement order. */
+  listForPosition(db: Database, positionId: number): OrderIntentRecord[] {
+    return db
+      .query<OrderIntentRow, [number]>("SELECT * FROM orders WHERE position_id = ? ORDER BY id")
+      .all(positionId)
+      .map(toOrderIntentRecord);
+  },
+
+  /** Intents in the given states (the R1b supervisor's work list: 'intent' / 'unknown'). */
+  listByState(db: Database, states: readonly OrderIntentState[]): OrderIntentRecord[] {
+    if (states.length === 0) return [];
+    const marks = states.map(() => "?").join(", ");
+    return db
+      .query<OrderIntentRow, string[]>(`SELECT * FROM orders WHERE state IN (${marks}) ORDER BY id`)
+      .all(...states)
+      .map(toOrderIntentRecord);
+  },
+
+  /** The next attempt number for a position's leg (0 for its first placement). */
+  nextAttempt(db: Database, positionId: number, role: OrderIntentRole, yymmdd?: string): number {
+    // R1a review LOW — attempts are counted per IST date (the tag carries the date, so the
+    // tag stays unique): a CNC re-armed every morning can never exhaust the 36 attempt chars.
+    const r =
+      yymmdd === undefined
+        ? db
+            .query<{ n: number | null }, [number, string]>("SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ?")
+            .get(positionId, role)
+        : db
+            .query<{ n: number | null }, [number, string, string]>(
+              "SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ? AND ordertag LIKE ?",
+            )
+            .get(positionId, role, `B${yymmdd}%`);
+    return r?.n === null || r?.n === undefined ? 0 : r.n + 1;
+  },
+
+  /** Wave 2 R1b — the latest attempt of a position's leg (any state), or undefined. */
+  latestForRole(db: Database, positionId: number, role: OrderIntentRole): OrderIntentRecord | undefined {
+    const r = db
+      .query<OrderIntentRow, [number, string]>(
+        "SELECT * FROM orders WHERE position_id = ? AND role = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(positionId, role);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  /**
+   * Wave 2 R1b (R13) — unresolved ('intent' / 'unknown') intents in a lane, optionally for one
+   * symbol: orders whose existence at the broker is not yet known.
+   */
+  countUnresolved(db: Database, mode: PositionMode, symbol?: string): number {
+    const r =
+      symbol === undefined
+        ? db
+            .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM orders WHERE state IN ('intent','unknown') AND mode = ?")
+            .get(mode)
+        : db
+            .query<{ n: number }, [string, string]>(
+              "SELECT COUNT(*) AS n FROM orders WHERE state IN ('intent','unknown') AND mode = ? AND symbol = ?",
+            )
+            .get(mode, symbol);
+    return r?.n ?? 0;
+  },
+
+  /** Is the position's entry order still in flight / unresolved ('intent' or 'unknown')? */
+  entryInFlight(db: Database, positionId: number): boolean {
+    const r = db
+      .query<{ id: number }, [number]>(
+        "SELECT id FROM orders WHERE position_id = ? AND role = 'E' AND state IN ('intent', 'unknown') LIMIT 1",
+      )
+      .get(positionId);
+    return r !== null;
+  },
+};
+
 // PaperBroker's own order book. Live orders never appear here. The PaperBroker persists
 // every order it places (so a restart can rebuild its in-flight set from this table) and
 // flips status open → complete on a simulated fill, or open → cancelled on cancelOrder.
@@ -1174,6 +1813,9 @@ interface PaperOrderRow {
   placed_at: string;
   filled_at: string | null;
   mode_at_place: string;
+  exchange?: string | null;
+  symboltoken?: string | null;
+  ordertag?: string | null;
 }
 
 export interface PaperOrderRecord {
@@ -1190,6 +1832,11 @@ export interface PaperOrderRecord {
   placedAt: string;
   filledAt: string | null;
   modeAtPlace: "paper";
+  /** Wave 2 F1 — the spec's instrument key (null for a legacy symbol-only spec). */
+  exchange: string | null;
+  symboltoken: string | null;
+  /** Wave 2 R1a — the spec's client tag (null for an untagged spec). */
+  ordertag: string | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -1202,6 +1849,11 @@ export interface InsertPaperOrderInput {
   triggerPrice: number | null;
   limitPrice: number | null;
   placedAt: Date;
+  /** Wave 2 F1 — the spec's instrument key, when it carried one. */
+  exchange?: string | null;
+  symboltoken?: string | null;
+  /** Wave 2 R1a — the spec's client tag. */
+  ordertag?: string | null;
 }
 
 function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
@@ -1219,6 +1871,9 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     placedAt: row.placed_at,
     filledAt: row.filled_at,
     modeAtPlace: "paper",
+    exchange: row.exchange ?? null,
+    symboltoken: row.symboltoken ?? null,
+    ordertag: row.ordertag ?? null,
   };
 }
 
@@ -1230,8 +1885,8 @@ export const paperOrdersRepo = {
   insert(db: Database, p: InsertPaperOrderInput): void {
     db.query(
       `INSERT INTO paper_orders
-         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper')`,
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?)`,
     ).run(
       p.id,
       p.symbol,
@@ -1242,6 +1897,9 @@ export const paperOrdersRepo = {
       p.triggerPrice,
       p.limitPrice,
       p.placedAt.toISOString(),
+      p.exchange ?? null,
+      p.symboltoken ?? null,
+      p.ordertag ?? null,
     );
   },
 
@@ -1295,6 +1953,17 @@ export const paperOrdersRepo = {
    * unknown is silently a no-op. The PaperBroker's tick handler skips non-open rows, so a
    * cancelled order does not fill even if a later tick would have crossed it.
    */
+  /** Wave 2 R1b — modify a still-open paper order's qty / prices. True iff it was open. */
+  modifyOpen(db: Database, id: string, qty: number, triggerPrice: number | null, limitPrice: number | null): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE paper_orders SET qty = ?, trigger_price = COALESCE(?, trigger_price), limit_price = COALESCE(?, limit_price)
+          WHERE id = ? AND status = 'open'`,
+      )
+      .run(qty, triggerPrice, limitPrice, id);
+    return changes === 1;
+  },
+
   markCancelled(db: Database, id: string): void {
     db.query(
       "UPDATE paper_orders SET status = 'cancelled' WHERE id = ? AND status = 'open'",

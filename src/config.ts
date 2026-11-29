@@ -11,6 +11,22 @@ export function numberFromEnv(raw: string | undefined, fallback: number, min: nu
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
+/**
+ * R1 re-verify addendum — NSE_HOLIDAYS: comma-separated ISO dates (IST), e.g.
+ * "2026-12-25,2027-01-26". Anything that is not a real YYYY-MM-DD date is ignored.
+ */
+export function parseHolidays(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((d) => d.trim())
+    .filter((d) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+      const t = Date.parse(`${d}T00:00:00.000Z`);
+      return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+    });
+}
+
 /** Which BasTrade deployment this is; reported on /health so tools can refuse production. */
 export type Instance = "prod" | "dev" | "test";
 
@@ -113,6 +129,22 @@ export const config = {
    * misbehaves on go-live.
    */
   useOrderPoller: process.env.ANGEL_USE_ORDER_POLLER === "1",
+  /**
+   * R1a review H1 — set to 1 only once the live canary has PROVEN that Angel's getOrderBook echoes
+   * `ordertag`. While 0 (default), an order not found by tag is never "proven absent" unless the
+   * same read showed one of today's known tagged orders with its tag.
+   */
+  ordertagEchoVerified: process.env.ORDERTAG_ECHO_VERIFIED === "1",
+  /**
+   * R1 re-verify N1(a) — while ORDERTAG_ECHO_VERIFIED is off, refuse LIVE entries (paper is
+   * unaffected). Default ON; set to 0 only deliberately. The live canary proving the echo is what
+   * flips ORDERTAG_ECHO_VERIFIED=1 and opens the live lane.
+   */
+  liveRequiresOrdertagEcho: process.env.LIVE_REQUIRES_ORDERTAG_ECHO !== "0",
+  /** R1 re-verify N1(b) — a held position with no working stop for longer than this is flattened. */
+  nakedMaxMs: numberFromEnv(process.env.NAKED_MAX_MS, 120_000, 15_000),
+  /** NSE holidays (IST dates) on which the supervisor is read-only (the R3 calendar replaces this). */
+  nseHolidays: parseHolidays(process.env.NSE_HOLIDAYS),
   /**
    * Periodic reconciler interval (ms). Default 5 minutes — well under the 1 req/s budget
    * for getOrderBook. Env-overridable so the operator can crank it up during go-live.

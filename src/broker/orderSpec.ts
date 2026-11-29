@@ -32,7 +32,13 @@ export function assertWellFormedSpec(spec: OrderSpec): void {
   if (needsLimit(spec) && !(typeof spec.limitPrice === "number" && Number.isFinite(spec.limitPrice))) {
     throw new BrokerError("INVALID_ORDER_SPEC", `OrderSpec: ${spec.kind} ${spec.purpose} requires a finite limitPrice`);
   }
+  // Wave 2 R1a — Angel caps ordertag at 20 chars; its charset is undocumented, so alphanumeric only.
+  if (spec.ordertag !== undefined && !ORDERTAG_RE.test(spec.ordertag)) {
+    throw new BrokerError("INVALID_ORDER_SPEC", `OrderSpec: ordertag must be 1-20 alphanumerics, got "${spec.ordertag}"`);
+  }
 }
+
+const ORDERTAG_RE = /^[A-Za-z0-9]{1,20}$/;
 
 /** The fixed v1 LONG specs behind the legacy Broker convenience methods. */
 export const v1LongSpec = {

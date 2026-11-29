@@ -26,6 +26,7 @@
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import type { SmartApiRest } from "../broker/smartApiRest.ts";
+import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
@@ -54,9 +55,15 @@ import { serveStatic } from "./static.ts";
 import { config, type Instance } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
-import { getTracer, type Trace, type TraceRecorder } from "../observability/trace.ts";
+import { getTracer, TraceRecorder, type Trace } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
+
+/**
+ * R1 re-verify addendum — the live-entry readiness answer: true / false (legacy), or the reason
+ * live entries are refused ("no_session" / "session_stale" / "tag_sequence_unverified").
+ */
+export type LiveReadiness = boolean | { ready: true } | { ready: false; reason: string };
 
 export interface AppDeps {
   broker: Broker;
@@ -101,6 +108,23 @@ export interface AppDeps {
    */
   tracer?: TraceRecorder;
   /**
+   * Wave 2 F1 — instrument source: each new position snapshots its equity contract from it, and
+   * every follow-up order is then placed by that contract's key. Omitted → legacy symbol path.
+   */
+  instruments?: InstrumentResolver;
+  /**
+   * R1 review (part 1, H2) — resolves true once the ordertag sequence is known to be past every tag
+   * the broker saw today (a same-day DB restore would otherwise re-use tags). LIVE entries are
+   * refused (503) until it does. Omitted → no gate (tests, paper-only).
+   */
+  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  /**
+   * R1 re-verify N1(a) — `required` (LIVE_REQUIRES_ORDERTAG_ECHO, production default on) and
+   * `verified` (ORDERTAG_ECHO_VERIFIED): while required and not verified, LIVE entries are skipped
+   * (`live_blocked_echo_unverified`, P1 once a day). Omitted → no gate.
+   */
+  ordertagEcho?: { required: boolean; verified: boolean };
+  /**
    * v2 Wave 2 T0 — deployment identity reported on /health (`instance`). Defaults to
    * config.instance (BASTRADE_INSTANCE, fail-safe "prod"). Test tooling refuses "prod".
    */
@@ -109,6 +133,8 @@ export interface AppDeps {
 
 export interface App {
   fetch: (req: Request) => Promise<Response>;
+  /** Wave 2 R1b — the app's order manager (the supervisor shares its per-position locks). */
+  orderManager: OrderManager;
 }
 
 /**
@@ -227,6 +253,60 @@ const ATTR_MAX_LEN = 64;
 const clip = (v: unknown): string | null =>
   typeof v === "string" ? (v.length > ATTR_MAX_LEN ? v.slice(0, ATTR_MAX_LEN) : v) : null;
 
+/** A trace even when the recorder is broken (a discarding one), so the webhook always runs. */
+function newTraceSafe(tracer: TraceRecorder): Trace {
+  try {
+    return tracer.newTrace();
+  } catch {
+    return new TraceRecorder({}).newTrace();
+  }
+}
+
+/**
+ * The same trace, with every recording call guarded (a monkey-patched / broken trace cannot throw
+ * into the webhook). Reads (id, outcome, elapsedUs) pass through to the real handle.
+ */
+function guardTrace(t: Trace): Trace {
+  const g = Object.create(t) as Trace;
+  const safe =
+    <A extends unknown[]>(fn: (...a: A) => void) =>
+    (...a: A): void => {
+      try {
+        fn.apply(t, a);
+      } catch {
+        /* observability failure — swallowed by design */
+      }
+    };
+  g.mark = safe(t.mark);
+  g.markAt = safe(t.markAt);
+  g.measure = safe(t.measure);
+  g.setOutcome = safe(t.setOutcome);
+  g.elapsedUs = () => {
+    try {
+      return t.elapsedUs();
+    } catch {
+      return 0;
+    }
+  };
+  return g;
+}
+
+/** YYYY-MM-DD of `d` in IST. */
+/**
+ * R1 re-verify addendum — an alert LOST to a missing / yesterday's session: P1, once a day. The
+ * alert consumed its idempotency key and TradingView does not retry (R2's inbox fixes that).
+ */
+function sessionRefusedP1Once(db: Database, now: Date, symbol: string, reason: string): void {
+  const seen = `seen:live_refused_session_stale:${istDateOf(now)}`;
+  if (db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+  auditRepo.append(db, "decision", null, "SEEN", seen);
+  auditRepo.append(db, "error", JSON.stringify({ symbol, reason }), "P1", "alert:P1:live_refused_session_stale");
+}
+
+function istDateOf(d: Date): string {
+  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
   const now = deps.now ?? (() => new Date());
@@ -236,7 +316,9 @@ export function createApp(deps: AppDeps): App {
   };
   const tracer = deps.tracer ?? getTracer();
   const instance: Instance = deps.instance ?? config.instance;
-  const orderManager = new OrderManager(broker, db, now, undefined, tracer);
+  const orderManager = new OrderManager(broker, db, now, undefined, tracer, {
+    ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
+  });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
   // drive. handleOrderUpdate decides entry-fill vs protective-fill and acts accordingly.
@@ -248,9 +330,12 @@ export function createApp(deps: AppDeps): App {
    * return the id in `x-trace-id`. Marks are in-memory pushes only; nothing is awaited.
    */
   async function handleWebhook(req: Request): Promise<Response> {
-    const trace = tracer.newTrace();
+    // R1a review — every direct trace call in the webhook goes through a guard: a throw after
+    // `idempotency.claimed` would otherwise consume the alert without placing the entry.
+    const raw = newTraceSafe(tracer);
+    const trace = guardTrace(raw);
     trace.mark("webhook.received");
-    const res = await runWithTrace(trace, () => handleWebhookTraced(req, trace));
+    const res = await runWithTrace(raw, () => handleWebhookTraced(req, trace));
     trace.mark("webhook.response", {
       status: res.status,
       decision: trace.outcome?.decision ?? null,
@@ -266,6 +351,13 @@ export function createApp(deps: AppDeps): App {
     // decision) records the elapsed ms. Read once at entry; helper closes over t0.
     const t0 = performance.now();
     const elapsed = (): number => performance.now() - t0;
+    const sessionRefusedP1 = (symbol: string, reason: string): void => {
+      try {
+        sessionRefusedP1Once(db, now(), symbol, reason);
+      } catch {
+        /* an alert write must not change the response */
+      }
+    };
     const log = getLogger();
     const metrics = getMetrics();
 
@@ -342,6 +434,7 @@ export function createApp(deps: AppDeps): App {
     const hasSession = angelSessionRepo.get(db) !== undefined;
     trace.mark("session.gate", { ok: hasSession });
     if (!hasSession) {
+      sessionRefusedP1(signal.symbol, "no_session");
       trace.setOutcome("SKIP", "no_session");
       auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session", elapsed());
       metrics.incWebhook("no_session");
@@ -435,6 +528,24 @@ export function createApp(deps: AppDeps): App {
       return Response.json({ ok: true, decision: "SKIP", reason: decision.reason });
     }
 
+    // R1 re-verify N1(a) — LIVE entries wait for a VERIFIED ordertag echo (the live canary flips
+    // ORDERTAG_ECHO_VERIFIED): until then an ambiguous live order can neither be found reliably
+    // nor proven absent. The paper lane is unaffected.
+    if (deps.ordertagEcho?.required && !deps.ordertagEcho.verified && (decision.order.mode ?? "live") === "live") {
+      const reason = "live_blocked_echo_unverified";
+      trace.setOutcome("SKIP", reason);
+      auditRepo.append(db, "decision", auditPayload, "SKIP", reason, elapsed());
+      const day = istDateOf(now());
+      const seenKey = `seen:live_blocked_echo_unverified:${day}`;
+      if (!db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seenKey)) {
+        auditRepo.append(db, "decision", null, "SEEN", seenKey);
+        auditRepo.append(db, "error", JSON.stringify({ symbol: signal.symbol }), "P1", "alert:P1:live_blocked_echo_unverified");
+      }
+      metrics.incWebhook(reason);
+      log.warn("webhook_decision", { symbol: signal.symbol, reason });
+      return Response.json({ ok: true, decision: "SKIP", reason });
+    }
+
     // PLACE: write the (intermediate) decision row sans latency — the order row below is
     // the FINAL row of this lifecycle and carries the latency.
     auditRepo.append(db, "decision", auditPayload, decision.type, null);
@@ -443,6 +554,22 @@ export function createApp(deps: AppDeps): App {
     // policy) and record a `pending` position. The fill (and the
     // protective OCO placement that depends on its price) arrives later via the broker's
     // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
+    if (deps.ensureLiveEntriesReady && (decision.order.mode ?? "live") === "live") {
+      let reason: string | null = "tag_sequence_unverified";
+      try {
+        const r = await deps.ensureLiveEntriesReady();
+        reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
+      } catch {
+        reason = "tag_sequence_unverified";
+      }
+      if (reason !== null) {
+        trace.setOutcome("ERROR", reason);
+        auditRepo.append(db, "error", auditPayload, "REJECT", reason, elapsed());
+        log.error("webhook_place_refused", { symbol: signal.symbol, reason });
+        if (reason === "session_stale" || reason === "no_session") sessionRefusedP1(signal.symbol, reason);
+        return Response.json({ ok: false, error: reason }, { status: 503 });
+      }
+    }
     let entryOrderId: string;
     try {
       ({ entryOrderId } = await orderManager.placeEntry(decision.order));
@@ -516,6 +643,8 @@ export function createApp(deps: AppDeps): App {
           connectLtpFeed: deps.connectLtpFeed,
           enabledSubscriptions: deps.enabledSubscriptions,
           startOrderUpdates: deps.startOrderUpdates,
+          // R1 re-verify addendum — eager: the tag-sequence read happens at login, not on the first alert.
+          onSessionReady: deps.ensureLiveEntriesReady,
         });
       }
 
@@ -554,5 +683,5 @@ export function createApp(deps: AppDeps): App {
     return new Response("Not found", { status: 404 });
   }
 
-  return { fetch };
+  return { fetch, orderManager };
 }

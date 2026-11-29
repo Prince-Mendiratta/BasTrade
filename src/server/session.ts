@@ -43,6 +43,12 @@ export interface SessionDeps {
    * has NOT selected the poller fallback.
    */
   startOrderUpdates?: () => Promise<unknown>;
+  /**
+   * R1 re-verify addendum — run once the session is persisted (bootstrap: ensureLiveEntriesReady,
+   * the tag-sequence read), so the first live alert does not pay those REST reads on the hot
+   * path. Best-effort: a failure is audited (`live_entries_not_ready: …`), never fails the login.
+   */
+  onSessionReady?: () => Promise<unknown>;
 }
 
 /** Handle POST /api/session: login → persist tokens → kick off feeds → JSON result. */
@@ -67,6 +73,20 @@ export async function handleSession(deps: SessionDeps): Promise<Response> {
   // G.1-followup — auto-start the order-update push client (best-effort, non-blocking).
   if (deps.startOrderUpdates) {
     await startOrderUpdatesBestEffort(deps, session);
+  }
+
+  if (deps.onSessionReady) {
+    try {
+      const r = await deps.onSessionReady();
+      const ready = r === true || (typeof r === "object" && r !== null && (r as { ready?: unknown }).ready === true);
+      if (r !== undefined && !ready) {
+        const why = typeof r === "object" && r !== null ? String((r as { reason?: unknown }).reason ?? "not ready") : "not ready";
+        auditRepo.append(db, "decision", null, null, `live_entries_not_ready: ${why}`);
+      }
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e);
+      auditRepo.append(db, "decision", null, null, `live_entries_not_ready: ${redactTokens(raw, session)}`);
+    }
   }
 
   return Response.json({ ok: true, generatedAt: session.generatedAt });

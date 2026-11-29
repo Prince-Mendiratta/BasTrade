@@ -559,7 +559,14 @@
       null,
       null,
       null,
-      null
+      {
+        "orderId": "261130000000001",
+        "status": "CANCELLED",
+        "filledQty": 0,
+        "qty": 1,
+        "ordertag": "BTCANARYE1130103000",
+        "exchangeTimeMs": 1795958668000
+      }
     ]
   },
   "outcome": {
