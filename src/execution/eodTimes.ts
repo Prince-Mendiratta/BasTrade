@@ -23,6 +23,20 @@ export const SMARTAPI_ENTRY_BLOCK_FROM = "15:15";
 /** The latest our futures square-off may run (the entry block; also "by 15:15 on expiry day"). */
 export const FUT_SQUAREOFF_LATEST = "15:15";
 
+/**
+ * Wave 2 F3 — the F&O session close (IST): DAY orders lapse here. 15:30 until 6 Dec 2026; from
+ * 7 Dec 2026 F&O trades until 15:45 (06 §1 item 5, [F15]); expiring index contracts still stop at
+ * 15:30 on expiry day (no ticks after it, so nothing can fill).
+ */
+export const NFO_CLOSE_UNTIL_2026_12_06 = "15:30";
+export const NFO_CLOSE = "15:45";
+export const NFO_CLOSE_CHANGE_DATE = "2026-12-07";
+
+/** The F&O close on IST date `date` ("YYYY-MM-DD"). */
+export function nfoCloseTime(date: string): string {
+  return date < NFO_CLOSE_CHANGE_DATE ? NFO_CLOSE_UNTIL_2026_12_06 : NFO_CLOSE;
+}
+
 /** Proposed defaults (the trader decides). */
 export const DEFAULT_LAST_ENTRY_TIME = "14:55";
 export const DEFAULT_SQUARE_OFF_TIME = "15:00";

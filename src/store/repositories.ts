@@ -2128,7 +2128,8 @@ export const ordersRepo = {
 
 export type PaperOrderSide = "BUY" | "SELL";
 export type PaperOrderType = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";
-export type PaperOrderStatus = "open" | "complete" | "cancelled";
+/** Wave 2 F3 — 'lapsed': an NFO DAY order past its session's close (never filled; the book shows cancelled). */
+export type PaperOrderStatus = "open" | "complete" | "cancelled" | "lapsed";
 
 interface PaperOrderRow {
   id: string;
@@ -2147,6 +2148,11 @@ interface PaperOrderRow {
   exchange?: string | null;
   symboltoken?: string | null;
   ordertag?: string | null;
+  tick_size?: number | null;
+  lot_size?: number | null;
+  validity?: string | null;
+  trade_date?: string | null;
+  marketable?: number | null;
 }
 
 export interface PaperOrderRecord {
@@ -2168,6 +2174,14 @@ export interface PaperOrderRecord {
   symboltoken: string | null;
   /** Wave 2 R1a — the spec's client tag (null for an untagged spec). */
   ordertag: string | null;
+  /** Wave 2 F3 — NFO only (null on equity): the snapshot tick (₹) and lot size. */
+  tickSize: number | null;
+  lotSize: number | null;
+  /** Wave 2 F3 — NFO only: 'DAY', and the IST trade date the DAY validity belongs to. */
+  validity: "DAY" | null;
+  tradeDate: string | null;
+  /** Wave 2 F3 — NFO LIMIT only: crossed at placement (fills at the market, capped by the limit). */
+  marketable: boolean | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -2185,6 +2199,12 @@ export interface InsertPaperOrderInput {
   symboltoken?: string | null;
   /** Wave 2 R1a — the spec's client tag. */
   ordertag?: string | null;
+  /** Wave 2 F3 — NFO only. */
+  tickSize?: number | null;
+  lotSize?: number | null;
+  validity?: "DAY" | null;
+  tradeDate?: string | null;
+  marketable?: boolean | null;
 }
 
 function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
@@ -2205,6 +2225,11 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     exchange: row.exchange ?? null,
     symboltoken: row.symboltoken ?? null,
     ordertag: row.ordertag ?? null,
+    tickSize: row.tick_size ?? null,
+    lotSize: row.lot_size ?? null,
+    validity: row.validity === "DAY" ? "DAY" : null,
+    tradeDate: row.trade_date ?? null,
+    marketable: row.marketable === null || row.marketable === undefined ? null : row.marketable === 1,
   };
 }
 
@@ -2216,8 +2241,9 @@ export const paperOrdersRepo = {
   insert(db: Database, p: InsertPaperOrderInput): void {
     db.query(
       `INSERT INTO paper_orders
-         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?)`,
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag,
+          tick_size, lot_size, validity, trade_date, marketable)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.id,
       p.symbol,
@@ -2231,6 +2257,11 @@ export const paperOrdersRepo = {
       p.exchange ?? null,
       p.symboltoken ?? null,
       p.ordertag ?? null,
+      p.tickSize ?? null,
+      p.lotSize ?? null,
+      p.validity ?? null,
+      p.tradeDate ?? null,
+      p.marketable === undefined || p.marketable === null ? null : p.marketable ? 1 : 0,
     );
   },
 
@@ -2255,12 +2286,43 @@ export const paperOrdersRepo = {
         .all()
         .map(toPaperOrderRecord);
     }
+    // F3 — an NFO order is filled by its CONTRACT's ticks (listOpenByKey), never by a symbol label.
     return db
       .query<PaperOrderRow, [string]>(
-        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? ORDER BY placed_at, id",
+        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? AND exchange IS NOT 'NFO' ORDER BY placed_at, id",
       )
       .all(symbol)
       .map(toPaperOrderRecord);
+  },
+
+  /** Wave 2 F3 — open orders on one contract (exchange + token): the futures tick path. */
+  listOpenByKey(db: Database, exchange: string, token: string): PaperOrderRecord[] {
+    return db
+      .query<PaperOrderRow, [string, string]>(
+        "SELECT * FROM paper_orders WHERE status = 'open' AND exchange = ? AND symboltoken = ? ORDER BY placed_at, id",
+      )
+      .all(exchange, token)
+      .map(toPaperOrderRecord);
+  },
+
+  /**
+   * Wave 2 F3 — open NFO DAY orders whose session is over: a trade date before `today`, or today's
+   * once `closed` (the F&O close has passed). Oldest first.
+   */
+  listExpiredDay(db: Database, today: string, closed: boolean): PaperOrderRecord[] {
+    return db
+      .query<PaperOrderRow, [string, number, string]>(
+        `SELECT * FROM paper_orders WHERE status = 'open' AND exchange = 'NFO' AND validity = 'DAY'
+           AND (trade_date < ? OR (? = 1 AND trade_date = ?)) ORDER BY placed_at, id`,
+      )
+      .all(today, closed ? 1 : 0, today)
+      .map(toPaperOrderRecord);
+  },
+
+  /** Wave 2 F3 — open → lapsed (one-shot). True iff this call lapsed the row. */
+  markLapsed(db: Database, id: string): boolean {
+    const { changes } = db.query("UPDATE paper_orders SET status = 'lapsed' WHERE id = ? AND status = 'open'").run(id);
+    return changes === 1;
   },
 
   /**

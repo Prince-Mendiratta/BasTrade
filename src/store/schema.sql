@@ -234,7 +234,7 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   product       TEXT NOT NULL,                       -- 'MIS' | 'CNC'
   trigger_price REAL,                                -- for STOPLOSS_*; else NULL
   limit_price   REAL,                                -- for LIMIT / STOPLOSS_LIMIT; else NULL
-  status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled'
+  status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled' | 'lapsed' (F3: NFO DAY order past its session)
   fill_price    REAL,                                -- set on markFilled
   placed_at     TEXT NOT NULL,
   filled_at     TEXT,
@@ -244,7 +244,16 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   symboltoken   TEXT,
   -- Wave 2 R1a: the spec's client ordertag, echoed on the paper order book and fill updates so
   -- the ordertag lookup path is exercised hermetically (index in db.ts INDEX_MIGRATIONS).
-  ordertag      TEXT
+  ordertag      TEXT,
+  -- Wave 2 F3: NFO (futures) orders only — NULL on equity orders, which behave exactly as before.
+  -- The contract's tick (₹) and lot size from the spec's snapshot, the order's validity ('DAY'),
+  -- its IST trade date (a DAY order lapses at that session's F&O close), and whether a LIMIT was
+  -- already crossed when placed (1 = marketable: fills at the market, capped by its limit).
+  tick_size     REAL,
+  lot_size      INTEGER,
+  validity      TEXT,
+  trade_date    TEXT,
+  marketable    INTEGER
 );
 
 -- Wave 2 R1a: write-ahead order intents (audit 05 §4.2). One row per PHYSICAL order, committed

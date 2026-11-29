@@ -302,6 +302,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
       }
     },
     now,
+    // Wave 2 F3 — paper refuses what live refuses (freeze qty, lot size) for NFO orders.
+    contractFacts: (key) => {
+      try {
+        return cfg.resolver.byKey?.(key);
+      } catch {
+        return undefined;
+      }
+    },
   });
 
   const broker = new RoutingBroker({ db, paper, live });
@@ -590,6 +598,12 @@ export function wireApp(cfg: WireConfig): WiredApp {
     supervisorTick: async (): Promise<ReconcileOutcome> => {
       let failure: unknown = null;
       let outcome: ReconcileOutcome = "ok";
+      // Wave 2 F3 — paper NFO DAY orders lapse at the F&O close (before the pass reads the books).
+      try {
+        paper.lapseDayOrders(now());
+      } catch (e) {
+        getLogger().error("paper_day_lapse_error", { message: e instanceof Error ? e.message : String(e) });
+      }
       try {
         outcome = await reconcileOnce();
       } catch (e) {

@@ -45,6 +45,19 @@
 // closes the position with exit_reason='eod' (no lockout) — for a SHORT this force-fills its
 // protective BUYs, i.e. the end-of-day buy-back.
 //
+// ── Futures (NFO) — Wave 2 F3 ───────────────────────────────────────────────────────────
+// An NFO spec (spec.instrument.exchange "NFO") is checked exactly like the live adapter does
+// (assertNfoOrder: lot multiple, freeze qty, no MARKET / SL-M, SL-L gap) and its prices are rounded
+// to the SNAPSHOT's tick with the spec's rounding, so paper holds the prices live would. It is
+// filled only by ticks on its contract (the feed labels a contract "NFO:<token>"), and slips by the
+// snapshot's tick. A LIMIT crossed when placed (marketable — an entry, flatten or square-off) fills
+// at the next tick ± slippage, capped by its limit; a resting LIMIT (a target) fills AT its limit.
+// DAY validity: at the F&O close (eodTimes.nfoCloseTime) every working NFO order LAPSES — status
+// 'lapsed', shown as cancelled in the book, never filled, no order update (how Angel reports a
+// lapse is UNVERIFIED). An NRML position's stop and target therefore do not survive the night, as
+// live; re-arming them at the next open is F7's. lapseDayOrders runs on the supervisor tick and
+// before every NFO tick is evaluated (restart catch-up). Equity paper orders are unchanged.
+//
 // ── Restart durability ──────────────────────────────────────────────────────────────────
 // All in-flight orders live in paper_orders. A fresh PaperBroker against the same DB
 // continues to fill them on the next tick.
@@ -66,14 +79,28 @@ import type {
   ProtectiveOrderResult,
   TickSource,
 } from "./types.ts";
-import type { Product } from "../engine/types.ts";
+import type { InstrumentKey, Product } from "../engine/types.ts";
 import {
+  auditRepo,
   paperOrdersRepo,
   settingsRepo,
   type PaperOrderRecord,
 } from "../store/repositories.ts";
-import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
+import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
 import { BrokerError } from "./smartApiRest.ts";
+import { roundToTickDirected } from "./tick.ts";
+import { istDate, istHHMM } from "../util/calendar.ts";
+import { nfoCloseTime } from "../execution/eodTimes.ts";
+
+/** The feed label of an NFO contract ("NFO:58875" — src/broker/feedPlan.ts). */
+const NFO_LABEL_RE = /^NFO:(\d+)$/;
+
+/** Wave 2 F3 — what the instrument master says about a contract (freeze qty, lot size, tick). */
+export interface PaperContractFacts {
+  freezeQty?: number;
+  lotSize?: number;
+  tickSize?: number;
+}
 
 export interface PaperBrokerDeps {
   db: Database;
@@ -88,6 +115,12 @@ export interface PaperBrokerDeps {
   tickSizeFor: (symbol: string) => number;
   /** Injected clock — defaults to () => new Date(). */
   now?: () => Date;
+  /**
+   * Wave 2 F3 — the master's facts for an NFO contract (bootstrap: resolver.byKey), so paper refuses
+   * what live refuses (freeze quantity; a lot size that disagrees). Absent / undefined = unknown: an
+   * NFO ENTRY then fails closed (freeze unknown), exactly as on the live adapter.
+   */
+  contractFacts?: (key: InstrumentKey) => PaperContractFacts | undefined;
 }
 
 export class PaperBroker implements Broker {
@@ -96,6 +129,7 @@ export class PaperBroker implements Broker {
   private readonly slippageTicksFor: (symbol: string) => number;
   private readonly tickSizeFor: (symbol: string) => number;
   private readonly now: () => Date;
+  private readonly contractFacts: ((key: InstrumentKey) => PaperContractFacts | undefined) | undefined;
   private readonly orderUpdateHandlers: OrderUpdateHandler[] = [];
   private unsubscribeTick: () => void;
 
@@ -105,6 +139,7 @@ export class PaperBroker implements Broker {
     this.slippageTicksFor = deps.slippageTicksFor;
     this.tickSizeFor = deps.tickSizeFor;
     this.now = deps.now ?? (() => new Date());
+    this.contractFacts = deps.contractFacts;
 
     // Subscribe to ticks. The handler is async (it awaits each order-update fan-out so
     // tests can await a single tick → fill chain deterministically), but onTick callers
@@ -133,6 +168,7 @@ export class PaperBroker implements Broker {
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
+    if (spec.instrument?.exchange === "NFO") return this.placeNfo(spec);
     const id = this.allocateId();
     paperOrdersRepo.insert(this.db, {
       id,
@@ -153,6 +189,92 @@ export class PaperBroker implements Broker {
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
     if (spec.limitPrice !== undefined) out.limitPrice = spec.limitPrice;
     return out;
+  }
+
+  /** Wave 2 F3 — check, round to the snapshot tick and store an NFO order (see the header). */
+  private placeNfo(spec: OrderSpec): PlacedOrder {
+    const { tick, lotSize, trigger, limit } = this.checkNfo(spec);
+    let marketable: boolean | null = null;
+    if (spec.kind === "LIMIT") {
+      try {
+        const ltp = this.ltpSource.getLtp(`NFO:${spec.instrument!.token}`);
+        marketable = spec.side === "BUY" ? limit! >= ltp : limit! <= ltp;
+      } catch {
+        marketable = false; // cold feed: treated as resting (fills AT its limit — the pessimistic case)
+      }
+    }
+    const id = this.allocateId();
+    const now = this.now();
+    paperOrdersRepo.insert(this.db, {
+      id,
+      symbol: spec.symbol,
+      side: spec.side,
+      qty: spec.qty,
+      type: spec.kind,
+      product: spec.product,
+      triggerPrice: trigger ?? null,
+      limitPrice: limit ?? null,
+      placedAt: now,
+      exchange: "NFO",
+      symboltoken: spec.instrument!.token,
+      ordertag: spec.ordertag ?? null,
+      tickSize: tick,
+      lotSize,
+      validity: "DAY",
+      tradeDate: istDate(now),
+      marketable,
+    });
+    const out: PlacedOrder = { orderId: id };
+    if (trigger !== undefined) out.triggerPrice = trigger;
+    if (limit !== undefined) out.limitPrice = limit;
+    return out;
+  }
+
+  /** The live adapter's NFO checks + the snapshot-tick rounding. Throws a BrokerError. */
+  private checkNfo(spec: OrderSpec): { tick: number; lotSize: number; trigger?: number; limit?: number } {
+    const ref = spec.instrument!;
+    const facts = this.contractFacts?.({ exchange: ref.exchange, token: ref.token });
+    const tick = ref.tickSize ?? facts?.tickSize;
+    if (tick === undefined || !(tick > 0)) throw new BrokerError("NFO_TICK_UNKNOWN", `PaperBroker: no tick for NFO:${ref.token}`);
+    if (facts?.lotSize !== undefined && ref.lotSize !== undefined && facts.lotSize !== ref.lotSize) {
+      throw new BrokerError("INSTRUMENT_MISMATCH", `PaperBroker: NFO:${ref.token} has lot size ${facts.lotSize} in the master, the spec says ${ref.lotSize}`);
+    }
+    const trigger = needsTrigger(spec) ? roundToTickDirected(spec.triggerPrice!, tick, spec.triggerRounding ?? "nearest") : undefined;
+    const limit = needsLimit(spec) ? roundToTickDirected(spec.limitPrice!, tick, spec.limitRounding ?? "nearest") : undefined;
+    const nfoFacts: { lotSize?: number; freezeQty?: number } = {};
+    if (ref.lotSize !== undefined) nfoFacts.lotSize = ref.lotSize;
+    if (facts?.freezeQty !== undefined) nfoFacts.freezeQty = facts.freezeQty;
+    const prices: { trigger?: number; limit?: number } = {};
+    if (trigger !== undefined) prices.trigger = trigger;
+    if (limit !== undefined) prices.limit = limit;
+    assertNfoOrder(spec, nfoFacts, prices);
+    const out: { tick: number; lotSize: number; trigger?: number; limit?: number } = { tick, lotSize: ref.lotSize! };
+    if (trigger !== undefined) out.trigger = trigger;
+    if (limit !== undefined) out.limit = limit;
+    return out;
+  }
+
+  /**
+   * Wave 2 F3 — lapse every working NFO DAY order whose session is over (an earlier IST trade date,
+   * or today's once the F&O close has passed). Idempotent; returns how many lapsed. No order update
+   * is emitted — the lapse shows in the book as cancelled (the supervisor reads it there).
+   */
+  lapseDayOrders(now: Date = this.now()): number {
+    const today = istDate(now);
+    const closed = istHHMM(now) >= nfoCloseTime(today);
+    let n = 0;
+    for (const o of paperOrdersRepo.listExpiredDay(this.db, today, closed)) {
+      if (!paperOrdersRepo.markLapsed(this.db, o.id)) continue;
+      n += 1;
+      auditRepo.append(
+        this.db,
+        "decision",
+        JSON.stringify({ orderId: o.id, symbol: o.symbol, token: o.symboltoken, type: o.type, side: o.side, product: o.product, tradeDate: o.tradeDate, ordertag: o.ordertag }),
+        "LAPSED",
+        `paper_day_lapse:${o.product}`,
+      );
+    }
+    return n;
   }
 
   // ── v1 LONG conveniences (fixed specs through placeOrder) ─────────────────
@@ -188,6 +310,17 @@ export class PaperBroker implements Broker {
   /** Wave 2 R1b — modify a working paper order in place (qty / prices). */
   async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
+    if (spec.instrument?.exchange === "NFO") {
+      // F3 — the same checks and snapshot-tick rounding as a placement.
+      const { trigger, limit } = this.checkNfo(spec);
+      if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, trigger ?? null, limit ?? null)) {
+        throw new BrokerError("PAPER_NOT_WORKING", `PaperBroker: cannot modify ${orderId} (not open)`);
+      }
+      const out: PlacedOrder = { orderId };
+      if (trigger !== undefined) out.triggerPrice = trigger;
+      if (limit !== undefined) out.limitPrice = limit;
+      return out;
+    }
     if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, spec.triggerPrice ?? null, spec.limitPrice ?? null)) {
       throw new BrokerError("PAPER_NOT_WORKING", `PaperBroker: cannot modify ${orderId} (not open)`);
     }
@@ -219,15 +352,19 @@ export class PaperBroker implements Broker {
       qty: number;
       product: string;
       side: string;
+      inst_exchange: string | null;
+      inst_token: string | null;
     }
     const rows = this.db
       .query<Row, []>(
-        "SELECT symbol, qty, product, side FROM positions WHERE status = 'open' AND mode = 'paper' ORDER BY id",
+        "SELECT symbol, qty, product, side, inst_exchange, inst_token FROM positions WHERE status = 'open' AND mode = 'paper' ORDER BY id",
       )
       .all();
     return rows.map((r) => {
       const p: BrokerPosition = { symbol: r.symbol, qty: r.qty, product: r.product as Product };
       if (r.side === "SHORT") p.side = "SHORT"; // Batch B — absent side means LONG
+      // F3 — a futures position carries its contract key (equity rows keep the pre-F3 shape).
+      if (r.inst_exchange === "NFO" && r.inst_token) p.instrument = { exchange: "NFO", token: r.inst_token };
       return p;
     });
   }
@@ -236,8 +373,9 @@ export class PaperBroker implements Broker {
   async listOrders(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerOrder[]> {
     const rows = paperOrdersRepo.listAll(this.db);
     return rows.map((o) => {
+      // F3 — a lapsed DAY order shows as cancelled (as a lapsed live order presumably does; UNVERIFIED).
       const status: BrokerOrderStatus =
-        o.status === "complete" ? "complete" : o.status === "cancelled" ? "cancelled" : "open";
+        o.status === "complete" ? "complete" : o.status === "cancelled" || o.status === "lapsed" ? "cancelled" : "open";
       const out: BrokerOrder = {
         orderId: o.id,
         symbol: o.symbol,
@@ -298,7 +436,11 @@ export class PaperBroker implements Broker {
    * after we already filled an order does NOT re-emit.
    */
   private async onTick(symbol: string, price: number): Promise<void> {
-    const open = paperOrdersRepo.listOpen(this.db, symbol);
+    // F3 — a contract label ("NFO:<token>") fills that contract's orders; a DAY order whose session
+    // is over lapses first (restart catch-up), so a stale stop can never fill on a new day's tick.
+    const nfo = NFO_LABEL_RE.exec(symbol);
+    if (nfo) this.lapseDayOrders(this.now());
+    const open = nfo ? paperOrdersRepo.listOpenByKey(this.db, "NFO", nfo[1]!) : paperOrdersRepo.listOpen(this.db, symbol);
     for (const order of open) {
       const fillPrice = this.crossingFillPrice(order, price);
       if (fillPrice === null) continue;
@@ -311,7 +453,8 @@ export class PaperBroker implements Broker {
    * it does not. Side-aware for every order type — see the slippage table in the header.
    */
   private crossingFillPrice(order: PaperOrderRecord, price: number): number | null {
-    const tickSize = this.tickSizeFor(order.symbol);
+    // F3 — an NFO order slips by its snapshot's tick (equity: the resolver's tick, as before).
+    const tickSize = order.exchange === "NFO" && order.tickSize !== null && order.tickSize > 0 ? order.tickSize : this.tickSizeFor(order.symbol);
     const slippage = this.slippageTicksFor(order.symbol) * tickSize;
     const isBuy = order.side === "BUY";
     if (order.type === "MARKET") {
@@ -327,6 +470,11 @@ export class PaperBroker implements Broker {
     }
     if (order.type === "LIMIT") {
       if (order.limitPrice === null) return null;
+      // F3 — a marketable NFO LIMIT takes the market (± slippage), never worse than its limit.
+      if (order.marketable === true) {
+        if (isBuy) return price <= order.limitPrice ? Math.min(price + slippage, order.limitPrice) : null;
+        return price >= order.limitPrice ? Math.max(price - slippage, order.limitPrice) : null;
+      }
       // AT the limit, never better (and no slippage: a limit cannot fill worse than its limit).
       if (isBuy) return price <= order.limitPrice ? order.limitPrice : null;
       return price >= order.limitPrice ? order.limitPrice : null;

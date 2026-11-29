@@ -108,6 +108,12 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "fut_square_off_time", def: "TEXT NOT NULL DEFAULT '15:10'" },
   { table: "positions", column: "eod_state", def: "TEXT" },
   { table: "positions", column: "eod_attempts", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Wave 2 F3 — NFO paper orders: snapshot tick + lot size, DAY validity + trade date, marketable flag.
+  { table: "paper_orders", column: "tick_size", def: "REAL" },
+  { table: "paper_orders", column: "lot_size", def: "INTEGER" },
+  { table: "paper_orders", column: "validity", def: "TEXT" },
+  { table: "paper_orders", column: "trade_date", def: "TEXT" },
+  { table: "paper_orders", column: "marketable", def: "INTEGER" },
 ];
 
 /**
