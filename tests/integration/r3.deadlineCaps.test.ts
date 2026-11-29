@@ -19,12 +19,12 @@ import { settledFetch } from "../helpers/settle.ts";
 const ist = (hhmm: string, date = "2026-11-30") => new Date(`${date}T${hhmm}:00.000+05:30`);
 
 describe("the square-off time cap (deadline − margin, whole minutes)", () => {
-  it("latestSquareOffTime: 15:08 / 15:13 at the default 60 s; 15:09 / 15:14 with no margin; 15:07 / 15:12 at 90 s", () => {
+  it("latestSquareOffTime: 15:08 / 15:13 at the default 60 s; 15:09 / 15:14 with no margin; 15:08 at 90 s, 15:12 at 120 s", () => {
     expect(latestSquareOffTime("EQ")).toBe("15:08");
     expect(latestSquareOffTime("FUT")).toBe("15:13");
     expect(latestSquareOffTime("EQ", 0)).toBe("15:09");
     expect(latestSquareOffTime("FUT", 0)).toBe("15:14");
-    expect(latestSquareOffTime("EQ", 90)).toBe("15:07");
+    expect(latestSquareOffTime("EQ", 90)).toBe("15:08"); // 15:08:30 rounded down
     expect(latestSquareOffTime("FUT", 120)).toBe("15:12");
   });
 

@@ -32,6 +32,7 @@
 // The supervisor never closes a row while the broker still shows the position (R05), and treats
 // a DELIVERY sale as a CNC exit, never as a short.
 
+import { inSmartApiEntryBlock } from "./eodTimes.ts";
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrder, BrokerPosition, BrokerTrade } from "../broker/types.ts";
 import { exitOrderSide, realizedPnl } from "../engine/side.ts";
@@ -495,6 +496,13 @@ export class PositionSupervisor {
           if (!anyMissing && firstMissing) positionsRepo.setLegMissing(this.db, id, null);
           const needStop = !pos.slOrderId || terminal(sl) || (missing(pos.slOrderId, sl) && confirmed);
           const needTarget = !pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed);
+          // R3 follow-up — a FUTURES re-arm inside SmartAPI's 15:15–15:20 order-entry block would be
+          // rejected (and cascade into a flatten that is rejected too): one P1, Angel's 15:20 F&O RMS
+          // owns the row; the next pass after 15:20 re-arms as usual.
+          if ((needStop || needTarget) && pos.instrument?.kind === "FUT" && inSmartApiEntryBlock(s.at)) {
+            this.alertOnce(`fut_entry_block_hold:${id}:${this.today()}`, "P1", "fut_entry_block_hold", { positionId: id, symbol: pos.symbol, needStop, needTarget });
+            continue;
+          }
           if (needStop || needTarget) {
             const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book });
             this.report.rearmed += r.rearmed;

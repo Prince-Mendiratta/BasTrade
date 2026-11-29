@@ -9,6 +9,7 @@
 // Defaults that ARE set are labelled as assumptions in the report; the ones the trader still has
 // to decide (07 §5) are marked "(default; trader decision pending)".
 
+import { config as appConfig } from "../config.ts";
 import type { EngineSettings, FuturesRiskSettings, SymbolConfig } from "../engine/types.ts";
 import type { BasisModel, RollPolicy } from "./futuresReplay.ts";
 import { describeBasis } from "./futuresReplay.ts";
@@ -214,7 +215,7 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.futSquareOffTime!)) bad(`--square-off must be HH:MM (got "${settings.futSquareOffTime}")`);
   // R3b review L5 / nit N3 — the shared end-of-day order checks (no futures entry the square-off
   // would have to undo).
-  const eodError = validateEodOrder({ futLastEntry: settings.futLastEntry, futSquareOffTime: settings.futSquareOffTime });
+  const eodError = validateEodOrder({ futLastEntry: settings.futLastEntry, futSquareOffTime: settings.futSquareOffTime }, appConfig.squareOffDeadlineMarginS);
   if (eodError) bad(`${eodError} (--last-entry / --square-off)`);
 
   const rollDays = numArg(m, "roll-days", 3);
