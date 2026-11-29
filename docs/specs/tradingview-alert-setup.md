@@ -1,5 +1,11 @@
 # Setting up the TradingView alerts for BasTrade
 
+> **⚠ PENDING: alert source being decided. Do not set these alerts up yet.**
+> `script.pine` (KK v9) is a TradingView **strategy** (`strategy(...)`), and TradingView ignores
+> `alertcondition()` in strategies. So "Condition 3" and "Condition 4" do not appear in the alert
+> dialog, and the steps below cannot be followed as written yet. Prince is deciding the fix. The
+> message templates themselves are final.
+
 This page says exactly what to type into TradingView so its alerts reach BasTrade. You set up
 **two alerts on each chart**: one for BUY and one for SELL.
 
@@ -74,7 +80,9 @@ that stock in the dashboard.
 ## Things to check
 
 - **Don't change the words in `{{ }}`.** TradingView fills them in when the alert fires:
-  - `{{ticker}}` is the stock name;
+  - `{{ticker}}` is the stock name. It must match the symbol in the BasTrade dashboard
+    **exactly**: TradingView writes Mahindra & Mahindra as `M_M`, while other places write `M&M`. If
+    the names differ, BasTrade skips the alert (`symbol_not_allowed`);
   - `{{close}}` is the price;
   - `{{time}}` is the candle time;
   - `{{timenow}}` is the time the alert fired.
@@ -89,6 +97,8 @@ that stock in the dashboard.
 - **Keep the secret private.** It belongs only in the alert message box. Never put it in a chat,
   an email, a screenshot, the alert name, or anywhere else. If you think someone has seen it, tell
   Prince, who will change it. After that, every alert needs the new secret pasted in.
+- **The secret must not contain `"` or `\`.** Either character would break the message, and the
+  alert would be rejected.
 - If you forget to replace the placeholder, BasTrade ignores the alert (`bad_secret`). No order is
   placed, but the signal is missed.
 - TradingView's alert log has a **"Webhook status"** column. If it shows an error, tell Prince.
@@ -109,8 +119,11 @@ template files, uses the same `Content-Type: application/json; charset=utf-8`, a
 HTTP 200 within 3 s. Each run prints the latency, the decision and the `x-trace-id`.
 
 ```sh
-# Start a local instance on the emulator's default port (8799), e.g. against a throwaway DB, then:
-export TV_EMULATE_SECRET=…             # or: --secret-file ./secret.txt   (never --secret on argv)
+# Start a local NON-PRODUCTION instance with BASTRADE_INSTANCE=test (or dev) on the emulator's
+# default port 8799 (check it is free first: ss -ltn | grep :8799), e.g. against a throwaway DB.
+# Never type a secret or password inline on the command line (shell history). Either:
+read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET     # prompts silently
+# …or put it in a file only you can read and pass --secret-file ./secret.txt (never --secret on argv).
 
 bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action BUY  --price 1245.25
 bun scripts/tv-emulate.ts --duplicate  --symbol RELIANCE --action SELL --price 1245.25   # 2nd → SKIP duplicate
@@ -120,7 +133,11 @@ bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed 60 --dry-
 bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed max                 # re-fire back to back
 
 # Follow the alert's trace timeline (logs in to the core API):
-CORE_DASHBOARD_PASSWORD=… bun scripts/tv-emulate.ts --one --symbol RELIANCE --price 1245.25 --follow
+read -rs CORE_DASHBOARD_PASSWORD && export CORE_DASHBOARD_PASSWORD
+bun scripts/tv-emulate.ts --one --symbol RELIANCE --price 1245.25 --follow
+
+# Print what would be sent, in any mode, without contacting anything:
+bun scripts/tv-emulate.ts --one --symbol RELIANCE --price 1245.25 --dry-run
 ```
 
 The common options are:
@@ -128,24 +145,50 @@ The common options are:
 - `--url <webhook>`: the default is `http://127.0.0.1:8799/webhook`.
 - `--bar-time <ISO>`: sets `{{time}}`. The default is now.
 - `--interval <tf>`: for `--text-plain`.
-- `--sides both|long|short`: for `--csv`.
+- `--speed <n>|max` and `--sides both|long|short`: for `--csv` only. Anywhere else they are an
+  error rather than being silently ignored.
+- `--dry-run`: works in every mode. It prints the planned alerts and contacts nothing.
 - `--core-url <origin>`: for `--follow`. Use it when the webhook URL does not reach the core API.
   On the public host, only `/webhook` and `/health` go to the core, so on the VM pass
   `--core-url http://127.0.0.1:8080`.
 
-The exit code is 0 when every send gets the result it expected, 1 when one does not, and 2 for a
-usage error.
+The exit codes are:
+
+- 0: every send got the result it expected.
+- 1: a send failed, or a safety check refused.
+- 2: a usage error.
+- 3: done with warnings. For example, a `--csv` replay in which nothing was placed.
+
+At the end of a `--csv` replay the emulator prints a summary: the PLACE count, the SKIP count by
+reason, and the errors. A replay where every alert was skipped prints a **WARNING** and exits 3, so
+it never looks like a clean success.
 
 The emulator has these safety rules:
 
-- It **refuses to send to production** unless you add `--i-know-this-is-prod`. Production means
-  `bastrade.princem.si`, `20.219.30.202`, or `127.0.0.1:8080` / `localhost:8080`, which is where
-  the core daemon binds on the VM. A production alert with the real secret can place a **real
-  order**.
-- Before it sends anything, it calls `GET /health` on the target, which must answer
-  `"service": "bastrade"`. A wrong port or an unrelated service therefore never receives an alert.
-- `--dry-run` never sends anything, so it is always allowed.
-- It never prints the secret.
+- **The address guard.** The emulator refuses production unless you add `--i-know-this-is-prod`.
+  It normalises every host it will contact: the webhook, and the core for `--follow`. That means
+  upper/lower case, a trailing dot, and `[::ffff:…]`-mapped addresses. It then resolves the host.
+  A target counts as production if any of these is true:
+  - the host is `bastrade.princem.si`;
+  - any resolved address is `20.219.30.202`;
+  - any resolved address is local and the port is `:8080`, `:80` or `:443`. Local means
+    loopback (all of 127/8, `::1`), `0.0.0.0`/`::`, link-local, or any address of this machine's
+    network interfaces (eth0, docker bridges, tailscale, the hostname).
+
+  The core listens on `*:8080` and Caddy on 80/443, so every one of those routes reaches LIVE. A
+  production alert with the real secret can place a **real order**.
+- **The identity allowlist.** Before it sends anything, the emulator calls `GET /health` on each
+  origin. The answer must say `"service": "bastrade"` **and** `"instance": "dev"` or `"test"`.
+  - The server takes `instance` from `BASTRADE_INSTANCE`. If that is unset or unknown, it reports
+    `"prod"`, which is fail-safe.
+  - `"service": "bastrade"` on its own only proves that this is *a* BasTrade server. It is a
+    wrong-port guard, never permission to send.
+  - A `"prod"` or missing `instance` is refused unless you pass `--i-know-this-is-prod`.
+- **No redirects.** The emulator never follows a redirect on any request. A 3xx is a hard failure
+  ("target redirected; nothing sent"), so a redirect cannot carry the alert, the secret or the
+  dashboard password anywhere else.
+- `--dry-run` contacts nothing, so it is always allowed.
+- The emulator never prints the secret or the dashboard password, whatever their length.
 - With `--bad-secret` the server records the idempotency key as used. This is by design.
 
 **Known limits:**

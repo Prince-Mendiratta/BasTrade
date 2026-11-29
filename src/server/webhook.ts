@@ -51,7 +51,7 @@ import {
 } from "./auth.ts";
 import { handleDashboardApi } from "./dashboard.ts";
 import { serveStatic } from "./static.ts";
-import { config } from "../config.ts";
+import { config, type Instance } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { getTracer, type Trace, type TraceRecorder } from "../observability/trace.ts";
@@ -100,6 +100,11 @@ export interface AppDeps {
    * existing callers pay nothing and leak no timers.
    */
   tracer?: TraceRecorder;
+  /**
+   * v2 Wave 2 T0 — deployment identity reported on /health (`instance`). Defaults to
+   * config.instance (BASTRADE_INSTANCE, fail-safe "prod"). Test tooling refuses "prod".
+   */
+  instance?: Instance;
 }
 
 export interface App {
@@ -230,6 +235,7 @@ export function createApp(deps: AppDeps): App {
     sessionSecret: config.sessionSecret,
   };
   const tracer = deps.tracer ?? getTracer();
+  const instance: Instance = deps.instance ?? config.instance;
   const orderManager = new OrderManager(broker, db, now, undefined, tracer);
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
@@ -525,7 +531,7 @@ export function createApp(deps: AppDeps): App {
 
     // ── Public routes (no cookie): /health and the webhook (own shared secret) ──
     if (pathname === "/health") {
-      return Response.json({ ok: true, service: "bastrade", ts: Date.now() });
+      return Response.json({ ok: true, service: "bastrade", instance, ts: Date.now() });
     }
 
     if (pathname === "/webhook" && req.method === "POST") {

@@ -8,25 +8,32 @@
 //
 // Usage (see docs/specs/tradingview-alert-setup.md → "Testing without TradingView"):
 //
-//   TV_EMULATE_SECRET=… bun scripts/tv-emulate.ts --one --symbol RELIANCE --action BUY --price 1245.25
+//   read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET     # or --secret-file <path>
+//   bun scripts/tv-emulate.ts --one --symbol RELIANCE --action BUY --price 1245.25
 //   … --duplicate   --symbol … --action … --price …   same body twice → 2nd is SKIP duplicate
 //   … --bad-secret  --symbol … --action … --price …   wrong secret   → SKIP bad_secret
 //   … --text-plain  --symbol … --action … --price …   script.pine's plain-text message → 400 invalid_json
-//   … --csv <List-of-Trades.csv> --symbol KALYANKJIL [--speed 60|max] [--sides both|long|short] [--dry-run]
+//   … --csv <List-of-Trades.csv> --symbol KALYANKJIL [--speed 60|max] [--sides both|long|short]
 //
 //   Common: --url <webhook url> (default http://127.0.0.1:8799/webhook) · --bar-time <ISO>
-//           --interval <tf, text-plain only> · --follow [--core-url <origin>] · --secret-file <path>
-//           --i-know-this-is-prod
+//           --interval <tf, text-plain only> · --dry-run (every mode) · --follow [--core-url <origin>]
+//           --secret-file <path> · --i-know-this-is-prod
 //
-// SAFETY
-//   • Production targets — the public host, the static IP, and loopback :8080 (where the
-//     production core daemon binds on the VM) — are refused unless --i-know-this-is-prod is given.
-//     --dry-run never sends, so it is always allowed.
-//   • Before any POST, GET <origin>/health must answer {"service":"bastrade"}, so a wrong port
-//     or an unrelated local service never receives an alert body.
+// SAFETY (nothing is contacted until all of these pass; --dry-run contacts nothing at all)
+//   1. Address guard. Every origin we will talk to (the webhook, and the --follow core) is
+//      normalised (case, trailing dot, [::ffff:a.b.c.d]) and resolved. It is PRODUCTION if the
+//      host is bastrade.princem.si, any address is 20.219.30.202, or any address is local
+//      (loopback, 0.0.0.0/::, link-local, or any interface address) on :8080/:80/:443 — the core
+//      listens on *:8080 and Caddy on 80/443. Production needs --i-know-this-is-prod.
+//   2. Identity allowlist. GET <origin>/health must answer service "bastrade" AND instance
+//      "dev" or "test" (BASTRADE_INSTANCE on the server; unset = "prod", fail-safe). service alone
+//      is only a wrong-port guard. A "prod" or missing instance needs --i-know-this-is-prod.
+//   3. Redirects are never followed (redirect: "manual" on every request); a 3xx is a failure,
+//      so a redirect cannot carry the alert body, the secret or the password somewhere else.
 //   • The webhook secret comes ONLY from $TV_EMULATE_SECRET or --secret-file; a --secret flag on
-//     argv is refused (argv leaks into shell history and `ps`). The secret is never printed: the
-//     printed body is rendered with "***", and every output line is scrubbed as a backstop.
+//     argv is refused (argv leaks into shell history and `ps`). It must not contain " or \.
+//     Neither the secret nor the dashboard password is ever printed: bodies are printed with
+//     "***", and every output line is scrubbed as a backstop.
 //   • --follow reads the dashboard password from $CORE_DASHBOARD_PASSWORD (or $DASHBOARD_PASSWORD).
 //
 // FIDELITY LIMITS: the source IP is not one of TradingView's, and TradingView's own delivery
@@ -34,6 +41,9 @@
 // (TradingView's fill time), which is close to — but not exactly — the signal bar's open time.
 
 import { readFileSync } from "node:fs";
+import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { join } from "node:path";
 import { parseTradeList, type SideFilter } from "../src/backtest/ingest.ts";
 
@@ -166,6 +176,7 @@ export interface EmulatorOptions {
   /** Wall-clock speed-up for --csv (1 = real time). Infinity = back to back ("max"). */
   speed: number;
   sides: SideFilter;
+  /** Print what would be sent and contact nothing (every mode). */
   dryRun: boolean;
   follow: boolean;
   coreUrl?: string;
@@ -184,6 +195,7 @@ const MODE_FLAGS: Record<string, Mode> = {
 
 export function parseArgs(argv: readonly string[]): EmulatorOptions {
   const modes: Mode[] = [];
+  const csvOnly: string[] = [];
   const o: Omit<EmulatorOptions, "mode"> = {
     url: DEFAULT_URL,
     symbol: "RELIANCE",
@@ -250,12 +262,14 @@ export function parseArgs(argv: readonly string[]): EmulatorOptions {
         const v = raw === "max" ? Number.POSITIVE_INFINITY : Number(raw);
         if (!(v > 0) || Number.isNaN(v)) throw new UsageError(`--speed must be > 0 (or "max")`);
         o.speed = v;
+        csvOnly.push(a);
         break;
       }
       case "--sides": {
         const v = value(i++, a);
         if (v !== "both" && v !== "long" && v !== "short") throw new UsageError(`--sides must be both|long|short`);
         o.sides = v;
+        csvOnly.push(a);
         break;
       }
       case "--dry-run":
@@ -280,44 +294,125 @@ export function parseArgs(argv: readonly string[]): EmulatorOptions {
   if (modes.length !== 1) {
     throw new UsageError("pick exactly one mode: --one | --duplicate | --bad-secret | --text-plain | --csv <file>");
   }
-  try {
-    new URL(o.url);
-  } catch {
-    throw new UsageError(`--url is not a URL`);
+  const chosen = modes[0]!;
+  if (chosen !== "csv" && csvOnly.length > 0) {
+    throw new UsageError(`${csvOnly.join(", ")} can only be used with --csv (it would be silently ignored)`);
   }
-  return { mode: modes[0]!, ...o };
+  for (const [flag, u] of [["--url", o.url], ["--core-url", o.coreUrl]] as const) {
+    if (u === undefined) continue;
+    try {
+      new URL(u);
+    } catch {
+      throw new UsageError(`${flag} is not a URL`);
+    }
+  }
+  return { mode: chosen, ...o };
 }
 
-// ── Safety ───────────────────────────────────────────────────────────────────────────────────
+// ── Safety layer 1: the address guard ────────────────────────────────────────────────────────
+//
+// Production on the VM is reachable far beyond "localhost:8080": the core listens on *:8080, so
+// every loopback address, every interface address (eth0, docker bridges, tailscale…) and the
+// machine's own hostname reach it; Caddy fronts it on :80/:443. We normalise the hostname,
+// resolve it, and treat the target as production if ANY address is local on a production port,
+// or is the static IP, or the host is the public name.
 
-const PROD_HOSTS = new Set(["bastrade.princem.si", "20.219.30.202"]);
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"]);
-/** The production core daemon binds 127.0.0.1:8080 on the VM (docs/deploy/Caddyfile). */
-const PROD_LOOPBACK_PORT = "8080";
+const PROD_HOST = "bastrade.princem.si";
+const PROD_IP = "20.219.30.202";
+/** Ports that reach production when the address is local: the core (*:8080) and Caddy (80/443). */
+const LOCAL_PROD_PORTS = new Set(["8080", "80", "443"]);
 
-/** True if a URL points at production (the public host/IP, or the VM's core daemon port). */
-export function isProductionUrl(raw: string): boolean {
+/** Lower-case, drop [brackets], trailing dots and %zone, and unwrap IPv4-mapped IPv6. */
+export function normaliseHost(raw: string): string {
+  let h = raw.trim().toLowerCase();
+  if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
+  h = h.replace(/\.+$/, "");
+  h = h.replace(/%.*$/, "");
+  const mapped = /^(?:(?:0{1,4}:){5}|::)ffff:(.+)$/.exec(h);
+  if (mapped) {
+    const tail = mapped[1]!;
+    if (isIP(tail) === 4) return tail;
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hex) {
+      const hi = parseInt(hex[1]!, 16);
+      const lo = parseInt(hex[2]!, 16);
+      return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+    }
+  }
+  return h;
+}
+
+function localAddresses(): Set<string> {
+  const out = new Set<string>();
+  for (const list of Object.values(networkInterfaces())) {
+    for (const a of list ?? []) out.add(normaliseHost(a.address));
+  }
+  return out;
+}
+
+function isLocalAddress(addr: string, locals: Set<string>): boolean {
+  if (isIP(addr) === 4) return addr.startsWith("127.") || addr === "0.0.0.0" || locals.has(addr);
+  if (isIP(addr) === 6) return addr === "::1" || addr === "::" || /^fe[89ab]/.test(addr) || locals.has(addr);
+  return false;
+}
+
+export type Lookup = (host: string) => Promise<string[]>;
+const defaultLookup: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((r) => r.address);
+
+/** True if `raw` reaches production. Throws if the host cannot be resolved (we refuse to guess). */
+export async function isProductionTarget(raw: string, lookup: Lookup = defaultLookup): Promise<boolean> {
   const u = new URL(raw);
-  const host = u.hostname.toLowerCase();
-  if (PROD_HOSTS.has(host)) return true;
+  const host = normaliseHost(u.hostname);
+  if (host === PROD_HOST || host.endsWith(`.${PROD_HOST}`)) return true;
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
-  return LOOPBACK.has(host) && port === PROD_LOOPBACK_PORT;
+  let addrs: string[];
+  if (isIP(host)) addrs = [host];
+  else {
+    try {
+      addrs = await lookup(host);
+    } catch (e) {
+      throw new Error(`cannot resolve ${host} (${e instanceof Error ? e.message : String(e)}); nothing sent`);
+    }
+  }
+  const locals = localAddresses();
+  return addrs.map(normaliseHost).some((a) => a === PROD_IP || (LOCAL_PROD_PORTS.has(port) && isLocalAddress(a, locals)));
 }
 
-/** GET <origin>/health and require `{ service: "bastrade" }`; throws otherwise. */
-async function assertBasTrade(doFetch: typeof fetch, webhookUrl: string): Promise<void> {
-  const health = `${new URL(webhookUrl).origin}/health`;
-  let body: unknown;
+// ── Safety layer 2: the identity allowlist ───────────────────────────────────────────────────
+//
+// `service: "bastrade"` only proves the target is A BasTrade (a wrong-port guard). Whether it is
+// safe to fire test alerts at comes from `instance` (BASTRADE_INSTANCE on the server, fail-safe
+// "prod" when unset): only "dev" / "test" are accepted without --i-know-this-is-prod.
+
+const NON_PROD = new Set(["dev", "test"]);
+
+const isRedirect = (status: number): boolean => status >= 300 && status < 400;
+
+/** GET <origin>/health (never following redirects) and check service + instance. */
+async function checkIdentity(doFetch: typeof fetch, origin: string, allowProd: boolean): Promise<string> {
+  const health = `${origin}/health`;
+  let res: Response;
+  let body: unknown = null;
   try {
-    const res = await doFetch(health, { method: "GET", signal: AbortSignal.timeout(3000) });
-    body = await res.json().catch(() => null);
+    res = await doFetch(health, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(3000) });
+    if (!isRedirect(res.status)) body = await res.json().catch(() => null);
   } catch (e) {
     throw new Error(`${health} is unreachable (${e instanceof Error ? e.message : String(e)}); nothing sent`);
   }
-  const service = body && typeof body === "object" ? (body as Record<string, unknown>).service : undefined;
-  if (service !== "bastrade") {
+  if (isRedirect(res.status)) {
+    throw new Error(`target redirected; nothing sent (${health} → HTTP ${res.status} ${res.headers.get("location") ?? ""})`);
+  }
+  const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  if (b.service !== "bastrade") {
     throw new Error(`${health} did not answer {"service":"bastrade"}: not a BasTrade server; nothing sent`);
   }
+  const instance = typeof b.instance === "string" ? b.instance : "(missing)";
+  if (!NON_PROD.has(instance) && !allowProd) {
+    throw new Error(
+      `${health} reports instance ${JSON.stringify(instance)}, which is treated as PRODUCTION (only "dev"/"test" are safe). Set BASTRADE_INSTANCE on that server, or pass --i-know-this-is-prod if you mean it; nothing sent.`,
+    );
+  }
+  return instance;
 }
 
 // ── Running ──────────────────────────────────────────────────────────────────────────────────
@@ -330,6 +425,8 @@ export interface EmulatorDeps {
   sleep?: (ms: number) => Promise<void>;
   /** TradingView cancels a webhook after 3 s. */
   budgetMs?: number;
+  /** Hostname → addresses (default: dns.lookup all). */
+  lookup?: Lookup;
 }
 
 export interface SendResult {
@@ -350,11 +447,21 @@ export interface PlannedSend {
   offsetMs: number;
 }
 
+export interface CsvSummary {
+  placed: number;
+  skipped: Record<string, number>;
+  errors: number;
+}
+
 export interface EmulatorReport {
   ok: boolean;
   sends: SendResult[];
   planned: PlannedSend[];
   failures: string[];
+  /** Not failures, but a run that should not look clean (e.g. a replay that placed nothing). */
+  warnings: string[];
+  /** --csv only. */
+  summary?: CsvSummary;
 }
 
 /** What a mode expects back from the server. */
@@ -373,15 +480,31 @@ const JSON_CT = "application/json; charset=utf-8";
 const TEXT_CT = "text/plain; charset=utf-8";
 
 function readSecret(opts: EmulatorOptions, env: Record<string, string | undefined>): string {
+  let s: string | undefined;
   if (opts.secretFile) {
-    const s = readFileSync(opts.secretFile, "utf8").trim();
+    s = readFileSync(opts.secretFile, "utf8").trim();
     if (s.length === 0) throw new Error(`--secret-file is empty`);
-    return s;
+  } else {
+    s = env.TV_EMULATE_SECRET;
+    if (!s) throw new Error("no webhook secret: set $TV_EMULATE_SECRET or pass --secret-file <path>");
   }
-  const s = env.TV_EMULATE_SECRET;
-  if (s && s.length > 0) return s;
-  throw new Error("no webhook secret: set $TV_EMULATE_SECRET or pass --secret-file <path>");
+  // The secret is spliced into a JSON string verbatim (exactly as the trader pastes it), so a
+  // quote, backslash or control character would corrupt the alert body.
+  if (/["\\\u0000-\u001f]/.test(s)) throw new Error(`the webhook secret must not contain " or \\ or control characters`);
+  return s;
 }
+
+/** One alert to send. `body()` is called at send time (so {{timenow}} is the real fire time). */
+interface Step {
+  label: string;
+  plan: PlannedSend;
+  contentType: string;
+  body: () => string;
+  printable: () => string;
+  check: Expect;
+}
+
+const oneLine = (s: string): string => s.replace(/\s*\n\s*/g, " ");
 
 export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}): Promise<EmulatorReport> {
   const doFetch = deps.fetch ?? fetch;
@@ -389,94 +512,174 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const budgetMs = deps.budgetMs ?? 3000;
+  const lookup = deps.lookup ?? defaultLookup;
   const rawLog = deps.log ?? ((l: string) => console.log(l));
 
-  const willSend = !(opts.mode === "csv" && opts.dryRun);
-  if (willSend && isProductionUrl(opts.url) && !opts.iKnowThisIsProd) {
-    throw new Error(
-      `refusing to send to ${opts.url}: this is PRODUCTION (real orders). Re-run with --i-know-this-is-prod if you mean it.`,
-    );
-  }
-
-  // Pre-flight: the target must identify itself as BasTrade on /health before we POST anything,
-  // so a wrong port or an unrelated local service never receives an alert body.
-  if (willSend) await assertBasTrade(doFetch, opts.url);
-
-  // The secret: not needed for --bad-secret / --text-plain / --dry-run.
-  const needsSecret = opts.mode === "one" || opts.mode === "duplicate" || (opts.mode === "csv" && !opts.dryRun);
-  const secret = needsSecret ? readSecret(opts, env) : "";
-  const scrub = (s: string): string => (secret.length >= 4 ? s.split(secret).join("***") : s);
+  // Every non-empty secret is scrubbed from every output line (backstop to the "***" rendering).
+  const secrets: string[] = [];
+  const scrub = (s: string): string => secrets.reduce((acc, x) => (x ? acc.split(x).join("***") : acc), s);
   const log = (l: string): void => rawLog(scrub(l));
 
-  const report: EmulatorReport = { ok: true, sends: [], planned: [], failures: [] };
+  const report: EmulatorReport = { ok: true, sends: [], planned: [], failures: [], warnings: [] };
   const fail = (msg: string): void => {
     report.ok = false;
     report.failures.push(msg);
     log(`  FAIL ${msg}`);
   };
 
+  // ── 1. Secret (nothing is contacted before this) ──
+  const needsSecret = !opts.dryRun && (opts.mode === "one" || opts.mode === "duplicate" || opts.mode === "csv");
+  const secret = needsSecret ? readSecret(opts, env) : "";
+  if (secret) secrets.push(secret);
+
+  // ── 2. The plan ──
   const barDate = (): Date => (opts.barTime ? new Date(opts.barTime) : now());
   const render = (action: Action, close: number, time: Date, sec: string): string =>
     renderTvTemplate(loadTemplate(action), { ticker: opts.symbol, close, time, timenow: now(), secret: sec });
-
-  const send = async (label: string, body: string, printable: string, contentType: string, check: Expect) => {
-    log(`[tv-emulate] ${label} → POST ${opts.url} (${contentType})`);
-    log(`  body: ${printable.replace(/\s*\n\s*/g, " ")}`);
-    const t0 = performance.now();
-    let res: Response;
-    let text: string;
-    try {
-      res = await doFetch(opts.url, {
-        method: "POST",
-        headers: { "content-type": contentType },
-        body,
-        signal: AbortSignal.timeout(Math.max(budgetMs * 3, 10_000)),
-      });
-      text = await res.text();
-    } catch (e) {
-      fail(`${label}: request failed: ${e instanceof Error ? e.message : String(e)}`);
-      return undefined;
-    }
-    const latencyMs = performance.now() - t0;
-    let json: Record<string, unknown> = {};
-    try {
-      json = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      json = { raw: text.slice(0, 200) };
-    }
-    const traceId = res.headers.get("x-trace-id");
-    const result: SendResult = { label, status: res.status, latencyMs, traceId, json, ok: true };
-    log(`  ← ${res.status} in ${latencyMs.toFixed(1)} ms · trace ${traceId ?? "(none)"} · ${JSON.stringify(json)}`);
-    const problem = check(res.status, json);
-    if (problem) {
-      result.ok = false;
-      fail(`${label}: ${problem}`);
-    }
-    if (latencyMs >= budgetMs) {
-      result.ok = false;
-      fail(`${label}: ${latencyMs.toFixed(0)} ms exceeds TradingView's ${budgetMs} ms budget`);
-    }
-    report.sends.push(result);
-    if (opts.follow && traceId) await follow(result, traceId);
-    return result;
+  const memo = (f: () => string): (() => string) => {
+    let v: string | undefined;
+    return () => (v ??= f());
   };
+  const steps: Step[] = [];
+  const plan = (action: Action, time: Date, price: number, offsetMs = 0): PlannedSend => ({
+    action,
+    barTime: formatTvTime(time),
+    price,
+    offsetMs,
+  });
+  switch (opts.mode) {
+    case "one": {
+      const t = barDate();
+      steps.push({
+        label: `${opts.action} ${opts.symbol}`,
+        plan: plan(opts.action, t, opts.price),
+        contentType: JSON_CT,
+        body: () => render(opts.action, opts.price, t, secret),
+        printable: () => render(opts.action, opts.price, t, "***"),
+        check: expect200,
+      });
+      break;
+    }
+    case "duplicate": {
+      const t = barDate();
+      const body = memo(() => render(opts.action, opts.price, t, secret));
+      const printable = memo(() => render(opts.action, opts.price, t, "***"));
+      for (const [suffix, check] of [["first", expect200], ["duplicate", expectSkip("duplicate")]] as const) {
+        steps.push({ label: `${opts.action} ${opts.symbol} (${suffix})`, plan: plan(opts.action, t, opts.price), contentType: JSON_CT, body, printable, check });
+      }
+      break;
+    }
+    case "bad-secret": {
+      const t = barDate();
+      const wrong = `wrong-${crypto.randomUUID()}`;
+      steps.push({
+        label: `${opts.action} ${opts.symbol} (bad secret)`,
+        plan: plan(opts.action, t, opts.price),
+        contentType: JSON_CT,
+        body: () => render(opts.action, opts.price, t, wrong),
+        printable: () => render(opts.action, opts.price, t, "***wrong***"),
+        check: expectSkip("bad_secret"),
+      });
+      break;
+    }
+    case "text-plain": {
+      const t = barDate();
+      const msg = memo(() =>
+        renderTvTemplate(pinePlainTextMessage(opts.action), { ticker: opts.symbol, close: opts.price, time: t, timenow: now(), interval: opts.interval }),
+      );
+      steps.push({
+        label: `${opts.action} ${opts.symbol} (Pine plain text)`,
+        plan: plan(opts.action, t, opts.price),
+        contentType: TEXT_CT,
+        body: msg,
+        printable: msg,
+        check: expectInvalidJson,
+      });
+      break;
+    }
+    case "csv": {
+      const { signals } = parseTradeList(readFileSync(opts.csv ?? "", "utf8"), { secret: "", symbol: opts.symbol, sides: opts.sides });
+      if (signals.length === 0) {
+        fail(`--csv: no entries in ${opts.csv} (sides=${opts.sides})`);
+        return report;
+      }
+      const first = new Date(signals[0]!.barTime).getTime();
+      signals.forEach((sig, i) => {
+        const t = new Date(sig.barTime);
+        const offsetMs = Number.isFinite(opts.speed) ? (t.getTime() - first) / opts.speed : 0;
+        const p = plan(sig.action, t, sig.price, offsetMs);
+        steps.push({
+          label: `#${i + 1} ${sig.action} ${opts.symbol} @ ${p.barTime} (+${(offsetMs / 1000).toFixed(1)} s)`,
+          plan: p,
+          contentType: JSON_CT,
+          body: () => render(sig.action, sig.price, t, secret),
+          printable: () => render(sig.action, sig.price, t, "***"),
+          check: expect200,
+        });
+      });
+      const last = steps[steps.length - 1]!.plan;
+      log(
+        `[tv-emulate] --csv ${opts.csv}: ${signals.length} entries for ${opts.symbol}; schedule ${(last.offsetMs / 1000).toFixed(1)} s at speed ${opts.speed}`,
+      );
+      break;
+    }
+  }
+  report.planned = steps.map((s) => s.plan);
 
+  // ── 3. Dry run: print the plan, contact nothing ──
+  if (opts.dryRun) {
+    log(`[tv-emulate] DRY RUN — nothing is sent; ${steps.length} alert(s) planned for ${opts.url}`);
+    for (const s of steps) {
+      log(`[tv-emulate] would send ${s.label} (${s.contentType})`);
+      log(`  body: ${oneLine(s.printable())}`);
+    }
+    log("[tv-emulate] OK (dry run)");
+    return report;
+  }
+
+  // ── 4. Safety: address guard on every origin we will talk to, then identity ──
+  const webhookOrigin = new URL(opts.url).origin;
+  const coreOrigin = opts.follow ? (opts.coreUrl ? new URL(opts.coreUrl).origin : webhookOrigin) : undefined;
+  for (const target of [opts.url, ...(coreOrigin ? [coreOrigin] : [])]) {
+    if ((await isProductionTarget(target, lookup)) && !opts.iKnowThisIsProd) {
+      throw new Error(
+        `refusing to contact ${target}: it reaches PRODUCTION (real orders). Re-run with --i-know-this-is-prod if you mean it.`,
+      );
+    }
+  }
+  let password: string | undefined;
+  if (opts.follow) {
+    password = env.CORE_DASHBOARD_PASSWORD ?? env.DASHBOARD_PASSWORD;
+    if (password) secrets.push(password);
+  }
+  const instance = await checkIdentity(doFetch, webhookOrigin, opts.iKnowThisIsProd);
+  log(`[tv-emulate] target ${webhookOrigin} is BasTrade instance "${instance}"`);
+  if (coreOrigin && coreOrigin !== webhookOrigin) {
+    const coreInstance = await checkIdentity(doFetch, coreOrigin, opts.iKnowThisIsProd);
+    log(`[tv-emulate] core ${coreOrigin} is BasTrade instance "${coreInstance}"`);
+  }
+
+  // ── 5. Send ──
   let cookie: string | undefined;
   const follow = async (result: SendResult, traceId: string): Promise<void> => {
-    const password = env.CORE_DASHBOARD_PASSWORD ?? env.DASHBOARD_PASSWORD;
     if (!password) {
       fail("--follow needs the core dashboard password in $CORE_DASHBOARD_PASSWORD (or $DASHBOARD_PASSWORD)");
       return;
     }
-    const origin = opts.coreUrl ? new URL(opts.coreUrl).origin : new URL(opts.url).origin;
-    const scrubPw = (s: string): string => s.split(password).join("***");
+    const origin = coreOrigin ?? webhookOrigin;
     try {
       if (!cookie) {
         const login = await doFetch(`${origin}/api/login`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ password }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000),
         });
+        if (isRedirect(login.status)) {
+          fail(`--follow: ${origin}/api/login redirected (HTTP ${login.status}); redirect NOT followed`);
+          return;
+        }
         const set = login.headers.get("set-cookie");
         if (login.status !== 200 || !set) {
           fail(`--follow: login to ${origin} failed (HTTP ${login.status})`);
@@ -486,7 +689,13 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
       }
       const res = await doFetch(`${origin}/api/traces/${encodeURIComponent(traceId)}`, {
         headers: { cookie: cookie ?? "" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
+      if (isRedirect(res.status)) {
+        fail(`--follow: GET /api/traces/${traceId} redirected (HTTP ${res.status}); redirect NOT followed`);
+        return;
+      }
       if (res.status !== 200) {
         fail(`--follow: GET /api/traces/${traceId} → HTTP ${res.status}`);
         return;
@@ -502,93 +711,112 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
         const at = `+${(e.sinceStartUs / 1000).toFixed(3)} ms`.padStart(14);
         const dur = e.durUs !== null ? ` [${(e.durUs / 1000).toFixed(3)} ms]` : "";
         const attrs = e.attrs ? ` ${JSON.stringify(e.attrs)}` : "";
-        log(scrubPw(`    ${at}  ${e.stage}${dur}${attrs}`));
+        log(`    ${at}  ${e.stage}${dur}${attrs}`);
       }
     } catch (e) {
       fail(`--follow: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
-  switch (opts.mode) {
-    case "one": {
-      const t = barDate();
-      await send(`${opts.action} ${opts.symbol}`, render(opts.action, opts.price, t, secret), render(opts.action, opts.price, t, "***"), JSON_CT, expect200);
-      break;
-    }
-    case "duplicate": {
-      const t = barDate();
-      const body = render(opts.action, opts.price, t, secret);
-      const printable = render(opts.action, opts.price, t, "***");
-      await send(`${opts.action} ${opts.symbol} (first)`, body, printable, JSON_CT, expect200);
-      await send(`${opts.action} ${opts.symbol} (duplicate)`, body, printable, JSON_CT, expectSkip("duplicate"));
-      break;
-    }
-    case "bad-secret": {
-      const wrong = `wrong-${crypto.randomUUID()}`;
-      const t = barDate();
-      await send(`${opts.action} ${opts.symbol} (bad secret)`, render(opts.action, opts.price, t, wrong), render(opts.action, opts.price, t, "***wrong***"), JSON_CT, expectSkip("bad_secret"));
-      break;
-    }
-    case "text-plain": {
-      const msg = renderTvTemplate(pinePlainTextMessage(opts.action), {
-        ticker: opts.symbol,
-        close: opts.price,
-        time: barDate(),
-        timenow: now(),
-        interval: opts.interval,
+  const send = async (step: Step): Promise<void> => {
+    log(`[tv-emulate] ${step.label} → POST ${opts.url} (${step.contentType})`);
+    log(`  body: ${oneLine(step.printable())}`);
+    const t0 = performance.now();
+    let res: Response;
+    let text = "";
+    try {
+      res = await doFetch(opts.url, {
+        method: "POST",
+        headers: { "content-type": step.contentType },
+        body: step.body(),
+        redirect: "manual",
+        signal: AbortSignal.timeout(Math.max(budgetMs * 3, 10_000)),
       });
-      await send(`${opts.action} ${opts.symbol} (Pine plain text)`, msg, msg, TEXT_CT, expectInvalidJson);
-      break;
+      if (!isRedirect(res.status)) text = await res.text();
+    } catch (e) {
+      fail(`${step.label}: request failed: ${e instanceof Error ? e.message : String(e)}`);
+      return;
     }
-    case "csv": {
-      const csvText = readFileSync(opts.csv ?? "", "utf8");
-      const { signals } = parseTradeList(csvText, { secret: "", symbol: opts.symbol, sides: opts.sides });
-      if (signals.length === 0) {
-        fail(`--csv: no entries in ${opts.csv} (sides=${opts.sides})`);
-        break;
-      }
-      const first = new Date(signals[0]!.barTime).getTime();
-      report.planned = signals.map((s) => ({
-        action: s.action,
-        barTime: formatTvTime(new Date(s.barTime)),
-        price: s.price,
-        offsetMs: Number.isFinite(opts.speed) ? (new Date(s.barTime).getTime() - first) / opts.speed : 0,
-      }));
-      const last = report.planned[report.planned.length - 1]!;
-      log(
-        `[tv-emulate] --csv ${opts.csv}: ${signals.length} entries for ${opts.symbol}; schedule ${(last.offsetMs / 1000).toFixed(1)} s at speed ${opts.speed}${opts.dryRun ? " (DRY RUN — nothing sent)" : ""}`,
-      );
-      let elapsed = 0;
-      for (const [i, p] of report.planned.entries()) {
-        const time = new Date(p.barTime);
-        const label = `#${i + 1} ${p.action} ${opts.symbol} @ ${p.barTime} (+${(p.offsetMs / 1000).toFixed(1)} s)`;
-        const printable = render(p.action, p.price, time, "***");
-        if (opts.dryRun) {
-          log(`[tv-emulate] would send ${label}`);
-          log(`  body: ${printable.replace(/\s*\n\s*/g, " ")}`);
-          continue;
-        }
-        if (p.offsetMs > elapsed) {
-          await sleep(p.offsetMs - elapsed);
-          elapsed = p.offsetMs;
-        }
-        await send(label, render(p.action, p.price, time, secret), printable, JSON_CT, expect200);
-      }
-      break;
+    const latencyMs = performance.now() - t0;
+    const traceId = res.headers.get("x-trace-id");
+    if (isRedirect(res.status)) {
+      report.sends.push({ label: step.label, status: res.status, latencyMs, traceId, json: null, ok: false });
+      fail(`${step.label}: target redirected (HTTP ${res.status} → ${res.headers.get("location") ?? "?"}); redirect NOT followed`);
+      return;
+    }
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = { raw: text.slice(0, 200) };
+    }
+    const result: SendResult = { label: step.label, status: res.status, latencyMs, traceId, json, ok: true };
+    log(`  ← ${res.status} in ${latencyMs.toFixed(1)} ms · trace ${traceId ?? "(none)"} · ${JSON.stringify(json)}`);
+    const problem = step.check(res.status, json);
+    if (problem) {
+      result.ok = false;
+      fail(`${step.label}: ${problem}`);
+    }
+    if (latencyMs >= budgetMs) {
+      result.ok = false;
+      fail(`${step.label}: ${latencyMs.toFixed(0)} ms exceeds TradingView's ${budgetMs} ms budget`);
+    }
+    report.sends.push(result);
+    if (opts.follow && traceId) await follow(result, traceId);
+  };
+
+  let elapsed = 0;
+  for (const step of steps) {
+    if (step.plan.offsetMs > elapsed) {
+      await sleep(step.plan.offsetMs - elapsed);
+      elapsed = step.plan.offsetMs;
+    }
+    await send(step);
+  }
+
+  // ── 6. CSV summary (M3): a replay that placed nothing must not look clean ──
+  if (opts.mode === "csv") {
+    const summary: CsvSummary = { placed: 0, skipped: {}, errors: 0 };
+    for (const s of report.sends) {
+      const j = (s.json ?? {}) as Record<string, unknown>;
+      if (s.status === 200 && j.decision === "PLACE") summary.placed += 1;
+      else if (s.status === 200 && j.decision === "SKIP") {
+        const reason = typeof j.reason === "string" ? j.reason : "unknown";
+        summary.skipped[reason] = (summary.skipped[reason] ?? 0) + 1;
+      } else summary.errors += 1;
+    }
+    summary.errors += steps.length - report.sends.length; // requests that never got a response
+    report.summary = summary;
+    const skips = Object.entries(summary.skipped);
+    const skipTotal = skips.reduce((a, [, n]) => a + n, 0);
+    log(
+      `[tv-emulate] summary: PLACE ${summary.placed} · SKIP ${skipTotal}${skips.length ? ` (${skips.map(([r, n]) => `${r} ${n}`).join(", ")})` : ""} · errors ${summary.errors} · of ${steps.length}`,
+    );
+    if (summary.placed === 0) {
+      const w = `WARNING: none of the ${steps.length} alerts was placed — check the symbol config, trading hours, capital and kill switch`;
+      report.warnings.push(w);
+      log(`[tv-emulate] ${w}`);
     }
   }
 
-  log(report.ok ? "[tv-emulate] OK" : `[tv-emulate] FAILED (${report.failures.length})`);
+  log(
+    !report.ok
+      ? `[tv-emulate] FAILED (${report.failures.length})`
+      : report.warnings.length
+        ? `[tv-emulate] DONE WITH WARNINGS (${report.warnings.length})`
+        : "[tv-emulate] OK",
+  );
   return report;
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────────────────────
+// Exit codes: 0 OK · 1 a send failed (or a safety refusal) · 2 usage error · 3 done with warnings.
 
 if (import.meta.main) {
   try {
     const opts = parseArgs(process.argv.slice(2));
     const report = await runEmulator(opts);
-    process.exit(report.ok ? 0 : 1);
+    process.exit(!report.ok ? 1 : report.warnings.length ? 3 : 0);
   } catch (e) {
     console.error(`tv-emulate: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(e instanceof UsageError ? 2 : 1);
