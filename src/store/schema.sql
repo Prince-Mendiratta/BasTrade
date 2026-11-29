@@ -104,7 +104,15 @@ CREATE TABLE IF NOT EXISTS positions (
   naked_since        TEXT,
   -- R1 last pass (G1b): what closing this row actually subtracted from the day's deployed capital
   -- (the close clamps at 0), so a re-open adds back exactly that.
-  close_deployed_delta REAL
+  close_deployed_delta REAL,
+  -- Wave 2 R2: the capital this position holds against the lane's cap (equity: notional). Written
+  -- when the entry is RESERVED (qty x the LTP the gauntlet saw), re-written at the fill (qty x avg
+  -- fill) and on a partial-fill growth. Deployed capital = SUM over the lane's pending + open rows,
+  -- so a position carried overnight (CNC) still counts on the next day, and a pending entry
+  -- counts before it fills (closes the concurrent-alert cap bypass, audit R12).
+  capital_charge     REAL,
+  -- Wave 2 R2: the alert_inbox row that opened this position (NULL for pre-R2 / orphan rows).
+  inbox_id           INTEGER
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -137,6 +145,45 @@ CREATE TABLE IF NOT EXISTS day_lockout (
   symbol TEXT NOT NULL,
   PRIMARY KEY (date, symbol)
 );
+
+-- Wave 2 R2: the durable alert inbox (audit 05 §4.1). The webhook authenticates an alert, commits
+-- ONE row here (with its audit row, in one transaction) and answers 200 "accepted" at once; a
+-- serial worker then decides and places it. The UNIQUE idem_key (symbol:action:barTime) is the
+-- dedup gate. A row is the source of truth for its alert across a crash or a restart.
+--   state  received    committed by the webhook, not yet decided (or held: see held_reason)
+--          processing  decided PLACE: the pending position + entry intent are committed and the
+--                      broker call is in flight (or the process died during it). Resolved through
+--                      the position's write-ahead `orders` intent, NEVER by re-deciding.
+--          done        finished: decision SKIP (+ reason), or PLACE acknowledged (entry_order_id)
+--          failed      PLACE, but the entry definitely never reached the broker
+--          stale       older than MAX_ALERT_AGE_S when the worker reached it: no order
+--   decision  PLACE | SKIP (NULL until decided). reason: the SKIP reason / failure reason.
+CREATE TABLE IF NOT EXISTS alert_inbox (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  trace_id       TEXT,
+  idem_key       TEXT    NOT NULL,
+  received_at    TEXT    NOT NULL,                  -- ISO, the injected clock
+  received_us    INTEGER,                           -- epoch microseconds (trace clock)
+  source_ip      TEXT,                              -- X-Forwarded-For first hop / X-Real-IP
+  body           TEXT,                              -- the alert JSON, secret redacted
+  symbol         TEXT,
+  action         TEXT,
+  bar_time       TEXT,
+  price          REAL,
+  strategy_id    TEXT,
+  fired_at       TEXT,
+  state          TEXT    NOT NULL DEFAULT 'received',
+  decision       TEXT,
+  reason         TEXT,
+  mode           TEXT,
+  position_id    INTEGER,
+  entry_order_id TEXT,
+  held_reason    TEXT,                              -- why a 'received' row is waiting (e.g. not ready)
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  updated_at     TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_inbox_idem ON alert_inbox(idem_key);
+CREATE INDEX IF NOT EXISTS idx_alert_inbox_open ON alert_inbox(state, id) WHERE state IN ('received', 'processing');
 
 -- Idempotency: the dedup gate. Insert of `key` (= symbol+action+barTime) is the check.
 CREATE TABLE IF NOT EXISTS idempotency (

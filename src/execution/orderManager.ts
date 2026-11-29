@@ -158,6 +158,23 @@ export interface PlaceEntryResult {
   positionId: number;
 }
 
+/** Wave 2 R2 — options for reserving an entry. */
+export interface ReserveEntryOptions {
+  /** The capital the entry reserves (equity: qty x the gauntlet's LTP). Default: qty x warm LTP. */
+  capitalCharge?: number | null;
+  /** The alert_inbox row the entry comes from. */
+  inboxId?: number | null;
+}
+
+/** Wave 2 R2 — a committed (write-ahead) entry that has not been sent yet. */
+export interface EntryReservation {
+  positionId: number;
+  intentId: number;
+  ordertag: string;
+  spec: OrderSpec;
+  side: PositionSide;
+}
+
 /** Optional collaborators (Wave 2). Every field is optional so v1 call sites stay valid. */
 export interface OrderManagerOptions {
   /**
@@ -275,7 +292,18 @@ export class OrderManager {
    *   ambiguous outcome  → intent 'unknown'; resolved by tag (see resolveUnknownEntry). An entry
    *                        is NEVER re-sent.
    */
-  async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
+  async placeEntry(intent: OrderIntent, opts: ReserveEntryOptions = {}): Promise<PlaceEntryResult> {
+    return this.sendEntry(this.reserveEntry(intent, opts));
+  }
+
+  /**
+   * Wave 2 R2 — the synchronous half of placeEntry: build the entry spec and commit the write-ahead
+   * `pending` row (with its capital charge) + the entry intent in ONE transaction. No broker call.
+   * The alert worker runs this INSIDE its own transaction (nested → a savepoint) together with the
+   * inbox row's `processing` mark, so "decide + reserve" is one commit; a later alert then sees
+   * this entry in the one-per-symbol, max-open and capital gates before its broker call returns.
+   */
+  reserveEntry(intent: OrderIntent, opts: ReserveEntryOptions = {}): EntryReservation {
     const side = positionSideFor(intent.side);
     // F1 — the contract this position will trade, frozen now and stored on the row.
     const instrument = intent.instrument ?? this.equitySnapshotFor(intent.symbol);
@@ -293,6 +321,17 @@ export class OrderManager {
       quote: () => this.broker.getLtp(intent.symbol),
     });
     withInstrument(spec, instrument);
+    // R2 — the reservation: qty x the warm LTP unless the caller (the worker) passes the figure
+    // the gauntlet used. Unknown (cold LTP) → null, which counts 0 until the fill.
+    let capitalCharge = opts.capitalCharge ?? null;
+    if (capitalCharge === null) {
+      try {
+        const ltp = this.broker.getLtp(intent.symbol);
+        capitalCharge = Number.isFinite(ltp) ? intent.qty * ltp : null;
+      } catch {
+        capitalCharge = null;
+      }
+    }
 
     // Write-ahead: the pending row + the entry intent, atomically, before anything is sent.
     // The row's mode is the gauntlet's lane; it is re-confirmed from the order id on the ack.
@@ -313,10 +352,22 @@ export class OrderManager {
         // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
         traceId,
         instrument,
+        capitalCharge,
+        inboxId: opts.inboxId ?? null,
       });
       return { positionId: id, ...this.writeIntent(id, "E", spec, 0) };
     })();
     mark("order.intent", { ordertag, role: "E", attempt: 0, positionId, mode: spec.mode ?? null });
+    return { positionId, intentId, ordertag, spec, side };
+  }
+
+  /**
+   * Wave 2 R2 — the asynchronous half of placeEntry: send a reserved entry and see its outcome
+   * through (ack → adopt; definite failure → row 'failed', throws; ambiguous → looked up by tag,
+   * never re-sent; unresolved → throws OrderOutcomeUnknownError with the row left pending).
+   */
+  async sendEntry(reservation: EntryReservation): Promise<PlaceEntryResult> {
+    const { positionId, intentId, ordertag, spec, side } = reservation;
     this.fault("before_send.E");
     mark("broker.sent", () => specAttrs(spec)); // lazy: built inside mark()'s try
 
@@ -863,6 +914,16 @@ export class OrderManager {
   ): Promise<void> {
     await this.withLock(positionId, () => this.entryFillEvent(positionId, avgPrice, filledQty, status));
     await this.drainUnmatched();
+  }
+
+  /**
+   * Wave 2 R2 — resolves once no fill / exit handling holds a position lock (the SIGTERM drain
+   * waits on this before the feeds and the DB are closed). New work started meanwhile is awaited too.
+   */
+  async idle(): Promise<void> {
+    while (this.locks.size > 0) {
+      await Promise.allSettled([...this.locks.values()]);
+    }
   }
 
   /** R1b — run `fn` with the position's lock held (FIFO per position; released on throw). */

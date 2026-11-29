@@ -96,6 +96,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "naked_since", def: "TEXT" },
   // R1 last pass (G1b) — the deployed-capital delta a close applied (a re-open reverses it).
   { table: "positions", column: "close_deployed_delta", def: "REAL" },
+  // Wave 2 R2 — the per-position capital charge (deployed capital is derived from it) and the
+  // inbox row that opened the position.
+  { table: "positions", column: "capital_charge", def: "REAL" },
+  { table: "positions", column: "inbox_id", def: "INTEGER" },
 ];
 
 /**
@@ -125,6 +129,8 @@ const INDEX_MIGRATIONS: string[] = [
   "DROP INDEX IF EXISTS idx_orders_broker_order_id",
   // Wave 2 R1a — paper order lookup by client tag (after the column is ensured on old DBs).
   "CREATE INDEX IF NOT EXISTS idx_paper_orders_ordertag ON paper_orders(ordertag) WHERE ordertag IS NOT NULL",
+  // Wave 2 R2 — the inbox row → position link (the worker resolves a crashed 'processing' row by it).
+  "CREATE INDEX IF NOT EXISTS idx_positions_inbox_id ON positions(inbox_id) WHERE inbox_id IS NOT NULL",
 ];
 
 function migrate(db: Database): void {
@@ -142,6 +148,15 @@ function migrate(db: Database): void {
   // Indexes after columns: they may reference columns the loop above just added.
   for (const ddl of INDEX_MIGRATIONS) {
     db.exec(ddl);
+  }
+  // Wave 2 R2 — backfill the capital charge of rows opened before it existed (idempotent: only
+  // NULLs, only rows that hold capital). A legacy PENDING row has no known price: it stays NULL
+  // and counts 0 until its fill writes the charge.
+  const posCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(positions)").all().map((r) => r.name));
+  if (["capital_charge", "qty", "entry_price", "status"].every((c) => posCols.has(c))) {
+    db.exec(
+      "UPDATE positions SET capital_charge = qty * entry_price WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL",
+    );
   }
 }
 

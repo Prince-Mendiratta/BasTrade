@@ -83,6 +83,8 @@ interface PositionRow {
   inst_lot_size?: number | null;
   inst_tick_size?: number | null;
   entry_qty?: number | null;
+  capital_charge?: number | null;
+  inbox_id?: number | null;
 }
 
 interface DayStateRow {
@@ -358,6 +360,13 @@ export interface InsertPendingInput {
   traceId?: string | null;
   /** Wave 2 F1 — the contract the entry trades (null/absent = legacy, symbol-resolved). */
   instrument?: ContractSnapshot | null;
+  /**
+   * Wave 2 R2 — the capital this pending entry RESERVES against its lane's cap (equity: qty x the
+   * LTP the gauntlet saw). Null/absent = unknown (counts 0 until the fill writes the real charge).
+   */
+  capitalCharge?: number | null;
+  /** Wave 2 R2 — the alert_inbox row this entry comes from. */
+  inboxId?: number | null;
 }
 
 /** v2 Batch A — which leg of a position an order id is, and that position's trace. */
@@ -576,8 +585,9 @@ export const positionsRepo = {
     const i = p.instrument ?? null;
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
-                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,
+                              capital_charge, inbox_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -598,6 +608,8 @@ export const positionsRepo = {
       i?.lotSize ?? null,
       i?.tickSize ?? null,
       p.qty,
+      p.capitalCharge !== undefined && p.capitalCharge !== null && Number.isFinite(p.capitalCharge) ? p.capitalCharge : null,
+      p.inboxId ?? null,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -613,7 +625,8 @@ export const positionsRepo = {
       `UPDATE positions
          SET entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
              entry_price = ?, sl_price = ?, target_price = ?,
-             sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open'
+             sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open',
+             capital_charge = COALESCE(?, qty) * ?
        WHERE id = ? AND status = 'pending'`,
     ).run(
       p.qty ?? null,
@@ -623,6 +636,9 @@ export const positionsRepo = {
       p.slOrderId,
       p.targetOrderId,
       p.openedAt.toISOString(),
+      // R2 — the reservation becomes the real notional: qty held x avg fill.
+      p.qty ?? null,
+      p.entryPrice,
       id,
     );
   },
@@ -705,8 +721,8 @@ export const positionsRepo = {
    */
   growFill(db: Database, id: number, qty: number, entryPrice: number): boolean {
     const { changes } = db
-      .query("UPDATE positions SET qty = ?, entry_price = ? WHERE id = ? AND status = 'open' AND qty < ?")
-      .run(qty, entryPrice, id, qty);
+      .query("UPDATE positions SET qty = ?, entry_price = ?, capital_charge = ? WHERE id = ? AND status = 'open' AND qty < ?")
+      .run(qty, entryPrice, qty * entryPrice, id, qty);
     return changes === 1;
   },
 
@@ -881,6 +897,30 @@ export const positionsRepo = {
           side: toSide(row.side),
         };
       });
+  },
+
+  /**
+   * Wave 2 R2 — the capital the `mode` lane has deployed or reserved right now: the sum of the
+   * capital charge over its pending + open rows (legacy open rows without a charge: qty x entry).
+   * Derived from the positions themselves, so it does not reset with the day (a CNC position held
+   * overnight still counts) and it includes entries that have not filled yet.
+   */
+  deployedCapital(db: Database, mode: PositionMode): number {
+    const row = db
+      .query<{ c: number | null }, [string]>(
+        `SELECT SUM(COALESCE(capital_charge, qty * entry_price, 0)) AS c
+           FROM positions WHERE status IN ('open', 'pending') AND mode = ?`,
+      )
+      .get(mode);
+    return row?.c ?? 0;
+  },
+
+  /** Wave 2 R2 — the position an inbox row opened (newest), if any. */
+  getByInboxId(db: Database, inboxId: number): PositionRecord | undefined {
+    const row = db
+      .query<PositionRow, [number]>("SELECT * FROM positions WHERE inbox_id = ? ORDER BY id DESC LIMIT 1")
+      .get(inboxId);
+    return row ? toPositionRecord(row) : undefined;
   },
 
   getOpenBySymbol(db: Database, symbol: string): OpenPosition | undefined {
@@ -1312,6 +1352,225 @@ export const idempotencyRepo = {
       .query("INSERT OR IGNORE INTO idempotency (key, ts) VALUES (?, ?)")
       .run(key, new Date().toISOString());
     return changes === 1;
+  },
+};
+
+// ── alert_inbox (Wave 2 R2) ──────────────────────────────────────────────────────
+
+export type InboxState = "received" | "processing" | "done" | "failed" | "stale";
+export const INBOX_STATES: readonly InboxState[] = ["received", "processing", "done", "failed", "stale"];
+
+interface InboxDbRow {
+  id: number;
+  trace_id: string | null;
+  idem_key: string;
+  received_at: string;
+  received_us: number | null;
+  source_ip: string | null;
+  body: string | null;
+  symbol: string | null;
+  action: string | null;
+  bar_time: string | null;
+  price: number | null;
+  strategy_id: string | null;
+  fired_at: string | null;
+  state: string;
+  decision: string | null;
+  reason: string | null;
+  mode: string | null;
+  position_id: number | null;
+  entry_order_id: string | null;
+  held_reason: string | null;
+  attempts: number;
+  updated_at: string;
+}
+
+export interface InboxRecord {
+  id: number;
+  traceId: string | null;
+  idemKey: string;
+  receivedAt: string;
+  receivedUs: number | null;
+  sourceIp: string | null;
+  /** The alert JSON with the secret redacted. */
+  body: string | null;
+  symbol: string;
+  action: string;
+  barTime: string;
+  /** NaN when the alert carried no usable price. */
+  price: number;
+  strategyId: string | null;
+  firedAt: string | null;
+  state: InboxState;
+  decision: string | null;
+  reason: string | null;
+  mode: PositionMode | null;
+  positionId: number | null;
+  entryOrderId: string | null;
+  heldReason: string | null;
+  attempts: number;
+  updatedAt: string;
+}
+
+export interface InboxInsert {
+  traceId: string | null;
+  idemKey: string;
+  receivedAt: Date;
+  receivedUs: number | null;
+  sourceIp: string | null;
+  body: string | null;
+  symbol: string;
+  action: string;
+  barTime: string;
+  price: number;
+  strategyId: string | null;
+  firedAt: string | null;
+}
+
+function toInboxRecord(r: InboxDbRow): InboxRecord {
+  return {
+    id: r.id,
+    traceId: r.trace_id,
+    idemKey: r.idem_key,
+    receivedAt: r.received_at,
+    receivedUs: r.received_us,
+    sourceIp: r.source_ip,
+    body: r.body,
+    symbol: r.symbol ?? "",
+    action: r.action ?? "",
+    barTime: r.bar_time ?? "",
+    price: r.price ?? NaN,
+    strategyId: r.strategy_id,
+    firedAt: r.fired_at,
+    state: (INBOX_STATES as readonly string[]).includes(r.state) ? (r.state as InboxState) : "failed",
+    decision: r.decision,
+    reason: r.reason,
+    mode: r.mode === "paper" || r.mode === "live" ? r.mode : null,
+    positionId: r.position_id,
+    entryOrderId: r.entry_order_id,
+    heldReason: r.held_reason,
+    attempts: r.attempts,
+    updatedAt: r.updated_at,
+  };
+}
+
+export const inboxRepo = {
+  /**
+   * The dedup gate + durable intake: INSERT OR IGNORE on the UNIQUE idem_key. Returns the new
+   * row's id, or the EXISTING row's id with duplicate=true. A key from the pre-R2 `idempotency`
+   * table also counts as a duplicate (alerts processed before the upgrade stay deduplicated).
+   */
+  insert(db: Database, p: InboxInsert): { id: number; duplicate: boolean } {
+    const at = p.receivedAt.toISOString();
+    // Look first (no rowid is burned by an ignored insert); INSERT OR IGNORE stays the backstop.
+    const seen = db.query<{ id: number }, [string]>("SELECT id FROM alert_inbox WHERE idem_key = ?").get(p.idemKey);
+    if (seen) return { id: seen.id, duplicate: true };
+    const { changes, lastInsertRowid } = db
+      .query(
+        `INSERT OR IGNORE INTO alert_inbox
+           (trace_id, idem_key, received_at, received_us, source_ip, body, symbol, action, bar_time, price, strategy_id, fired_at, state, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?
+          WHERE NOT EXISTS (SELECT 1 FROM idempotency WHERE key = ?)`,
+      )
+      .run(
+        p.traceId,
+        p.idemKey,
+        at,
+        p.receivedUs,
+        p.sourceIp,
+        p.body,
+        p.symbol,
+        p.action,
+        p.barTime,
+        Number.isFinite(p.price) ? p.price : null,
+        p.strategyId,
+        p.firedAt,
+        at,
+        p.idemKey,
+      );
+    if (changes === 1) return { id: Number(lastInsertRowid), duplicate: false };
+    const existing = db.query<{ id: number }, [string]>("SELECT id FROM alert_inbox WHERE idem_key = ?").get(p.idemKey);
+    return { id: existing?.id ?? 0, duplicate: true };
+  },
+
+  get(db: Database, id: number): InboxRecord | undefined {
+    const r = db.query<InboxDbRow, [number]>("SELECT * FROM alert_inbox WHERE id = ?").get(id);
+    return r ? toInboxRecord(r) : undefined;
+  },
+
+  /** Rows in `states`, oldest first (arrival order). */
+  listByState(db: Database, states: readonly InboxState[], limit = 1000): InboxRecord[] {
+    if (states.length === 0) return [];
+    return db
+      .query<InboxDbRow, (string | number)[]>(
+        `SELECT * FROM alert_inbox WHERE state IN (${states.map(() => "?").join(",")}) ORDER BY id LIMIT ?`,
+      )
+      .all(...states, limit)
+      .map(toInboxRecord);
+  },
+
+  /** The newest `limit` rows, newest first (dashboard / API). */
+  recent(db: Database, limit: number): InboxRecord[] {
+    return db
+      .query<InboxDbRow, [number]>("SELECT * FROM alert_inbox ORDER BY id DESC LIMIT ?")
+      .all(limit)
+      .map(toInboxRecord);
+  },
+
+  /** Row counts per state (every state present, 0 when empty). */
+  counts(db: Database): Record<InboxState, number> {
+    const out = Object.fromEntries(INBOX_STATES.map((s) => [s, 0])) as Record<InboxState, number>;
+    for (const r of db.query<{ state: string; n: number }, []>("SELECT state, COUNT(*) AS n FROM alert_inbox GROUP BY state").all()) {
+      if ((INBOX_STATES as readonly string[]).includes(r.state)) out[r.state as InboxState] = r.n;
+    }
+    return out;
+  },
+
+  /** received → processing (decided PLACE; the reservation is committed in the same transaction). */
+  markProcessing(db: Database, id: number, p: { positionId: number; mode: PositionMode; at: Date }): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE alert_inbox SET state = 'processing', decision = 'PLACE', reason = NULL, held_reason = NULL,
+                position_id = ?, mode = ?, attempts = attempts + 1, updated_at = ?
+          WHERE id = ? AND state = 'received'`,
+      )
+      .run(p.positionId, p.mode, p.at.toISOString(), id);
+    return changes === 1;
+  },
+
+  /**
+   * Finish a row: received/processing → done | failed | stale. A terminal row never changes again
+   * (returns false).
+   */
+  finish(
+    db: Database,
+    id: number,
+    p: { state: "done" | "failed" | "stale"; decision: string | null; reason: string | null; at: Date; entryOrderId?: string | null; mode?: PositionMode | null },
+  ): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE alert_inbox SET state = ?, decision = COALESCE(?, decision), reason = ?,
+                entry_order_id = COALESCE(?, entry_order_id), mode = COALESCE(?, mode), updated_at = ?
+          WHERE id = ? AND state IN ('received', 'processing')`,
+      )
+      .run(p.state, p.decision, p.reason, p.entryOrderId ?? null, p.mode ?? null, p.at.toISOString(), id);
+    return changes === 1;
+  },
+
+  /** A `received` row that must wait (e.g. live entries not ready yet): note why; stays received. */
+  hold(db: Database, id: number, reason: string, at: Date): void {
+    db.query(
+      "UPDATE alert_inbox SET held_reason = ?, attempts = attempts + 1, updated_at = ? WHERE id = ? AND state = 'received'",
+    ).run(reason, at.toISOString(), id);
+  },
+
+  /** A note on a `processing` row whose entry outcome is still being resolved (stays processing). */
+  note(db: Database, id: number, reason: string, at: Date): void {
+    db.query("UPDATE alert_inbox SET reason = ?, updated_at = ? WHERE id = ? AND state = 'processing'").run(
+      reason,
+      at.toISOString(),
+      id,
+    );
   },
 };
 
