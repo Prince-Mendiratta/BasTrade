@@ -58,6 +58,7 @@ import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.t
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
+import { isSessionAuthError } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
@@ -205,7 +206,17 @@ export interface OrderManagerOptions {
    * SimulatedCrash aborts the flow there, as a SIGKILL would (drills K3–K12). Absent in production.
    */
   fault?: (point: string) => void;
+  /**
+   * R3a review M1 — resolves true once the Angel session is usable again (a re-mint landed), waiting
+   * at most `timeoutMs`. With it, a follow-up (stop / target / flatten) rejected with a SESSION error
+   * — proven not placed: the gateway refused the token — is re-placed ONCE (attempt bumped) instead of
+   * failing (a failed stop flattens the position). Absent → v1 behaviour.
+   */
+  awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>;
 }
+
+/** R3a review M1 — how long a follow-up waits for the re-mint before giving up (then: the old path). */
+const SESSION_RETRY_WAIT_MS = 10_000;
 
 /** R1b — thrown by a test fault hook to simulate the process dying at a named point. */
 export class SimulatedCrash extends Error {
@@ -471,6 +482,29 @@ export class OrderManager {
   ): Promise<FollowUpOutcome> {
     let out = await this.sendFollowUp(positionId, spec, sentStage, extra, opts);
     let canReplace = replaceOnce;
+    // R3a review M1 — a session error is a definite "not placed": wait (boundedly) for the re-mint,
+    // then re-place ONCE through the same one-re-place budget. Failing that, the caller's old path runs.
+    if (out.kind === "failed" && canReplace && this.opts.awaitSessionUsable && isSessionAuthError(out.error)) {
+      canReplace = false;
+      const tag = out.ordertag;
+      mark("order.session_retry", { ordertag: tag, purpose: spec.purpose });
+      let ready = false;
+      try {
+        ready = await this.opts.awaitSessionUsable(SESSION_RETRY_WAIT_MS);
+      } catch {
+        ready = false;
+      }
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId, ordertag: tag, purpose: spec.purpose, sessionUsable: ready }),
+        null,
+        `${spec.purpose}_session_error${ready ? "_replaced" : "_not_replaced"}`,
+      );
+      if (ready && (!beforeReplace || (await beforeReplace()))) {
+        out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag, after: "session_error" }, opts);
+      }
+    }
     while (out.kind === "unknown" || out.kind === "refused") {
       // GUARD — refused: another exit may still be working; never "failed" (that would flatten).
       if (out.kind === "refused") return { kind: "unresolved", reason: "capacity", error: out.error };

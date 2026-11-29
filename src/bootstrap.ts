@@ -470,6 +470,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
     // R3a — the manual login is single-flight with any automatic re-mint and hot-swaps the feeds.
     sessionMint: () => sessionManager.mint("manual"),
+    // R3a review M1 — a stop / target rejected by a dead token is re-placed once after the re-mint.
+    awaitSessionUsable: (ms) => sessionManager.waitUsable(ms),
     auth: cfg.auth,
     tracer,
     // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.

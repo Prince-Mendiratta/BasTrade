@@ -67,6 +67,8 @@ export interface AppDeps {
   sessionRest?: SmartApiRest;
   totpProvider?: () => string;
   sessionCredentials?: { clientCode: string; mpin: string };
+  /** R3a review M1 — wait (bounded) for a usable session: protective legs rejected by a dead token re-place once. */
+  awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>;
   /** Wave 2 R3a — the SessionManager's mint (POST /api/session goes through it when present). */
   sessionMint?: () => Promise<AngelSession>;
   /**
@@ -297,6 +299,7 @@ export function createApp(deps: AppDeps): App {
   const orderManager = new OrderManager(broker, db, now, undefined, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
+    ...(deps.awaitSessionUsable ? { awaitSessionUsable: deps.awaitSessionUsable } : {}),
   });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both

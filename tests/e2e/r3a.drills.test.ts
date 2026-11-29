@@ -460,4 +460,40 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       hole.stop(true);
     }
   });
+
+  for (const leg of ["STOPLOSS_MARKET", "LIMIT"] as const) {
+    it(`M1 — AG8001 on the ${leg === "LIMIT" ? "TARGET" : "STOP"} placement → one re-mint → the leg is re-placed, never flattened`, async () => {
+      const stopTicks = ticking(["RELIANCE"]);
+      try {
+        core = new Core();
+        const c = core;
+        await c.loginDashboard();
+        await c.generateSession();
+        await c.confirmCapital();
+        await waitFor(() => ltp.open === 1 && ord.open === 1 && c.wired.feedManager.isLtpHealthy("RELIANCE", 5_000), 3000);
+        expect((await c.post("RELIANCE", `m1-${leg}`)).status).toBe(200);
+        await waitFor(() => entriesAt().length === 1, 3000);
+        const entry = entriesAt()[0]!;
+        // The token dies right before the leg goes out: the STOP itself (expire now), or the TARGET
+        // (expire the moment the stop is accepted).
+        if (leg === "STOPLOSS_MARKET") api.expireSession();
+        else
+          api.onPlaced(async (o) => {
+            if (o.ordertype === "STOPLOSS_MARKET") api.expireSession();
+          });
+        api.fill(entry.orderid, 2500);
+        pushOrder(api.get(entry.orderid));
+        await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 5000, "both legs working");
+        await c.idle();
+        expect(api.logins).toBe(2);
+        expect(api.authRejects.some((p) => p.endsWith("/placeOrder"))).toBe(true);
+        expect(api.orders.filter((o) => o.ordertype === "MARKET" && o.transactiontype === "SELL")).toEqual([]);
+        expect(c.db.query<{ status: string }, []>("SELECT status FROM positions WHERE mode = 'live'").all().map((r) => r.status)).toEqual(["open"]);
+        invariants(c);
+      } finally {
+        stopTicks();
+        api.onPlaced(null);
+      }
+    });
+  }
 });

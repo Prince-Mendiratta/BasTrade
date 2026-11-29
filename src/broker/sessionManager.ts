@@ -138,6 +138,21 @@ export class SessionManager {
     return this.inflight === null && !this.remintOwed && this.isValidToday();
   }
 
+  /**
+   * R3a review M1 — resolves true as soon as the session is usable (waiting for an in-flight re-mint),
+   * false after `timeoutMs` (wall clock). Never throws.
+   */
+  async waitUsable(timeoutMs: number): Promise<boolean> {
+    const deadline = performance.now() + Math.max(0, timeoutMs);
+    for (;;) {
+      if (this.isUsable()) return true;
+      const left = deadline - performance.now();
+      if (left <= 0) return false;
+      const wait = Bun.sleep(Math.min(left, 100));
+      await (this.inflight ? Promise.race([this.inflight.then(() => {}, () => {}), wait]) : wait);
+    }
+  }
+
   /** The JWT to send: today's, else "" (an earlier day's token is dead — never sent). */
   jwt(): string {
     return this.current()?.jwtToken ?? "";
