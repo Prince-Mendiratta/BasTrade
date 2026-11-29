@@ -61,7 +61,7 @@ function SideSwitches({
   const id = `sides-${symbol.symbol.replace(/[^A-Za-z0-9_-]/g, "_")}`;
   const cnc = symbol.product !== "MIS";
   return (
-    <div className="flex min-w-32 flex-col gap-1.5">
+    <div className="flex w-24 flex-col gap-1.5">
       <label className="flex items-center gap-2 text-sm">
         <Switch
           size="sm"
@@ -87,7 +87,7 @@ function SideSwitches({
         </span>
       </label>
       {cnc ? (
-        <p id={`${id}-short-why`} className="max-w-36 text-xs leading-snug text-muted-foreground">
+        <p id={`${id}-short-why`} className="text-xs leading-snug whitespace-normal text-muted-foreground">
           {SHORT_MIS_ONLY}
         </p>
       ) : null}
@@ -151,13 +151,10 @@ export function SymbolsTable({
                   <TableHead>Symbol</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead>Mode</TableHead>
-                  <TableHead>Product</TableHead>
                   <TableHead>Sides</TableHead>
                   <TableHead className="text-right">Qty</TableHead>
-                  <TableHead className="text-right">SL%</TableHead>
-                  <TableHead className="text-right">Target%</TableHead>
-                  <TableHead className="text-right">Band −</TableHead>
-                  <TableHead className="text-right">Band +</TableHead>
+                  <TableHead className="text-right">Stop / Target</TableHead>
+                  <TableHead className="text-right">Band − / +</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -167,7 +164,15 @@ export function SymbolsTable({
                   const busy = busySymbol === s.symbol;
                   return (
                     <TableRow key={s.symbol}>
-                      <TableCell className="font-medium">{s.symbol}</TableCell>
+                      <TableCell>
+                        {/* Product sits with the name: it decides whether shorts are possible. */}
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium">{s.symbol}</span>
+                          <Badge variant="secondary" title="Product">
+                            {s.product}
+                          </Badge>
+                        </div>
+                      </TableCell>
                       <TableCell>
                         <Badge
                           variant="outline"
@@ -185,9 +190,6 @@ export function SymbolsTable({
                         <ModePill paperMode={s.paperMode} />
                       </TableCell>
                       <TableCell>
-                        <Badge variant="secondary">{s.product}</Badge>
-                      </TableCell>
-                      <TableCell>
                         <SideSwitches
                           symbol={s}
                           disabled={busy || !onChangeSides}
@@ -197,10 +199,12 @@ export function SymbolsTable({
                       <TableCell className="text-right tabular-nums">
                         {formatNumber(s.qty)}
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">{pct(s.slPct)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{pct(s.targetPct)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{pct(s.bandLowerPct)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{pct(s.bandUpperPct)}</TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {pct(s.slPct)} / {pct(s.targetPct)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {pct(s.bandLowerPct)} / {pct(s.bandUpperPct)}
+                      </TableCell>
                       <TableCell>
                         <div className="flex items-center justify-end gap-2">
                           <Button

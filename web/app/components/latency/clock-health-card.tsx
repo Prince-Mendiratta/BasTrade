@@ -6,7 +6,7 @@ import { AlertTriangle, CheckCircle2, Clock } from "lucide-react";
 import type { CoreClockHealth } from "@/server/core-data";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { formatTs } from "@/lib/format";
 import { clockStatus, formatUs } from "@/lib/latency";
@@ -31,18 +31,10 @@ export function ClockHealthCard({
         ? "NTP not synchronised"
         : "NTP status unknown";
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <CardTitle className="text-base">Clock health</CardTitle>
         <CardDescription>Timings are only as accurate as the server clock.</CardDescription>
-        {instance ? (
-          <CardAction>
-            <span className="sr-only">Core instance</span>
-            <Badge variant="outline" className="font-mono" title="Core instance">
-              {instance}
-            </Badge>
-          </CardAction>
-        ) : null}
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {!clock ? (
@@ -82,6 +74,16 @@ export function ClockHealthCard({
                 <dt className="text-xs text-muted-foreground">Checked</dt>
                 <dd className="tabular-nums">{formatTs(clock.checkedAt)}</dd>
               </div>
+              {instance ? (
+                <div className="flex flex-col gap-0.5">
+                  <dt className="text-xs text-muted-foreground">Core instance</dt>
+                  <dd>
+                    <Badge variant="outline" className="font-mono">
+                      {instance}
+                    </Badge>
+                  </dd>
+                </div>
+              ) : null}
             </dl>
             {status.level === "warn" ? (
               <Alert>

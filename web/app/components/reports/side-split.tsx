@@ -35,7 +35,7 @@ function Tile({
         <h3 className="text-sm font-semibold">{title}</h3>
         <span className="text-xs text-muted-foreground">{hint}</span>
       </div>
-      <dl className="grid grid-cols-3 gap-2">
+      <dl className="grid grid-cols-[auto_auto_minmax(0,1fr)] gap-x-4 gap-y-2">
         <div className="flex flex-col gap-0.5">
           <dt className="text-xs text-muted-foreground">Trades</dt>
           <dd className="text-lg font-semibold tabular-nums">{formatNumber(summary.trades)}</dd>
@@ -48,7 +48,7 @@ function Tile({
           <dt className="text-xs text-muted-foreground">Net P&amp;L</dt>
           <dd
             className={cn(
-              "text-lg font-semibold tabular-nums",
+              "text-lg font-semibold tabular-nums break-words",
               tone === "profit" && "text-profit",
               tone === "loss" && "text-loss",
             )}
@@ -63,7 +63,7 @@ function Tile({
 
 export function SideSplit({ bySide }: { bySide: CoreBySide }) {
   return (
-    <div className="grid gap-4 sm:grid-cols-3">
+    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       <Tile title="Long trades" hint="BUY alerts" icon={ArrowUpRight} summary={bySide.long} />
       <Tile title="Short trades" hint="SELL alerts" icon={ArrowDownRight} summary={bySide.short} />
       <Tile title="All trades" hint="Long + short" icon={Sigma} summary={bySide.total} />

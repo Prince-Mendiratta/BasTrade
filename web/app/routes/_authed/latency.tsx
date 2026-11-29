@@ -45,9 +45,10 @@ function LatencyPage() {
   const opened = recent.data?.find((t) => t.traceId === openTrace) ?? null;
 
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-6">
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
+    <div className="mx-auto flex max-w-6xl min-w-0 flex-col gap-6">
+      {/* min-w-0 on grid items lets the wide tables scroll inside their card on a phone. */}
+      <div className="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-3">
+        <Card className="min-w-0 lg:col-span-2">
           <CardHeader>
             <CardTitle className="text-base">Where the time goes</CardTitle>
             <CardDescription>Typical (p50) and worst-case timings for each step.</CardDescription>
@@ -82,7 +83,7 @@ function LatencyPage() {
         </Card>
 
         {metrics.isError ? (
-          <Card>
+          <Card className="min-w-0">
             <CardHeader>
               <CardTitle className="text-base">Clock health</CardTitle>
             </CardHeader>
@@ -97,7 +98,7 @@ function LatencyPage() {
         )}
       </div>
 
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle className="text-base">Recent alerts</CardTitle>
           <CardDescription>
