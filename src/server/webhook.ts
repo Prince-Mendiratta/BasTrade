@@ -51,6 +51,8 @@ export type { LiveReadiness };
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 
 export interface AppDeps {
+  /** R3b — the NSE calendar's trading-day test for the alert worker (absent = no calendar gate). */
+  isTradingDay?: (istDate: string) => boolean;
   broker: Broker;
   db: Database;
   /**
@@ -310,6 +312,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
+    ...(deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);

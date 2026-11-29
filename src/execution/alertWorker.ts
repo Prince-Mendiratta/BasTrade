@@ -100,6 +100,11 @@ export interface AlertWorkerDeps {
   ltpWarmupMs?: number;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
+  /**
+   * R3b — the NSE calendar: an alert on a non-trading IST day (a holiday, a weekend, a read-only
+   * special session) SKIPs `outside_hours`. Production wires src/util/calendar.ts; absent = no check.
+   */
+  isTradingDay?: (istDate: string) => boolean;
 }
 
 /** What processing one row ended in (for the pass loop). */
@@ -458,6 +463,12 @@ export class AlertWorker {
       trace.mark("inbox.held", { id: row.id, reason });
       return "held";
     };
+
+    // ── R3b: the exchange calendar (before the session gate: no no_session P1 on a holiday) ──
+    if (this.deps.isTradingDay && !this.deps.isTradingDay(istDate(nowDate))) {
+      trace.mark("calendar.gate", { ok: false, date: istDate(nowDate) });
+      return skip("outside_hours");
+    }
 
     // ── session gate (as before R2: no session row at all → SKIP no_session, P1 once a day) ──
     const hasSession = angelSessionRepo.get(db) !== undefined;

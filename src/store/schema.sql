@@ -37,7 +37,13 @@ CREATE TABLE IF NOT EXISTS settings (
   global_paper_mode  INTEGER NOT NULL DEFAULT 1,
   -- Paper's own capital cap, isolated from live's total_capital so paper deployment
   -- cannot eat into live's budget and vice versa.
-  paper_total_capital REAL   NOT NULL DEFAULT 0
+  paper_total_capital REAL   NOT NULL DEFAULT 0,
+  -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
+  -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
+  -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).
+  last_entry_time     TEXT   NOT NULL DEFAULT '14:55',
+  square_off_time     TEXT   NOT NULL DEFAULT '15:00',
+  fut_square_off_time TEXT   NOT NULL DEFAULT '15:10'
 );
 
 CREATE TABLE IF NOT EXISTS positions (

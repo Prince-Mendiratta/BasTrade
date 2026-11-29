@@ -100,6 +100,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // inbox row that opened the position.
   { table: "positions", column: "capital_charge", def: "REAL" },
   { table: "positions", column: "inbox_id", def: "INTEGER" },
+  // Wave 2 R3b — end-of-day settings (the trader's decision) and the square-off marker.
+  { table: "settings", column: "last_entry_time", def: "TEXT NOT NULL DEFAULT '14:55'" },
+  { table: "settings", column: "square_off_time", def: "TEXT NOT NULL DEFAULT '15:00'" },
+  { table: "settings", column: "fut_square_off_time", def: "TEXT NOT NULL DEFAULT '15:10'" },
 ];
 
 /**

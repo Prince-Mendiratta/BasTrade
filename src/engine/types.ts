@@ -155,6 +155,22 @@ export interface Settings {
   globalPaperMode: boolean;
   // Paper's own capital cap, isolated from totalCapital.
   paperTotalCapital: number;
+  /**
+   * Wave 2 R3b — END OF DAY. THE TRADER'S DECISION (defaults are a proposal; see
+   * docs/runbooks/square-off.md). The store always fills these; a literal without them keeps the
+   * pre-R3b behaviour (decide() then ends the entry window at tradingEnd).
+   *
+   * "HH:MM" IST: no new entry after this (inclusive). The entry window ends at the EARLIER of
+   * tradingEnd and this. Default 14:55. Malformed → every entry SKIPs outside_hours (fail closed).
+   */
+  lastEntryTime?: string;
+  /**
+   * "HH:MM" IST: our own square-off of every open MIS EQUITY position (both lanes). Default 15:00.
+   * Must be BEFORE Angel's 15:10 MIS auto square-off (₹20/order; the old 15:15 was after it).
+   */
+  squareOffTime?: string;
+  /** "HH:MM" IST: our own MIS FUTURES square-off. Default 15:10, before Angel's 15:20 F&O cut-off. */
+  futSquareOffTime?: string;
 }
 
 /**

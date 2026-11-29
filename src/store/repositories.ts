@@ -49,6 +49,9 @@ interface SettingsRow {
   webhook_secret: string;
   global_paper_mode: number;
   paper_total_capital: number;
+  last_entry_time: string;
+  square_off_time: string;
+  fut_square_off_time: string;
 }
 
 interface PositionRow {
@@ -250,13 +253,16 @@ function toSettings(row: SettingsRow): Settings {
     webhookSecret: row.webhook_secret,
     globalPaperMode: row.global_paper_mode === 1,
     paperTotalCapital: row.paper_total_capital,
+    lastEntryTime: row.last_entry_time,
+    squareOffTime: row.square_off_time,
+    futSquareOffTime: row.fut_square_off_time,
   };
 }
 
 // Maps camelCase Settings keys → (column, value-coercer) so update() builds a
 // dynamic SET clause from only the keys present in the partial.
 const SETTINGS_COLUMNS: {
-  [K in keyof Settings]: { col: string; toDb: (v: Settings[K]) => unknown };
+  [K in keyof Settings]-?: { col: string; toDb: (v: Settings[K]) => unknown };
 } = {
   killSwitch: { col: "kill_switch", toDb: (v) => (v ? 1 : 0) },
   maxOpenPositions: { col: "max_open_positions", toDb: (v) => v },
@@ -267,6 +273,9 @@ const SETTINGS_COLUMNS: {
   webhookSecret: { col: "webhook_secret", toDb: (v) => v },
   globalPaperMode: { col: "global_paper_mode", toDb: (v) => (v ? 1 : 0) },
   paperTotalCapital: { col: "paper_total_capital", toDb: (v) => v },
+  lastEntryTime: { col: "last_entry_time", toDb: (v) => v },
+  squareOffTime: { col: "square_off_time", toDb: (v) => v },
+  futSquareOffTime: { col: "fut_square_off_time", toDb: (v) => v },
 };
 
 export const settingsRepo = {
