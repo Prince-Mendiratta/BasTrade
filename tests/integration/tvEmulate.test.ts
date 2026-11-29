@@ -221,7 +221,8 @@ describe("--one", () => {
   });
 
   it("fails (non-ok) when the response exceeds the latency budget", async () => {
-    const slowFetch = (async () => {
+    const slowFetch = (async (input: string | URL | Request) => {
+      if (String(input).endsWith("/health")) return Response.json({ ok: true, service: "bastrade" });
       await new Promise((r) => setTimeout(r, 60));
       return Response.json({ ok: true, decision: "PLACE" }, { headers: { "x-trace-id": "T1" } });
     }) as unknown as typeof fetch;
@@ -341,7 +342,9 @@ describe("safety", () => {
   const spy = (): { calls: string[]; fetch: typeof fetch } => {
     const calls: string[] = [];
     const f = (async (input: string | URL | Request) => {
-      calls.push(String(input instanceof Request ? input.url : input));
+      const u = String(input instanceof Request ? input.url : input);
+      if (u.endsWith("/health")) return Response.json({ ok: true, service: "bastrade" });
+      calls.push(u);
       return Response.json({ ok: true, decision: "SKIP", reason: "outside_hours" }, { headers: { "x-trace-id": "T" } });
     }) as unknown as typeof fetch;
     return { calls, fetch: f };
@@ -371,6 +374,29 @@ describe("safety", () => {
     );
     expect(report.ok).toBe(true);
     expect(s.calls).toEqual(["https://bastrade.princem.si/webhook"]);
+  });
+
+  it("refuses a target whose /health is not BasTrade (wrong port / unrelated service) — nothing POSTed", async () => {
+    const posts: string[] = [];
+    const other = (async (input: string | URL | Request, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "POST") posts.push(String(input));
+      return new Response("<!doctype html><title>something else</title>", { status: 200 });
+    }) as unknown as typeof fetch;
+    await expect(runEmulator(opts({ url: "http://127.0.0.1:9999/webhook" }), deps({ fetch: other }))).rejects.toThrow(
+      /not a BasTrade server/,
+    );
+    expect(posts).toEqual([]);
+  });
+
+  it("refuses an unreachable target before sending", async () => {
+    await expect(runEmulator(opts({ url: "http://127.0.0.1:1/webhook" }), deps())).rejects.toThrow(
+      /not a BasTrade server|unreachable/,
+    );
+  });
+
+  it("the default URL is not the production core port", () => {
+    const o = parseArgs(["--one"]);
+    expect(new URL(o.url).port).not.toBe("8080");
   });
 
   it("--dry-run to a production URL is allowed (nothing is sent)", async () => {
