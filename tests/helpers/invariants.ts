@@ -99,6 +99,16 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     if (!t || t.role === "E") continue;
     const r = rows.find((x) => x.id === t.seq);
     if (!r) continue;
+    if (t.role === "X") {
+      // An excess flatten: bounded by the entry's executed qty − the row's qty − other X.
+      const e = api.orders.find((x) => x.orderid === r.entry_order_id);
+      const otherX = api.orders
+        .filter((x) => x.orderid !== o.orderid && x.ordertag && parseOrdertag(x.ordertag)?.role === "X" && parseOrdertag(x.ordertag)?.seq === r.id)
+        .reduce((n, x) => n + (x.status === "open" ? x.quantity : x.filled), 0);
+      const room = (e?.filled ?? 0) - r.qty - otherX;
+      if (o.quantity - o.filled > room) v.push(`I7: excess ${o.orderid} can close ${o.quantity - o.filled}, position ${r.id} excess ${room}`);
+      continue;
+    }
     const held = r.status === "open" ? r.qty - ordersRepo.exitedQty(db, r.id) : 0;
     const left = o.quantity - o.filled;
     if (left > held) v.push(`I7: ${o.orderid} (${o.ordertype}) can close ${left}, position ${r.id} holds ${held}`);
@@ -130,7 +140,7 @@ export function checkMockExitQty(db: Database, broker: import("../../src/broker/
     const held = (p.status === "open" ? p.qty : entryFilled) - exited;
     const slot = { S: 0, T: 0, F: 0 };
     for (const o of broker.getOrders()) {
-      if (o.status !== "OPEN" || o.purpose === "entry" || !o.ordertag) continue;
+      if (o.status !== "OPEN" || !o.ordertag) continue;
       const t = parseOrdertag(o.ordertag);
       if (!t || t.seq !== p.id || t.role === "E" || t.role === "X") continue;
       // Executed part: what the broker reports, or what our books recorded from the updates.
@@ -142,6 +152,27 @@ export function checkMockExitQty(db: Database, broker: import("../../src/broker/
     }
     if (slot.S + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} stop slot ${slot.S} + flatten ${slot.F} > held ${held}`);
     if (slot.T + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} target slot ${slot.T} + flatten ${slot.F} > held ${held}`);
+  }
+  // I7 for role X (R1 re-verify addendum): Σ excess flattens (working or executed) ≤ the entry's
+  // executed qty − the position's own qty; and no position's exits may execute more than its entry
+  // did (a reverse position). Needs the mock's executed entry qty (skipped when the test drove
+  // the entry by synthetic updates only, i.e. the mock shows 0 executed).
+  const all = db.query<{ id: number; qty: number; status: string; e: string | null }, []>("SELECT id, qty, status, entry_order_id AS e FROM positions").all();
+  for (const p of all) {
+    if (!p.e || !broker.getOrders().some((o) => o.id === p.e)) continue;
+    const entryFilled = broker.filledOf(p.e);
+    if (entryFilled === 0) continue;
+    let x = 0;
+    let executed = 0;
+    for (const o of broker.getOrders()) {
+      const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+      if (!t || t.seq !== p.id || t.role === "E") continue;
+      executed += broker.filledOf(o.id);
+      if (t.role === "X") x += o.status === "OPEN" || o.status === "FILLED" ? o.qty : broker.filledOf(o.id);
+    }
+    const excess = entryFilled - (p.status === "pending" ? 0 : p.qty);
+    if (x > excess) v.push(`I7: position ${p.id} excess flattens ${x} > entry ${entryFilled} − qty ${p.qty}`);
+    if (executed > entryFilled) v.push(`I7: position ${p.id} exits executed ${executed} > entry ${entryFilled} (reverse)`);
   }
   return v;
 }
