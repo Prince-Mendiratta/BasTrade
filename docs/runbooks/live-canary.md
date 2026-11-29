@@ -1,0 +1,228 @@
+# Runbook: live canary (equity + NIFTY futures) and the recorders
+
+**Who runs it:** Prince, by hand, during market hours. Nothing runs it automatically.
+**What it costs:** ₹0 if nothing fills. Angel charges brokerage only on executed orders, and a
+placed, modified and cancelled order is not executed.
+**What it is for:** one real place → modify → cancel against Angel One, to capture what Angel
+actually sends back. The capture is saved as a redacted fixture that tests can pin:
+
+- the REST envelopes for quote, place, modify, cancel and the order book;
+- the order-book row (does it echo our `ordertag`?);
+- every order-update WebSocket message. `mapOrderUpdate` in `src/broker/orderUpdates.ts`
+  still guesses these field names today.
+
+---
+
+## 1. What the canary does
+
+| Mode | Order | Price | Product |
+|---|---|---|---|
+| `equity` | BUY LIMIT, **1 share** of `--symbol` | `0.9 × LTP`, rounded **down** to the tick. Hard cap ≤ 0.9 × LTP, and never below the stock's lower circuit (read from the FULL quote). If the quote has no band, it aborts. | `DELIVERY` (default) or `INTRADAY` (`--product`) |
+| `nfo` | BUY LIMIT, **1 lot** (qty = `lotsize` from the scrip master, in units, e.g. 65) of the **near-month NIFTY future** | **1.5 % below LTP**, rounded down to the contract tick (₹0.10; the master stores `10.000000` paise). It is allowed only between 1.0 % and 1.9 % below. | `INTRADAY` |
+
+Steps: guards → session → quote → start the order-update listener → **place** → wait →
+order book → **modify** (equity −1 %, NFO to 1.75 % below) → wait → order book → **cancel** →
+wait → **final order-book check**.
+
+### Why NFO is 1.5 % below, not "≤ 0.97 × LTP"
+
+NSE's **Limit Price Protection (LPP)** rejects an index-futures limit order more than **±2 %**
+from the reference price, which is the 30-second average trade price. A BUY at 0.97 × LTP
+(3 % below) would be **rejected by the exchange**. It would never rest, so modify and cancel
+could not be tested. The canary therefore sits:
+
+- at least **1.0 %** below LTP. That is about ₹260 on NIFTY ≈ 26,000, and NIFTY does not move
+  that far in the ~10 seconds the order lives;
+- at most **1.9 %** below LTP, leaving headroom under the 2 % LPP limit.
+
+The guard re-checks the price after tick rounding. If the market is falling fast, the
+reference can sit above LTP, and the exchange may still reject the order. That costs nothing:
+the canary records the rejection (exit code 4), and that is a useful fixture too.
+
+**Margin:** an NFO limit order blocks margin for 1 lot (about ₹1.9 lakh for NIFTY) while it is
+open. The **F&O segment must be active** on the account (Angel needs income proof). If it is
+not active, or margin is short, Angel rejects the order. That is harmless, and the rejection
+text is captured.
+
+### Guards (all hard)
+
+- **Quantity:** exactly 1 share (equity) or exactly 1 lot (NFO). Nothing else is accepted.
+- **Time:** refuses outside **09:20–15:00 IST, Monday to Friday**. This avoids the pre-open, the
+  first minutes and the close. There is no holiday calendar: on an exchange holiday Angel
+  simply rejects the order.
+- **Host:** refuses unless the public IP (from `api.ipify.org`, with `ifconfig.me` as fallback)
+  is the registered static IP **20.219.30.202**. Run it on the Azure VM only.
+- **Confirmation:** refuses without `--confirm-live`. This check runs before any network call.
+- **Cleanup:** on any error or **Ctrl-C** it cancels the order. After the cancel it reads the
+  order book and retries the cancel once for any `BTCANARY…` order still open. If one is
+  still open after that, it says so loudly and exits 3.
+
+The order is tagged `ordertag = BTCANARY<E|F><MMDDhhmmss>` (19 characters; Angel's limit is 20).
+`E` means equity and `F` means futures. Look for that tag in the Angel app if anything goes wrong.
+
+---
+
+## 2. When to run it
+
+- On a normal trading day, **between 10:00 and 14:30 IST**, when liquidity is good and you are
+  well away from both window edges.
+- **After** the morning login (`POST /api/session` from the dashboard). The canary then
+  *reuses* today's session from the DB, read-only, and does not mint a second one. If there is
+  no session today, it mints its own with TOTP, as the backtest runner does.
+  `--mint-session` forces that.
+- Run it once for `equity`. Run `nfo` once the F&O segment is active.
+- It does **not** need the trading server to be stopped or running. If the server is running,
+  its order-update client sees the canary's messages too, but ignores them: the order id
+  matches no position. Set `RECORDER_ENABLED=1` and the recorder also saves them, which gives
+  a second, independent capture.
+
+---
+
+## 3. Exact commands
+
+Run these from the **deployed checkout**, so `.env` and `./data/bastrade.db` are found:
+
+```bash
+cd /home/prince/BasTrade
+
+# 0. Rehearse first: the whole flow against the in-process mock (no network, no credentials).
+bun run scripts/live-canary.ts --dry-run
+
+# 1. Equity: pick a cheap, liquid NSE stock whose price band is ≥ 10 % below LTP
+#    (a 20 % band stock is safest; F&O stocks often have a 10 % dynamic band and the canary
+#    will refuse if 0.9 × LTP is under the lower circuit — that is the guard working).
+bun run scripts/live-canary.ts --mode equity --symbol <SYMBOL> --confirm-live
+
+# 2. NIFTY futures, 1 lot, near month (needs the F&O segment active):
+bun run scripts/live-canary.ts --mode nfo --confirm-live
+```
+
+Optional flags:
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--product DELIVERY\|INTRADAY` | `DELIVERY` | Equity product. With DELIVERY, a mistaken 1-share fill just sits in holdings. Use INTRADAY to pin the MIS payload. |
+| `--equity-pct 0.85` | `0.9` | A deeper equity price. Anything above 0.9 is refused. |
+| `--underlying NIFTY` | `NIFTY` | Index for NFO mode. |
+| `--nfo-offset-pct 1.5` | `1.5` | NFO distance below LTP. Allowed range 1.0–1.9. |
+| `--nfo-modify-offset-pct 1.75` | `1.75` | NFO modify price. Allowed range 1.0–1.9. |
+| `--settle-ms 3000` | `3000` | Wait after each step for order-update messages. Keep it ≥ 1000: the order book is rate-limited to 1 request per second. |
+| `--out ./data/canary` | `./data/canary` | Fixture root. |
+| `--mint-session` | off | Do not reuse the DB session. |
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | Error. The order was auto-cancelled and checked. |
+| 2 | Refused by a guard. Nothing was sent. |
+| **3** | **The order FILLED, or an order is still open. Act now (§5).** |
+| 4 | Rejected by Angel or the exchange. Captured; nothing is open. |
+| 130 | Ctrl-C. The order was auto-cancelled and checked. |
+
+---
+
+## 4. What to look for
+
+The script prints a summary like this one, from a dry run against the mock:
+
+```
+[canary] equity: SBIN-EQ (NSE:3045) LTP 800 band 640–960 → BUY LIMIT 1 @ 720 DELIVERY, modify → 712.8, tag BTCANARYE1130103000
+[canary] placed order 261130000000001
+[canary] modified 261130000000001 → 712.8
+[canary] cancel sent for 261130000000001
+[canary] equity: ok (order 261130000000001)
+[canary] observed fields:
+  place response : data.orderid, data.script, data.uniqueorderid, errorcode, message, status
+  order book row : averageprice, duration, exchange, …, orderid, orderstatus, ordertag, …
+  order updates  : error-message, order-status, orderData.orderid, orderData.orderstatus, …, user-id [4 message(s)]
+  ordertag echoed: place=no orderbook=yes ws=yes
+  mapOrderUpdate : understood 0 of 4 message(s) as terminal updates
+  open canary orders remaining: 0
+[canary] fixture: data/canary/2026-11-30/canary-equity-103000.json
+```
+
+Check these lines:
+
+1. **`open canary orders remaining: 0`.** Anything else means you must act now (§5).
+2. **`ordertag echoed`.** R1's write-ahead / adopt-first design depends on finding orders by tag.
+   If `orderbook=no`, R1 must fall back to matching on uniqueorderid + symbol + side + qty.
+3. **`order updates` field names.** If the real messages nest the order under `orderData`
+   (as in the SmartAPI docs and the mock), then today's `mapOrderUpdate` reads **none** of
+   them, because it looks for top-level `orderid` / `orderstatus`. `mapOrderUpdate : understood
+   0 of N` shows exactly that. Fix the parser against the real fixture (a separate batch);
+   until then, live fills depend on the reconciler / poller.
+4. **`order book row`.** Pin the reconciler's field names (`orderstatus`, `averageprice`,
+   `filledshares`, `ordertag`, `uniqueorderid`).
+5. **NFO only.** Confirm the order was accepted with `quantity` = lot size in **units** (65). If
+   Angel rejects it with "not a multiple of lot size" or similar, the unit question is answered
+   the other way.
+
+### Pin the fixture
+
+```bash
+cp data/canary/<day>/canary-equity-<hhmmss>.json tests/fixtures/canary/live-equity-<day>.json
+bun test tests/unit/canary.fixtures.test.ts
+```
+
+The fixture is already redacted: session tokens, API key, client code, MPIN and TOTP secret
+are replaced with `***`. `tests/unit/canary.fixtures.test.ts` checks every file in that folder,
+re-runs the current `mapOrderUpdate` on each captured message, and compares the result with
+the verdict stored in the file. A parser change that reads a real message differently
+therefore fails until it is reviewed. Still, look through it before committing it.
+
+---
+
+## 5. How to abort / if something goes wrong
+
+- **Ctrl-C once.** The script cancels the order, re-reads the order book and exits 130.
+  Ctrl-C twice force-quits *without* cleanup; only do that if the script hangs, then do the
+  next step.
+- **Exit 3, or you are unsure.** Open the Angel One app → Orders. Cancel any open order tagged
+  `BTCANARY…`, or the order id the script printed. If it says **FILLED**: equity on DELIVERY
+  is 1 share sitting in holdings, so sell it whenever you like. On INTRADAY / NFO, square off
+  the position now (1 share / 1 lot) to avoid overnight or auto-square-off charges (~₹20 + GST).
+- **A rejection** (exit 4) needs no action. Read the `text` in the fixture's order-book row.
+
+---
+
+## 6. The recorders (`RECORDER_ENABLED=1`)
+
+These are opt-in, set in `/home/prince/BasTrade/.env`, and take effect after
+`sudo systemctl restart bastrade`. **Turn them on as soon as this is deployed: every market
+day without recording is a lost replay fixture.** No broker serves 1-minute history for
+expired NIFTY contracts.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RECORDER_ENABLED` | off | `1` turns on the tick recorder **and** the raw webhook / order-update recorder. |
+| `RECORDER_DIR` | `./data/recordings` | Files go in `<dir>/<IST YYYY-MM-DD>/`. |
+| `RECORDER_WINDOW_IST` | `09:00-15:45` | Weekday window in which the tick recorder connects. |
+| `RECORDER_MODE` | `snap` | Mode for equity + futures: `ltp`, `quote` (+volume) or `snap` (+volume, +OI). The NIFTY spot index is always LTP. |
+| `RECORDER_FUT_UNDERLYINGS` | `NIFTY` | Comma list. Each gets its near and next contracts. |
+| `RECORDER_FUT_CONTRACTS` | `2` | Contracts per underlying. |
+| `RECORDER_EXTRA_TOKENS` | (none) | Extra `exchangeType:token` pairs, e.g. `2:54749,1:2885`. |
+| `RECORDER_FLUSH_INTERVAL_MS` | `1000` | Batch flush cadence. |
+| `RECORDER_BUFFER_MAX` | `50000` | Per-file buffer cap. Beyond it, records are dropped and counted. |
+| `RECORDING_RETENTION_DAYS` | `30` | Retention for raw webhook / order-update files. |
+| `TICK_RECORDING_RETENTION_DAYS` | `0` (keep) | Retention for tick files. |
+
+What gets written, one JSON object per line:
+
+- `ticks.ndjson`:
+  `{"recv_ts_us":…,"ex":2,"token":"58875","ltp":26110.1,"mode":3,"exch_ts_ms":…,"seq":…,"ltq":65,"atp":26100.5,"vol":4242,"oi":15000000}`
+- `webhooks.ndjson`:
+  `{"recv_ts_us":…,"path":"/webhook","status":200,"trace_id":"01K…","bytes":96,"truncated":false,"body":"{\"secret\":\"***\",…}"}`
+- `order-updates.ndjson`:
+  `{"recv_ts_us":…,"raw":"{\"user-id\":\"***\",…}"}`
+
+**Health:** `GET /api/metrics` → `recorders.ticks` shows the state, why it is idle (`no_session`,
+`outside_window`, …), ticks, drops, reconnects and the last tick per `ex:token` stream.
+`recorders.raw` shows the writer stats.
+
+The tick recorder opens its **own** market-data WebSocket, separate from the trading feed.
+Angel allows up to 3 market-data connections per client code, so the trading feed plus the
+recorder use 2 of the 3. The order-update sockets (the server's, and the canary's while it
+runs) are a different Angel service (`tns.angelone.in`). The recorder starts only when
+today's session exists and only inside the window.

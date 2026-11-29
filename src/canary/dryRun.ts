@@ -1,0 +1,71 @@
+// T0b — the canary's --dry-run: the WHOLE live flow (guards, session login, quote, place,
+// order book, modify, cancel, final check, order-update capture, fixture) against the
+// in-process mock SmartAPI. No network, no credentials, no DB.
+
+import { generateSession } from "../broker/session.ts";
+import { buildResolver } from "../broker/instruments.ts";
+import { REGISTERED_STATIC_IP, runCanary, type CanaryMode, type CanaryReport } from "./canary.ts";
+import { makeCapturingRest, wsOrderUpdateTap } from "./io.ts";
+import { MOCK_CREDS, startMockAngel, type MockAngel, type MockAngelOptions } from "./mockAngel.ts";
+
+export { MOCK_CREDS };
+
+/** A Monday inside the canary window (fixed so dry runs are reproducible). */
+export const DRY_RUN_NOW = new Date("2026-11-30T10:30:00+05:30");
+
+export interface DryRunOptions {
+  modes: readonly CanaryMode[];
+  outDir: string;
+  settleMs?: number;
+  log: (line: string) => void;
+  /** Leave the mock running (tests inspect its requests, then close it). */
+  keepMock?: boolean;
+  mockOptions?: MockAngelOptions;
+  /** Equity symbol in the mock master. Default SBIN. */
+  symbol?: string;
+}
+
+export async function runDryRun(o: DryRunOptions): Promise<{ reports: CanaryReport[]; mock: MockAngel }> {
+  const mock = await startMockAngel(o.mockOptions ?? {});
+  const reports: CanaryReport[] = [];
+  try {
+    const { rest: loginRest } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => "" });
+    const session = await generateSession(loginRest, MOCK_CREDS.clientCode, MOCK_CREDS.mpin, "000000");
+    const resolver = buildResolver(mock.scripRows);
+    o.log(`[canary] DRY RUN against the in-process mock SmartAPI (${mock.restUrl}); clock pinned to ${DRY_RUN_NOW.toISOString()}`);
+    for (const mode of o.modes) {
+      const { rest, captures } = makeCapturingRest({ baseUrl: mock.restUrl, apiKey: MOCK_CREDS.apiKey, getJwt: () => session.jwtToken });
+      const report = await runCanary(
+        {
+          mode,
+          confirmLive: false,
+          dryRun: true,
+          symbol: o.symbol ?? "SBIN",
+          settleMs: o.settleMs ?? 300,
+          outDir: o.outDir,
+        },
+        {
+          rest,
+          captures,
+          orderUpdates: wsOrderUpdateTap({
+            url: mock.orderUpdateUrl,
+            jwtToken: session.jwtToken,
+            feedToken: session.feedToken,
+            apiKey: MOCK_CREDS.apiKey,
+            clientCode: MOCK_CREDS.clientCode,
+          }),
+          resolveEquity: (s) => resolver.resolve(s),
+          futuresRows: () => mock.scripRows,
+          now: () => DRY_RUN_NOW,
+          publicIp: async () => REGISTERED_STATIC_IP,
+          secrets: [session.jwtToken, session.feedToken, MOCK_CREDS.apiKey, MOCK_CREDS.clientCode, MOCK_CREDS.mpin],
+          log: o.log,
+        },
+      );
+      reports.push(report);
+    }
+  } finally {
+    if (!o.keepMock) mock.close();
+  }
+  return { reports, mock };
+}

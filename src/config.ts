@@ -11,6 +11,54 @@ export function numberFromEnv(raw: string | undefined, fallback: number, min: nu
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
+/** T0b — recorder settings (opt-in). See docs/runbooks/live-canary.md and recorders.ts. */
+export interface RecorderConfig {
+  /** RECORDER_ENABLED=1 turns on the tick recorder AND the raw webhook/order-update recorder. */
+  enabled: boolean;
+  /** Recordings root; daily files go in <dir>/<IST YYYY-MM-DD>/. */
+  dir: string;
+  /** IST weekday window "HH:MM-HH:MM" the tick recorder connects in. */
+  window: string;
+  /** Tick subscription mode for equity + futures: ltp (1), quote (2, +volume), snap (3, +OI). */
+  mode: "ltp" | "quote" | "snap";
+  /** Index-futures underlyings to record (near + next contracts each). */
+  futUnderlyings: string[];
+  /** Contracts per underlying, nearest expiry first. */
+  futContracts: number;
+  /** Extra "exchangeType:token" pairs, comma separated. */
+  extraTokens: string;
+  flushIntervalMs: number;
+  bufferMax: number;
+  /** Raw webhook/order-update files are kept this many days. */
+  rawRetentionDays: number;
+  /** Tick files are kept this many days; 0 = forever (expired-contract ticks cannot be re-fetched). */
+  tickRetentionDays: number;
+}
+
+const RECORDER_MODES = new Set(["ltp", "quote", "snap"]);
+
+/** Parse the recorder settings from an env map (pure; tested). */
+export function recorderConfigFromEnv(env: Record<string, string | undefined>): RecorderConfig {
+  const mode = (env.RECORDER_MODE ?? "snap").trim().toLowerCase();
+  const underlyings = (env.RECORDER_FUT_UNDERLYINGS ?? "NIFTY")
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.length > 0);
+  return {
+    enabled: env.RECORDER_ENABLED === "1" || env.RECORDER_ENABLED?.toLowerCase() === "true",
+    dir: env.RECORDER_DIR?.trim() || "./data/recordings",
+    window: env.RECORDER_WINDOW_IST?.trim() || "09:00-15:45",
+    mode: (RECORDER_MODES.has(mode) ? mode : "snap") as RecorderConfig["mode"],
+    futUnderlyings: underlyings,
+    futContracts: numberFromEnv(env.RECORDER_FUT_CONTRACTS, 2, 0),
+    extraTokens: env.RECORDER_EXTRA_TOKENS?.trim() ?? "",
+    flushIntervalMs: numberFromEnv(env.RECORDER_FLUSH_INTERVAL_MS, 1000, 50),
+    bufferMax: numberFromEnv(env.RECORDER_BUFFER_MAX, 50_000, 100),
+    rawRetentionDays: numberFromEnv(env.RECORDING_RETENTION_DAYS, 30, 0),
+    tickRetentionDays: numberFromEnv(env.TICK_RECORDING_RETENTION_DAYS, 0, 0),
+  };
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
   dbPath: process.env.DB_PATH ?? "./data/bastrade.db",
@@ -59,4 +107,6 @@ export const config = {
   feedTickSampleEvery: numberFromEnv(process.env.FEED_TICK_SAMPLE_EVERY, 100, 0),
   /** NTP sync/offset check cadence (ms). Default hourly. */
   clockCheckIntervalMs: numberFromEnv(process.env.CLOCK_CHECK_INTERVAL_MS, 3_600_000, 60_000),
+  // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
+  recorder: recorderConfigFromEnv(process.env),
 } as const;

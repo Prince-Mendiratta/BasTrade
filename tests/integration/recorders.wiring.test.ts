@@ -142,3 +142,28 @@ describe("loadInstrumentResolver onRows hook", () => {
     expect(() => resolver.resolve("NIFTY")).toThrow();
   });
 });
+
+describe("startRecorders robustness", () => {
+  it("an invalid RECORDER_WINDOW_IST falls back to the default instead of throwing at boot", async () => {
+    const prev = getMetrics();
+    setMetrics(new Metrics());
+    const handle = startRecorders({
+      cfg: recorderConfigFromEnv({ RECORDER_ENABLED: "1", RECORDER_DIR: root, RECORDER_WINDOW_IST: "nonsense" }),
+      db: dbWithSymbols(),
+      apiKey: "k",
+      clientCode: "c",
+      wsUrl: "ws://127.0.0.1:1",
+      resolver: buildResolver(EQ_ROWS),
+      futuresRows: () => FUT_ROWS,
+      raw: null,
+      now: () => new Date("2026-11-30T17:00:00+05:30"),
+    });
+    try {
+      expect(handle).not.toBeNull();
+      expect(handle!.ticks.stats().idleReason).toBe("outside_window");
+    } finally {
+      await handle?.stop();
+      setMetrics(prev);
+    }
+  });
+});

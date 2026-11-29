@@ -40,7 +40,7 @@ describe("runDryRun (the --dry-run flow)", () => {
       const place = mock.requests.find((q) => q.path.endsWith("/placeOrder"))!.body;
       expect(place).toMatchObject({ variety: "NORMAL", ordertype: "LIMIT", transactiontype: "BUY", quantity: "1", exchange: "NSE", duration: "DAY" });
       expect(Number(place.price)).toBeLessThanOrEqual(0.9 * mock.equity.ltp);
-      expect(Number(place.price)).toBeGreaterThanOrEqual(mock.equity.lowerCircuit);
+      expect(Number(place.price)).toBeGreaterThanOrEqual(mock.equity.lowerCircuit!);
       expect(String(place.ordertag)).toMatch(/^BTCANARYE\d{10}$/);
       const modify = mock.requests.find((q) => q.path.endsWith("/modifyOrder"))!.body;
       expect(Number(modify.price)).toBeLessThan(Number(place.price));

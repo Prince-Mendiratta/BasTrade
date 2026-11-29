@@ -12,7 +12,8 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TickRecorder, parseRecordingWindow, type RecorderStream, type TickRecord } from "../../src/observability/tickRecorder.ts";
-import { DailyNdjsonWriter } from "../../src/observability/ndjsonWriter.ts";
+import { DailyNdjsonWriter, istDateOfUs } from "../../src/observability/ndjsonWriter.ts";
+import { nowUs } from "../../src/observability/trace.ts";
 import type { AngelSession } from "../../src/store/repositories.ts";
 
 interface Mock {
@@ -223,7 +224,7 @@ describe("TickRecorder", () => {
     mock.send(snapFrame(2, "58875", 2_611_010, 15_000_000));
     await waitFor(() => r.stats().ticks >= 4);
     await writer.flush();
-    const lines = readFileSync(join(root, "2026-11-30", "ticks.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const lines = readFileSync(join(root, istDateOfUs(nowUs()), "ticks.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines).toHaveLength(4);
     const byKey = new Map(lines.map((l) => [`${l.ex}:${l.token}`, l]));
     expect(byKey.get("1:3045").ltp).toBe(812.5);
@@ -288,7 +289,7 @@ describe("TickRecorder", () => {
     expect(mock.connections).toBe(0);
     await r.stop();
     await r.stop();
-    expect(existsSync(join(root, "2026-11-30"))).toBe(false);
+    expect(existsSync(join(root, istDateOfUs(nowUs())))).toBe(false);
   });
 
   it("with no streams it stays idle instead of opening an empty connection", async () => {
