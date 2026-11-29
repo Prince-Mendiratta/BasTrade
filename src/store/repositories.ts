@@ -515,6 +515,21 @@ export type ExitReason =
   // by the orphan policy (the row exists to give its flatten order a tag).
   | "orphan";
 
+/**
+ * Wave 2 R2 review F2(c) — the engine-facing F2 fields of an active row: its contract kind,
+ * underlying and lot size (from the F1 snapshot) and the capital it holds (`capital_charge`: margin
+ * for FUT, notional for EQ). Without capitalCharge every open FUT reads `margin_unavailable`.
+ */
+function f2Fields(row: PositionRow): Partial<OpenPosition> {
+  const out: Partial<OpenPosition> = {};
+  if (row.inst_kind === "FUT" || row.inst_kind === "EQ") out.kind = row.inst_kind;
+  if (row.inst_underlying) out.underlying = row.inst_underlying;
+  if (typeof row.inst_lot_size === "number") out.lotSize = row.inst_lot_size;
+  // Only a STORED charge (every R2 entry writes one; the migration backfills open rows).
+  if (typeof row.capital_charge === "number" && Number.isFinite(row.capital_charge)) out.capitalCharge = row.capital_charge;
+  return out;
+}
+
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
   // a corrupt/partial row — fail LOUDLY rather than masking it with 0/epoch, since
@@ -540,8 +555,22 @@ function toOpenPosition(row: PositionRow): OpenPosition {
     product: row.product as Product,
     openedAt: new Date(row.opened_at),
     side: toSide(row.side),
+    ...f2Fields(row),
   };
 }
+
+/**
+ * Wave 2 R2 review F1/F2 — the capital charge after an entry fill (bound parameters: the new held
+ * qty, then the fill average). Column references read the row BEFORE the update.
+ *   EQ : MAX(reservation, max(REQUESTED qty, held qty) x fill avg). A partial fill must not release the unfilled
+ *        remainder — it can still fill — so the requested size (entry_qty, else qty) stays charged.
+ *   FUT: the reserved MARGIN (lots x marginPerLot x (1 + buffer)) is kept as is — never rewritten to
+ *        the notional (it is not proportional to the fill price), and never scaled down on a partial.
+ * The charge is released only when the row leaves pending/open (close / failed): fail-safe. A partial
+ * EXIT does not release capital either.
+ */
+const FILL_CHARGE_SQL = `CASE WHEN inst_kind = 'FUT' AND capital_charge IS NOT NULL THEN capital_charge
+       ELSE MAX(COALESCE(capital_charge, 0), MAX(COALESCE(entry_qty, qty), COALESCE(?, qty)) * ?) END`;
 
 export const positionsRepo = {
   /** Insert one `open` row; returns the autoincrement id. */
@@ -626,7 +655,7 @@ export const positionsRepo = {
          SET entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
              entry_price = ?, sl_price = ?, target_price = ?,
              sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open',
-             capital_charge = COALESCE(?, qty) * ?
+             capital_charge = ${FILL_CHARGE_SQL}
        WHERE id = ? AND status = 'pending'`,
     ).run(
       p.qty ?? null,
@@ -636,7 +665,7 @@ export const positionsRepo = {
       p.slOrderId,
       p.targetOrderId,
       p.openedAt.toISOString(),
-      // R2 — the reservation becomes the real notional: qty held x avg fill.
+      // R2 review F1/F2 — see FILL_CHARGE_SQL (the REQUESTED size stays reserved until close).
       p.qty ?? null,
       p.entryPrice,
       id,
@@ -721,8 +750,8 @@ export const positionsRepo = {
    */
   growFill(db: Database, id: number, qty: number, entryPrice: number): boolean {
     const { changes } = db
-      .query("UPDATE positions SET qty = ?, entry_price = ?, capital_charge = ? WHERE id = ? AND status = 'open' AND qty < ?")
-      .run(qty, entryPrice, qty * entryPrice, id, qty);
+      .query(`UPDATE positions SET qty = ?, entry_price = ?, capital_charge = ${FILL_CHARGE_SQL} WHERE id = ? AND status = 'open' AND qty < ?`)
+      .run(qty, entryPrice, qty, entryPrice, id, qty);
     return changes === 1;
   },
 
@@ -895,6 +924,7 @@ export const positionsRepo = {
           product: row.product as Product,
           openedAt: row.opened_at ? new Date(row.opened_at) : new Date(0),
           side: toSide(row.side),
+          ...f2Fields(row),
         };
       });
   },

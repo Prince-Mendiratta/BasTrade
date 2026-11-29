@@ -109,8 +109,8 @@ describe("F2 — capital_charge follows the engine's semantics (FUT = margin, EQ
     const open = positionsRepo.getActive(db);
     expect(open[0]).toMatchObject({ kind: "FUT", underlying: "BANKNIFTY", capitalCharge: 150_000 });
     // The engine: with the open FUT's margin visible, a new NIFTY entry is sized against the budget.
-    expect(reason(runFut({ open, settings: { riskBudgetMode: "off", futMarginBudget: 500_000 } }))).toBe("PLACE");
-    expect(reason(runFut({ open, settings: { riskBudgetMode: "off", futMarginBudget: 300_000 } }))).toBe("insufficient_margin");
+    expect(reason(runFut({ open, settings: { riskBudgetMode: "off", futMarginBudget: 500_000, futLeverageCap: 5 } }))).toBe("PLACE");
+    expect(reason(runFut({ open, settings: { riskBudgetMode: "off", futMarginBudget: 300_000, futLeverageCap: 5 } }))).toBe("insufficient_margin");
     // An EQ row reads its notional charge.
     const eq = positionsRepo.insertPending(db, { symbol: "S1", qty: 10, product: "MIS", entryOrderId: "E9", slPct: 1, targetPct: 2, mode: "live", capitalCharge: 25_000 });
     expect(positionsRepo.getActive(db).find((p) => p.symbol === "S1")!.capitalCharge).toBe(25_000);

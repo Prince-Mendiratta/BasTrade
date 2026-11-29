@@ -433,6 +433,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
           inTradingWindow,
         },
       });
+      // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
+      app.worker.notify();
       return "ok";
     },
     tracer,

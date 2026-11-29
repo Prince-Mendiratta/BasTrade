@@ -383,9 +383,26 @@ serial step, so a slow Angel round trip does not hold up other symbols. Conseque
   a CNC position carried overnight dropped out of the capital check (and its exit drove the figure
   negative). The counter is still kept as the per-day booking record; `/api/status`'s
   `deployedCapital` / `paperDeployedCapital` now show the derived figures.
+- **What a position charges** (review F1/F2): equity reserves qty × LTP at the decision and, on
+  the fill, max(reservation, REQUESTED qty × fill average) — a partial entry fill does NOT release
+  the unfilled remainder (it can still fill). A future reserves the engine's margin figure (lots ×
+  margin/lot × (1 + buffer)) and keeps it through partial and full fills (never the notional). The
+  engine sees each active row's charge as `OpenPosition.capitalCharge` (its futures margin gate).
+- **Capital is released only at close** (the row leaving pending/open: an exit, a failed entry).
+  A partial EXIT releases nothing; an entry whose remainder is cancelled keeps the full reservation
+  until the position closes. Both err on the safe side (under-using capital, never over-using it).
+- **Decide + reserve is one IMMEDIATE transaction** (review N1): the write lock is taken before the
+  gauntlet reads, so another connection or process cannot commit an entry in between.
 - **Live readiness holds, it does not refuse.** A live alert that arrives before live entries are
   ready (no session today / tag sequence unverified) stays `received` with `held_reason` and is
   retried every second; it trades once ready, or goes `stale`. The first hold is audited (`HOLD`).
+  The readiness await blocks the serial queue while it runs (rows are decided one at a time); a
+  "not ready" answer is reused for the rest of the pass. Staleness is checked AGAIN after the await,
+  right before the reservation (review F3).
+- **A broken send never fails a row that may be at the broker** (review F5): an exception in the
+  entry send is classified from the position — failed at the broker → `failed`; acknowledged → `done`;
+  otherwise the row stays `processing` / `entry_unresolved` for R1's supervisor. Such rows are
+  re-checked every second and after every supervisor pass, so they settle as soon as the entry does.
 - **A cold LTP right after a restart is held** (`ltp_cold`) for `LTP_WARMUP_MS` (15 s) after the
   worker starts, instead of being skipped `outside_price_band` while the feed is still connecting.
 - The `no_session` session gate (no session row at all) and the echo gate
@@ -398,7 +415,9 @@ and also from TradingView's `firedAt` when the alert carries a plausible one —
 and NOT traded. In normal running the worker reaches a row within milliseconds; the bound matters
 for rows **held** (readiness) or **replayed after a restart**. It answers: "how late may an alert
 still open a position?" The default 60 s is the audit's proposal and needs the trader's sign-off;
-set `MAX_ALERT_AGE_S` in `.env` (minimum 1). The price-band guard still protects against a moved
+set `MAX_ALERT_AGE_S` in `.env` (minimum 1). If 3 alerts in a row are fresh by our receipt but
+stale by `firedAt` alone, the core raises P1 `fired_at_skew` (once a day): our clock, or
+TradingView's delivery queue, is off — check `timedatectl` / chrony before trusting the bound. The price-band guard still protects against a moved
 price; the age bound protects against acting on a stale intent.
 
 ### Boot order (listen-first)
