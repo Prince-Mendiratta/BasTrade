@@ -173,3 +173,14 @@ describe("stage labels + ordering", () => {
     ]);
   });
 });
+
+describe("coreErrorMessage", () => {
+  test("a down / failing core reads as 'can't reach'; other errors keep their message", async () => {
+    const { coreErrorMessage } = await import("@/lib/latency");
+    expect(coreErrorMessage(new TypeError("fetch failed"))).toMatch(/can't reach the trading core/i);
+    expect(coreErrorMessage(new Error("core request failed (502)"))).toMatch(/can't reach/i);
+    expect(coreErrorMessage(new Error("trace_not_found"))).toMatch(/no longer stored/i);
+    expect(coreErrorMessage(new Error("unauthorized"))).toMatch(/sign in again/i);
+    expect(coreErrorMessage(new Error("invalid_trace_id"))).toBe("invalid_trace_id");
+  });
+});
