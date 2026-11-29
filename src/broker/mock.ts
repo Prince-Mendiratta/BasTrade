@@ -350,7 +350,7 @@ export class MockBroker implements Broker {
     return [...this.orders
       .filter((o) => o.status === "FILLED")
       .map((o) => {
-        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty, product: o.product };
         if (o.fillPrice !== undefined) t.price = o.fillPrice;
         if (o.instrument !== undefined) t.instrument = { ...o.instrument };
         if (o.ordertag !== undefined) t.ordertag = o.ordertag;

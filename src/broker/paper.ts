@@ -258,7 +258,7 @@ export class PaperBroker implements Broker {
       .listAll(this.db)
       .filter((o) => o.status === "complete")
       .map((o) => {
-        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty, product: o.product as Product };
         if (o.fillPrice !== null) t.price = o.fillPrice;
         if (o.ordertag !== null) t.ordertag = o.ordertag;
         return t;

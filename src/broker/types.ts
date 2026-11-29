@@ -248,6 +248,11 @@ export interface BrokerTrade {
   /** The client tag, when the trade book reports it (Angel: unverified). */
   ordertag?: string;
   mode?: "paper" | "live";
+  /**
+   * R3b — the trade's product (Angel `producttype`: INTRADAY → MIS, DELIVERY → CNC, CARRYFORWARD →
+   * NRML). Absent = unknown (an unmapped producttype): readers treat it as possibly any product.
+   */
+  product?: Product;
 }
 
 /**
