@@ -24,6 +24,12 @@ export interface InstrumentRef extends InstrumentKey {
 
 export interface ReadOpts {
   timeoutMs?: number;
+  /**
+   * R1 final (G1) — listOpenPositions only: a `data:null` position book is UNREADABLE (throw)
+   * rather than flat. The supervisor sets it while the lane has open rows: Angel returns null
+   * both for an empty account and on a glitch, and only the former may be read as flat.
+   */
+  nullIsUnreadable?: boolean;
 }
 
 /** Opaque string alias for a broker-assigned order id. */

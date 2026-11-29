@@ -68,7 +68,7 @@ describe("H — a late-appearing stop after 'absent' is never left as a second s
     await broker.markFilled(entryOrderId, 2500);
     expect(ordersRepo.listForPosition(db, positionId).filter((i) => i.role === "S").map((i) => i.state)).toEqual(["failed", "placed"]);
     expect(wk("stop")).toHaveLength(2); // the late original + the re-placed one (the repro)
-    const current = positionsRepo.getById(db, positionId)!.slOrderId;
+    const current = positionsRepo.getById(db, positionId)!.slOrderId!;
     for (let i = 0; i < 5; i++) await pass();
     expect(wk("stop").map((o) => [o.id, o.qty])).toEqual([[current, 10]]); // the current pointer is kept
     expect(auditRepo.getAll(db).some((a) => a.reason === "alert:P1:order_resurrected")).toBe(true);
@@ -95,9 +95,9 @@ describe("H — a late-appearing stop after 'absent' is never left as a second s
     await broker.markFilled(entryOrderId, 2500);
     const s = ordersRepo.latestForRole(db, positionId, "S")!;
     // A same-day earlier attempt the books marked failed, working at the broker with its tag.
-    const tag = s.ordertag.slice(0, -1) + "z";
+    const tag = s.ordertag.slice(0, -1) + "9";
     const iid = ordersRepo.insertIntent(db, {
-      positionId, role: "S", attempt: 35, ordertag: tag, mode: "live", symbol: "RELIANCE", instrument: null, side: "SELL",
+      positionId, role: "S", attempt: 9, ordertag: tag, mode: "live", symbol: "RELIANCE", instrument: null, side: "SELL",
       positionSide: "LONG", qty: 10, kind: "STOPLOSS_MARKET", product: "MIS", triggerPrice: s.triggerPrice, limitPrice: null, traceId: null, at: new Date(clock - 120_000),
     });
     ordersRepo.markFailed(db, iid, "proven_absent", new Date(clock - 120_000), "absent");
@@ -218,6 +218,7 @@ describe("L4 — an X stuck unknown is resolved on the supervisor pass", () => {
     const x = () => ordersRepo.listForPosition(db, positionId).find((i) => i.role === "X")!;
     expect(x().state).toBe("unknown");
     expect(mgr.excessCapacity(positionsRepo.getById(db, positionId)!, 7)).toBe(0);
+    broker.setNetPositions([{ symbol: "RELIANCE", qty: 7, product: "MIS" }]); // the X never reached Angel
     await pass();
     expect(x().state).toBe("failed");
     expect(mgr.excessCapacity(positionsRepo.getById(db, positionId)!, 7)).toBe(2);

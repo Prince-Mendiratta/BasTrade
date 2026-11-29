@@ -392,7 +392,10 @@ export class AngelBroker implements Broker {
 
   async listOpenPositions(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerPosition[]> {
     const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {}, timeoutOf(opts));
-    if (!rows) return [];
+    if (!rows) {
+      if (opts.nullIsUnreadable) throw new BrokerError("EMPTY_RESPONSE", "getPosition returned data:null (unreadable while positions are open)");
+      return [];
+    }
     const out: BrokerPosition[] = [];
     for (const r of rows) {
       const net = Number(r.netqty);

@@ -256,6 +256,8 @@ export class OrderManager {
       ...(opts.unknownLookup?.delaysMs !== undefined ? { delaysMs: opts.unknownLookup.delaysMs } : {}),
       ...(opts.unknownLookup?.ordertagEchoVerified !== undefined ? { ordertagEchoVerified: opts.unknownLookup.ordertagEchoVerified } : {}),
       ...(opts.unknownLookup?.evidenceRecheckMs !== undefined ? { evidenceRecheckMs: opts.unknownLookup.evidenceRecheckMs } : {}),
+      // L2 — a legacy row without a tick snapshot: the instrument source's real tick.
+      ...(opts.instruments ? { tickSizeFor: (symbol: string) => this.tickOf(symbol) } : {}),
     });
   }
 
@@ -2077,6 +2079,14 @@ export class OrderManager {
       auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, qty: pos.qty, why }), "P1", "alert:P1:flatten_refused_hold");
       return;
     }
+    if (flattenOrderId === null && (await this.brokerMayHold(pos)) && original.status === "pending") {
+      // R1 final (L3) — the flatten failed (definitely, or unresolved) while the broker holds the
+      // quantity (or we cannot tell): closing the row would contradict H3. HOLD it pending, P1; the
+      // supervisor's next pass re-protects it (or the naked deadline flattens it again).
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, qty: pos.qty, why }), "P1", "alert:P1:flatten_failed_hold");
+      mark("flatten.failed_hold", { positionId: pos.id, why });
+      return;
+    }
     if (flattenOrderId !== null) mark("flatten.ack", { orderId: flattenOrderId, positionSide: pos.side });
     // Record the position closed (protect_failed) regardless of the SELL outcome so it never
     // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
@@ -2139,6 +2149,39 @@ export class OrderManager {
       return equitySnapshot(symbol, src.resolve(symbol));
     } catch {
       return null;
+    }
+  }
+
+  /** R1 final (L3) — does the broker (still) hold `pos`'s quantity? Unreadable → true (assume so). */
+  private async brokerMayHold(pos: PositionRecord): Promise<boolean> {
+    try {
+      const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000 });
+      const held = net
+        .filter((p) => p.symbol === pos.symbol && !p.holdingSale && (p.side ?? "LONG") === pos.side)
+        .reduce((n, p) => n + p.qty, 0);
+      return held >= pos.qty;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * R1 final (L4) — settle an `unknown` intent from the supervisor pass snapshot (one read: tag,
+   * trade book, net check). Used for role X, which no other flow re-examines.
+   */
+  async resolveUnknownIntent(intentId: number, book: readonly BrokerOrder[]): Promise<Resolution["kind"]> {
+    const intent = ordersRepo.getById(this.db, intentId);
+    if (!intent || intent.state !== "unknown") return "unresolved";
+    const run = async () => (await this.resolveIntent(intentId, { book })).kind;
+    return intent.positionId !== null ? this.withLock(intent.positionId, run) : run();
+  }
+
+  /** R1 final (L2) — the instrument source's tick for `symbol` (undefined: no source / unknown). */
+  tickOf(symbol: string): number | undefined {
+    try {
+      return this.opts.instruments?.resolve(symbol).tickSize;
+    } catch {
+      return undefined;
     }
   }
 

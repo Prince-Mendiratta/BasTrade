@@ -83,6 +83,11 @@ export interface UnknownOrderResolverDeps {
   evidenceRecheckMs?: number;
   /** Clock (IST day of a tag vs today). */
   now?: () => Date;
+  /**
+   * R1 final (L2) — the instrument's real tick for a symbol (the scrip master), used for the shape
+   * tolerance of a legacy row without a tick snapshot. The tolerance is the larger of the two.
+   */
+  tickSizeFor?: (symbol: string) => number | undefined;
 }
 
 const realSleep = (ms: number): Promise<void> => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
@@ -101,8 +106,10 @@ export class UnknownOrderResolver {
   private readonly readTimeoutMs: number;
   private readonly evidenceRecheckMs: number;
   private readonly now: () => Date;
+  private readonly tickSizeFor: ((symbol: string) => number | undefined) | undefined;
 
   constructor(deps: UnknownOrderResolverDeps) {
+    this.tickSizeFor = deps.tickSizeFor;
     this.now = deps.now ?? (() => new Date());
     this.broker = deps.broker;
     this.db = deps.db;
@@ -137,7 +144,8 @@ export class UnknownOrderResolver {
     let failedReads = 0;
     let lastError = "";
     let echoProven = this.echoVerified;
-    let lastBook: readonly BrokerOrder[] | null = null;
+    // R1 final (L1) — every shape match seen on ANY read of the schedule (latest view per id).
+    const seenShape = new Map<string, BrokerOrder>();
     const schedule = opts.book ? [0] : (opts.delaysMs ?? (intent.role === "E" ? this.delaysMs : this.protectiveDelaysMs));
     for (const delay of schedule) {
       if (!opts.book) await this.sleep(Math.max(delay, this.limiterWaitMs()));
@@ -155,7 +163,7 @@ export class UnknownOrderResolver {
           lastBookReadAt.set(this.broker, performance.now());
         }
       }
-      lastBook = book;
+      if (intent.role === "S" || intent.role === "T") for (const m of this.shapeMatches(intent, book)) seenShape.set(m.orderId, m);
       const hit = book.find((o) => o.ordertag === tag);
       if (hit) {
         // R1 review (part 1, H2) — an order placed BEFORE this intent existed cannot be it (a tag
@@ -220,7 +228,7 @@ export class UnknownOrderResolver {
       // R1 re-verify N1(b) — without a proven echo, a protective leg is judged by SHAPE: exactly
       // one untracked matching order in the book IS it; none, with the broker holding the qty
       // (checked above) and no matching execution in the trade book, proves it absent.
-      const matches = lastBook ? this.shapeMatches(intent, lastBook) : [];
+      const matches = [...seenShape.values()];
       if (matches.length === 1) {
         const m = matches[0]!;
         const found: Resolution = { kind: "found", via: "shape", orderId: m.orderId, status: m.status };
@@ -320,7 +328,13 @@ export class UnknownOrderResolver {
   shapeMatches(intent: OrderIntentRecord, book: readonly BrokerOrder[]): BrokerOrder[] {
     const tracked = this.trackedIds();
     const pos = intent.positionId !== null ? this.db.query<{ t: number | null }, [number]>("SELECT inst_tick_size AS t FROM positions WHERE id = ?").get(intent.positionId) : null;
-    const tick = (pos?.t ?? 0.05) + 1e-9;
+    let real: number | undefined;
+    try {
+      real = this.tickSizeFor?.(bareSymbol(intent.symbol));
+    } catch {
+      real = undefined;
+    }
+    const tick = Math.max(pos?.t ?? 0.05, real ?? 0) + 1e-9;
     return book.filter((o) => {
       if (o.status !== "open" && o.status !== "complete") return false;
       if (tracked.has(o.orderId) || o.side !== intent.side) return false;

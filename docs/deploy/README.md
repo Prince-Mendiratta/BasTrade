@@ -253,6 +253,22 @@ statement. A row whose flatten is in an earlier day's book is audited once
   untracked trade by the trader in that symbol today) is re-opened, the close's day-state money
   math is reversed, and its protection is re-armed through the guard (P1 `row_reopened_held`). A
   `halted` flag the close may have set is NOT undone automatically.
+- **`getPosition` returning `data:null`** while the lane has open rows is treated as UNREADABLE
+  (P1 `positions_unreadable`; the pass changes nothing for those rows), never as flat. With no
+  open rows it still means an empty account.
+- **Never two stops (R1 final H):** a stop / target of ours that is working at the broker but is
+  not its position's current leg — e.g. one judged absent because Angel's book lagged, which then
+  turns up — is resurrected (its intent back to `placed`, P1 `order_resurrected`, so the guard
+  counts it) and, if its slot would then exceed what the position holds, CANCELLED (P1
+  `surplus_exit_cancelled`, or `stray_shape_cancelled` when matched by shape without a tag) —
+  even when it would reduce a held position. The current leg is always the one kept. Stop / target
+  intents judged absent stay on the shape watch list for the rest of the IST day.
+- **A failed flatten never closes a held row:** if the flatten of a pending (unprotected) row
+  fails or its outcome is unknown, and the broker holds the quantity (or the position book cannot
+  be read), the row stays `pending` with P1 `flatten_failed_hold`; the supervisor re-protects it
+  or flattens it again at the naked deadline.
+- **Unknown excess flattens (role X)** are settled on every supervisor pass (by tag, trade book and
+  net position), so one stuck `unknown` does not block the excess forever.
 - **Naked deadline and hidden stops:** an unknown stop is marked absent at the deadline only if a
   fresh read on every step of the protective schedule shows no order of its shape; otherwise it
   stays unknown, the guard refuses the flatten, and the hold re-pages.

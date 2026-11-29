@@ -1650,6 +1650,19 @@ export const ordersRepo = {
   },
 
   /** R1 review 2 — the leg's quantity after a modify (what the broker now holds for it). */
+  /**
+   * R1 final (H) — an order we judged absent / finished (failed, done) or never resolved (unknown)
+   * turns up WORKING at the broker: back to 'placed' with its broker id, flagged in `error`, so
+   * the exit-capacity guard and the invariants count it again.
+   */
+  resurrect(db: Database, id: number, brokerOrderId: string, at: Date): void {
+    db.query(
+      `UPDATE orders SET state = 'placed', broker_order_id = COALESCE(broker_order_id, ?),
+              error = 'resurrected: ' || COALESCE(error, ''), updated_at = ?
+        WHERE id = ? AND state IN ('failed', 'done', 'unknown')`,
+    ).run(brokerOrderId, at.toISOString(), id);
+  },
+
   /** R1 final (G1b) — a leg marked done at a close is in fact still working: back to 'placed'. */
   revive(db: Database, id: number, at: Date): void {
     db.query("UPDATE orders SET state = 'placed', updated_at = ? WHERE id = ? AND state = 'done'").run(at.toISOString(), id);

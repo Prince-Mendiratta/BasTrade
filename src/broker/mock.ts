@@ -120,6 +120,7 @@ export class MockBroker implements Broker {
   /** R1b — the cumulative filled quantity of partially filled (still OPEN) orders. */
   private partialFills = new Map<OrderId, number>();
   private failNextModifyError: Error | null = null;
+  private nullPositionReads = 0;
   private clock: (() => Date) | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
@@ -282,10 +283,16 @@ export class MockBroker implements Broker {
     return price;
   }
 
-  async listOpenPositions(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerPosition[]> {
+  async listOpenPositions(_mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerPosition[]> {
     if (this.failingPositionReads > 0) {
       this.failingPositionReads -= 1;
       throw new BrokerError("NETWORK", "MockBroker: positions unavailable");
+    }
+    if (this.nullPositionReads > 0) {
+      // R1 final (G1) — Angel's getPosition `data:null` (empty account OR a glitch).
+      this.nullPositionReads -= 1;
+      if (opts?.nullIsUnreadable) throw new BrokerError("EMPTY_RESPONSE", "MockBroker: getPosition data:null");
+      return [];
     }
     if (this.netPositions !== null) return this.netPositions.map((p) => ({ ...p }));
     return this.orders
@@ -486,6 +493,11 @@ export class MockBroker implements Broker {
   }
 
   /** R1b — the next `n` net-position reads throw. */
+  /** R1 final (G1) — the next `n` position reads come back `data:null` (see ReadOpts.nullIsUnreadable). */
+  nullNextPositionReads(n: number): void {
+    this.nullPositionReads = n;
+  }
+
   failNextPositionReads(n: number): void {
     this.failingPositionReads = n;
   }
