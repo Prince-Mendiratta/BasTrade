@@ -1,0 +1,101 @@
+// The restart-drill invariants (audit 05 §6), checked against the DB and the mock broker's state.
+// Returns human-readable violations; a drill passes when the list is empty.
+//
+//   I1  every broker net position has exactly one DB `open` row with a WORKING stop (or flat)
+//   I2  every working broker order with our tag maps to a DB intent that is a live leg
+//   I3  (inbox — arrives with R2; not applicable yet)
+//   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
+//   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
+//   I6  every stop-loss exit has its lockout row
+
+import type { Database } from "bun:sqlite";
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
+import { dayStateRepo, lockoutRepo, ordersRepo } from "../../src/store/repositories.ts";
+import type { MockSmartApi } from "./mockSmartApi.ts";
+
+interface Row {
+  id: number;
+  symbol: string;
+  side: string;
+  qty: number;
+  status: string;
+  entry_price: number | null;
+  entry_order_id: string | null;
+  sl_order_id: string | null;
+  target_order_id: string | null;
+  exit_reason: string | null;
+  pnl: number | null;
+  closed_at: string | null;
+}
+
+export function checkInvariants(db: Database, api: MockSmartApi, today: string): string[] {
+  const v: string[] = [];
+  const rows = db.query<Row, []>("SELECT * FROM positions WHERE mode = 'live'").all();
+  const open = rows.filter((r) => r.status === "open");
+  const working = api.working();
+
+  // I1
+  const net = [...api.net().values()].filter((n) => n.qty !== 0);
+  for (const n of net) {
+    const side = n.qty > 0 ? "LONG" : "SHORT";
+    const mine = open.filter((r) => r.symbol === n.symbol && r.side === side);
+    if (mine.length !== 1) {
+      v.push(`I1: broker holds ${n.qty} ${n.symbol}, DB has ${mine.length} open row(s)`);
+      continue;
+    }
+    const r = mine[0]!;
+    if (r.qty !== Math.abs(n.qty)) v.push(`I1: ${n.symbol} broker ${Math.abs(n.qty)} vs row ${r.qty}`);
+    if (!working.some((o) => o.orderid === r.sl_order_id)) v.push(`I1: position ${r.id} (${n.symbol}) has no working stop`);
+  }
+  for (const r of open) {
+    if (!net.some((n) => n.symbol === r.symbol)) v.push(`I1: open row ${r.id} but the broker is flat on ${r.symbol}`);
+  }
+
+  // I2
+  for (const o of working) {
+    if (!o.ordertag || !parseOrdertag(o.ordertag)) continue;
+    const intent = ordersRepo.getByOrdertag(db, o.ordertag);
+    if (!intent) {
+      v.push(`I2: working ${o.orderid} (${o.ordertag}) has no intent`);
+      continue;
+    }
+    const r = rows.find((x) => x.id === intent.positionId);
+    const live = r && (r.status === "open" || r.status === "pending") && [r.entry_order_id, r.sl_order_id, r.target_order_id].includes(o.orderid);
+    if (!live) v.push(`I2: working ${o.orderid} (${o.ordertag}) is not a live leg`);
+  }
+
+  // I4
+  const day = dayStateRepo.get(db, today);
+  const realized = rows
+    .filter((r) => r.status === "closed" && r.pnl !== null && (r.closed_at ?? "").startsWith(today))
+    .reduce((s, r) => s + r.pnl!, 0);
+  if (Math.abs((day?.realizedPnl ?? 0) - realized) > 1e-6) v.push(`I4: realized ${day?.realizedPnl} vs Σ closed ${realized}`);
+  const deployed = open.reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0);
+  if (Math.abs((day?.deployedCapital ?? 0) - deployed) > 1e-6) v.push(`I4: deployed ${day?.deployedCapital} vs Σ open ${deployed}`);
+
+  // I5
+  const perPos = new Map<number, { E: number; S: number; T: number }>();
+  for (const o of api.orders) {
+    const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+    if (!t) continue;
+    const c = perPos.get(t.seq) ?? { E: 0, S: 0, T: 0 };
+    if (t.role === "E") c.E += 1;
+    if (t.role === "S" && o.status === "open") c.S += 1;
+    if (t.role === "T" && o.status === "open") c.T += 1;
+    perPos.set(t.seq, c);
+  }
+  for (const [id, c] of perPos) {
+    if (c.E > 1) v.push(`I5: position ${id} has ${c.E} entry orders`);
+    if (c.S > 1) v.push(`I5: position ${id} has ${c.S} working stops`);
+    if (c.T > 1) v.push(`I5: position ${id} has ${c.T} working targets`);
+  }
+
+  // I6
+  const locked = new Set(lockoutRepo.listSymbols(db, today));
+  for (const r of rows) {
+    if (r.exit_reason === "stop_loss" && (r.closed_at ?? "").startsWith(today) && !locked.has(r.symbol)) {
+      v.push(`I6: stop-loss exit of ${r.symbol} without a lockout`);
+    }
+  }
+  return v;
+}
