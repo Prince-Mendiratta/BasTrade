@@ -24,6 +24,11 @@ import { istYYMMDD } from "./ordertag.ts";
 
 /** Delays before each order-book read: 3 reads over ~5 s. */
 export const DEFAULT_LOOKUP_DELAYS_MS: readonly number[] = [0, 2500, 2500];
+/**
+ * Decided (lead, R1 follow-up): a protective leg (stop / target / flatten / square-off) is read
+ * faster — 3 reads over ~3 s — because the position may be naked while it is unresolved.
+ */
+export const DEFAULT_PROTECTIVE_LOOKUP_DELAYS_MS: readonly number[] = [0, 1500, 1500];
 
 export type Resolution =
   | {
@@ -60,7 +65,7 @@ export interface UnknownOrderResolverDeps {
   db: Database;
   /** Injected so tests do not wait ~5 s. */
   sleep?: (ms: number) => Promise<void>;
-  /** Delay before each order-book read (default 0, 2.5 s, 2.5 s). */
+  /** Delay before each order-book read (default: entries 0 / 2.5 / 2.5 s, protective legs 0 / 1.5 / 1.5 s; set → both). */
   delaysMs?: readonly number[];
   /**
    * R1a review H1 — does Angel's order book echo ordertag? Unverified until the live canary
@@ -88,6 +93,7 @@ export class UnknownOrderResolver {
   private readonly db: Database;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly delaysMs: readonly number[];
+  private readonly protectiveDelaysMs: readonly number[];
   private readonly echoVerified: boolean;
   private readonly minReadIntervalMs: number;
   private readonly readTimeoutMs: number;
@@ -100,6 +106,7 @@ export class UnknownOrderResolver {
     this.db = deps.db;
     this.sleep = deps.sleep ?? realSleep;
     this.delaysMs = deps.delaysMs ?? DEFAULT_LOOKUP_DELAYS_MS;
+    this.protectiveDelaysMs = deps.delaysMs ?? DEFAULT_PROTECTIVE_LOOKUP_DELAYS_MS;
     this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
     this.minReadIntervalMs = deps.minReadIntervalMs ?? 1000;
     this.readTimeoutMs = deps.readTimeoutMs ?? DEFAULT_RESOLVER_READ_TIMEOUT_MS;
@@ -125,7 +132,7 @@ export class UnknownOrderResolver {
     let failedReads = 0;
     let lastError = "";
     let echoProven = this.echoVerified;
-    for (const delay of opts.delaysMs ?? this.delaysMs) {
+    for (const delay of opts.delaysMs ?? (intent.role === "E" ? this.delaysMs : this.protectiveDelaysMs)) {
       await this.sleep(Math.max(delay, this.limiterWaitMs()));
       let book: BrokerOrder[];
       try {

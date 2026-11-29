@@ -1271,21 +1271,31 @@ export class OrderManager {
     } catch (e) {
       mark("oco.cancel.error", { orderId: siblingId, message: errMsg(e) });
     }
-    if (isStop) {
-      auditRepo.append(this.db, "error", JSON.stringify({ positionId, targetOrderId: siblingId, remaining }), "P1", "alert:P1:partial_exit_target_cancelled");
-      return;
-    }
-    // The STOP was the sibling: re-place it at the held size.
-    const out = await this.placeFollowUp(pos.id, spec, "protect.sl.sent", true);
+    // Re-place the sibling at the held size (attempt bumped). An ambiguous re-place follows the
+    // unknown rules; a leg left `unknown` is swept as a stray on the exit (H3).
+    const out = await this.placeFollowUp(pos.id, spec, isStop ? "protect.target.sent" : "protect.sl.sent", true);
     if (out.kind === "placed") {
-      const price = heldStopPrice(out.placed, level);
       const intentId = out.intentId;
       const newId = out.placed.orderId;
+      const legs = isStop
+        ? { targetOrderId: newId, targetPrice: heldTargetPrice(out.placed, level) }
+        : { slOrderId: newId, slPrice: heldStopPrice(out.placed, level) };
       this.db.transaction(() => {
         ordersRepo.markPlaced(this.db, intentId, newId, this.now());
-        positionsRepo.setLegs(this.db, pos.id, { slOrderId: newId, slPrice: price });
+        positionsRepo.setLegs(this.db, pos.id, legs);
       })();
-      auditRepo.append(this.db, "error", JSON.stringify({ positionId, oldStop: siblingId, newStop: newId, remaining }), "P1", "alert:P1:partial_exit_stop_replaced");
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId, old: siblingId, new: newId, remaining }),
+        "P1",
+        isStop ? "alert:P1:partial_exit_target_replaced" : "alert:P1:partial_exit_stop_replaced",
+      );
+      return;
+    }
+    if (isStop) {
+      // The target could not be re-placed: the remaining quantity is still covered by the stop.
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_target_missing");
       return;
     }
     auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_unprotected");
@@ -1537,6 +1547,14 @@ export class OrderManager {
       JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty }),
       null,
       "entry_fill_no_price",
+    );
+    // Decided (lead, R1 follow-up): exiting beats protecting at a guessed price — flatten, loudly.
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: "filled entry with no price in the update, the order book or the trade book" }),
+      "P1",
+      "alert:P1:entry_unpriced_flattened",
     );
     await this.flatten(pos, 0, "entry_fill_no_price");
   }
