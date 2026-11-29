@@ -101,7 +101,7 @@ describe("C1 — no closing from a stale snapshot", () => {
     for (const o of working("stop").concat(working("target"))) broker.setOrderStatus(o.id, "CANCELLED");
     // The trader squared it off by hand (R1 final G1: a trade book still showing only our BUY
     // would contradict the flat book).
-    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2505 });
+    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2505, product: "MIS" });
     broker.setNetPositions([]);
     later();
     await sup().runOnce();
@@ -144,7 +144,7 @@ describe("C1 — no closing from a stale snapshot", () => {
   it("flat + an untracked exit trade corroborates even with legs working: cancel the DB legs, close", async () => {
     await openPos();
     broker.setNetPositions([]);
-    broker.addExternalTrade({ orderId: "manual-1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 });
+    broker.addExternalTrade({ orderId: "manual-1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510, product: "MIS" });
     later();
     await sup().runOnce();
     later(15_000);
@@ -328,7 +328,7 @@ describe("M1 / M2", () => {
   it("M2: untracked trades in the symbol today (a mixed account) → P1 and hold, no re-arm", async () => {
     const { sl } = await openPos();
     broker.setOrderStatus(sl, "CANCELLED");
-    broker.addExternalTrade({ orderId: "trader-1", symbol: "RELIANCE", side: "BUY", qty: 5, price: 2490 });
+    broker.addExternalTrade({ orderId: "trader-1", symbol: "RELIANCE", side: "BUY", qty: 5, price: 2490, product: "MIS" });
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 15, product: "MIS" }]);
     later();
     await sup().runOnce();

@@ -126,7 +126,7 @@ describe("N2 — flat at the broker with our legs working", () => {
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
-    broker.addExternalTrade({ orderId: "MAN-S4", symbol: "RELIANCE", side: "SELL", qty: 4, price: 2505 });
+    broker.addExternalTrade({ orderId: "MAN-S4", symbol: "RELIANCE", side: "SELL", qty: 4, price: 2505, product: "MIS" });
     broker.setNetPositions([]);
     await passes(40, true);
     expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");
@@ -139,7 +139,7 @@ describe("N2 — flat at the broker with our legs working", () => {
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
-    broker.addExternalTrade({ orderId: "X1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490 });
+    broker.addExternalTrade({ orderId: "X1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490, product: "MIS" });
     broker.setNetPositions([]);
     broker.listTrades = async () => {
       throw new Error("tradebook down");
@@ -153,8 +153,8 @@ describe("N2 — flat at the broker with our legs working", () => {
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
-    broker.addExternalTrade({ orderId: "X1", symbol: "RELIANCE", side: "SELL", qty: 6, price: 2490 });
-    broker.addExternalTrade({ orderId: "X2", symbol: "RELIANCE", side: "SELL", qty: 5, price: 2490 });
+    broker.addExternalTrade({ orderId: "X1", symbol: "RELIANCE", side: "SELL", qty: 6, price: 2490, product: "MIS" });
+    broker.addExternalTrade({ orderId: "X2", symbol: "RELIANCE", side: "SELL", qty: 5, price: 2490, product: "MIS" });
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 1, product: "MIS", side: "SHORT" }]);
     await passes(3, true);
     expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");
@@ -167,8 +167,8 @@ describe("N3 — mixed account", () => {
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
-    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "BUY", qty: 1, price: 2500 });
-    broker.addExternalTrade({ orderId: "M2", symbol: "RELIANCE", side: "SELL", qty: 1, price: 2501 });
+    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "BUY", qty: 1, price: 2500, product: "MIS" });
+    broker.addExternalTrade({ orderId: "M2", symbol: "RELIANCE", side: "SELL", qty: 1, price: 2501, product: "MIS" });
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
     broker.setOrderStatus(positionsRepo.getById(db, positionId)!.slOrderId!, "CANCELLED");
     await passes(4, true);
@@ -179,7 +179,7 @@ describe("N3 — mixed account", () => {
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
-    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "BUY", qty: 5, price: 2500 });
+    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "BUY", qty: 5, price: 2500, product: "MIS" });
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 15, product: "MIS" }]);
     broker.setOrderStatus(positionsRepo.getById(db, positionId)!.slOrderId!, "CANCELLED");
     await passes(4, true);

@@ -447,21 +447,26 @@ describe("R3b review — H1: an acknowledged cancel is NOT proven (cancel pendin
 describe("R3b review — M1 / M2: never naked while squaring", () => {
   const rejectRoles = (roles: string[]) => (b: Record<string, unknown>) => typeof b.ordertag === "string" && roles.includes(parseOrdertag(b.ordertag)?.role ?? "");
 
-  it("M1: squaring with NO working exit and NO stop (the in-round re-arm also refused) → the supervisor treats it as naked and acts", async () => {
-    const c = new Core();
-    const id = await protectedPosition(c);
-    api.rejectPlaces(rejectRoles(["Q", "S"]));
+  it("M1: squaring with NO working exit and NO stop (killed after a refused exit, before the re-arm) → the supervisor treats it as naked and re-arms", async () => {
+    const c1 = new Core();
+    const id = await protectedPosition(c1);
+    c1.kill();
+    const c2 = new Core("before_send.S"); // dies while re-arming the stop after the refused exit
+    api.rejectPlaces(rejectRoles(["Q"]));
     clock = ist("15:00");
-    await c.watchdog.tick();
-    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBeNull();
-    expect(row(c.db, id).eod_state).toBe("squaring");
-    clock += 30_000;
-    await c.supervise();
-    // Not skipped: the supervisor tried to re-arm (refused again) and fell back to a flatten (never naked).
-    expect(c.codes()).toContain("P1:rearm_failed");
-    expect(api.orders.some((o) => roleOf(o) === "F")).toBe(true);
+    await expect(c2.watchdog.tick()).rejects.toThrow(SimulatedCrash);
+    c2.kill();
     api.rejectPlaces(null);
-    c.kill();
+    expect(workingOurs()).toHaveLength(0); // naked: legs cancelled, exit refused, no stop
+    clock = ist("15:01");
+    const c3 = new Core();
+    expect(row(c3.db, id).eod_state).toBe("squaring");
+    await c3.supervise(); // must NOT skip it: squaring, but nothing protects it
+    const p = positionsRepo.getById(c3.db, id)!;
+    expect(p.slOrderId).not.toBeNull();
+    expect(api.get(p.slOrderId!).status).toBe("open");
+    invariants(c3);
+    c3.kill();
   });
 
   it("M2 (scratch R-B): squareOffTime 15:09, the exit refused twice → at 15:10 (missed) the held position has a WORKING stop", async () => {
@@ -485,24 +490,28 @@ describe("R3b review — M1 / M2: never naked while squaring", () => {
     c.kill();
   });
 
-  it("M2: the missed branch re-arms EXPLICITLY when the in-round re-arm was refused (no reliance on the supervisor)", async () => {
-    const c = new Core();
-    settingsRepo.update(c.db, { squareOffTime: "15:09" });
-    const id = await protectedPosition(c);
-    api.rejectPlaces(rejectRoles(["Q", "S"]));
+  it("M2: the missed branch re-arms EXPLICITLY when the row reaches the cut-off with no stop and no exit in flight", async () => {
+    const c1 = new Core();
+    settingsRepo.update(c1.db, { squareOffTime: "15:09" });
+    const id = await protectedPosition(c1);
+    c1.kill();
+    const c2 = new Core("before_send.S"); // the 15:09 round: exit refused, then killed while re-arming
+    api.rejectPlaces(rejectRoles(["Q"]));
     clock = ist("15:09");
-    await c.watchdog.tick();
-    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBeNull();
-    api.rejectPlaces(rejectRoles(["Q"])); // stops are accepted again
-    clock = ist("15:10");
-    await c.watchdog.tick();
-    const p = positionsRepo.getById(c.db, id)!;
+    await expect(c2.watchdog.tick()).rejects.toThrow(SimulatedCrash);
+    c2.kill();
+    expect(workingOurs()).toHaveLength(0);
+    clock = ist("15:10"); // back up at Angel's cut-off: no exit any more — but a stop
+    const c3 = new Core();
+    await c3.watchdog.tick();
+    expect(c3.codes()).toContain("P1:squareoff_missed");
+    const p = positionsRepo.getById(c3.db, id)!;
     expect(p.slOrderId).not.toBeNull();
     expect(api.get(p.slOrderId!).status).toBe("open");
     expect(squareOffs()).toHaveLength(0);
     api.rejectPlaces(null);
-    invariants(c);
-    c.kill();
+    invariants(c3);
+    c3.kill();
   });
 });
 

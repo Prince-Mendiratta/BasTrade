@@ -22,18 +22,30 @@ function wire(at: number) {
   });
 }
 
+/** Real working paper stop + target (the square-off must PROVE them cancelled from the paper book). */
+async function paperLegs(w: ReturnType<typeof wire>): Promise<{ slOrderId: string; targetOrderId: string }> {
+  const leg = { positionSide: "LONG" as const, symbol: "RELIANCE", qty: 10, product: "MIS" as const, side: "SELL" as const, mode: "paper" as const };
+  const sl = await w.paper.placeOrder({ ...leg, purpose: "stop", kind: "STOPLOSS_MARKET", triggerPrice: 2475 });
+  const tg = await w.paper.placeOrder({ ...leg, purpose: "target", kind: "LIMIT", limitPrice: 2550 });
+  return { slOrderId: sl.orderId, targetOrderId: tg.orderId };
+}
+
 describe("square-off wiring", () => {
   it("squareOffOnce squares off an open PAPER MIS row at 15:00 IST: legs cancelled, one role-Q paper order", async () => {
     const at = Date.parse("2026-11-30T15:00:00.000+05:30");
     const w = wire(at);
     const db = w.db;
+    const legs = await paperLegs(w);
     const id = positionsRepo.insertOpen(db, {
       symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS",
-      openedAt: new Date(Date.parse("2026-11-30T11:00:00.000+05:30")), entryOrderId: "paper-e", slOrderId: "paper-s", targetOrderId: "paper-t", mode: "paper",
+      openedAt: new Date(Date.parse("2026-11-30T11:00:00.000+05:30")), entryOrderId: "paper-e", ...legs, mode: "paper",
     });
     const report = await w.squareOffOnce();
     expect(report.placed).toBe(1);
-    const orders = db.query<{ ordertag: string | null; side: string; qty: number; type: string }, []>("SELECT ordertag, side, qty, type FROM paper_orders").all();
+    const all = db.query<{ id: string; status: string; ordertag: string | null; side: string; qty: number; type: string }, []>("SELECT id, status, ordertag, side, qty, type FROM paper_orders").all();
+    // R3b review H1 — the legs were PROVEN cancelled (the paper book shows them cancelled).
+    expect(all.filter((o) => o.id === legs.slOrderId || o.id === legs.targetOrderId).map((o) => o.status)).toEqual(["cancelled", "cancelled"]);
+    const orders = all.filter((o) => o.ordertag !== null);
     expect(orders).toHaveLength(1);
     expect(parseOrdertag(orders[0]!.ordertag!)?.role).toBe("Q");
     expect(orders[0]).toMatchObject({ side: "SELL", qty: 10, type: "MARKET" });
@@ -74,11 +86,11 @@ describe("square-off wiring", () => {
     const db = w.db;
     angelSessionRepo.set(db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() }); // today's session
     const base = { symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS" as const, openedAt: new Date(at - 3 * 3600_000) };
-    positionsRepo.insertOpen(db, { ...base, entryOrderId: "paper-e", slOrderId: "paper-s", targetOrderId: "paper-t", mode: "paper" });
+    positionsRepo.insertOpen(db, { ...base, entryOrderId: "paper-e", ...(await paperLegs(w)), mode: "paper" });
     const live = positionsRepo.insertOpen(db, { ...base, entryOrderId: "L1", slOrderId: "L2", targetOrderId: "L3", mode: "live" });
     await expect(w.supervisorTick()).rejects.toThrow(); // the supervisor pass failed …
     // … and the square-off still ran: the paper row has its exit, the live row is held (no blind exit) with a P1.
-    const paperQ = db.query<{ ordertag: string | null }, []>("SELECT ordertag FROM paper_orders").all();
+    const paperQ = db.query<{ ordertag: string | null }, []>("SELECT ordertag FROM paper_orders WHERE ordertag IS NOT NULL").all();
     expect(paperQ.map((o) => parseOrdertag(o.ordertag!)?.role)).toEqual(["Q"]);
     expect(positionsRepo.getById(db, Number(live))!.status).toBe("open");
     expect(positionsRepo.getById(db, Number(live))!.slOrderId).toBe("L2");
