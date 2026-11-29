@@ -60,23 +60,24 @@ export interface SyntheticContractsOptions {
   lotSize: number;
   tickSize: number;
   holidays?: Holidays;
-  /** Contracts already known (e.g. the live master); their expiries are not duplicated. */
+  /** Contracts already known (e.g. the live master); their MONTHS are not duplicated. */
   existing?: readonly BacktestContract[];
 }
 
 /**
  * Rule-derived monthly contracts covering [from, to] plus two months beyond (so a roll near `to`
- * finds its next month), minus any expiry `existing` already lists. Sorted by expiry.
+ * finds its next month), minus any MONTH `existing` already lists (matched by year-month, so a
+ * holiday missing from the caller's list cannot create a second contract for a listed month).
  */
 export function syntheticContracts(o: SyntheticContractsOptions): BacktestContract[] {
-  const known = new Set((o.existing ?? []).map((c) => c.expiry));
+  const known = new Set((o.existing ?? []).map((c) => c.expiry.slice(0, 7)));
   const out: BacktestContract[] = [];
   let y = Number(o.from.slice(0, 4));
   let m = Number(o.from.slice(5, 7));
   const endKey = Number(o.to.slice(0, 4)) * 12 + Number(o.to.slice(5, 7)) + 2;
   while (y * 12 + m <= endKey) {
     const expiry = monthlyExpiry(y, m, o.holidays ?? []);
-    if (expiry >= o.from && !known.has(expiry)) {
+    if (expiry >= o.from && !known.has(expiry.slice(0, 7))) {
       const tradingsymbol = futTradingsymbol(o.underlying, expiry);
       out.push({
         exchange: "NFO",

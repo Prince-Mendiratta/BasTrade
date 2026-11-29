@@ -471,8 +471,12 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
         if (l.cursor === null) {
           // An MIS position never carries: with no candles today, square it off at the last known
           // price (a data gap, listed in the day's dataGaps).
-          if (endOfDay && l.config.product === "MIS") {
-            due.push({ live: l, reason: "eod", price: l.lastClose, time: l.lastTs, ms: parseTs(l.lastTs).getTime(), source: l.lastSource });
+          // Likewise a position whose contract expires today (or already has) is never carried
+          // past expiry: it closes at the last known price (`expiry_close`).
+          const expiring = l.contract.expiry <= date;
+          if (endOfDay && (l.config.product === "MIS" || expiring)) {
+            const reason: FutExitReason = l.config.product === "MIS" ? "eod" : "expiry_close";
+            due.push({ live: l, reason, price: l.lastClose, time: l.lastTs, ms: parseTs(l.lastTs).getTime(), source: l.lastSource });
           }
           continue;
         }
