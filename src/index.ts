@@ -105,9 +105,10 @@ if (poller) {
 
 const server = Bun.serve({
   port: config.port,
+  hostname: config.host,
   fetch: wired.app.fetch,
 });
-log.info("boot_listening", { port: server.port });
+log.info("boot_listening", { host: config.host, port: server.port });
 
 // Periodic reconciler — long-tail safety net for silent drifts (broker-side cancels,
 // RMS auto-square-off, missed push messages). Interval env-overridable via
