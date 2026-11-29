@@ -545,7 +545,12 @@ export class OrderManager {
         null,
         `${spec.purpose}_session_error${ready ? "_replaced" : "_not_replaced"}`,
       );
-      if (ready && (!beforeReplace || (await beforeReplace()))) {
+      if (ready) {
+        // The merge with R3b — a refused re-check is R3b's ResendRefusedError (e.g. the square-off then
+        // reports "not held" instead of re-arming a stop against a flat position), never the token error.
+        if (beforeReplace && !(await beforeReplace())) {
+          return { kind: "failed", error: new ResendRefusedError(`${tag} rejected for its token; not re-sent (re-check refused)`) };
+        }
         out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag, after: "session_error" }, opts);
       }
     }
