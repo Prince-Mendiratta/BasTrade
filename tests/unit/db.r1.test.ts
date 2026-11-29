@@ -79,4 +79,23 @@ describe("openDb — R1a instrument identity migration", () => {
     for (const c of INST_COLS) expect(cols("positions").filter((x) => x === c)).toHaveLength(1);
     expect(positionsRepo.getByEntryOrderId(db, "OLD-1")!.symbol).toBe("RELIANCE");
   });
+
+  it("creates the orders intent table (unique ordertag) and adds paper_orders.ordertag", () => {
+    seedOldShape();
+    db = openDb(dbPath);
+    expect(cols("orders")).toEqual(
+      expect.arrayContaining([
+        "id", "position_id", "role", "attempt", "ordertag", "mode", "symbol", "inst_exchange", "inst_token",
+        "side", "position_side", "qty", "kind", "product", "trigger_price", "limit_price", "state",
+        "broker_order_id", "error", "resolved_via", "trace_id", "created_at", "updated_at",
+      ]),
+    );
+    expect(cols("paper_orders")).toContain("ordertag");
+    const idx = db.query<{ name: string; unique: number }, []>("PRAGMA index_list(orders)").all();
+    expect(idx.find((i) => i.name === "idx_orders_ordertag")?.unique).toBe(1);
+    // Re-open: idempotent.
+    db.close();
+    db = openDb(dbPath);
+    expect(cols("paper_orders").filter((c) => c === "ordertag")).toHaveLength(1);
+  });
 });

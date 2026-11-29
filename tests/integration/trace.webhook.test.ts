@@ -63,6 +63,7 @@ const HOT_PATH_PLACE = [
   "ltp.tick_age",
   "decide.start",
   "decide.end",
+  "order.intent",
   "broker.sent",
   "broker.ack",
   "position.pending",
@@ -137,8 +138,10 @@ describe("trace — one alert end to end", () => {
     expect(stages).toEqual([
       ...HOT_PATH_PLACE,
       "order.update",
+      "order.intent",
       "protect.sl.sent",
       "protect.sl.ack",
+      "order.intent",
       "protect.target.sent",
       "protect.target.ack",
       "position.opened",
@@ -162,6 +165,11 @@ describe("trace — one alert end to end", () => {
     expect(attrs(by("decide.end"))).toMatchObject({ decision: "PLACE" });
     expect(by("decide.end")!.dur_us!).toBeGreaterThanOrEqual(0);
     expect(attrs(by("broker.ack"))).toMatchObject({ orderId: body.entryOrderId });
+    // R1a — every placement is preceded by its committed intent, tagged; the sent mark carries the tag.
+    const intentMarks = ev.filter((e) => e.stage === "order.intent").map(attrs);
+    expect(intentMarks.map((a) => a.role)).toEqual(["E", "S", "T"]);
+    for (const a of intentMarks) expect(String(a.ordertag)).toMatch(/^B\d{6}[ESTFQ][0-9A-Z]{7}$/);
+    expect(attrs(by("broker.sent")).ordertag).toBe(intentMarks[0]!.ordertag);
     expect(attrs(by("webhook.response"))).toMatchObject({ status: 200, decision: "PLACE" });
     expect(by("webhook.total")!.dur_us!).toBeGreaterThan(0);
     expect(by("protect.sl.ack")!.dur_us!).toBeGreaterThanOrEqual(0);
@@ -331,8 +339,10 @@ describe("trace — one alert end to end", () => {
     const tail = stages.slice(stages.indexOf("order.update"));
     expect(tail).toEqual([
       "order.update",
+      "order.intent",
       "protect.sl.sent",
       "protect.sl.error",
+      "order.intent",
       "flatten.sent",
       "flatten.ack",
       "position.closed",
@@ -424,14 +434,17 @@ describe("trace — one alert end to end", () => {
       "ltp.tick_age",
       "decide.start",
       "decide.end",
+      "order.intent",
       "broker.sent",
       "broker.ack",
       "position.pending",
       "webhook.response",
       "webhook.total",
       "order.update",
+      "order.intent",
       "protect.sl.sent",
       "protect.sl.ack",
+      "order.intent",
       "protect.target.sent",
       "protect.target.ack",
       "position.opened",
