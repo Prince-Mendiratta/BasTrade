@@ -156,4 +156,22 @@ describe("ReportsPage", () => {
     // The download itself never happened.
     expect(downloadCsv).not.toHaveBeenCalled();
   });
+
+  it("shows the Long / Short / All split above the strategy table", () => {
+    renderPage();
+    expect(screen.getByRole("group", { name: /long trades/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /short trades/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /all trades/i })).toBeInTheDocument();
+  });
+
+  it("a Side filter re-fetches and is carried into the CSV export", async () => {
+    renderPage();
+    await userEvent.click(screen.getByRole("radio", { name: /^short$/i }));
+    expect(useStrategyReport).toHaveBeenCalledWith({ side: "SHORT" });
+    await userEvent.click(screen.getByRole("button", { name: /csv/i }));
+    expect(getReportCsv).toHaveBeenCalledWith({
+      data: { kind: "strategy", filters: { side: "SHORT" } },
+    });
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
+  });
 });
