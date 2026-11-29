@@ -198,6 +198,12 @@ export interface TickRecorderDeps {
   reconnectMaxMs?: number;
   /** Recycle a socket that has been silent this long while open (ms). Default 60 s. */
   staleTimeoutMs?: number;
+  /**
+   * The reconnect backoff resets only after the first tick on a connection, or after the socket
+   * has stayed open this long (ms). Default 30 s. Resetting on mere "open" would let a server that
+   * accepts and immediately closes drive a reconnect every 1–2 s all day.
+   */
+  stableAfterMs?: number;
   rand?: () => number;
 }
 
@@ -227,6 +233,8 @@ export interface TickRecorderStats {
   badFrames: number;
   textFrames: number;
   subscribed: number;
+  /** Current reconnect attempt (0 after a healthy connection). */
+  backoffAttempt: number;
   lastError: string | null;
   writer: WriterStats;
   streams: Record<string, StreamStats>;
@@ -239,6 +247,7 @@ export class TickRecorder {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly staleTimeoutMs: number;
+  private readonly stableAfterMs: number;
   private readonly rand: () => number;
 
   private started = false;
@@ -253,6 +262,9 @@ export class TickRecorder {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
+  private stableTimer: ReturnType<typeof setTimeout> | null = null;
+  /** No tick yet on the current connection. */
+  private awaitingFirstTick = false;
 
   private connects = 0;
   private reconnects = 0;
@@ -270,6 +282,7 @@ export class TickRecorder {
     this.reconnectBaseMs = deps.reconnectBaseMs ?? 1_000;
     this.reconnectMaxMs = deps.reconnectMaxMs ?? 60_000;
     this.staleTimeoutMs = deps.staleTimeoutMs ?? 60_000;
+    this.stableAfterMs = deps.stableAfterMs ?? 30_000;
     this.rand = deps.rand ?? Math.random;
   }
 
@@ -335,6 +348,7 @@ export class TickRecorder {
       badFrames: this.badFrames,
       textFrames: this.textFrames,
       subscribed: this.subscribed,
+      backoffAttempt: this.attempt,
       lastError: this.lastError,
       writer: this.deps.writer.stats(),
       streams,
@@ -382,8 +396,15 @@ export class TickRecorder {
     ws.on("open", () => {
       if (this.ws !== ws) return;
       this.connects += 1;
-      this.attempt = 0;
       this.state = "open";
+      // R4 — do NOT reset the backoff here: only after the first tick or stableAfterMs.
+      this.awaitingFirstTick = true;
+      if (this.stableTimer) clearTimeout(this.stableTimer);
+      this.stableTimer = setTimeout(() => {
+        this.stableTimer = null;
+        if (this.ws === ws) this.attempt = 0;
+      }, this.stableAfterMs);
+      (this.stableTimer as { unref?: () => void }).unref?.();
       for (const f of frames) ws.send(JSON.stringify(f));
       this.startPing(ws);
       this.resetStale(ws);
@@ -404,6 +425,10 @@ export class TickRecorder {
         return;
       }
       this.ticks += 1;
+      if (this.awaitingFirstTick) {
+        this.awaitingFirstTick = false;
+        this.attempt = 0;
+      }
       const k = instrumentKey(tick.exchangeType, tick.token);
       let st = this.streamStats.get(k);
       if (!st) this.streamStats.set(k, (st = { label: null, ticks: 0, lastTickUs: null, lastLtp: null }));
@@ -496,6 +521,10 @@ export class TickRecorder {
 
   private clearSocketTimers(): void {
     this.stopPing();
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer);
+      this.stableTimer = null;
+    }
     if (this.staleTimer) {
       clearTimeout(this.staleTimer);
       this.staleTimer = null;

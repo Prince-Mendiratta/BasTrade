@@ -20,9 +20,21 @@
 // Files: <root>/<IST YYYY-MM-DD>/<name>.ndjson. The day comes from each record's own receive
 // timestamp, so a batch straddling IST midnight is split across two files.
 
-import { appendFile, mkdir } from "node:fs/promises";
-import { existsSync, readdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { appendFile, chmod, mkdir, rename, unlink } from "node:fs/promises";
+import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
+
+/** Recordings hold trading data: private to the service user, whatever the umask (R1). */
+export const PRIVATE_DIR_MODE = 0o700;
+export const PRIVATE_FILE_MODE = 0o600;
+
+/** mkdir -p with mode 0700, then chmod (mkdir's mode is masked by the umask; chmod is not). */
+export function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  chmodSync(dir, PRIVATE_DIR_MODE);
+}
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
@@ -47,8 +59,16 @@ export interface DailyNdjsonWriterDeps<T> {
   flushIntervalMs?: number;
   /** Max buffered records; beyond it new ones are dropped + counted. Default 50 000. */
   maxBuffer?: number;
-  /** Record → one line (no newline). Default JSON.stringify. May throw (counted as bad). */
-  serialise?: (rec: T) => string;
+  /**
+   * Record → one line (no newline). Default JSON.stringify. May throw (counted as bad) or
+   * return null to skip the record on purpose (counted as skipped).
+   */
+  serialise?: (rec: T) => string | null;
+  /**
+   * Free-disk floor (R2). While this returns false nothing is buffered or written: records are
+   * dropped and counted as diskFloorDropped. Default: always true.
+   */
+  canWrite?: () => boolean;
 }
 
 export interface WriterStats {
@@ -60,6 +80,10 @@ export interface WriterStats {
   flushErrors: number;
   /** Records skipped because they could not be serialised. */
   badRecords: number;
+  /** Records dropped because the disk was below the free-space floor (included in dropped). */
+  diskFloorDropped: number;
+  /** Records the serialiser chose to skip (NOT included in dropped). */
+  skipped: number;
   /** Epoch ms of the last successful flush, or null. */
   lastFlushAt: number | null;
 }
@@ -70,7 +94,8 @@ export class DailyNdjsonWriter<T> {
   private readonly tsUsOf: (rec: T) => number;
   private readonly flushIntervalMs: number;
   private readonly maxBuffer: number;
-  private readonly serialise: (rec: T) => string;
+  private readonly serialise: (rec: T) => string | null;
+  private readonly canWrite: () => boolean;
   private buffer: T[] = [];
   private chain: Promise<number> = Promise.resolve(0);
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -79,6 +104,9 @@ export class DailyNdjsonWriter<T> {
   private dropped = 0;
   private flushErrors = 0;
   private badRecords = 0;
+  private diskFloorDropped = 0;
+  private skipped = 0;
+  private readonly privateFiles = new Set<string>();
   private lastFlushAt: number | null = null;
 
   constructor(deps: DailyNdjsonWriterDeps<T>) {
@@ -88,6 +116,7 @@ export class DailyNdjsonWriter<T> {
     this.flushIntervalMs = deps.flushIntervalMs ?? 1000;
     this.maxBuffer = Math.max(1, deps.maxBuffer ?? 50_000);
     this.serialise = deps.serialise ?? ((r) => JSON.stringify(r));
+    this.canWrite = deps.canWrite ?? (() => true);
   }
 
   /** Path of the daily file for an IST date. */
@@ -97,6 +126,11 @@ export class DailyNdjsonWriter<T> {
 
   /** Buffer one record. Never throws, never writes. False if it was dropped (buffer full). */
   push(rec: T): boolean {
+    if (!this.safeCanWrite()) {
+      this.dropped += 1;
+      this.diskFloorDropped += 1;
+      return false;
+    }
     if (this.buffer.length >= this.maxBuffer) {
       this.dropped += 1;
       return false;
@@ -135,17 +169,32 @@ export class DailyNdjsonWriter<T> {
       dropped: this.dropped,
       flushErrors: this.flushErrors,
       badRecords: this.badRecords,
+      diskFloorDropped: this.diskFloorDropped,
+      skipped: this.skipped,
       lastFlushAt: this.lastFlushAt,
     };
+  }
+
+  private safeCanWrite(): boolean {
+    try {
+      return this.canWrite();
+    } catch {
+      return false;
+    }
   }
 
   private async doFlush(): Promise<number> {
     if (this.buffer.length === 0) return 0;
     const batch = this.buffer;
     this.buffer = [];
+    if (!this.safeCanWrite()) {
+      this.dropped += batch.length;
+      this.diskFloorDropped += batch.length;
+      return 0;
+    }
     const byDay = new Map<string, string[]>();
     for (const rec of batch) {
-      let line: string;
+      let line: string | null;
       let day: string;
       try {
         line = this.serialise(rec);
@@ -153,6 +202,10 @@ export class DailyNdjsonWriter<T> {
       } catch {
         this.badRecords += 1;
         this.dropped += 1;
+        continue;
+      }
+      if (line === null) {
+        this.skipped += 1;
         continue;
       }
       let lines = byDay.get(day);
@@ -164,10 +217,16 @@ export class DailyNdjsonWriter<T> {
       try {
         const dir = join(this.root, day);
         if (!this.madeDirs.has(dir)) {
-          await mkdir(dir, { recursive: true });
+          await mkdir(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+          await chmod(dir, PRIVATE_DIR_MODE);
           this.madeDirs.add(dir);
         }
-        await appendFile(this.pathFor(day), lines.join("\n") + "\n");
+        const path = this.pathFor(day);
+        await appendFile(path, lines.join("\n") + "\n", { mode: PRIVATE_FILE_MODE });
+        if (!this.privateFiles.has(path)) {
+          await chmod(path, PRIVATE_FILE_MODE);
+          this.privateFiles.add(path);
+        }
         n += lines.length;
       } catch {
         this.madeDirs.delete(join(this.root, day));
@@ -193,8 +252,63 @@ export interface PruneOptions {
   today: string;
 }
 
+export interface CompressOptions {
+  root: string;
+  /** File names (e.g. "ticks.ndjson") to gzip in finished day directories. */
+  fileNames: readonly string[];
+  /** Today's IST date — today's (still-open) files are never touched. */
+  today: string;
+}
+
 /**
- * Delete `fileNames` from day directories older than `today − retentionDays`, then remove day
+ * Gzip <day>/<name> → <day>/<name>.gz for every day before `today`, then delete the original
+ * (R2: ~10× smaller). Streams through node:zlib (thread pool), so a large tick file never blocks
+ * the event loop. If a .gz already exists (a late flush after an earlier compress), the new
+ * lines are appended as a second gzip member — gunzip reads concatenated members as one stream.
+ * Files are 0600. Returns the .gz paths written. Never throws (a failed file is skipped).
+ */
+export async function compressFinishedDays(opts: CompressOptions): Promise<string[]> {
+  if (!existsSync(opts.root)) return [];
+  const made: string[] = [];
+  let days: string[];
+  try {
+    days = readdirSync(opts.root);
+  } catch {
+    return [];
+  }
+  for (const day of days.sort()) {
+    if (!DAY_DIR_RE.test(day) || day >= opts.today) continue;
+    for (const f of opts.fileNames) {
+      const src = join(opts.root, day, f);
+      if (!existsSync(src)) continue;
+      const gz = `${src}.gz`;
+      const tmp = `${src}.gz.part`;
+      try {
+        await pipeline(createReadStream(src), createGzip(), createWriteStream(tmp, { mode: PRIVATE_FILE_MODE }));
+        if (existsSync(gz)) {
+          // Append the new member to the existing archive.
+          await pipeline(createReadStream(tmp), createWriteStream(gz, { flags: "a", mode: PRIVATE_FILE_MODE }));
+          await unlink(tmp);
+        } else {
+          await rename(tmp, gz);
+        }
+        await chmod(gz, PRIVATE_FILE_MODE);
+        await unlink(src);
+        made.push(gz);
+      } catch {
+        try {
+          if (existsSync(tmp)) await unlink(tmp);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  return made;
+}
+
+/**
+ * Delete `fileNames` (and their .gz) from day directories older than `today − retentionDays`, then remove day
  * directories left empty. Other files (other recorders' data) are untouched. Returns the
  * deleted file paths. Never throws (a failed delete is skipped).
  */
@@ -215,10 +329,11 @@ export function pruneRecordings(opts: PruneOptions): string[] {
     try {
       if (!statSync(dir).isDirectory()) continue;
       for (const f of opts.fileNames) {
-        const p = join(dir, f);
-        if (existsSync(p)) {
-          unlinkSync(p);
-          deleted.push(p);
+        for (const p of [join(dir, f), join(dir, `${f}.gz`)]) {
+          if (existsSync(p)) {
+            unlinkSync(p);
+            deleted.push(p);
+          }
         }
       }
       if (readdirSync(dir).length === 0) rmdirSync(dir);

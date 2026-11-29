@@ -21,6 +21,9 @@ export const MOCK_CREDS = {
   feed: "mock-feed-token-0987654321",
 } as const;
 
+/** The mock's clock (a Monday inside the canary window); dry runs pin the canary to it too. */
+export const MOCK_NOW = new Date("2026-11-30T10:30:00+05:30");
+
 export const MOCK_SCRIP_ROWS: FuturesMasterRow[] = [
   { token: "3045", symbol: "SBIN-EQ", name: "SBIN", exch_seg: "NSE", tick_size: "5.000000", instrumenttype: "", expiry: "", lotsize: "1" },
   { token: "99926000", symbol: "Nifty 50", name: "NIFTY", exch_seg: "NSE", tick_size: "0.000000", instrumenttype: "AMXIDX", expiry: "", lotsize: "1" },
@@ -42,6 +45,8 @@ export interface MockAngelOptions {
   rejectOnPlace?: boolean;
   /** Acknowledge cancels but leave the order open. */
   ignoreCancel?: boolean;
+  /** The mock's clock: quotes carry exchFeedTime = now − 2 s. Default MOCK_NOW. */
+  now?: () => Date;
 }
 
 interface MockOrder {
@@ -104,6 +109,7 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
   const orders = new Map<string, MockOrder>();
   const sockets = new Set<ServerWebSocket<{ clientCode: string }>>();
   let nextId = 0;
+  const now = opts.now ?? (() => MOCK_NOW);
 
   function push(code: string, o: MockOrder | null): void {
     for (const ws of sockets) {
@@ -159,6 +165,7 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
             if (t === equity.token) {
               fetched.push({
                 exchange,
+                exchFeedTime: angelTime(new Date(now().getTime() - 2000)),
                 tradingSymbol: equity.tradingsymbol,
                 symbolToken: t,
                 ltp: equity.ltp,
@@ -169,7 +176,7 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
                 ...(equity.lowerCircuit !== null ? { lowerCircuit: equity.lowerCircuit, upperCircuit: equity.upperCircuit } : {}),
               });
             } else if (t === future.token) {
-              fetched.push({ exchange, tradingSymbol: future.tradingsymbol, symbolToken: t, ltp: future.ltp, opnInterest: 15_000_000, lowerCircuit: Math.round(future.ltp * 0.9), upperCircuit: Math.round(future.ltp * 1.1) });
+              fetched.push({ exchange, exchFeedTime: angelTime(new Date(now().getTime() - 2000)), tradingSymbol: future.tradingsymbol, symbolToken: t, ltp: future.ltp, opnInterest: 15_000_000, lowerCircuit: Math.round(future.ltp * 0.9), upperCircuit: Math.round(future.ltp * 1.1) });
             }
           }
         }

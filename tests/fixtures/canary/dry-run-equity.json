@@ -16,7 +16,9 @@
   "quote": {
     "ltp": 800,
     "lowerCircuit": 640,
-    "upperCircuit": 960
+    "upperCircuit": 960,
+    "exchFeedTime": "30-Nov-2026 10:29:58",
+    "ageSec": 2
   },
   "prices": {
     "place": 720,
@@ -42,6 +44,7 @@
           "fetched": [
             {
               "exchange": "NSE",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
               "tradingSymbol": "SBIN-EQ",
               "symbolToken": "3045",
               "ltp": 800,
@@ -56,8 +59,21 @@
           "unfetched": []
         }
       },
-      "atUs": 1795956900569254,
+      "atUs": 1795958280320591,
       "name": "quote"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": null
+      },
+      "atUs": 1795958280321757,
+      "name": "orderbook_preflight"
     },
     {
       "path": "/rest/secure/angelbroking/order/v1/placeOrder",
@@ -87,7 +103,7 @@
           "uniqueorderid": "mock-uniq-261130000000001"
         }
       },
-      "atUs": 1795956900573142,
+      "atUs": 1795958280323886,
       "name": "place"
     },
     {
@@ -119,13 +135,13 @@
             "filledshares": "0",
             "unfilledshares": "1",
             "averageprice": 0,
-            "updatetime": "29-Nov-2026 18:25:00",
-            "exchtime": "29-Nov-2026 18:25:00",
-            "exchorderupdatetime": "29-Nov-2026 18:25:00"
+            "updatetime": "29-Nov-2026 18:48:00",
+            "exchtime": "29-Nov-2026 18:48:00",
+            "exchorderupdatetime": "29-Nov-2026 18:48:00"
           }
         ]
       },
-      "atUs": 1795956900674943,
+      "atUs": 1795958280425478,
       "name": "orderbook_after_place"
     },
     {
@@ -152,7 +168,7 @@
           "uniqueorderid": "mock-uniq-261130000000001"
         }
       },
-      "atUs": 1795956900675445,
+      "atUs": 1795958280425943,
       "name": "modify"
     },
     {
@@ -184,13 +200,13 @@
             "filledshares": "0",
             "unfilledshares": "1",
             "averageprice": 0,
-            "updatetime": "29-Nov-2026 18:25:00",
-            "exchtime": "29-Nov-2026 18:25:00",
-            "exchorderupdatetime": "29-Nov-2026 18:25:00"
+            "updatetime": "29-Nov-2026 18:48:00",
+            "exchtime": "29-Nov-2026 18:48:00",
+            "exchorderupdatetime": "29-Nov-2026 18:48:00"
           }
         ]
       },
-      "atUs": 1795956900776755,
+      "atUs": 1795958280527335,
       "name": "orderbook_after_modify"
     },
     {
@@ -209,7 +225,7 @@
           "uniqueorderid": "mock-uniq-261130000000001"
         }
       },
-      "atUs": 1795956900777116,
+      "atUs": 1795958280527773,
       "name": "cancel"
     },
     {
@@ -241,13 +257,13 @@
             "filledshares": "0",
             "unfilledshares": "1",
             "averageprice": 0,
-            "updatetime": "29-Nov-2026 18:25:00",
-            "exchtime": "29-Nov-2026 18:25:00",
-            "exchorderupdatetime": "29-Nov-2026 18:25:00"
+            "updatetime": "29-Nov-2026 18:48:00",
+            "exchtime": "29-Nov-2026 18:48:00",
+            "exchorderupdatetime": "29-Nov-2026 18:48:00"
           }
         ]
       },
-      "atUs": 1795956900878638,
+      "atUs": 1795958280629877,
       "name": "orderbook_final"
     }
   ],
@@ -272,9 +288,9 @@
       "filledshares": "0",
       "unfilledshares": "1",
       "averageprice": 0,
-      "updatetime": "29-Nov-2026 18:25:00",
-      "exchtime": "29-Nov-2026 18:25:00",
-      "exchorderupdatetime": "29-Nov-2026 18:25:00"
+      "updatetime": "29-Nov-2026 18:48:00",
+      "exchtime": "29-Nov-2026 18:48:00",
+      "exchorderupdatetime": "29-Nov-2026 18:48:00"
     },
     "afterModify": {
       "variety": "NORMAL",
@@ -296,9 +312,9 @@
       "filledshares": "0",
       "unfilledshares": "1",
       "averageprice": 0,
-      "updatetime": "29-Nov-2026 18:25:00",
-      "exchtime": "29-Nov-2026 18:25:00",
-      "exchorderupdatetime": "29-Nov-2026 18:25:00"
+      "updatetime": "29-Nov-2026 18:48:00",
+      "exchtime": "29-Nov-2026 18:48:00",
+      "exchorderupdatetime": "29-Nov-2026 18:48:00"
     },
     "final": {
       "variety": "NORMAL",
@@ -320,14 +336,14 @@
       "filledshares": "0",
       "unfilledshares": "1",
       "averageprice": 0,
-      "updatetime": "29-Nov-2026 18:25:00",
-      "exchtime": "29-Nov-2026 18:25:00",
-      "exchorderupdatetime": "29-Nov-2026 18:25:00"
+      "updatetime": "29-Nov-2026 18:48:00",
+      "exchtime": "29-Nov-2026 18:48:00",
+      "exchorderupdatetime": "29-Nov-2026 18:48:00"
     }
   },
   "orderUpdates": [
     {
-      "recv_ts_us": 1795956900572384,
+      "recv_ts_us": 1795958280323298,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -337,7 +353,7 @@
       }
     },
     {
-      "recv_ts_us": 1795956900573107,
+      "recv_ts_us": 1795958280323853,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -363,14 +379,14 @@
           "filledshares": "0",
           "unfilledshares": "1",
           "averageprice": 0,
-          "updatetime": "29-Nov-2026 18:25:00",
-          "exchtime": "29-Nov-2026 18:25:00",
-          "exchorderupdatetime": "29-Nov-2026 18:25:00"
+          "updatetime": "29-Nov-2026 18:48:00",
+          "exchtime": "29-Nov-2026 18:48:00",
+          "exchorderupdatetime": "29-Nov-2026 18:48:00"
         }
       }
     },
     {
-      "recv_ts_us": 1795956900675397,
+      "recv_ts_us": 1795958280425905,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -396,14 +412,14 @@
           "filledshares": "0",
           "unfilledshares": "1",
           "averageprice": 0,
-          "updatetime": "29-Nov-2026 18:25:00",
-          "exchtime": "29-Nov-2026 18:25:00",
-          "exchorderupdatetime": "29-Nov-2026 18:25:00"
+          "updatetime": "29-Nov-2026 18:48:00",
+          "exchtime": "29-Nov-2026 18:48:00",
+          "exchorderupdatetime": "29-Nov-2026 18:48:00"
         }
       }
     },
     {
-      "recv_ts_us": 1795956900777088,
+      "recv_ts_us": 1795958280527735,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -429,9 +445,9 @@
           "filledshares": "0",
           "unfilledshares": "1",
           "averageprice": 0,
-          "updatetime": "29-Nov-2026 18:25:00",
-          "exchtime": "29-Nov-2026 18:25:00",
-          "exchorderupdatetime": "29-Nov-2026 18:25:00"
+          "updatetime": "29-Nov-2026 18:48:00",
+          "exchtime": "29-Nov-2026 18:48:00",
+          "exchorderupdatetime": "29-Nov-2026 18:48:00"
         }
       }
     }
@@ -515,5 +531,5 @@
     "warnings": [],
     "openCanaryOrdersRemaining": 0
   },
-  "fixturePath": "/tmp/tmp.7U4aJhDK2W/2026-11-30/canary-equity-103000.json"
+  "fixturePath": "/tmp/tmp.8wzW5svnZ4/2026-11-30/canary-equity-103000.json"
 }

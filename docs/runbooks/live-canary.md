@@ -53,9 +53,21 @@ text is captured.
 - **Host:** refuses unless the public IP (from `api.ipify.org`, with `ifconfig.me` as fallback)
   is the registered static IP **20.219.30.202**. Run it on the Azure VM only.
 - **Confirmation:** refuses without `--confirm-live`. This check runs before any network call.
-- **Cleanup:** on any error or **Ctrl-C** it cancels the order. After the cancel it reads the
-  order book and retries the cancel once for any `BTCANARY…` order still open. If one is
-  still open after that, it says so loudly and exits 3.
+- **Pacing:** a live run refuses `--settle-ms` below 1000. The order book allows 1 request per
+  second.
+- **Fresh quote:** refuses if the quote is not for the exact token, or if its `exchFeedTime` is
+  more than 60 s old (a stale feed or an illiquid stock). It never falls back to "the first row".
+- **One at a time:** before placing, it reads the order book and refuses if any order tagged
+  `BTCANARY…` is still open, for example one left over from an earlier, interrupted run.
+- **Cleanup:** on any error, or on **SIGINT (Ctrl-C), SIGTERM or SIGHUP (an SSH drop)**, it
+  cancels the order. If the order book does not show the order yet, it cancels by order id
+  anyway. It then re-reads the book, and retries the cancel once for any `BTCANARY…` order
+  still open. If an order is still open, or the order cannot be found to confirm it closed,
+  it says so loudly and exits 3.
+- **Fills are never "ok":** if any check sees `orderstatus = complete` or `filledshares > 0`,
+  the run reports **FILLED**, prints square-off instructions and exits 3. This also covers a
+  fill during the cancel, a cancel call that itself errored, and partial fills (the unfilled
+  rest is cancelled).
 
 The order is tagged `ordertag = BTCANARY<E|F><MMDDhhmmss>` (19 characters; Angel's limit is 20).
 `E` means equity and `F` means futures. Look for that tag in the Angel app if anything goes wrong.
@@ -70,19 +82,31 @@ The order is tagged `ordertag = BTCANARY<E|F><MMDDhhmmss>` (19 characters; Angel
   *reuses* today's session from the DB, read-only, and does not mint a second one. If there is
   no session today, it mints its own with TOTP, as the backtest runner does.
   `--mint-session` forces that.
+- **Do not use `--mint-session` while the core is trading.** Whether a second TOTP login
+  invalidates the core's JWT or feed token is unverified. If it does, the core's order path,
+  LTP feed and order-update socket would drop mid-session. Mint a session only when the core
+  has no session today, or is stopped.
 - Run it once for `equity`. Run `nfo` once the F&O segment is active.
 - It does **not** need the trading server to be stopped or running. If the server is running,
   its order-update client sees the canary's messages too, but ignores them: the order id
   matches no position. Set `RECORDER_ENABLED=1` and the recorder also saves them, which gives
   a second, independent capture.
+- **Unverified: two order-update sockets at once.** While the canary runs, the core's
+  order-update socket and the canary's are open on the same client code. Angel documents a
+  3-connection limit for market data, but nothing for the order-update service. If Angel drops
+  the older socket, the core falls back to its reconnect loop, and the reconciler covers any
+  fill. Watch `journalctl -u bastrade` for `order_updates` reconnects during the run. To avoid
+  the question entirely, run the canary when the core has no open live positions.
 
 ---
 
 ## 3. Exact commands
 
-Run these from the **deployed checkout**, so `.env` and `./data/bastrade.db` are found:
+Run these from the **deployed checkout**, so `.env` and `./data/bastrade.db` are found, and
+**inside tmux**, so a dropped SSH connection cannot interrupt the run halfway:
 
 ```bash
+tmux new -s canary            # reattach later with: tmux attach -t canary
 cd /home/prince/BasTrade
 
 # 0. Rehearse first: the whole flow against the in-process mock (no network, no credentials).
@@ -106,9 +130,9 @@ Optional flags:
 | `--underlying NIFTY` | `NIFTY` | Index for NFO mode. |
 | `--nfo-offset-pct 1.5` | `1.5` | NFO distance below LTP. Allowed range 1.0–1.9. |
 | `--nfo-modify-offset-pct 1.75` | `1.75` | NFO modify price. Allowed range 1.0–1.9. |
-| `--settle-ms 3000` | `3000` | Wait after each step for order-update messages. Keep it ≥ 1000: the order book is rate-limited to 1 request per second. |
+| `--settle-ms 3000` | `3000` | Wait after each step for order-update messages. A live run refuses anything below 1000: the order book is rate-limited to 1 request per second. |
 | `--out ./data/canary` | `./data/canary` | Fixture root. |
-| `--mint-session` | off | Do not reuse the DB session. |
+| `--mint-session` | off | Do not reuse the DB session. **Not while the core is trading** (§2). |
 
 Exit codes:
 
@@ -119,7 +143,7 @@ Exit codes:
 | 2 | Refused by a guard. Nothing was sent. |
 | **3** | **The order FILLED, or an order is still open. Act now (§5).** |
 | 4 | Rejected by Angel or the exchange. Captured; nothing is open. |
-| 130 | Ctrl-C. The order was auto-cancelled and checked. |
+| 130 | Aborted by SIGINT (Ctrl-C), SIGTERM or SIGHUP. The order was auto-cancelled and checked. |
 
 ---
 
@@ -176,9 +200,10 @@ therefore fails until it is reviewed. Still, look through it before committing i
 
 ## 5. How to abort / if something goes wrong
 
-- **Ctrl-C once.** The script cancels the order, re-reads the order book and exits 130.
-  Ctrl-C twice force-quits *without* cleanup; only do that if the script hangs, then do the
-  next step.
+- **Ctrl-C once** (or `kill <pid>`, or a dropped SSH session, which sends SIGHUP). The script
+  cancels the order, re-reads the order book and exits 130. A second signal force-quits
+  *without* cleanup; only send one if the script hangs, then do the next step. Under tmux an
+  SSH drop does not reach the script at all: `tmux attach -t canary` and let it finish.
 - **Exit 3, or you are unsure.** Open the Angel One app → Orders. Cancel any open order tagged
   `BTCANARY…`, or the order id the script printed. If it says **FILLED**: equity on DELIVERY
   is 1 share sitting in holdings, so sell it whenever you like. On INTRADAY / NFO, square off
@@ -205,21 +230,40 @@ expired NIFTY contracts.
 | `RECORDER_EXTRA_TOKENS` | (none) | Extra `exchangeType:token` pairs, e.g. `2:54749,1:2885`. |
 | `RECORDER_FLUSH_INTERVAL_MS` | `1000` | Batch flush cadence. |
 | `RECORDER_BUFFER_MAX` | `50000` | Per-file buffer cap. Beyond it, records are dropped and counted. |
-| `RECORDING_RETENTION_DAYS` | `30` | Retention for raw webhook / order-update files. |
-| `TICK_RECORDING_RETENTION_DAYS` | `0` (keep) | Retention for tick files. |
+| `RECORDING_RETENTION_DAYS` | `30` | Retention for raw webhook / order-update files (minimum 1). |
+| `TICK_RECORDING_RETENTION_DAYS` | `180` | Retention for tick files (minimum 1; "forever" is not offered, because the disk is shared with the trading DB). Copy older days elsewhere first if you want to keep them. |
+| `RECORDER_MIN_FREE_GB` | `10` | Free-disk floor. Below it every recorder stops writing; drops are counted and a `recorder_disk_low` warning is logged. |
+| `RECORDER_WEBHOOK_MAX_MB_PER_DAY` | `20` | Daily cap for `webhooks.ndjson`. Lines beyond it are dropped and counted. |
+
+**Disk safety.** The root disk holds the trading SQLite DB too; it was 94 % full (about 65 GB
+free) when this was written, and a full disk would break the DB's writes.
+- Below `RECORDER_MIN_FREE_GB` all recording pauses, and resumes by itself once space is back.
+  The free space is checked every 60 s.
+- Finished days are **gzipped** (`*.ndjson.gz`, roughly 10× smaller) at boot when outside
+  market hours, and daily at 16:00 IST. The same pass applies retention.
+- Folders are created `0700` and files `0600`, whatever the umask.
 
 What gets written, one JSON object per line:
 
 - `ticks.ndjson`:
   `{"recv_ts_us":…,"ex":2,"token":"58875","ltp":26110.1,"mode":3,"exch_ts_ms":…,"seq":…,"ltq":65,"atp":26100.5,"vol":4242,"oi":15000000}`
-- `webhooks.ndjson`:
-  `{"recv_ts_us":…,"path":"/webhook","status":200,"trace_id":"01K…","bytes":96,"truncated":false,"body":"{\"secret\":\"***\",…}"}`
+- `webhooks.ndjson`. The body is stored only when it is JSON carrying the configured webhook
+  secret (redacted to `***`):
+  `{"recv_ts_us":…,"path":"/webhook","status":200,"trace_id":"01K…","bytes":96,"body":"{\"secret\":\"***\",…}"}`
+  Anything that fails the secret check (plain text / invalid JSON, a wrong or missing secret,
+  no secret configured) or is larger than 16 KB is stored as **metadata only**, so spam cannot
+  fill the disk:
+  `{"recv_ts_us":…,"path":"/webhook","status":400,"trace_id":"01K…","bytes":48,"body_omitted":"invalid_json","body_sha256":"44fd…"}`
 - `order-updates.ndjson`:
   `{"recv_ts_us":…,"raw":"{\"user-id\":\"***\",…}"}`
 
 **Health:** `GET /api/metrics` → `recorders.ticks` shows the state, why it is idle (`no_session`,
 `outside_window`, …), ticks, drops, reconnects and the last tick per `ex:token` stream.
-`recorders.raw` shows the writer stats.
+`recorders.raw` shows the writer stats (including `webhookBodiesOmitted` and
+`webhookCapDropped`), and `recorders.disk` shows the free space, the floor and whether
+recording is paused (`ok`). The tick recorder's reconnect backoff resets only after the first
+tick on a connection, or after 30 s connected. A server that accepts and then immediately
+closes therefore backs off up to 60 s, instead of reconnecting every 1–2 s.
 
 The tick recorder opens its **own** market-data WebSocket, separate from the trading feed.
 Angel allows up to 3 market-data connections per client code, so the trading feed plus the

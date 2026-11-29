@@ -28,10 +28,11 @@ import type { OrderUpdate } from "../broker/types.ts";
 import type { Instrument, ScripMasterRow } from "../broker/instruments.ts";
 import { roundToTickDirected } from "../broker/tick.ts";
 import { pickIndexFutures } from "../broker/futuresContracts.ts";
-import { mapOrderUpdate } from "../broker/orderUpdates.ts";
+import { mapOrderUpdate, parseExchangeTime } from "../broker/orderUpdates.ts";
 import { redactRawText } from "../observability/rawRecorder.ts";
 import { nowUs } from "../observability/trace.ts";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
+import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../observability/ndjsonWriter.ts";
 import { join } from "node:path";
 
 export const REGISTERED_STATIC_IP = "20.219.30.202";
@@ -53,6 +54,12 @@ const NFO_MAX_OFFSET_PCT = 1.9;
 /** No sane index-futures lot is bigger than this (NIFTY 65, MIDCPNIFTY 120). */
 const NFO_MAX_LOT_UNITS = 1000;
 const TERMINAL = new Set(["cancelled", "rejected", "complete"]);
+/** Every canary order's tag starts with this. */
+export const CANARY_TAG_PREFIX = "BTCANARY";
+/** getOrderBook is limited to 1 request/s: a live run waits at least this long per step. */
+export const MIN_LIVE_SETTLE_MS = 1000;
+/** A quote older than this (by its exchFeedTime) is not trusted. */
+const DEFAULT_MAX_QUOTE_AGE_SEC = 60;
 
 /** A guard said no. `code` is stable for tests and exit handling. */
 export class CanaryRefused extends Error {
@@ -262,6 +269,8 @@ export interface CanaryOptions {
   /** Fixture root; files go in <outDir>/<IST day>/canary-<mode>-<HHMMSS>.json. */
   outDir: string;
   expectedIp?: string;
+  /** Refuse a quote whose exchFeedTime is older than this (s). Default 60. */
+  maxQuoteAgeSec?: number;
 }
 
 export interface CanaryDeps {
@@ -282,6 +291,28 @@ export interface CanaryDeps {
 
 export type CanaryStatus = "ok" | "refused" | "filled" | "rejected" | "error" | "aborted" | "open_order_remaining";
 
+/**
+ * Process exit code for a canary outcome: 0 ok · 1 error · 2 refused · 3 FILLED or an order
+ * possibly still open (act now) · 4 rejected (captured; nothing open) · 130 aborted.
+ */
+export function canaryExitCode(status: CanaryStatus): number {
+  switch (status) {
+    case "ok":
+      return 0;
+    case "refused":
+      return 2;
+    case "filled":
+    case "open_order_remaining":
+      return 3;
+    case "rejected":
+      return 4;
+    case "aborted":
+      return 130;
+    default:
+      return 1;
+  }
+}
+
 export interface CanaryReport {
   kind: "bastrade-live-canary";
   version: 1;
@@ -292,7 +323,13 @@ export interface CanaryReport {
   ordertag: string;
   orderId: string | null;
   instrument: Record<string, unknown> | null;
-  quote: { ltp: number | null; lowerCircuit: number | null; upperCircuit: number | null } | null;
+  quote: {
+    ltp: number | null;
+    lowerCircuit: number | null;
+    upperCircuit: number | null;
+    exchFeedTime: unknown;
+    ageSec: number | null;
+  } | null;
   prices: { place?: number; modify?: number | null };
   steps: RestCapture[];
   orderBookEntries: Record<string, unknown>;
@@ -398,15 +435,35 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   const ours = (rows: OrderRow[]): OrderRow[] =>
     rows.filter((r) => (report.orderId !== null && r.orderid === report.orderId) || r.ordertag === tag);
   const statusOf = (r: OrderRow | undefined): string => String(r?.orderstatus ?? r?.status ?? "").toLowerCase();
+  /** C2 — "complete", or ANY filled quantity (a partial fill on a cancelled order is still a position). */
+  const isFilled = (r: OrderRow | undefined): boolean => statusOf(r) === "complete" || (num(r?.filledshares) ?? 0) > 0;
 
   let placeAttempted = false;
   let settled = false; // the order reached a terminal state we observed (filled / rejected / cancelled)
   let wsStarted = false;
+  let filledAnnounced = false;
   let exchange = "";
   let tradingsymbol = "";
   let symboltoken = "";
   let producttype = "";
   let qty = 0;
+
+  /** A real position now exists: say so loudly, once, with square-off instructions. Exit code 3. */
+  function markFilled(r: OrderRow | undefined, when: string): void {
+    if (report.outcome.status !== "open_order_remaining") report.outcome.status = "filled";
+    if (filledAnnounced) return;
+    filledAnnounced = true;
+    const unit = opts.mode === "equity" ? `${qty} share` : `1 lot (${qty} units)`;
+    log(
+      `[canary] !!! ORDER FILLED ${when}: filled ${String(r?.filledshares ?? "?")} of ${qty} @ ${String(r?.averageprice ?? "?")} — a REAL ${tradingsymbol} position now exists.`,
+    );
+    log(
+      `[canary] !!! SQUARE IT OFF: Angel One app → Positions → ${tradingsymbol} → Exit (${unit}). ` +
+        (producttype === "DELIVERY"
+          ? "DELIVERY: the share sits in holdings; sell it whenever you like."
+          : "INTRADAY: square off NOW (Angel auto-squares later and charges ~₹20 + GST)."),
+    );
+  }
 
   try {
     await checkLiveGuards({
@@ -415,6 +472,10 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       publicIp: deps.publicIp,
       ...(opts.expectedIp !== undefined ? { expectedIp: opts.expectedIp } : {}),
     });
+    // C6 — the order book is rate-limited to 1 request/s; a live run must settle ≥ 1 s per step.
+    if (!opts.dryRun && settleMs < MIN_LIVE_SETTLE_MS) {
+      throw new CanaryRefused("settle_too_short", `refused: --settle-ms must be ≥ ${MIN_LIVE_SETTLE_MS} for a live run (got ${settleMs}); getOrderBook allows 1 request/s`);
+    }
 
     // 1. Instrument + qty.
     let tick: number;
@@ -449,18 +510,29 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       report.instrument = { exchange, tradingsymbol, symboltoken, tickSize: tick, lotSize: c.lotSize, expiry: c.expiry };
     }
 
-    // 2. Quote (LTP + band).
+    // 2. Quote (LTP + band). C5 — it must be for OUR token and fresh.
     checkAbort();
     const q = await step<{ fetched?: Record<string, unknown>[] }>("quote", CANARY_PATHS.quote, {
       mode: "FULL",
       exchangeTokens: { [exchange]: [symboltoken] },
     });
-    const row = q?.fetched?.find((r) => String(r.symbolToken ?? r.symboltoken ?? "") === symboltoken) ?? q?.fetched?.[0];
-    const ltp = num(row?.ltp);
-    const lowerCircuit = num(row?.lowerCircuit);
-    const upperCircuit = num(row?.upperCircuit);
-    report.quote = { ltp, lowerCircuit, upperCircuit };
+    const row = q?.fetched?.find((r) => String(r.symbolToken ?? r.symboltoken ?? "") === symboltoken);
+    if (!row) throw new CanaryRefused("quote_missing", `refused: the quote did not include ${exchange}:${symboltoken}`);
+    const ltp = num(row.ltp);
+    const lowerCircuit = num(row.lowerCircuit);
+    const upperCircuit = num(row.upperCircuit);
+    const feedMs = parseExchangeTime(row.exchFeedTime);
+    const ageSec = feedMs === undefined ? null : Math.round((deps.now().getTime() - feedMs) / 100) / 10;
+    report.quote = { ltp, lowerCircuit, upperCircuit, exchFeedTime: row.exchFeedTime ?? null, ageSec };
     if (ltp === null) throw new CanaryRefused("no_ltp", "refused: the quote carried no LTP");
+    const maxAge = opts.maxQuoteAgeSec ?? DEFAULT_MAX_QUOTE_AGE_SEC;
+    if (ageSec === null) throw new CanaryRefused("quote_time_unknown", "refused: the quote carried no usable exchFeedTime, so its LTP cannot be trusted");
+    if (Math.abs(ageSec) > maxAge) {
+      throw new CanaryRefused(
+        "stale_quote",
+        `refused: the quote is ${ageSec}s old (exchFeedTime ${String(row.exchFeedTime)}; limit ${maxAge}s) — stale feed or an illiquid instrument`,
+      );
+    }
 
     // 3. Prices (every guard runs before anything is sent).
     let price: number;
@@ -482,6 +554,17 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
         (lowerCircuit !== null ? ` band ${lowerCircuit}–${upperCircuit ?? "?"}` : "") +
         ` → BUY LIMIT ${qty} @ ${price} ${producttype}, modify → ${modifyPrice ?? "(skipped)"}, tag ${tag}`,
     );
+
+    // C4 — never stack canaries: refuse if an earlier BTCANARY order is still open.
+    checkAbort();
+    const pre = await orderBook("orderbook_preflight");
+    const priorOpen = pre.filter((r) => String(r.ordertag ?? "").startsWith(CANARY_TAG_PREFIX) && !TERMINAL.has(statusOf(r)));
+    if (priorOpen.length > 0) {
+      throw new CanaryRefused(
+        "canary_already_open",
+        `refused: ${priorOpen.length} ${CANARY_TAG_PREFIX} order(s) already open (${priorOpen.map((r) => String(r.orderid)).join(", ")}); cancel them in the Angel One app first`,
+      );
+    }
 
     // 4. Order-update listener before placing, so no message is missed.
     checkAbort();
@@ -527,14 +610,13 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     const afterPlace = ours(await orderBook("orderbook_after_place"))[0];
     report.orderBookEntries.afterPlace = afterPlace ?? null;
     if (!report.orderId && afterPlace?.orderid) report.orderId = String(afterPlace.orderid);
-    const s1 = statusOf(afterPlace);
-    if (s1 === "complete") {
-      settled = true;
-      report.outcome.status = "filled";
-      log(`[canary] !!! ORDER FILLED at ${String(afterPlace?.averageprice ?? "?")} — a real position now exists. Square it off manually (1 ${opts.mode === "equity" ? "share" : "lot"}).`);
+    if (isFilled(afterPlace)) {
+      // A partial fill leaves the rest working: the finally block cancels the remainder.
+      if (TERMINAL.has(statusOf(afterPlace))) settled = true;
+      markFilled(afterPlace, "right after placing");
       return report;
     }
-    if (s1 === "rejected") {
+    if (statusOf(afterPlace) === "rejected") {
       settled = true;
       report.outcome.status = "rejected";
       log(`[canary] order REJECTED by the broker/exchange: ${String(afterPlace?.text ?? "")}`);
@@ -561,10 +643,9 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       checkAbort();
       const afterModify = ours(await orderBook("orderbook_after_modify"))[0];
       report.orderBookEntries.afterModify = afterModify ?? null;
-      if (statusOf(afterModify) === "complete") {
-        settled = true;
-        report.outcome.status = "filled";
-        log(`[canary] !!! ORDER FILLED after modify — a real position now exists. Square it off manually.`);
+      if (isFilled(afterModify)) {
+        if (TERMINAL.has(statusOf(afterModify))) settled = true;
+        markFilled(afterModify, "after the modify");
         return report;
       }
     } else {
@@ -585,7 +666,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     report.outcome.errors.push(redactRawText(msg(e), deps.secrets));
     log(`[canary] ${report.outcome.status.toUpperCase()}: ${msg(e)}`);
   } finally {
-    // 8. Clean up: whatever happened, no canary order may stay open.
+    // 8. Clean up: whatever happened, no canary order may stay open — and a fill is never "ok".
     if (placeAttempted && !settled) {
       await finalCheck();
     }
@@ -603,25 +684,43 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   async function finalCheck(): Promise<void> {
     try {
       const rows = ours(await orderBook("orderbook_final"));
-      report.orderBookEntries.final = rows[0] ?? null;
-      let open = rows.filter((r) => !TERMINAL.has(statusOf(r)));
-      if (open.length === 0) return;
-      // Auto-cancel (error / abort path) or one retry (a cancel that did not take).
-      for (const r of open) {
+      const ourRow = report.orderId !== null ? rows.find((r) => r.orderid === report.orderId) : undefined;
+      report.orderBookEntries.final = ourRow ?? rows[0] ?? null;
+      for (const r of rows) if (isFilled(r)) markFilled(r, "during the canary");
+
+      // Cancel every one of ours still working, AND (C3) our order by id when the book does not
+      // show it at all yet — after an abort/error we cannot assume an invisible order is gone.
+      const toCancel = new Map<string, string>();
+      for (const r of rows) if (!TERMINAL.has(statusOf(r))) toCancel.set(String(r.orderid), String(r.variety ?? "NORMAL"));
+      if (report.orderId !== null && !ourRow) toCancel.set(report.orderId, "NORMAL");
+      if (toCancel.size === 0) {
+        if (report.orderId === null && rows.length === 0) {
+          report.outcome.warnings.push(`the place outcome was ambiguous and no ${tag} order is in the book; check the Angel One order book`);
+        }
+        return;
+      }
+      for (const [orderid, variety] of toCancel) {
         try {
-          await step("cleanup_cancel", CANARY_PATHS.cancel, { variety: String(r.variety ?? "NORMAL"), orderid: String(r.orderid) });
+          await step("cleanup_cancel", CANARY_PATHS.cancel, { variety, orderid });
         } catch (e) {
-          report.outcome.errors.push(`cleanup cancel failed for ${String(r.orderid)}: ${msg(e)}`);
+          report.outcome.errors.push(`cleanup cancel failed for ${orderid}: ${msg(e)}`);
         }
       }
-      await sleep(settleMs);
-      open = ours(await orderBook("orderbook_final_recheck")).filter((r) => !TERMINAL.has(statusOf(r)));
-      report.outcome.openCanaryOrdersRemaining = open.length;
-      if (open.length > 0) {
+      await sleep(Math.max(settleMs, opts.dryRun ? 0 : MIN_LIVE_SETTLE_MS));
+      const rows2 = ours(await orderBook("orderbook_final_recheck"));
+      for (const r of rows2) if (isFilled(r)) markFilled(r, "during the cancel");
+      const stillOpen = rows2.filter((r) => !TERMINAL.has(statusOf(r)));
+      const invisible = report.orderId !== null && !rows2.some((r) => r.orderid === report.orderId);
+      report.orderBookEntries.final = rows2.find((r) => r.orderid === report.orderId) ?? rows2[0] ?? report.orderBookEntries.final ?? null;
+      report.outcome.openCanaryOrdersRemaining = invisible ? -1 : stillOpen.length;
+      if (stillOpen.length > 0 || invisible) {
         report.outcome.status = "open_order_remaining";
-        log(
-          `[canary] !!! ${open.length} canary order(s) STILL OPEN: ${open.map((r) => String(r.orderid)).join(", ")} — cancel in the Angel One app NOW.`,
-        );
+        if (stillOpen.length > 0) {
+          log(`[canary] !!! ${stillOpen.length} canary order(s) STILL OPEN: ${stillOpen.map((r) => String(r.orderid)).join(", ")} — cancel in the Angel One app NOW.`);
+        }
+        if (invisible) {
+          log(`[canary] !!! order ${report.orderId} is not visible in the order book even after a cancel was sent — it cannot be confirmed closed. Check the Angel One order book NOW.`);
+        }
       }
     } catch (e) {
       report.outcome.errors.push(`final order-book check failed: ${msg(e)}`);
@@ -652,10 +751,13 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     try {
       const d = ist(startedAt).toISOString();
       const dir = join(opts.outDir, d.slice(0, 10));
-      mkdirSync(dir, { recursive: true });
+      // R1 — private: 0700 dirs (incl. the out root), 0600 file, whatever the umask.
+      ensurePrivateDir(opts.outDir);
+      ensurePrivateDir(dir);
       const path = join(dir, `canary-${opts.mode}-${d.slice(11, 19).replace(/:/g, "")}.json`);
       report.fixturePath = path;
-      writeFileSync(path, redactRawText(JSON.stringify(report, null, 2), deps.secrets) + "\n");
+      writeFileSync(path, redactRawText(JSON.stringify(report, null, 2), deps.secrets) + "\n", { mode: PRIVATE_FILE_MODE });
+      chmodSync(path, PRIVATE_FILE_MODE);
     } catch (e) {
       report.fixturePath = "";
       report.outcome.errors.push(`could not write the fixture: ${msg(e)}`);
@@ -675,7 +777,8 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     log(`  ordertag echoed: place=${yn(o.ordertagEchoed.placeResponse)} orderbook=${yn(o.ordertagEchoed.orderBook)} ws=${yn(o.ordertagEchoed.orderUpdates)}`);
     const parsed = o.mapOrderUpdateResults.filter((r) => r !== null).length;
     log(`  mapOrderUpdate : understood ${parsed} of ${o.mapOrderUpdateResults.length} message(s) as terminal updates`);
-    log(`  open canary orders remaining: ${report.outcome.openCanaryOrdersRemaining}`);
+    const rem = report.outcome.openCanaryOrdersRemaining;
+    log(`  open canary orders remaining: ${rem < 0 ? "UNKNOWN — verify in the Angel One order book" : rem}`);
     if (report.fixturePath) log(`[canary] fixture: ${report.fixturePath}`);
   }
 }

@@ -86,6 +86,11 @@ describe("redactRawText", () => {
     expect(out).toContain("login");
   });
 
+  it("redacts token / passphrase / access_token keys (reviewer's unusual-key probe)", () => {
+    const out = JSON.parse(redactRawText('{"passphrase":"unkpass1","token":"unktoken1","access_token":"a1b2c3d4","symboltoken":"3045"}', []));
+    expect(out).toEqual({ passphrase: "***", token: "***", access_token: "***", symboltoken: "3045" });
+  });
+
   it("keeps the original bytes when only string values needed redacting", () => {
     const body = '{ "secret" :\n "abc def", "symbol":"SBIN" }';
     expect(redactRawText(body, [])).toBe('{ "secret" :\n "***", "symbol":"SBIN" }');

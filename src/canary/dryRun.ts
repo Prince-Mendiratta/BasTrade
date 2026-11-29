@@ -6,12 +6,12 @@ import { generateSession } from "../broker/session.ts";
 import { buildResolver } from "../broker/instruments.ts";
 import { REGISTERED_STATIC_IP, runCanary, type CanaryMode, type CanaryReport } from "./canary.ts";
 import { makeCapturingRest, wsOrderUpdateTap } from "./io.ts";
-import { MOCK_CREDS, startMockAngel, type MockAngel, type MockAngelOptions } from "./mockAngel.ts";
+import { MOCK_CREDS, MOCK_NOW, startMockAngel, type MockAngel, type MockAngelOptions } from "./mockAngel.ts";
 
 export { MOCK_CREDS };
 
-/** A Monday inside the canary window (fixed so dry runs are reproducible). */
-export const DRY_RUN_NOW = new Date("2026-11-30T10:30:00+05:30");
+/** A Monday inside the canary window (fixed so dry runs are reproducible); the mock's clock. */
+export const DRY_RUN_NOW = MOCK_NOW;
 
 export interface DryRunOptions {
   modes: readonly CanaryMode[];
@@ -23,6 +23,8 @@ export interface DryRunOptions {
   mockOptions?: MockAngelOptions;
   /** Equity symbol in the mock master. Default SBIN. */
   symbol?: string;
+  /** Abort (SIGINT/SIGTERM/SIGHUP) — same wiring as the live run. */
+  signal?: AbortSignal;
 }
 
 export async function runDryRun(o: DryRunOptions): Promise<{ reports: CanaryReport[]; mock: MockAngel }> {
@@ -60,6 +62,7 @@ export async function runDryRun(o: DryRunOptions): Promise<{ reports: CanaryRepo
           publicIp: async () => REGISTERED_STATIC_IP,
           secrets: [session.jwtToken, session.feedToken, MOCK_CREDS.apiKey, MOCK_CREDS.clientCode, MOCK_CREDS.mpin],
           log: o.log,
+          ...(o.signal ? { signal: o.signal } : {}),
         },
       );
       reports.push(report);

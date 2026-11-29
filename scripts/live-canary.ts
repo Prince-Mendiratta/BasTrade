@@ -13,7 +13,8 @@
 //       [--nfo-modify-offset-pct 1.75] [--settle-ms 3000] [--mint-session] --confirm-live
 //
 // Exit codes: 0 ok · 1 error · 2 refused by a guard · 3 FILLED or an order left open (act now) ·
-// 4 rejected by the broker/exchange (captured; nothing open) · 130 aborted (Ctrl-C; auto-cancelled).
+// 4 rejected by the broker/exchange (captured; nothing open) · 130 aborted (SIGINT/SIGTERM/SIGHUP;
+// auto-cancelled and verified). Run it inside tmux: an SSH drop then cannot interrupt it.
 
 import { existsSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -23,7 +24,15 @@ import { totp } from "../src/broker/totp.ts";
 import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
 import { extractFuturesRows, type FuturesMasterRow } from "../src/broker/futuresContracts.ts";
 import { angelSessionRepo, type AngelSession } from "../src/store/repositories.ts";
-import { CanaryRefused, checkLiveGuards, runCanary, type CanaryMode, type CanaryReport, type CanaryStatus } from "../src/canary/canary.ts";
+import {
+  CanaryRefused,
+  MIN_LIVE_SETTLE_MS,
+  canaryExitCode,
+  checkLiveGuards,
+  runCanary,
+  type CanaryMode,
+  type CanaryReport,
+} from "../src/canary/canary.ts";
 import { lookupPublicIp, makeCapturingRest, wsOrderUpdateTap } from "../src/canary/io.ts";
 import { runDryRun } from "../src/canary/dryRun.ts";
 
@@ -44,32 +53,53 @@ const num = (s: string | undefined): number | undefined => {
   return Number.isFinite(n) ? n : undefined;
 };
 
-function exitCodeFor(status: CanaryStatus): number {
-  switch (status) {
-    case "ok":
-      return 0;
-    case "refused":
-      return 2;
-    case "filled":
-    case "open_order_remaining":
-      return 3;
-    case "rejected":
-      return 4;
-    case "aborted":
-      return 130;
-    default:
-      return 1;
+/**
+ * C1 — SIGINT (Ctrl-C), SIGTERM (kill / systemd) and SIGHUP (the SSH session dropped) all abort
+ * the run the same way: cancel the canary order, verify the order book, exit 130. A second signal
+ * force-quits without cleanup. Run it inside tmux so an SSH drop does not even send SIGHUP.
+ */
+function installAbortSignals(ac: AbortController): void {
+  let count = 0;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(sig, () => {
+      count += 1;
+      if (count === 1) {
+        safeErr(`[canary] ${sig} — cancelling the canary order and verifying the order book… (send it again to force-quit)`);
+        ac.abort();
+      } else {
+        safeErr(`[canary] ${sig} again — forced exit. CHECK THE ANGEL ONE ORDER BOOK for a BTCANARY order NOW.`);
+        process.exit(130);
+      }
+    });
   }
 }
 
+/** Writes that can never throw (after SIGHUP the terminal may be gone). */
+function safeOut(line: string): void {
+  try {
+    console.log(line);
+  } catch {
+    /* terminal gone */
+  }
+}
+function safeErr(line: string): void {
+  try {
+    console.error(line);
+  } catch {
+    /* terminal gone */
+  }
+}
+process.stdout.on?.("error", () => {});
+process.stderr.on?.("error", () => {});
+
 function worst(reports: readonly CanaryReport[]): number {
-  const codes = reports.map((r) => exitCodeFor(r.outcome.status));
+  const codes = reports.map((r) => canaryExitCode(r.outcome.status));
   if (codes.includes(3)) return 3;
   return codes.find((c) => c !== 0) ?? 0;
 }
 
 function refuse(message: string): never {
-  console.error(`[canary] REFUSED: ${message}`);
+  safeErr(`[canary] REFUSED: ${message}`);
   process.exit(2);
 }
 
@@ -94,18 +124,21 @@ function reuseSession(dbPath: string): AngelSession | undefined {
 
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
-  const log = (l: string): void => console.log(l);
+  const log = safeOut;
   const modeArg = args.get("mode");
   if (modeArg !== undefined && modeArg !== "equity" && modeArg !== "nfo") refuse(`--mode must be equity or nfo (got "${modeArg}")`);
   const settleMs = num(args.get("settle-ms"));
 
   if (args.has("dry-run")) {
     const modes: CanaryMode[] = modeArg ? [modeArg as CanaryMode] : ["equity", "nfo"];
+    const dryAc = new AbortController();
+    installAbortSignals(dryAc);
     const { reports } = await runDryRun({
       modes,
       outDir: args.get("out") ?? "./data/canary/dry-run",
       ...(settleMs !== undefined ? { settleMs } : {}),
       log,
+      signal: dryAc.signal,
     });
     process.exit(worst(reports));
   }
@@ -117,6 +150,9 @@ async function main(): Promise<void> {
   const mode = modeArg as CanaryMode;
   const symbol = args.get("symbol");
   if (mode === "equity" && !symbol) refuse("--symbol is required in equity mode (a cheap, liquid NSE stock with a 20% band)");
+  if (settleMs !== undefined && settleMs < MIN_LIVE_SETTLE_MS) {
+    refuse(`--settle-ms must be ≥ ${MIN_LIVE_SETTLE_MS} for a live run (getOrderBook allows 1 request/s)`);
+  }
   const product = (args.get("product") ?? "DELIVERY").toUpperCase();
   if (product !== "DELIVERY" && product !== "INTRADAY") refuse("--product must be DELIVERY or INTRADAY");
 
@@ -153,17 +189,7 @@ async function main(): Promise<void> {
   });
 
   const ac = new AbortController();
-  let sigints = 0;
-  process.on("SIGINT", () => {
-    sigints += 1;
-    if (sigints === 1) {
-      console.error("[canary] SIGINT — cancelling the canary order and verifying the order book… (Ctrl-C again to force-quit)");
-      ac.abort();
-    } else {
-      console.error("[canary] forced exit — CHECK THE ANGEL ONE ORDER BOOK for a BTCANARY order NOW.");
-      process.exit(130);
-    }
-  });
+  installAbortSignals(ac);
 
   const { rest, captures } = makeCapturingRest({ baseUrl: config.angel.restBaseUrl, apiKey, getJwt: () => s.jwtToken });
   const nfoOffset = num(args.get("nfo-offset-pct"));
@@ -196,11 +222,11 @@ async function main(): Promise<void> {
       signal: ac.signal,
     },
   );
-  process.exit(exitCodeFor(report.outcome.status));
+  process.exit(canaryExitCode(report.outcome.status));
 }
 
 main().catch((e) => {
-  console.error(`[canary] unexpected failure: ${e instanceof Error ? e.message : String(e)}`);
-  console.error("[canary] if an order was placed, CHECK THE ANGEL ONE ORDER BOOK for a BTCANARY order.");
+  safeErr(`[canary] unexpected failure: ${e instanceof Error ? e.message : String(e)}`);
+  safeErr("[canary] if an order was placed, CHECK THE ANGEL ONE ORDER BOOK for a BTCANARY order.");
   process.exit(1);
 });

@@ -29,10 +29,14 @@ export interface RecorderConfig {
   extraTokens: string;
   flushIntervalMs: number;
   bufferMax: number;
-  /** Raw webhook/order-update files are kept this many days. */
+  /** Raw webhook/order-update files are kept this many days (≥ 1). */
   rawRetentionDays: number;
-  /** Tick files are kept this many days; 0 = forever (expired-contract ticks cannot be re-fetched). */
+  /** Tick files are kept this many days (≥ 1; default 180 — the root disk is shared with the DB). */
   tickRetentionDays: number;
+  /** Free-disk floor (GB): below it every recorder stops writing (the trading DB shares the disk). */
+  minFreeGb: number;
+  /** Daily byte cap for webhooks.ndjson. */
+  webhookMaxBytesPerDay: number;
 }
 
 const RECORDER_MODES = new Set(["ltp", "quote", "snap"]);
@@ -54,8 +58,10 @@ export function recorderConfigFromEnv(env: Record<string, string | undefined>): 
     extraTokens: env.RECORDER_EXTRA_TOKENS?.trim() ?? "",
     flushIntervalMs: numberFromEnv(env.RECORDER_FLUSH_INTERVAL_MS, 1000, 50),
     bufferMax: numberFromEnv(env.RECORDER_BUFFER_MAX, 50_000, 100),
-    rawRetentionDays: numberFromEnv(env.RECORDING_RETENTION_DAYS, 30, 0),
-    tickRetentionDays: numberFromEnv(env.TICK_RECORDING_RETENTION_DAYS, 0, 0),
+    rawRetentionDays: numberFromEnv(env.RECORDING_RETENTION_DAYS, 30, 1),
+    tickRetentionDays: numberFromEnv(env.TICK_RECORDING_RETENTION_DAYS, 180, 1),
+    minFreeGb: numberFromEnv(env.RECORDER_MIN_FREE_GB, 10, 1),
+    webhookMaxBytesPerDay: Math.round(numberFromEnv(env.RECORDER_WEBHOOK_MAX_MB_PER_DAY, 20, 1) * 1024 * 1024),
   };
 }
 

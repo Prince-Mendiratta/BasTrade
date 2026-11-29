@@ -45,7 +45,11 @@ const resolver = await loadInstrumentResolver({
 });
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
-const rawRecorder = createRawRecorder(config.recorder, () => [config.webhookSecret]);
+const rawRecorder = createRawRecorder(
+  config.recorder,
+  () => [config.webhookSecret],
+  () => config.webhookSecret,
+);
 
 const wired = wireApp({
   dbPath: config.dbPath,

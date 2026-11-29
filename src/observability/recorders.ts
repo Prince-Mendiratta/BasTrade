@@ -4,9 +4,11 @@
 //   • RawRecorder — redacted webhook bodies + raw order-update messages. index.ts creates it
 //     and hands it to wireApp(), which wraps /webhook and taps the WSOrderUpdates onEvent hook.
 //   • TickRecorder — its own market-data WebSocket, gated on window + today's session.
-// Both register their stats under `recorders` in GET /api/metrics. Retention: raw files are
-// pruned at boot (if outside the window) and daily at 16:00 IST; ticks are kept forever by
-// default (TICK_RECORDING_RETENTION_DAYS=0) because expired-contract ticks cannot be re-fetched.
+// Both register their stats under `recorders` in GET /api/metrics (plus `recorders.disk`).
+// Disk safety (the root disk is shared with the trading DB): a free-disk floor
+// (RECORDER_MIN_FREE_GB, default 10) pauses all recording; finished days are gzipped; retention
+// is 30 days for raw files and 180 days for ticks (nothing is kept forever). Maintenance runs at
+// boot (if outside the window) and daily at 16:00 IST.
 
 import type { Database } from "bun:sqlite";
 import type { RecorderConfig } from "../config.ts";
@@ -18,8 +20,9 @@ import { enabledSubscriptions } from "../bootstrap.ts";
 import { getLogger } from "./logger.ts";
 import { getMetrics } from "./metrics.ts";
 import { msUntilNextIst } from "./maintenance.ts";
-import { DailyNdjsonWriter, istDateOf, pruneRecordings } from "./ndjsonWriter.ts";
-import { RawRecorder } from "./rawRecorder.ts";
+import { DailyNdjsonWriter, compressFinishedDays, istDateOf, pruneRecordings } from "./ndjsonWriter.ts";
+import { RAW_RECORDING_FILES, RawRecorder } from "./rawRecorder.ts";
+import { DiskSpaceGuard, type StatfsFn } from "./diskGuard.ts";
 import {
   TickRecorder,
   isInRecordingWindow,
@@ -80,9 +83,20 @@ export function recorderStreams(deps: RecorderStreamsDeps): RecorderStream[] {
 }
 
 /** The raw recorder for wireApp(); null unless enabled. Secrets are added by wireApp. */
-export function createRawRecorder(cfg: RecorderConfig, secrets: () => readonly (string | null | undefined)[]): RawRecorder | null {
+export function createRawRecorder(
+  cfg: RecorderConfig,
+  secrets: () => readonly (string | null | undefined)[],
+  webhookSecret?: () => string | null | undefined,
+): RawRecorder | null {
   if (!cfg.enabled) return null;
-  return new RawRecorder({ root: cfg.dir, flushIntervalMs: cfg.flushIntervalMs, maxBuffer: cfg.bufferMax, secrets });
+  return new RawRecorder({
+    root: cfg.dir,
+    flushIntervalMs: cfg.flushIntervalMs,
+    maxBuffer: cfg.bufferMax,
+    maxWebhookBytesPerDay: cfg.webhookMaxBytesPerDay,
+    secrets,
+    ...(webhookSecret ? { webhookSecret } : {}),
+  });
 }
 
 export interface StartRecordersDeps {
@@ -97,15 +111,20 @@ export interface StartRecordersDeps {
   /** The raw recorder already passed to wireApp (started here), or null. */
   raw: RawRecorder | null;
   now?: () => Date;
+  /** Injectable for tests (the free-disk floor). */
+  statfs?: StatfsFn;
 }
 
 export interface RecordersHandle {
   ticks: TickRecorder;
   raw: RawRecorder | null;
-  /** Resolves once the boot-time prune has run. */
+  disk: DiskSpaceGuard;
+  /** Resolves once the first disk check and the boot-time maintenance have run. */
   ready: Promise<void>;
   stop(): Promise<void>;
 }
+
+const TICK_FILES = ["ticks.ndjson"] as const;
 
 /** Start the recorders. Returns null (and starts nothing) unless RECORDER_ENABLED. */
 export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null {
@@ -122,12 +141,20 @@ export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null
     window = parseRecordingWindow("09:00-15:45");
   }
 
+  // R2 — free-disk floor shared by every recorder (the trading DB lives on the same disk).
+  const disk = new DiskSpaceGuard({
+    path: cfg.dir,
+    minFreeBytes: cfg.minFreeGb * 1024 ** 3,
+    ...(deps.statfs ? { statfs: deps.statfs } : {}),
+  });
+
   const writer = new DailyNdjsonWriter<TickRecord>({
     root: cfg.dir,
     name: "ticks",
     tsUsOf: (r) => r.recv_ts_us,
     flushIntervalMs: cfg.flushIntervalMs,
     maxBuffer: cfg.bufferMax,
+    canWrite: () => disk.ok(),
   });
   const ticks = new TickRecorder({
     getSession: () => angelSessionRepo.get(deps.db),
@@ -143,50 +170,63 @@ export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null
 
   const metrics = getMetrics();
   metrics.registerRecorder("ticks", () => ticks.stats());
+  metrics.registerRecorder("disk", () => disk.stats());
   if (deps.raw) {
     const raw = deps.raw;
+    raw.setCanWrite(() => disk.ok());
     metrics.registerRecorder("raw", () => raw.stats());
     raw.start();
   }
 
-  function prune(): void {
+  /** Gzip finished days, then apply retention (ticks 180 d, raw 30 d by default). Never throws. */
+  async function maintain(): Promise<void> {
     try {
       const today = istDateOf(now());
+      const gz = await compressFinishedDays({ root: cfg.dir, fileNames: [...TICK_FILES, ...RAW_RECORDING_FILES], today });
       const removed = [
         ...(deps.raw?.prune(cfg.rawRetentionDays, today) ?? []),
-        ...pruneRecordings({ root: cfg.dir, fileNames: ["ticks.ndjson"], retentionDays: cfg.tickRetentionDays, today }),
+        ...pruneRecordings({ root: cfg.dir, fileNames: TICK_FILES, retentionDays: cfg.tickRetentionDays, today }),
       ];
-      if (removed.length > 0) log.info("recordings_pruned", { files: removed.length });
+      if (gz.length > 0 || removed.length > 0) log.info("recordings_maintained", { compressed: gz.length, pruned: removed.length });
     } catch (e) {
-      log.warn("recordings_prune_failed", { message: e instanceof Error ? e.message : String(e) });
+      log.warn("recordings_maintenance_failed", { message: e instanceof Error ? e.message : String(e) });
     }
   }
 
-  let pruneTimer: ReturnType<typeof setTimeout> | null = null;
+  let maintainTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
-  function schedulePrune(): void {
+  function scheduleMaintain(): void {
     if (stopped) return;
-    pruneTimer = setTimeout(() => {
-      prune();
-      schedulePrune();
+    maintainTimer = setTimeout(() => {
+      void maintain().finally(scheduleMaintain);
     }, msUntilNextIst("16:00", now()));
-    (pruneTimer as { unref?: () => void }).unref?.();
+    (maintainTimer as { unref?: () => void }).unref?.();
   }
 
   ticks.start();
-  schedulePrune();
+  scheduleMaintain();
   const ready = (async () => {
-    if (!isInRecordingWindow(now(), window)) prune();
+    await disk.start();
+    if (!isInRecordingWindow(now(), window)) await maintain();
   })();
-  log.info("recorders_started", { dir: cfg.dir, window: cfg.window, mode: cfg.mode, futures: cfg.futUnderlyings });
+  log.info("recorders_started", {
+    dir: cfg.dir,
+    window: cfg.window,
+    mode: cfg.mode,
+    futures: cfg.futUnderlyings,
+    minFreeGb: cfg.minFreeGb,
+    tickRetentionDays: cfg.tickRetentionDays,
+  });
 
   return {
     ticks,
     raw: deps.raw,
+    disk,
     ready,
     async stop(): Promise<void> {
       stopped = true;
-      if (pruneTimer) clearTimeout(pruneTimer);
+      if (maintainTimer) clearTimeout(maintainTimer);
+      disk.stop();
       await Promise.all([ticks.stop(), deps.raw?.stop()]);
     },
   };

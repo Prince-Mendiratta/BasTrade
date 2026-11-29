@@ -296,6 +296,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
     }
     return [session?.jwtToken, session?.feedToken, cfg.angel.apiKey, cfg.angel.clientCode, cfg.angel.mpin, webhookSecret];
   });
+  // T0b review R3 — webhook bodies are stored only when they carry the configured secret.
+  rawRecorder?.addWebhookSecret(() => {
+    try {
+      return settingsRepo.get(db).webhookSecret;
+    } catch {
+      return null;
+    }
+  });
 
   const coreApp = createApp({
     // createApp consumes a Broker port; the RoutingBroker satisfies it (per-symbol
