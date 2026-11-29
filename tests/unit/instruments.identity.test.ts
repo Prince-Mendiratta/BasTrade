@@ -174,10 +174,18 @@ describe("buildResolver.resolveFuture", () => {
     expect(r.resolveFuture("NIFTY", "2026-12-29", 1).tradingsymbol).toBe("NIFTY25JAN27FUT");
   });
 
-  it("skips weekends when counting trading days", () => {
+  it("skips weekends when counting trading days (an injected weekdays-only calendar)", () => {
     // Fri 25 Dec .. Tue 29 Dec: Fri, Mon, Tue = 3 trading days (Sat/Sun skipped).
-    expect(r.resolveFuture("NIFTY", "2026-12-25", 3).tradingsymbol).toBe("NIFTY25JAN27FUT");
-    expect(r.resolveFuture("NIFTY", "2026-12-25", 2).tradingsymbol).toBe("NIFTY29DEC26FUT");
+    // R3b — the DEFAULT is now the NSE calendar (25 Dec is a holiday); weekdays-only is injected.
+    const isTradingDay = (d: string): boolean => ![0, 6].includes(new Date(`${d}T00:00:00Z`).getUTCDay());
+    expect(r.resolveFuture("NIFTY", "2026-12-25", 3, { isTradingDay }).tradingsymbol).toBe("NIFTY25JAN27FUT");
+    expect(r.resolveFuture("NIFTY", "2026-12-25", 2, { isTradingDay }).tradingsymbol).toBe("NIFTY29DEC26FUT");
+  });
+
+  it("R3b — the default counts with the NSE calendar: 25 Dec 2026 is a holiday", () => {
+    // From 24 Dec: Thu 24, Mon 28, Tue 29 = 3 (weekdays-only would say 4).
+    expect(r.resolveFuture("NIFTY", "2026-12-24", 3).tradingsymbol).toBe("NIFTY25JAN27FUT");
+    expect(r.resolveFuture("NIFTY", "2026-12-24", 2).tradingsymbol).toBe("NIFTY29DEC26FUT");
   });
 
   it("accepts a holiday calendar", () => {
