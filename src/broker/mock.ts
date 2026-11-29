@@ -91,6 +91,8 @@ export interface MockOrder {
   instrument?: InstrumentKey;
   /** Wave 2 R1a — the spec's client tag, echoed on the order book and on updates. */
   ordertag?: string;
+  /** R1 review — the broker's placement time, when a clock is set. */
+  placedAtMs?: number;
 }
 
 export class MockBroker implements Broker {
@@ -118,6 +120,7 @@ export class MockBroker implements Broker {
   /** R1b — the cumulative filled quantity of partially filled (still OPEN) orders. */
   private partialFills = new Map<OrderId, number>();
   private failNextModifyError: Error | null = null;
+  private clock: (() => Date) | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
 
@@ -209,6 +212,7 @@ export class MockBroker implements Broker {
     if (spec.limitPrice !== undefined) order.limitPrice = spec.limitPrice;
     if (spec.instrument !== undefined) order.instrument = { exchange: spec.instrument.exchange, token: spec.instrument.token };
     if (spec.ordertag !== undefined) order.ordertag = spec.ordertag;
+    if (this.clock) order.placedAtMs = this.clock().getTime();
     this.orders.push(order);
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
@@ -328,6 +332,7 @@ export class MockBroker implements Broker {
       if (o.triggerPrice !== undefined) out.triggerPrice = o.triggerPrice;
       if (o.limitPrice !== undefined) out.limitPrice = o.limitPrice;
       out.filledQty = o.status === "FILLED" ? o.qty : (this.partialFills.get(o.id) ?? 0);
+      if (o.placedAtMs !== undefined) out.placedAtMs = o.placedAtMs;
       if (o.status === "OPEN" && (this.partialFills.get(o.id) ?? 0) > 0 && o.fillPrice !== undefined) out.avgPrice = o.fillPrice;
       return out;
     });
@@ -442,14 +447,32 @@ export class MockBroker implements Broker {
   }
 
   /** R1b — an order placed by someone else (the operator, the canary): working, untouched by us. */
-  addExternalOrder(o: { id: string; symbol: string; side: OrderSide; qty: number; kind: OrderKind; ordertag?: string; product?: Product }): void {
+  addExternalOrder(o: {
+    id: string;
+    symbol: string;
+    side: OrderSide;
+    qty: number;
+    kind: OrderKind;
+    ordertag?: string;
+    product?: Product;
+    triggerPrice?: number;
+    limitPrice?: number;
+  }): void {
     const purpose: OrderPurpose = o.kind.startsWith("STOPLOSS") ? "stop" : o.kind === "LIMIT" ? "target" : "entry";
     const order: MockOrder = {
       id: o.id, type: o.kind.startsWith("STOPLOSS") ? "STOP_LOSS" : o.kind === "LIMIT" ? "TARGET" : o.side === "BUY" ? "MARKET_BUY" : "MARKET_SELL",
       symbol: o.symbol, qty: o.qty, product: o.product ?? "MIS", status: "OPEN", purpose, side: o.side, kind: o.kind,
     };
     if (o.ordertag !== undefined) order.ordertag = o.ordertag;
+    if (o.triggerPrice !== undefined) order.triggerPrice = o.triggerPrice;
+    if (o.limitPrice !== undefined) order.limitPrice = o.limitPrice;
+    if (this.clock) order.placedAtMs = this.clock().getTime();
     this.orders.push(order);
+  }
+
+  /** R1 review — stamp orders with a broker placement time (as Angel's book reports one). */
+  setClock(clock: (() => Date) | null): void {
+    this.clock = clock;
   }
 
   /** R1b — an execution we did not place (a manual square-off, an RMS exit). */

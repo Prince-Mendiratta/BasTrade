@@ -9,7 +9,7 @@
 //     holds the position, resolve leftover intents, protect_failed settlement from the trade
 //     book, stop re-logging a stale protect_failed, orphan orders / positions.
 
-import { describe, it, expect, beforeEach } from "bun:test";
+import { describe, it, expect, afterEach, beforeEach } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
@@ -25,6 +25,10 @@ import {
   symbolsRepo,
 } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
+import { checkMockExitQty } from "../helpers/invariants.ts";
+
+// R1 follow-up review: I7 (no working exit can close more than is held) after EVERY test.
+afterEach(() => expect(checkMockExitQty(db, broker)).toEqual([]));
 
 const NOW = new Date("2026-11-30T05:30:00.000Z"); // Mon 11:00 IST
 const TODAY = "2026-11-30";

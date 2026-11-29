@@ -21,6 +21,7 @@
 //   LOW tracing in the supervisor and the webhook cannot change an outcome
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import { afterEach } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
@@ -34,6 +35,10 @@ import { runWithTrace } from "../../src/observability/traceContext.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { auditRepo, dayStateRepo, ordersRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
+import { checkMockExitQty } from "../helpers/invariants.ts";
+
+// R1 follow-up review: I7 (no working exit can close more than is held) after EVERY test.
+afterEach(() => expect(checkMockExitQty(db, broker)).toEqual([]));
 
 const NOW = new Date("2026-11-30T04:30:00.000Z");
 const INTENT: OrderIntent = { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" };

@@ -223,6 +223,8 @@ export interface BrokerOrder {
   limitPrice?: number;
   /** Wave 2 R1b — cumulative executed quantity (filledshares), when reported. */
   filledQty?: number;
+  /** R1 review — when the broker accepted the order (epoch ms), when reported. */
+  placedAtMs?: number;
 }
 
 /**

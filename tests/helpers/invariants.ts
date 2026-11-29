@@ -115,22 +115,28 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
 }
 
 /**
- * I7 for MockBroker-based tests: for every open live position, each of its WORKING exit legs can
- * close at most what is still held (held = filled entry − executed exit legs).
+ * I7 for MockBroker-based tests (the OCO-slot model of the central exit-capacity guard): for every
+ * open / pending position, Σ unfilled working STOP qty + Σ flatten ≤ held, and the same for TARGETs
+ * (one stop + one target may coexist as an OCO pair; a flatten consumes both slots).
  */
 export function checkMockExitQty(db: Database, broker: import("../../src/broker/mock.ts").MockBroker): string[] {
   const v: string[] = [];
-  const open = db.query<{ id: number; qty: number }, []>("SELECT id, qty FROM positions WHERE status = 'open'").all();
-  for (const p of open) {
+  const rows = db.query<{ id: number; qty: number; status: string }, []>("SELECT id, qty, status FROM positions WHERE status IN ('open','pending')").all();
+  for (const p of rows) {
     const exited = ordersRepo.listForPosition(db, p.id).reduce((n, i) => n + (i.role === "E" ? 0 : i.filledQty), 0);
-    const held = p.qty - exited;
+    const held = (p.status === "open" ? p.qty : 0) - exited;
+    const slot = { S: 0, T: 0, F: 0 };
     for (const o of broker.getOrders()) {
       if (o.status !== "OPEN" || o.purpose === "entry" || !o.ordertag) continue;
       const t = parseOrdertag(o.ordertag);
-      if (!t || t.seq !== p.id) continue;
+      if (!t || t.seq !== p.id || t.role === "E" || t.role === "X") continue;
       const left = o.qty - broker.filledOf(o.id);
-      if (left > held) v.push(`I7: ${o.id} (${o.purpose}) can close ${left}, held ${held}`);
+      if (t.role === "S") slot.S += left;
+      else if (t.role === "T") slot.T += left;
+      else slot.F += left;
     }
+    if (slot.S + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} stop slot ${slot.S} + flatten ${slot.F} > held ${held}`);
+    if (slot.T + slot.F > Math.max(held, 0)) v.push(`I7: position ${p.id} target slot ${slot.T} + flatten ${slot.F} > held ${held}`);
   }
   return v;
 }

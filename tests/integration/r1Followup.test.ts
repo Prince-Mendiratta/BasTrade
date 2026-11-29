@@ -6,7 +6,8 @@
 //   3. Partial exits: when the TARGET cannot be shrunk (a partial stop fill), it is cancelled and
 //      RE-PLACED at the remaining quantity (attempt bumped), like the stop.
 
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, afterEach } from "bun:test";
+import { checkMockExitQty } from "../helpers/invariants.ts";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { OrderManager } from "../../src/execution/orderManager.ts";
@@ -15,6 +16,12 @@ import type { OrderIntent } from "../../src/engine/types.ts";
 
 const NOW = new Date("2026-11-30T05:30:00.000Z");
 const INTENT: OrderIntent = { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" };
+
+const built: { db: ReturnType<typeof openDb>; broker: MockBroker }[] = [];
+// R1 follow-up review: I7 after every test.
+afterEach(() => {
+  for (const b of built.splice(0)) expect(checkMockExitQty(b.db, b.broker)).toEqual([]);
+});
 
 function build() {
   const db = openDb(":memory:");
@@ -26,6 +33,7 @@ function build() {
     unknownLookup: { sleep: async (ms) => void slept.push(ms), ordertagEchoVerified: true },
   });
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
+  built.push({ db, broker });
   return { db, broker, mgr, slept };
 }
 
