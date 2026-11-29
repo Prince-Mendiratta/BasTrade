@@ -1,0 +1,3 @@
+2026-06-10: signals=2 trades=2 gross=300.000000 net=258.991115
+2026-06-11: signals=2 trades=1 gross=-100.000000 net=-127.001356
+2026-06-12: signals=1 trades=1 gross=-45.000000 net=-72.204230

@@ -1,0 +1,152 @@
+{
+  "date": "2026-06-10..2026-06-12",
+  "symbols": [
+    "GOLDEQ"
+  ],
+  "bastrade": {
+    "taken": 4,
+    "skipped": 1,
+    "skipReasonCounts": {
+      "stopped_out_today": 1
+    },
+    "trades": [
+      {
+        "symbol": "GOLDEQ",
+        "side": "LONG",
+        "entryTime": "2026-06-10T10:00:00+05:30",
+        "entryPrice": 1000,
+        "exitTime": "2026-06-10T11:00:00+05:30",
+        "exitPrice": 1020,
+        "exitReason": "target",
+        "qty": 10,
+        "pnl": 200,
+        "cost": 27.441577364000004,
+        "netPnl": 172.558422636
+      },
+      {
+        "symbol": "GOLDEQ",
+        "side": "SHORT",
+        "entryTime": "2026-06-10T12:00:00+05:30",
+        "entryPrice": 500,
+        "exitTime": "2026-06-10T12:30:00+05:30",
+        "exitPrice": 490,
+        "exitReason": "target",
+        "qty": 10,
+        "pnl": 100,
+        "cost": 13.567307717999999,
+        "netPnl": 86.432692282
+      },
+      {
+        "symbol": "GOLDEQ",
+        "side": "LONG",
+        "entryTime": "2026-06-11T10:30:00+05:30",
+        "entryPrice": 1000,
+        "exitTime": "2026-06-11T10:45:00+05:30",
+        "exitPrice": 990,
+        "exitReason": "stop_loss",
+        "qty": 10,
+        "pnl": -100,
+        "cost": 27.001355918,
+        "netPnl": -127.001355918
+      },
+      {
+        "symbol": "GOLDEQ",
+        "side": "SHORT",
+        "entryTime": "2026-06-12T10:00:00+05:30",
+        "entryPrice": 1000,
+        "exitTime": "2026-06-12T15:15:00+05:30",
+        "exitPrice": 1004.5,
+        "exitReason": "eod",
+        "qty": 10,
+        "pnl": -45,
+        "cost": 27.2042296169,
+        "netPnl": -72.2042296169
+      }
+    ],
+    "netPnl": 155,
+    "wins": 2,
+    "losses": 2,
+    "breakeven": 0,
+    "winRate": 0.5,
+    "totalCosts": 95.2144706169,
+    "netPnlAfterCosts": 59.7855293831,
+    "netWins": 2,
+    "netWinRate": 0.5,
+    "maxDrawdown": 145,
+    "exitReasonCounts": {
+      "target": 2,
+      "stop_loss": 1,
+      "eod": 1
+    },
+    "halted": false,
+    "bySide": {
+      "long": {
+        "trades": 2,
+        "wins": 1,
+        "losses": 1,
+        "breakeven": 0,
+        "winRate": 0.5,
+        "grossPnl": 100,
+        "costs": 54.442933282000006,
+        "netPnl": 45.557066717999994,
+        "netWins": 1,
+        "netWinRate": 0.5
+      },
+      "short": {
+        "trades": 2,
+        "wins": 1,
+        "losses": 1,
+        "breakeven": 0,
+        "winRate": 0.5,
+        "grossPnl": 55,
+        "costs": 40.7715373349,
+        "netPnl": 14.228462665099997,
+        "netWins": 1,
+        "netWinRate": 0.5
+      },
+      "total": {
+        "trades": 4,
+        "wins": 2,
+        "losses": 2,
+        "breakeven": 0,
+        "winRate": 0.5,
+        "grossPnl": 155,
+        "costs": 95.2144706169,
+        "netPnl": 59.7855293831,
+        "netWins": 2,
+        "netWinRate": 0.5
+      }
+    }
+  },
+  "strategy": {
+    "tradeCount": 5,
+    "netPnl": 50,
+    "wins": 3,
+    "losses": 2,
+    "breakeven": 0,
+    "winRate": 0.6,
+    "maxDrawdown": 150,
+    "bySide": {
+      "long": {
+        "trades": 3,
+        "netPnl": 50,
+        "wins": 2,
+        "losses": 1,
+        "breakeven": 0,
+        "winRate": 0.6666666666666666
+      },
+      "short": {
+        "trades": 2,
+        "netPnl": 0,
+        "wins": 1,
+        "losses": 1,
+        "breakeven": 0,
+        "winRate": 0.5
+      }
+    }
+  },
+  "shortsDropped": 0,
+  "deltaNetPnl": 105,
+  "maxDailyLoss": 10000,
+  "sides": "both"
+}
