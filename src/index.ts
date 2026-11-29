@@ -86,13 +86,19 @@ let recorders: ReturnType<typeof startRecorders> = null;
 let obsMaintenance: ReturnType<typeof startObservabilityMaintenance> | null = null;
 let poller: OrderPoller | null = null;
 // Periodic supervisor — long-tail safety net for silent drifts (broker-side cancels, RMS
-// square-off, missed push messages); each tick also drives PaperBroker.runEodSquareOff.
+// square-off, missed push messages); each tick also drives the R3b end-of-day square-off watchdog
+// (live + paper; its first run at boot is the catch-up).
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
-    // paper EOD square-off below (which needs no Angel session) still runs pre-login.
+    // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
+    // pages P1 squareoff_no_session instead of placing orders).
     const outcome = await wired.reconcileOnce();
-    await wired.paper.runEodSquareOff(new Date());
+    try {
+      await wired.squareOffOnce();
+    } catch (e) {
+      log.error("squareoff_error", { message: safeMsg(e) });
+    }
     return outcome;
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.

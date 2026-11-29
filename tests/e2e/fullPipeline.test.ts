@@ -216,6 +216,9 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const wired = wireApp({
       // The post-canary world: Angel's ordertag echo is verified, so the live lane is open.
       ordertagEcho: { required: true, verified: true },
+      // R3b — the fixture clock (23 May 2026) is a SATURDAY; the NSE calendar gate would skip
+      // every alert as outside_hours. This e2e is about the pipeline, not the calendar.
+      isTradingDay: () => true,
       dbPath: ":memory:",
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
       angel: {
@@ -400,6 +403,9 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const wired = wireApp({
       // The post-canary world: Angel's ordertag echo is verified, so the live lane is open.
       ordertagEcho: { required: true, verified: true },
+      // R3b — the fixture clock (23 May 2026) is a SATURDAY; the NSE calendar gate would skip
+      // every alert as outside_hours. This e2e is about the pipeline, not the calendar.
+      isTradingDay: () => true,
       dbPath: ":memory:",
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
       angel: {

@@ -35,6 +35,8 @@ import { angelSessionRepo } from "./store/repositories.ts";
 import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
+import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
+import { nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -102,6 +104,11 @@ export interface WireConfig {
   rest?: { orderTimeoutMs?: number; readTimeoutMs?: number; readMinIntervalMs?: number };
   /** TEST-ONLY — crash points for the drills (see AppDeps.faults). */
   faults?: (point: string) => void;
+  // ── Wave 2 R3b ──
+  /** The NSE calendar (default: the shared one — built-in holidays + NSE_HOLIDAYS). */
+  calendar?: TradingCalendar;
+  /** Override the alert worker's trading-day test (default: `calendar.isTradingDay`). */
+  isTradingDay?: (istDate: string) => boolean;
 }
 
 export interface WiredApp {
@@ -152,6 +159,12 @@ export interface WiredApp {
   ensureLiveEntriesReady: () => Promise<LiveReadiness>;
   /** Wave 2 R2 — close every LTP feed this app connected (the SIGTERM drain). Idempotent. */
   shutdownLtpFeeds: () => void;
+  /**
+   * Wave 2 R3b — our own end-of-day square-off (live + paper, the NSE calendar). index.ts runs it
+   * on every supervisor-loop tick (boot = the catch-up), replacing PaperBroker.runEodSquareOff.
+   */
+  squareOff: SquareOffWatchdog;
+  squareOffOnce: () => Promise<SquareOffReport>;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -258,8 +271,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
     tagSequenceVerified = true;
     return { ready: true };
   }
-  // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
-  const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
+  // The supervisor obeys this window (read-only outside it): 09:15–15:30 IST on an NSE trading day
+  // (R3b: the shared calendar — built-in holidays + NSE_HOLIDAYS).
+  const calendar = cfg.calendar ?? nseCalendar();
+  const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays, calendar);
 
   /** R2 — every feed connected, so the drain can close them (R16: the feed was never closed). */
   const ltpFeeds = new Set<LtpFeed>();
@@ -393,8 +408,23 @@ export function wireApp(cfg: WireConfig): WiredApp {
     ...(cfg.faults ? { faults: cfg.faults } : {}),
     // R2 review L4 — the listen-first boot's resolver is deferred: no login until it is loaded.
     ...(cfg.resolver instanceof DeferredResolver ? { bootReady: () => (cfg.resolver as DeferredResolver).isReady() } : {}),
+    // R3b — no entries on a non-trading IST day (the NSE calendar).
+    isTradingDay: cfg.isTradingDay ?? ((d: string) => calendar.isTradingDay(d)),
   });
   const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
+
+  // ── Wave 2 R3b — the end-of-day square-off watchdog (both lanes, the app's order manager so
+  //    it shares the per-position locks). Live orders need TODAY's Angel session.
+  const squareOff = new SquareOffWatchdog({
+    db,
+    orderManager: coreApp.orderManager,
+    now,
+    calendar,
+    liveReady: () => {
+      const session = angelSessionRepo.get(db);
+      return !!session && isTodayIst(session.generatedAt, now());
+    },
+  });
 
   return {
     app,
@@ -442,6 +472,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },
+    squareOff,
+    squareOffOnce: () => squareOff.tick(),
     shutdownLtpFeeds: () => {
       for (const f of ltpFeeds) {
         try {
