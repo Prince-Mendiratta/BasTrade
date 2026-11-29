@@ -51,7 +51,13 @@ describe("FUT happy path", () => {
   });
 
   it("qty = lots × lotSize; symbolConfig.qty is ignored for FUT", () => {
-    const o = placed(runFut({ config: { lots: 3, qty: 999 }, settings: { maxRiskPerTrade: 60_000, futLeverageCap: 6 }, open: [] }));
+    // 3 lots: margin 5.7L, notional 50.1L, ₹50,115 at the stop — the limits are raised to fit.
+    const o = placed(
+      runFut({
+        config: { lots: 3, qty: 999 },
+        settings: { futMarginBudget: 600_000, maxRiskPerTrade: 60_000, maxDailyLoss: 60_000, futLeverageCap: 6 },
+      }),
+    );
     expect(o.qty).toBe(195);
     expect(o.lots).toBe(3);
   });
@@ -280,7 +286,9 @@ describe("hours: FUT last entry and the expiry-day cut-off", () => {
   });
 
   it("futLastEntry is inclusive", () => {
-    expect(runFut({ market: { now: ist("15:00") } }).type).toBe("PLACE");
+    // The margin figure must be fresh at 15:00 too (the base fixture fetched it at 09:59).
+    const d = runFut({ market: { now: ist("15:00") }, instrument: { marginAsOf: ist("14:59").getTime() } });
+    expect(d.type).toBe("PLACE");
   });
 
   it("the FUT window never extends past tradingEnd", () => {
