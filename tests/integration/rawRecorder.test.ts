@@ -164,6 +164,16 @@ describe("webhook body recorder", () => {
     expect(rec.stats().orderUpdates.buffered).toBe(2_100); // order updates keep the larger cap
   });
 
+  it("the daily cap counts BYTES, not UTF-16 characters (N3)", async () => {
+    const rec = new RawRecorder({ root, flushIntervalMs: 0, maxWebhookBytesPerDay: 2000, webhookSecret: () => WEBHOOK_SECRET });
+    const t = nowUs();
+    // "₹" is 3 bytes in UTF-8 but 1 UTF-16 unit: a length-based cap would overshoot ~2×.
+    for (let i = 0; i < 40; i += 1) rec.recordWebhook({ recvTsUs: t, body: `{"secret":"${WEBHOOK_SECRET}","note":"${"₹".repeat(20)}"}`, status: 200 });
+    await rec.flush();
+    expect(Buffer.byteLength(readFileSync(todayFile("webhooks")))).toBeLessThanOrEqual(2000);
+    expect(rec.stats().webhookCapDropped).toBeGreaterThan(0);
+  });
+
   it("caps webhook bytes per IST day: beyond the cap lines are dropped and counted", async () => {
     const rec = new RawRecorder({ root, flushIntervalMs: 0, maxWebhookBytesPerDay: 1000, webhookSecret: () => WEBHOOK_SECRET });
     const t = nowUs();

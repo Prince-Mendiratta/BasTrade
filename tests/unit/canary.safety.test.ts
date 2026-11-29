@@ -245,6 +245,59 @@ describe("C5 (extra) — a fresh quote before the modify", () => {
   });
 });
 
+// Re-review M1 — the place call threw (Angel may still have accepted it), so there is no
+// orderId; if nothing of ours is visible even after a re-read, the run must say UNKNOWN (exit 3),
+// never "error" (exit 1).
+describe("M1 — ambiguous place, nothing visible", () => {
+  const TAG = "BTCANARYE1130103000"; // makeCanaryTag("equity", NOW)
+
+  it("place throws and the book stays empty → re-read once, then open_order_remaining / -1 / exit 3", async () => {
+    const h = harness({
+      place: () => {
+        throw new Error("socket hang up");
+      },
+      book: () => [],
+    });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("open_order_remaining");
+    expect(r.outcome.openCanaryOrdersRemaining).toBe(-1);
+    expect(canaryExitCode(r.outcome.status)).toBe(3);
+    // preflight + final + the re-read after settleMs
+    expect(h.calls.filter((c) => c === "getOrderBook")).toHaveLength(3);
+    expect(r.steps.map((x) => x.name)).toContain("orderbook_final_reread");
+    expect(h.lines.join("\n")).toMatch(/UNKNOWN|cannot be confirmed|check the Angel One order book/i);
+  });
+
+  it("place throws but the re-read finds our tagged order → it is cancelled by its id and verified", async () => {
+    const h = harness({
+      place: () => {
+        throw new Error("socket hang up");
+      },
+      book: (n, calls) =>
+        n <= 2 ? [] : [{ orderid: "O9", ordertag: TAG, orderstatus: calls.includes("cancelOrder") ? "cancelled" : "open", filledshares: "0" }],
+    });
+    const r = await h.run();
+    expect(h.bodies.filter((b) => b.path === "cancelOrder").map((b) => b.body.orderid)).toEqual(["O9"]);
+    expect(r.orderId).toBe("O9");
+    expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
+    expect(r.outcome.status).toBe("error"); // the place error stands; nothing is left open
+  });
+});
+
+// Re-review N1 — the abort names the signal that caused it.
+describe("N1 — the abort reason names the signal", () => {
+  for (const sig of ["SIGHUP", "SIGTERM", "SIGINT"]) {
+    it(`${sig}`, async () => {
+      let h: ReturnType<typeof harness>;
+      h = harness({ onPlace: () => h.ac.abort(sig), book: (_n, calls) => (calls.includes("cancelOrder") ? [open({ orderstatus: "cancelled" })] : [open()]) });
+      const r = await h.run();
+      expect(r.outcome.status).toBe("aborted");
+      expect(r.outcome.errors.join(" ")).toContain(sig);
+      if (sig !== "SIGINT") expect(r.outcome.errors.join(" ")).not.toContain("SIGINT");
+    });
+  }
+});
+
 describe("C6 — live runs need --settle-ms ≥ 1000 (order book is 1 req/s)", () => {
   it("refuses a live run with settleMs 500 before any REST call", async () => {
     const h = harness({}, { settleMs: 500 });

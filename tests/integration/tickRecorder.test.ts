@@ -336,5 +336,22 @@ describe("TickRecorder", () => {
     await Bun.sleep(120);
     expect(r.stats().backoffAttempt).toBe(0);
   });
+
+  // Re-review N4 — no tick socket while the disk guard is closed.
+  it("does not connect while canConnect() is false (disk floor), and connects once it is true", async () => {
+    let diskOk = false;
+    const r = make({ canConnect: () => diskOk });
+    r.start();
+    await Bun.sleep(60);
+    expect(mock.connections).toBe(0);
+    expect(r.stats().idleReason).toBe("disk_low");
+    diskOk = true;
+    r.check();
+    await waitFor(() => r.stats().state === "open");
+    diskOk = false;
+    r.check();
+    expect(r.stats().state).toBe("idle");
+    expect(r.stats().idleReason).toBe("disk_low");
+  });
 });
 

@@ -269,6 +269,7 @@ describe("scripts/live-canary.ts CLI", () => {
       expect(code).toBe(130);
       expect(stderr).toContain(sig);
       expect(text).toContain("equity: aborted");
+      expect(text).toContain(`aborted (${sig})`); // N1 — names the actual signal
       expect(text).toContain("open canary orders remaining: 0");
       expect(text).not.toContain("modified");
     }, 30_000);
