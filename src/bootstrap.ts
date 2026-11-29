@@ -297,6 +297,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // A session row from an earlier IST day: its JWT is dead — live orders would be rejected.
     // (Earlier day only: a generatedAt AHEAD of the injected clock — wall-clock stamp vs a test clock — is not stale.)
     if (isEarlierIstDay(session.generatedAt, now())) return { ready: false, reason: "session_stale" };
+    // R3a — a session error was seen and its re-mint is running / owed: hold, do not send.
+    if (!sessionManager.isUsable() && sessionManager.isValidToday()) return { ready: false, reason: "session_reminting" };
     // R3a — the feeds: the fills must be heard (order-update socket open, or the poller) and the price
     // must be fresh (a tick for THIS symbol within liveFreshTickMs). In-memory checks only.
     if (cfg.feeds?.liveReadiness) {

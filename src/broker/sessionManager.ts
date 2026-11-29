@@ -115,6 +115,14 @@ export class SessionManager {
     return this.current() !== null;
   }
 
+  /**
+   * Valid today AND not being replaced: no re-mint in flight and none owed (a failed / refused one).
+   * The live-entry readiness requires it, so no new entry is sent with a token known to be dead.
+   */
+  isUsable(): boolean {
+    return this.inflight === null && !this.remintOwed && this.isValidToday();
+  }
+
   /** The JWT to send: today's, else "" (an earlier day's token is dead — never sent). */
   jwt(): string {
     return this.current()?.jwtToken ?? "";
