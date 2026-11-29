@@ -66,6 +66,25 @@ const pos = (symbol: string, side?: "LONG" | "SHORT"): OpenPosition => ({
   ...(side ? { side } : {}),
 });
 
+function futRow(over: Partial<OpenPosition> = {}): OpenPosition {
+  return {
+    symbol: "NIFTY1!",
+    qty: 65,
+    entryPrice: 25_600,
+    slPrice: 25_344,
+    targetPrice: 26_112,
+    product: "MIS",
+    openedAt: at("2026-05-23T04:00:00Z"),
+    side: "LONG",
+    underlying: "NIFTY",
+    kind: "FUT",
+    lotSize: 65,
+    capitalCharge: 190_000,
+    riskAtStop: 16_640,
+    ...over,
+  };
+}
+
 type Case = {
   name: string;
   signal?: Partial<Signal>;
@@ -115,6 +134,15 @@ const cases: Case[] = [
   { name: "capital exact fit", day: { deployedCapital: 75_000 } },
   { name: "insufficient capital", day: { deployedCapital: 75_001 } },
   { name: "paper capital via settings swap", settings: { totalCapital: 24_999 } },
+  // Review gap — EQ decisions with F2-shaped open rows present.
+  { name: "open FUT row present (other underlying)", open: [futRow()] },
+  { name: "open FUT row fills the cap", open: [futRow(), pos("TCS")] },
+  { name: "open FUT row with underlying = this symbol", open: [futRow({ underlying: "RELIANCE" })] },
+  { name: "stray underlying on an EQ position", open: [{ ...pos("RELIANCE-BE"), underlying: "RELIANCE" }] },
+  { name: "stray underlying = another symbol", open: [{ ...pos("RELIANCE"), underlying: "TCS" }] },
+  { name: "stray kind/charges on an EQ position", open: [{ ...pos("TCS"), kind: "EQ", capitalCharge: NaN, riskAtStop: NaN }] },
+  { name: "NaN capital stays legacy for EQ", settings: { totalCapital: NaN } },
+  { name: "NaN deployed stays legacy for EQ", day: { deployedCapital: NaN } },
 ];
 
 function args(c: Case) {

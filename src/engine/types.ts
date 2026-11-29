@@ -186,6 +186,11 @@ export interface FuturesRiskSettings {
   futOvernightGapPct?: number;
   /** Max age of InstrumentContext.marginPerLot in seconds. Absent = 600. */
   futMarginMaxAgeS?: number;
+  /**
+   * bandRef spot / chart_contract only: max |traded LTP − reference LTP| as % of the reference
+   * (a sanity bound on the traded tick, which sizes the trade). Absent = 2 (NSE's LPP band).
+   */
+  futMaxBasisPct?: number;
 }
 
 /** What `decide()` reads: the persisted settings plus the (optional) futures risk settings. */
