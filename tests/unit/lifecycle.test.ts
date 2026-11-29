@@ -34,7 +34,7 @@ describe("listenFirstBoot", () => {
     expect(steps).toEqual(["listen", "recover:start", "recover:end", "worker"]);
   });
 
-  it("a non-fatal recovery error is logged and survived: the worker still starts", async () => {
+  it("review L1 — an UNEXPECTED throw out of recovery is fatal: the worker never starts with the safety steps skipped", async () => {
     const steps: string[] = [];
     const out = await listenFirstBoot({
       listen: () => steps.push("listen"),
@@ -42,10 +42,11 @@ describe("listenFirstBoot", () => {
         throw new Error("reconcile failed");
       },
       startWorker: () => steps.push("worker"),
+      onFatal: () => void steps.push("fatal"),
       log: quiet,
     });
-    expect(out).toBe("ready");
-    expect(steps).toEqual(["listen", "worker"]);
+    expect(out).toBe("fatal");
+    expect(steps).toEqual(["listen", "fatal"]);
   });
 
   it("a FATAL recovery error never starts the worker and hands over to onFatal (drain + exit 1)", async () => {
