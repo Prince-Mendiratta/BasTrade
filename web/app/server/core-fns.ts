@@ -4,6 +4,12 @@
 // They run ONLY on the app's server (createServerFn): the browser invokes them as
 // RPC, so the core's password + session cookie never reach the client bundle.
 //
+// SECURITY: a server function is a directly callable RPC endpoint — the _authed
+// route guard only protects navigation. EVERY handler here (reads included) runs
+// `await requireOperatorSession()` as its FIRST statement. The only server fn
+// callable without a session is fetchSession (lib/auth/guard.ts), which reports
+// whether one exists. server-tests/server-fn-auth.test.ts enforces this.
+//
 // The shaping/validation logic lives in core-data.ts (unit-tested against a
 // mocked core-client); these wrappers are intentionally thin so there is nothing
 // here that needs the TanStack Start runtime to be exercised in a unit test.
@@ -54,17 +60,20 @@ import {
   type CapitalConfirmInput,
 } from "./core-mutations";
 
-export const getStatus = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreStatus> => fetchStatus(getCoreClient()),
-);
+export const getStatus = createServerFn({ method: "GET" }).handler(async (): Promise<CoreStatus> => {
+  await requireOperatorSession();
+  return fetchStatus(getCoreClient());
+});
 
-export const getSymbols = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreSymbol[]> => fetchSymbols(getCoreClient()),
-);
+export const getSymbols = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSymbol[]> => {
+  await requireOperatorSession();
+  return fetchSymbols(getCoreClient());
+});
 
-export const getPositions = createServerFn({ method: "GET" }).handler(
-  (): Promise<CorePositions> => fetchPositions(getCoreClient()),
-);
+export const getPositions = createServerFn({ method: "GET" }).handler(async (): Promise<CorePositions> => {
+  await requireOperatorSession();
+  return fetchPositions(getCoreClient());
+});
 
 /**
  * Activity log. Accepts a validated `{ limit }` so the limit the query key is built
@@ -80,11 +89,15 @@ export const getLog = createServerFn({ method: "GET" })
     const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 100;
     return { limit: Math.min(500, Math.max(1, n)) };
   })
-  .handler(({ data }): Promise<CoreLogEntry[]> => fetchLog(getCoreClient(), data.limit));
+  .handler(async ({ data }): Promise<CoreLogEntry[]> => {
+    await requireOperatorSession();
+    return fetchLog(getCoreClient(), data.limit);
+  });
 
-export const getSettings = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreSettings> => fetchSettings(getCoreClient()),
-);
+export const getSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSettings> => {
+  await requireOperatorSession();
+  return fetchSettings(getCoreClient());
+});
 
 // ── reports ──────────────────────────────────────────────────────────────────
 // Validate the inbound filter object so the only thing that reaches the core
@@ -114,11 +127,17 @@ function asReportFilters(input: unknown): ReportFilters {
 
 export const getSystemReport = createServerFn({ method: "GET" })
   .validator(asReportFilters)
-  .handler(({ data }): Promise<CoreSystemReport> => fetchSystemReport(getCoreClient(), data));
+  .handler(async ({ data }): Promise<CoreSystemReport> => {
+    await requireOperatorSession();
+    return fetchSystemReport(getCoreClient(), data);
+  });
 
 export const getStrategyReport = createServerFn({ method: "GET" })
   .validator(asReportFilters)
-  .handler(({ data }): Promise<CoreStrategyReport> => fetchStrategyReport(getCoreClient(), data));
+  .handler(async ({ data }): Promise<CoreStrategyReport> => {
+    await requireOperatorSession();
+    return fetchStrategyReport(getCoreClient(), data);
+  });
 
 /** Stream the core's CSV export for a report kind. Returns the raw CSV text. */
 export const getReportCsv = createServerFn({ method: "GET" })
@@ -127,7 +146,10 @@ export const getReportCsv = createServerFn({ method: "GET" })
     const kind = o.kind === "strategy" ? "strategy" : "system";
     return { kind, filters: asReportFilters(o.filters) };
   })
-  .handler(({ data }): Promise<string> => fetchReportCsv(getCoreClient(), data.kind, data.filters));
+  .handler(async ({ data }): Promise<string> => {
+    await requireOperatorSession();
+    return fetchReportCsv(getCoreClient(), data.kind, data.filters);
+  });
 
 // ── traces + latency (v2 Batch D) ───────────────────────────────────────────────
 // Trace attrs carry order ids and prices, so these reads verify the operator's

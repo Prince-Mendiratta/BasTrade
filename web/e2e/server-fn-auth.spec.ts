@@ -1,6 +1,8 @@
 // Security: server functions are directly callable RPC endpoints. Replaying the
 // exact RPC requests a signed-in page makes (same URL, same framework headers)
 // WITHOUT the session cookie must be rejected and return none of the data.
+// Note: TanStack Start returns HTTP 200 for a thrown server-fn error (the error
+// is serialised in the body), so the assertions are on the body, not the status.
 // Runs against the MOCK core only (e2e/mock-core.mjs on the e2e ports).
 
 import { test, expect, request as playwrightRequest, type Page } from "@playwright/test";
@@ -78,13 +80,23 @@ test.describe("server functions without a session", () => {
     expect(await authed.text()).toContain("SBIN");
 
     // Replay every read with NO cookies at all.
-    const anon = await playwrightRequest.newContext({ baseURL: APP_URL });
+    // An explicitly EMPTY storage state: inside the test runner, newContext()
+    // otherwise inherits the project's storageState (the operator's cookie).
+    const anon = await playwrightRequest.newContext({
+      baseURL: APP_URL,
+      storageState: { cookies: [], origins: [] },
+    });
     try {
+      expect((await anon.storageState()).cookies, "the anonymous context must carry no cookies").toEqual([]);
       for (const c of reads) {
         const res = await anon.get(c.url, { headers: c.headers });
         const body = await res.text();
-        expect(res.ok(), `${c.name} answered ${res.status()} without a session`).toBe(false);
-        expect(body, `${c.name} did not say unauthorized`).toMatch(/unauthorized/i);
+        // TanStack Start answers a thrown server-fn error as HTTP 200 with a
+        // serialised { result: undefined, error } body, so assert on the body:
+        // the error must be "unauthorized" and none of the data may be present.
+        expect(body, `${c.name} did not reject as unauthorized (status ${res.status()})`).toMatch(
+          /"message":\{[^}]*"s":"unauthorized"\}/,
+        );
         for (const marker of SECRET_DATA) {
           expect(body, `${c.name} leaked "${marker}" without a session`).not.toContain(marker);
         }
