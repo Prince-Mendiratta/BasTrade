@@ -55,6 +55,8 @@ export class MockSmartApi {
   /** R3b review H1 — cancels Angel only ACKNOWLEDGES: the order stays working ("cancel pending"). */
   private cancelPendingFor: ((o: MockOrder) => boolean) | null = null;
   readonly pendingCancels = new Set<string>();
+  /** R3b nit N2 — an order-book outage: getOrderBook answers HTTP 503 while true. */
+  bookDown = false;
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -177,6 +179,7 @@ export class MockSmartApi {
         return ok({ orderid: o.orderid });
       }
       case "getOrderBook":
+        if (this.bookDown) return new Response("order book unavailable", { status: 503 });
         return ok(
           this.orders.map((o) => ({
             orderid: o.orderid, ordertag: o.ordertag,

@@ -164,3 +164,14 @@ describe("EOD settings — the alert worker refuses entries on a non-trading day
     db.close();
   });
 });
+
+describe("R3b nit N3 — one end-of-day order check for the API and the futures CLI", () => {
+  it("validateEodOrder: lastEntryTime < squareOffTime; futLastEntry ≤ futSquareOffTime; both square-offs on/after 09:15", async () => {
+    const { validateEodOrder } = await import("../../src/execution/eodTimes.ts");
+    expect(validateEodOrder({ lastEntryTime: "14:55", squareOffTime: "15:00", futSquareOffTime: "15:10", futLastEntry: "15:00" })).toBeNull();
+    expect(validateEodOrder({ futSquareOffTime: "15:10", futLastEntry: "15:12" })).toContain("futLastEntry");
+    expect(validateEodOrder({ lastEntryTime: "15:00", squareOffTime: "15:00" })).toContain("lastEntryTime");
+    expect(validateEodOrder({ squareOffTime: "09:00" })).toContain("09:15");
+  });
+});
+

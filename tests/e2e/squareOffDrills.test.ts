@@ -118,6 +118,7 @@ beforeEach(() => {
   api.failNextCancels(0);
   api.cancelPending(null);
   api.pendingCancels.clear();
+  api.bookDown = false;
   dir = mkdtempSync(join(tmpdir(), "bastrade-eod-"));
   dbPath = join(dir, "bastrade.db");
   clock = ist("11:00");
@@ -391,7 +392,7 @@ describe("R3b review — H1: an acknowledged cancel is NOT proven (cancel pendin
     invariants(c); // the guard still counts the stop (I7), it still protects (I1)
     api.fill(sl, 2475); // it triggers before the exchange processes the cancel
     await c.push(api.get(sl));
-    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "stop_loss" });
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "stop_loss", eod_state: "done" }); // N1
     expect(sold()).toBe(10);
     await c.watchdog.tick();
     expect(squareOffs()).toHaveLength(0);
@@ -439,6 +440,75 @@ describe("R3b review — H1: an acknowledged cancel is NOT proven (cancel pendin
     expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
     expect(row(c.db, id).pnl).toBeCloseTo(3 * -25 + 7 * -10, 6);
     expect(sold()).toBe(10);
+    invariants(c);
+    c.kill();
+  });
+});
+
+describe("R3b nit N2 — an order-book outage mid-round", () => {
+  it("the book is read at the START of a round: unreadable → the round is skipped (P1), nothing is cancelled", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    api.bookDown = true;
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(c.codes()).toContain("P1:squareoff_book_unreadable");
+    expect(api.working().filter((o) => roleOf(o) === "S" || roleOf(o) === "T")).toHaveLength(2); // untouched
+    expect(row(c.db, id).eod_state).toBeNull();
+    api.bookDown = false;
+    c.kill();
+  });
+
+  it("stop cancel ACKED, then the book goes down: P1 'possibly gone'; next readable pass re-checks it FIRST (re-armed), then the exit — 10 sold, never 20", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const sl = positionsRepo.getById(c.db, id)!.slOrderId!;
+    api.onCancel((o) => {
+      if (o.orderid === sl) api.bookDown = true; // Angel cancels it … and the book read dies right after
+    });
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    api.onCancel(null);
+    expect(api.get(sl).status).toBe("cancelled"); // really gone at Angel
+    expect(c.codes()).toContain("P1:squareoff_stop_possibly_gone");
+    expect(squareOffs()).toHaveLength(0);
+    clock += 15_000;
+    await c.watchdog.tick(); // still down: skipped
+    expect(c.codes()).toContain("P1:squareoff_book_unreadable");
+    api.bookDown = false;
+    clock += 15_000;
+    await c.supervise(); // readable again: the "possibly gone" stop is re-checked first → re-armed
+    const p = positionsRepo.getById(c.db, id)!;
+    expect(p.slOrderId).not.toBe(sl);
+    expect(api.get(p.slOrderId!).status).toBe("open");
+    invariants(c);
+    clock += 15_000;
+    await c.watchdog.tick(); // … then the exit
+    expect(squareOffs()).toHaveLength(1);
+    await fillSquareOff(c, 2500);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod", eod_state: "done" });
+    expect(api.orders.filter((o) => o.transactiontype === "SELL").reduce((n, o) => n + o.filled, 0)).toBe(10);
+    invariants(c);
+    c.kill();
+  });
+
+  it("the same outage with NO supervisor pass in between: the watchdog's next readable round carries on with the exit", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const sl = positionsRepo.getById(c.db, id)!.slOrderId!;
+    api.onCancel((o) => {
+      if (o.orderid === sl) api.bookDown = true;
+    });
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    api.onCancel(null);
+    api.bookDown = false;
+    clock += 15_000;
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(1);
+    expect(squareOffs()[0]!.quantity).toBe(10);
+    await fillSquareOff(c, 2500);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
     invariants(c);
     c.kill();
   });
