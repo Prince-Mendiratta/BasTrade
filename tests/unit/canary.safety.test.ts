@@ -1,0 +1,220 @@
+// T0b review C2–C6 — canary safety regressions, built on the reviewer's probe
+// (/tmp/t0b-review/canaryprobe.ts): a scripted fake SmartAPI REST, a no-op sleep, no network.
+
+import { describe, it, expect } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  REGISTERED_STATIC_IP,
+  canaryExitCode,
+  runCanary,
+  type CanaryOptions,
+  type CanaryRest,
+} from "../../src/canary/canary.ts";
+import type { Instrument } from "../../src/broker/instruments.ts";
+
+const NOW = new Date("2026-11-30T10:30:00+05:30");
+const FRESH_FEED = "30-Nov-2026 10:29:55"; // IST, 5 s old
+const out = mkdtempSync(join(tmpdir(), "bt-canary-safety-"));
+process.on("exit", () => rmSync(out, { recursive: true, force: true }));
+
+type Row = Record<string, unknown>;
+
+interface Script {
+  quote?: () => unknown;
+  /** Order-book rows for the Nth getOrderBook call (1-based), given the call log so far. */
+  book?: (n: number, calls: string[]) => Row[] | null;
+  place?: () => unknown;
+  cancel?: (body: Row) => unknown;
+  modify?: () => unknown;
+  onPlace?: () => void;
+}
+
+function harness(s: Script, opts: Partial<CanaryOptions> = {}) {
+  const calls: string[] = [];
+  const bodies: { path: string; body: Row }[] = [];
+  const lines: string[] = [];
+  let ob = 0;
+  const ac = new AbortController();
+  const rest: CanaryRest = {
+    async post<T>(path: string, body: unknown): Promise<T> {
+      const p = path.split("/").filter(Boolean).pop()!;
+      calls.push(p);
+      bodies.push({ path: p, body: body as Row });
+      if (p === "quote")
+        return (s.quote?.() ?? { fetched: [{ symbolToken: "3045", ltp: 800, lowerCircuit: 640, upperCircuit: 960, exchFeedTime: FRESH_FEED }] }) as T;
+      if (p === "getOrderBook") {
+        ob += 1;
+        return (s.book ? s.book(ob, calls) : []) as T;
+      }
+      if (p === "placeOrder") {
+        s.onPlace?.();
+        return (s.place?.() ?? { orderid: "O1" }) as T;
+      }
+      if (p === "modifyOrder") return (s.modify?.() ?? { orderid: "O1" }) as T;
+      if (p === "cancelOrder") return (s.cancel?.(body as Row) ?? { orderid: (body as Row).orderid }) as T;
+      throw new Error(`unexpected ${p}`);
+    },
+  };
+  const run = () =>
+    runCanary(
+      { mode: "equity", confirmLive: true, dryRun: false, symbol: "SBIN", settleMs: 1000, outDir: out, ...opts },
+      {
+        rest,
+        captures: [],
+        orderUpdates: { async start() {}, stop() {} },
+        resolveEquity: () => ({ exchange: "NSE", tradingsymbol: "SBIN-EQ", symboltoken: "3045", tickSize: 0.05 }) as Instrument,
+        futuresRows: () => [],
+        now: () => NOW,
+        publicIp: async () => REGISTERED_STATIC_IP,
+        secrets: [],
+        log: (l) => lines.push(l),
+        signal: ac.signal,
+        sleep: async () => {},
+      },
+    );
+  return { run, calls, bodies, lines, ac };
+}
+
+const open = (extra: Row = {}): Row => ({ orderid: "O1", ordertag: "x", orderstatus: "open", filledshares: "0", ...extra });
+
+describe("C2 — a fill seen in the final check is reported as FILLED (exit 3)", () => {
+  it("fill during the cancel → filled, loud square-off instructions", async () => {
+    // Book reads: 1 preflight, 2 after place, 3 after modify, 4 final → complete.
+    const h = harness({ book: (n) => (n === 1 ? [] : n >= 4 ? [open({ orderstatus: "complete", filledshares: "1", averageprice: 720 })] : [open()]) });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("filled");
+    expect(canaryExitCode(r.outcome.status)).toBe(3);
+    expect(h.lines.join("\n")).toMatch(/FILLED/);
+    expect(h.lines.join("\n")).toMatch(/square/i);
+  });
+
+  it("fill when the cancel call itself errored → still filled, not error", async () => {
+    const h = harness({
+      book: (n) => (n === 1 ? [] : n >= 4 ? [open({ orderstatus: "complete", filledshares: "1" })] : [open()]),
+      cancel: () => {
+        throw new Error("cancel rejected: order already complete");
+      },
+    });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("filled");
+    expect(canaryExitCode(r.outcome.status)).toBe(3);
+  });
+
+  it("a partial fill (filledshares > 0) on a cancelled order is still a fill", async () => {
+    const h = harness({ book: (n) => (n === 1 ? [] : n >= 4 ? [open({ orderstatus: "cancelled", filledshares: "1" })] : [open()]) });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("filled");
+  });
+
+  it("a partial fill seen right after placing: the remainder is cancelled and it reports filled", async () => {
+    const h2 = harness({
+      book: (n, calls) =>
+        n === 1 ? [] : calls.includes("cancelOrder") ? [open({ orderstatus: "cancelled", filledshares: "1" })] : [open({ filledshares: "1" })],
+    });
+    const r2 = await h2.run();
+    expect(r2.outcome.status).toBe("filled");
+    expect(h2.calls).toContain("cancelOrder");
+    expect(h2.calls).not.toContain("modifyOrder");
+  });
+});
+
+describe("C3 — after an abort/error, cancel by orderId even if the book does not show it yet", () => {
+  it("abort right after place, order not yet visible → cancel(O1) anyway; still invisible → open_order_remaining (exit 3)", async () => {
+    let h: ReturnType<typeof harness>;
+    h = harness({ onPlace: () => h.ac.abort(), book: () => [] });
+    const r = await h.run();
+    const cancels = h.bodies.filter((b) => b.path === "cancelOrder");
+    expect(cancels.map((c) => c.body.orderid)).toContain("O1");
+    expect(r.outcome.status).toBe("open_order_remaining");
+    expect(canaryExitCode(r.outcome.status)).toBe(3);
+    expect(r.outcome.openCanaryOrdersRemaining).toBe(-1);
+  });
+
+  it("abort right after place; after the blind cancel the book shows it cancelled → aborted, nothing open", async () => {
+    let h: ReturnType<typeof harness>;
+    h = harness({
+      onPlace: () => h.ac.abort(),
+      book: (_n, calls) => (calls.includes("cancelOrder") ? [open({ orderstatus: "cancelled" })] : []),
+    });
+    const r = await h.run();
+    expect(h.bodies.filter((b) => b.path === "cancelOrder").map((c) => c.body.orderid)).toEqual(["O1"]);
+    expect(r.outcome.status).toBe("aborted");
+    expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
+  });
+});
+
+describe("C4 — refuse if a BTCANARY order is already open", () => {
+  it("an open order tagged BTCANARY… from an earlier run blocks the place", async () => {
+    const h = harness({ book: () => [{ orderid: "OLD", ordertag: "BTCANARYE1130102959", orderstatus: "open" }] });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("refused");
+    expect(r.outcome.errors.join(" ")).toMatch(/BTCANARY/);
+    expect(h.calls).not.toContain("placeOrder");
+  });
+
+  it("a finished earlier canary does not block", async () => {
+    const h = harness({
+      book: (n, calls) => [
+        { orderid: "OLD", ordertag: "BTCANARYE1130102959", orderstatus: "cancelled" },
+        ...(n === 1 ? [] : [open({ orderstatus: calls.includes("cancelOrder") ? "cancelled" : "open" })]),
+      ],
+    });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("ok");
+    expect(h.calls[0]).toBe("quote");
+    expect(h.calls[1]).toBe("getOrderBook"); // the preflight read happens before placeOrder
+    expect(h.calls[2]).toBe("placeOrder");
+  });
+});
+
+describe("C5 — the quote must be fresh and for our token", () => {
+  it("refuses a quote whose exchFeedTime is more than 60 s old", async () => {
+    const h = harness({ quote: () => ({ fetched: [{ symbolToken: "3045", ltp: 800, lowerCircuit: 640, exchFeedTime: "01-Jan-2020 10:00:00" }] }) });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("refused");
+    expect(r.outcome.errors.join(" ")).toMatch(/stale|old/i);
+    expect(h.calls).not.toContain("placeOrder");
+  });
+
+  it("refuses a quote with no exchFeedTime", async () => {
+    const h = harness({ quote: () => ({ fetched: [{ symbolToken: "3045", ltp: 800, lowerCircuit: 640 }] }) });
+    expect((await h.run()).outcome.status).toBe("refused");
+    expect(h.calls).not.toContain("placeOrder");
+  });
+
+  it("refuses when the quote does not contain our token (no silent fetched[0] fallback)", async () => {
+    const h = harness({ quote: () => ({ fetched: [{ symbolToken: "9999", ltp: 800, lowerCircuit: 640, exchFeedTime: FRESH_FEED }] }) });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("refused");
+    expect(h.calls).not.toContain("placeOrder");
+  });
+});
+
+describe("C6 — live runs need --settle-ms ≥ 1000 (order book is 1 req/s)", () => {
+  it("refuses a live run with settleMs 500 before any REST call", async () => {
+    const h = harness({}, { settleMs: 500 });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("refused");
+    expect(r.outcome.errors.join(" ")).toMatch(/settle/);
+    expect(h.calls).toEqual([]);
+  });
+
+  it("a dry run may settle faster", async () => {
+    const h = harness({ book: (n, calls) => (n === 1 ? [] : [open({ orderstatus: calls.includes("cancelOrder") ? "cancelled" : "open" })]) }, { dryRun: true, confirmLive: false, settleMs: 10 });
+    expect((await h.run()).outcome.status).toBe("ok");
+  });
+});
+
+describe("canaryExitCode", () => {
+  it("maps statuses to the documented exit codes", () => {
+    expect(canaryExitCode("ok")).toBe(0);
+    expect(canaryExitCode("error")).toBe(1);
+    expect(canaryExitCode("refused")).toBe(2);
+    expect(canaryExitCode("filled")).toBe(3);
+    expect(canaryExitCode("open_order_remaining")).toBe(3);
+    expect(canaryExitCode("rejected")).toBe(4);
+    expect(canaryExitCode("aborted")).toBe(130);
+  });
+});

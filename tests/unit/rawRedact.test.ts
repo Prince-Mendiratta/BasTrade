@@ -49,4 +49,46 @@ describe("redactRawText", () => {
   it("ignores empty and too-short secret values (never shreds ordinary text)", () => {
     expect(redactRawText("same text", ["", "s", "ab"])).toBe("same text");
   });
+
+  // T0b review R5 — non-string values under secret keys (from /tmp/t0b-review/redact.ts).
+  it("redacts NUMBER values under secret keys, including a 4-digit MPIN and a numeric user-id", () => {
+    const out = redactRawText('{"secret":98765432,"mpin":1234,"totp":123456,"user-id":123456789,"price":1234}', []);
+    expect(JSON.parse(out)).toEqual({ secret: "***", mpin: "***", totp: "***", "user-id": "***", price: 1234 });
+    expect(out).not.toContain("98765432");
+    expect(out).not.toContain("123456789");
+  });
+
+  it("redacts booleans, nulls are left alone", () => {
+    expect(JSON.parse(redactRawText('{"jwtToken":true,"feedToken":null}', []))).toEqual({ jwtToken: "***", feedToken: null });
+  });
+
+  it("redacts OBJECT and ARRAY values under secret keys", () => {
+    const out = redactRawText('{"secret":{"v":"someothervalue"},"apikey":["k1-long-value"],"ok":{"n":1}}', []);
+    expect(JSON.parse(out)).toEqual({ secret: "***", apikey: "***", ok: { n: 1 } });
+    expect(out).not.toContain("someothervalue");
+  });
+
+  it("redacts a secret key written with JSON escapes", () => {
+    const out = redactRawText('{"sec\\u0072et":"unknownsecretval"}', []);
+    expect(out).not.toContain("unknownsecretval");
+  });
+
+  it("redacts a configured secret that appears JSON-escaped in the text", () => {
+    const out = redactRawText('{"msg":"WHSEC\\u0052ET123"}', ["WHSECRET123"]);
+    expect(JSON.parse(out).msg).not.toContain("WHSECRET123");
+    expect(out).not.toContain("WHSEC\\u0052ET123");
+  });
+
+  it("redacts key=value / key: value pairs in plain (non-JSON) text", () => {
+    const out = redactRawText("login secret: totally-other-secret password=hunter22 mpin 1234 ok", []);
+    expect(out).not.toContain("totally-other-secret");
+    expect(out).not.toContain("hunter22");
+    expect(out).toContain("login");
+  });
+
+  it("keeps the original bytes when only string values needed redacting", () => {
+    const body = '{ "secret" :\n "abc def", "symbol":"SBIN" }';
+    expect(redactRawText(body, [])).toBe('{ "secret" :\n "***", "symbol":"SBIN" }');
+  });
 });
+

@@ -299,4 +299,42 @@ describe("TickRecorder", () => {
     expect(mock.connections).toBe(0);
     expect(r.stats().idleReason).toBe("no_streams");
   });
+
+  // T0b review R4 — a server that accepts and immediately closes must not cause a reconnect
+  // every 1–2 s all day: the backoff resets only after the first tick (or ~30 s connected).
+  it("backs off exponentially against a server that accepts then closes", async () => {
+    mock.wss.on("connection", (s) => setTimeout(() => s.close(), 1));
+    const r = make({ reconnectBaseMs: 20, reconnectMaxMs: 5_000, rand: () => 1, stableAfterMs: 10_000 });
+    r.start();
+    await Bun.sleep(700);
+    // Delays 20, 40, 80, 160, 320 ms → at most ~6 connections in 700 ms (a reset-on-open
+    // backoff would reconnect every 20 ms: ~30 connections).
+    expect(mock.connections).toBeGreaterThanOrEqual(3);
+    expect(mock.connections).toBeLessThanOrEqual(7);
+    expect(r.stats().backoffAttempt).toBeGreaterThanOrEqual(3);
+  });
+
+  it("resets the backoff after the first tick on a connection", async () => {
+    const r = make({ reconnectBaseMs: 20, reconnectMaxMs: 5_000, rand: () => 1, stableAfterMs: 10_000 });
+    r.start();
+    await waitFor(() => r.stats().state === "open");
+    mock.dropAll();
+    await waitFor(() => r.stats().state === "open" && mock.connections >= 2);
+    expect(r.stats().backoffAttempt).toBe(1); // opened again, but no tick yet → not reset
+    mock.send(ltpFrame(1, "99926000", 100));
+    await waitFor(() => r.stats().ticks >= 1);
+    expect(r.stats().backoffAttempt).toBe(0);
+  });
+
+  it("resets the backoff after stableAfterMs connected even with no ticks", async () => {
+    const r = make({ reconnectBaseMs: 20, reconnectMaxMs: 5_000, rand: () => 1, stableAfterMs: 60 });
+    r.start();
+    await waitFor(() => r.stats().state === "open");
+    mock.dropAll();
+    await waitFor(() => r.stats().state === "open" && mock.connections >= 2);
+    expect(r.stats().backoffAttempt).toBe(1);
+    await Bun.sleep(120);
+    expect(r.stats().backoffAttempt).toBe(0);
+  });
 });
+

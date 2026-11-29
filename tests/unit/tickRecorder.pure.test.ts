@@ -146,7 +146,10 @@ describe("recorderConfigFromEnv", () => {
     expect(c.futContracts).toBe(2);
     expect(c.extraTokens).toBe("");
     expect(c.rawRetentionDays).toBe(30);
-    expect(c.tickRetentionDays).toBe(0);
+    // T0b review R2 — ticks are NOT kept forever on this disk.
+    expect(c.tickRetentionDays).toBe(180);
+    expect(c.minFreeGb).toBe(10);
+    expect(c.webhookMaxBytesPerDay).toBe(20 * 1024 * 1024);
   });
 
   it("reads the opt-in flag and overrides", () => {
@@ -166,6 +169,18 @@ describe("recorderConfigFromEnv", () => {
     expect(c.extraTokens).toBe("2:1");
     expect(c.rawRetentionDays).toBe(10);
     expect(c.tickRetentionDays).toBe(365);
+  });
+
+  it("retention cannot be set to 0 (forever); it falls back to the defaults", () => {
+    const c = recorderConfigFromEnv({ TICK_RECORDING_RETENTION_DAYS: "0", RECORDING_RETENTION_DAYS: "0" });
+    expect(c.tickRetentionDays).toBe(180);
+    expect(c.rawRetentionDays).toBe(30);
+  });
+
+  it("reads the disk floor and the webhook daily cap", () => {
+    const c = recorderConfigFromEnv({ RECORDER_MIN_FREE_GB: "25", RECORDER_WEBHOOK_MAX_MB_PER_DAY: "5" });
+    expect(c.minFreeGb).toBe(25);
+    expect(c.webhookMaxBytesPerDay).toBe(5 * 1024 * 1024);
   });
 
   it("falls back to snap for an unknown mode", () => {

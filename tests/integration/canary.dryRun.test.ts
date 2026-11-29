@@ -35,7 +35,7 @@ describe("runDryRun (the --dry-run flow)", () => {
       const r = reports[0]!;
       expect(r.outcome.status).toBe("ok");
       expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
-      expect(r.steps.map((s) => s.name)).toEqual(["quote", "place", "orderbook_after_place", "modify", "orderbook_after_modify", "cancel", "orderbook_final"]);
+      expect(r.steps.map((s) => s.name)).toEqual(["quote", "orderbook_preflight", "place", "orderbook_after_place", "modify", "orderbook_after_modify", "cancel", "orderbook_final"]);
 
       const place = mock.requests.find((q) => q.path.endsWith("/placeOrder"))!.body;
       expect(place).toMatchObject({ variety: "NORMAL", ordertype: "LIMIT", transactiontype: "BUY", quantity: "1", exchange: "NSE", duration: "DAY" });
@@ -237,6 +237,42 @@ describe("scripts/live-canary.ts CLI", () => {
     expect(stdout).toContain("[canary] equity: ok");
     expect(stdout).toContain("[canary] nfo: ok");
   }, 20_000);
+
+  // C1 — SIGINT, SIGTERM and SIGHUP (an SSH drop) all abort AND cancel. The dry run uses the
+  // same signal wiring as the live path (installAbortSignals in scripts/live-canary.ts).
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    it(`${sig} mid-flow cancels the order, verifies the book and exits 130`, async () => {
+      const p = Bun.spawn(["bun", "run", script, "--dry-run", "--mode", "equity", "--settle-ms", "1500", "--out", out], {
+        cwd: out,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: safeEnv(),
+      });
+      const reader = p.stdout.getReader();
+      const dec = new TextDecoder();
+      let text = "";
+      const t0 = Date.now();
+      while (!text.includes("placed order") && Date.now() - t0 < 10_000) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+      }
+      expect(text).toContain("placed order");
+      p.kill(sig);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+      }
+      const code = await p.exited;
+      const stderr = await new Response(p.stderr).text();
+      expect(code).toBe(130);
+      expect(stderr).toContain(sig);
+      expect(text).toContain("equity: aborted");
+      expect(text).toContain("open canary orders remaining: 0");
+      expect(text).not.toContain("modified");
+    }, 30_000);
+  }
 
   it("refuses a live run without --confirm-live (exit 2, no network)", async () => {
     const p = Bun.spawn(["bun", "run", script, "--mode", "equity", "--symbol", "SBIN"], {

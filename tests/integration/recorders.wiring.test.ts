@@ -114,7 +114,8 @@ describe("startRecorders", () => {
       expect(handle).not.toBeNull();
       await handle!.ready;
       expect(existsSync(join(root, "2026-01-01", "webhooks.ndjson"))).toBe(false);
-      expect(existsSync(join(root, "2026-01-01", "ticks.ndjson"))).toBe(true); // ticks kept forever by default
+      // T0b review R2 — ticks have a retention limit too (default 180 days).
+      expect(existsSync(join(root, "2026-01-01", "ticks.ndjson"))).toBe(false);
       const snap = getMetrics().snapshot();
       expect(snap.recorders?.ticks).toMatchObject({ state: "idle", ticks: 0 });
       expect(snap.recorders?.raw).toBeDefined();
@@ -144,6 +145,66 @@ describe("loadInstrumentResolver onRows hook", () => {
     expect(got).toHaveLength(5);
     expect(resolver.resolve("SBIN").symboltoken).toBe("3045");
     expect(() => resolver.resolve("NIFTY")).toThrow();
+  });
+});
+
+describe("startRecorders disk safety (R2)", () => {
+  it("gzips finished days at boot (outside the window) and keeps recent ticks", async () => {
+    const prev = getMetrics();
+    setMetrics(new Metrics());
+    mkdirSync(join(root, "2026-11-27"), { recursive: true });
+    writeFileSync(join(root, "2026-11-27", "ticks.ndjson"), '{"a":1}\n');
+    writeFileSync(join(root, "2026-11-27", "webhooks.ndjson"), '{"b":1}\n');
+    const handle = startRecorders({
+      cfg: recorderConfigFromEnv({ RECORDER_ENABLED: "1", RECORDER_DIR: root }),
+      db: dbWithSymbols(),
+      apiKey: "k",
+      clientCode: "c",
+      wsUrl: "ws://127.0.0.1:9",
+      resolver: buildResolver(EQ_ROWS),
+      futuresRows: () => FUT_ROWS,
+      raw: new RawRecorder({ root, flushIntervalMs: 0 }),
+      now: () => new Date("2026-11-30T17:00:00+05:30"),
+      statfs: async () => ({ bavail: 1e9, bsize: 4096 }),
+    });
+    try {
+      await handle!.ready;
+      expect(existsSync(join(root, "2026-11-27", "ticks.ndjson.gz"))).toBe(true);
+      expect(existsSync(join(root, "2026-11-27", "webhooks.ndjson.gz"))).toBe(true);
+      expect(existsSync(join(root, "2026-11-27", "ticks.ndjson"))).toBe(false);
+    } finally {
+      await handle?.stop();
+      setMetrics(prev);
+    }
+  });
+
+  it("below the free-disk floor the writers drop and count; metrics show the disk state", async () => {
+    const prev = getMetrics();
+    setMetrics(new Metrics());
+    const raw = new RawRecorder({ root, flushIntervalMs: 0 });
+    const handle = startRecorders({
+      cfg: recorderConfigFromEnv({ RECORDER_ENABLED: "1", RECORDER_DIR: root, RECORDER_MIN_FREE_GB: "10" }),
+      db: dbWithSymbols(),
+      apiKey: "k",
+      clientCode: "c",
+      wsUrl: "ws://127.0.0.1:9",
+      resolver: buildResolver(EQ_ROWS),
+      futuresRows: () => FUT_ROWS,
+      raw,
+      now: () => new Date("2026-11-30T17:00:00+05:30"),
+      statfs: async () => ({ bavail: 1000, bsize: 4096 }), // ~4 MB free
+    });
+    try {
+      await handle!.ready;
+      raw.recordOrderUpdate('{"x":1}', Date.now() * 1000);
+      await raw.flush();
+      expect(raw.stats().orderUpdates.diskFloorDropped).toBe(1);
+      const snap = getMetrics().snapshot();
+      expect(snap.recorders?.disk).toMatchObject({ ok: false, lowEvents: 1 });
+    } finally {
+      await handle?.stop();
+      setMetrics(prev);
+    }
   });
 });
 
