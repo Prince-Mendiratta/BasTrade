@@ -256,3 +256,19 @@ describe("SessionManager — scheduled auto-mint (AUTO_MINT_SESSION, default OFF
     expect(logins).toBe(1);
   });
 });
+
+describe("SessionManager — usable (the live-entry readiness input)", () => {
+  it("not usable while a re-mint is in flight or owed (a failed re-mint), usable again after it", async () => {
+    seed("jwt-0", at("09:00"));
+    failLogins = 1;
+    const m = mgr();
+    expect(m.isUsable()).toBe(true);
+    const p = m.reportAuthError({ code: "AG8001", path: "/x", jwt: "jwt-0" });
+    expect(m.isUsable()).toBe(false); // minting
+    await p;
+    expect(m.isUsable()).toBe(false); // owed (the login failed)
+    clock = new Date(clock.getTime() + 1_000);
+    await m.tick();
+    expect(m.isUsable()).toBe(true);
+  });
+});

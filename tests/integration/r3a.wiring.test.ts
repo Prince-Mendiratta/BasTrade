@@ -134,3 +134,15 @@ describe("R3a wiring — /api/metrics health", () => {
     expect(m.health.feeds.orderUpdates.state).toBe("open");
   });
 });
+
+describe("R3a wiring — readiness while the session is being re-minted", () => {
+  it("a failed re-mint → live entries are held 'session_reminting' (never sent with a dead token)", async () => {
+    await build({ session: { remint: { cooldownMs: 0 }, retry: { baseMs: 60_000, capMs: 60_000 } } });
+    api.checkAuth = true;
+    await login();
+    api.expireSession();
+    api.failNextLogins(1);
+    await wired.live.listOrders().catch(() => {});
+    expect(await wired.ensureLiveEntriesReady("RELIANCE")).toEqual({ ready: false, reason: "session_reminting" });
+  });
+});
