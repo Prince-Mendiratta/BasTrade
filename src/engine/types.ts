@@ -39,6 +39,22 @@ export interface ContractSnapshot extends InstrumentKey {
   tickSize: number;
 }
 
+// ── Exits (Wave 2 F2) ───────────────────────────────────────────────────────────────
+
+/** How a symbol's stop and target are expressed: a % of the fill, or absolute index points. */
+export type ExitMode = "pct" | "points";
+
+/**
+ * The exit spec carried on a futures OrderIntent. `sl` / `target` are percentages when
+ * mode = "pct" (exactly slPct / targetPct) and absolute price points when mode = "points".
+ * Levels are always derived from the ACTUAL fill (src/engine/side.ts:protectiveLevels).
+ */
+export interface ExitSpec {
+  mode: ExitMode;
+  sl: number;
+  target: number;
+}
+
 /** The entry action on the wire. BUY = open a LONG; SELL = open a SHORT. Never an exit. */
 export type Action = "BUY" | "SELL";
 
