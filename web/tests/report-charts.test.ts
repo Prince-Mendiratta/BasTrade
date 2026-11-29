@@ -21,6 +21,7 @@ function row(over: Partial<CoreStrategyRow>): CoreStrategyRow {
     symbol: "RELIANCE",
     strategyId: "ema-cross",
     mode: "live",
+    side: "LONG",
     trades: 10,
     wins: 6,
     losses: 4,

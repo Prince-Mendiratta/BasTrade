@@ -64,7 +64,7 @@ beforeEach(() => {
   getLog.mockResolvedValue([{ id: 1, type: "decision" }]);
   getSettings.mockResolvedValue({ maxOpenPositions: 5 });
   getSystemReport.mockResolvedValue({ webhooks: { total: 7 }, notes: ["x"] });
-  getStrategyReport.mockResolvedValue([{ symbol: "RELIANCE", trades: 3 }]);
+  getStrategyReport.mockResolvedValue({ rows: [{ symbol: "RELIANCE", trades: 3 }], bySide: null });
 });
 
 describe("read-path query hooks", () => {
@@ -126,7 +126,7 @@ describe("read-path query hooks", () => {
     const { result } = renderHook(() => useStrategyReport(filters), { wrapper: wrapper() });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(getStrategyReport).toHaveBeenCalledWith({ data: filters });
-    expect(result.current.data?.[0]).toMatchObject({ symbol: "RELIANCE", trades: 3 });
+    expect(result.current.data?.rows[0]).toMatchObject({ symbol: "RELIANCE", trades: 3 });
   });
 });
 

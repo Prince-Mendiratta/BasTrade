@@ -13,6 +13,7 @@
 // Do NOT invent fields the core does not send.
 
 import type { CoreClient } from "@/lib/core-client";
+import { LATENCY_WINDOWS } from "@/lib/latency-windows";
 
 // ── status (GET /api/status) ────────────────────────────────────────────────
 // Mirrors the object the dashboard handler builds in src/server/dashboard.ts.
@@ -74,11 +75,30 @@ export interface CoreSymbol {
   paperMode: boolean;
   /** Synthetic-fill slippage in ticks (paper lane). The core always populates it. */
   paperSlippageTicks: number;
+  /** v2 Batch B — BUY alerts may open a LONG. Absent on an older core → true. */
+  allowLong: boolean;
+  /** v2 Batch B — SELL alerts may open a SHORT (MIS only). Absent → false (fail-safe). */
+  allowShort: boolean;
+}
+
+/** Which way a position faces (positions.side). BUY opens a LONG, SELL opens a SHORT. */
+export type PositionSide = "LONG" | "SHORT";
+
+function asSide(v: unknown): PositionSide {
+  return v === "SHORT" ? "SHORT" : "LONG";
 }
 
 export async function fetchSymbols(client: CoreClient): Promise<CoreSymbol[]> {
-  const res = await client.get<{ symbols: CoreSymbol[] }>("/api/symbols");
-  return res.symbols ?? [];
+  const res = await client.get<{ symbols?: Array<Omit<CoreSymbol, "allowLong" | "allowShort"> & {
+    allowLong?: boolean;
+    allowShort?: boolean;
+  }> }>("/api/symbols");
+  return (res.symbols ?? []).map((s) => ({
+    ...s,
+    // Same defaults the core applies to a row that predates the switches.
+    allowLong: s.allowLong !== false,
+    allowShort: s.allowShort === true,
+  }));
 }
 
 // ── positions (GET /api/positions → { active, closed }) ─────────────────────
@@ -96,6 +116,8 @@ export interface CoreActivePosition {
   product: "MIS" | "CNC";
   /** ISO timestamp the position opened (OpenPosition.openedAt, Date → ISO via JSON). */
   openedAt: string;
+  /** v2 Batch B — LONG or SHORT. A short's stop sits above the entry, its target below. */
+  side: PositionSide;
 }
 
 export interface CoreClosedPosition {
@@ -108,6 +130,8 @@ export interface CoreClosedPosition {
   pnl: number | null;
   openedAt: string | null;
   closedAt: string | null;
+  /** v2 Batch B — LONG or SHORT. `pnl` is the core's signed number for either side. */
+  side: PositionSide;
 }
 
 export interface CorePositions {
@@ -117,7 +141,10 @@ export interface CorePositions {
 
 export async function fetchPositions(client: CoreClient): Promise<CorePositions> {
   const res = await client.get<Partial<CorePositions>>("/api/positions");
-  return { active: res.active ?? [], closed: res.closed ?? [] };
+  return {
+    active: (res.active ?? []).map((p) => ({ ...p, side: asSide(p.side) })),
+    closed: (res.closed ?? []).map((p) => ({ ...p, side: asSide(p.side) })),
+  };
 }
 
 // ── log (GET /api/log?limit=N → { entries: AuditRow[] }) ─────────────────────
@@ -180,6 +207,8 @@ export interface ReportFilters {
   symbol?: string;
   /** Exact strategy_id, or the literal "default" to select the null bucket. */
   strategyId?: string;
+  /** v2 Batch B — only LONG or only SHORT trades; omitted = both. */
+  side?: PositionSide;
 }
 
 /** The operator-health snapshot (1:1 with buildSystemReport's return shape). */
@@ -204,6 +233,8 @@ export interface CoreStrategyRow {
   /** null = the "default" (no strategyId) bucket. */
   strategyId: string | null;
   mode: "paper" | "live";
+  /** v2 Batch B — the core splits every group per side. */
+  side: PositionSide;
   trades: number;
   wins: number;
   losses: number;
@@ -229,6 +260,7 @@ function reportQuery(filters: ReportFilters, extra?: Record<string, string>): st
   if (filters.mode) params.set("mode", filters.mode);
   if (filters.symbol) params.set("symbol", filters.symbol);
   if (filters.strategyId) params.set("strategyId", filters.strategyId);
+  if (filters.side) params.set("side", filters.side);
   if (extra) for (const [k, v] of Object.entries(extra)) params.set(k, v);
   const qs = params.toString();
   return qs ? `?${qs}` : "";
@@ -241,14 +273,59 @@ export async function fetchSystemReport(
   return client.get<CoreSystemReport>(`/api/reports/system${reportQuery(filters)}`);
 }
 
+/** One side's headline numbers (1:1 with reports.ts SideSummary). */
+export interface CoreSideSummary {
+  trades: number;
+  wins: number;
+  losses: number;
+  /** wins / trades; 0 when trades = 0. */
+  winRate: number;
+  grossPnl: number;
+  netPnl: number;
+}
+
+export interface CoreBySide {
+  long: CoreSideSummary;
+  short: CoreSideSummary;
+  total: CoreSideSummary;
+}
+
+export interface CoreStrategyReport {
+  rows: CoreStrategyRow[];
+  bySide: CoreBySide;
+}
+
+/** The same roll-up the core does (summariseBySide) — used when the core omits bySide. */
+export function summariseBySide(rows: readonly CoreStrategyRow[]): CoreBySide {
+  const acc = (pick: (r: CoreStrategyRow) => boolean): CoreSideSummary => {
+    const sel = rows.filter(pick);
+    const trades = sel.reduce((a, r) => a + r.trades, 0);
+    const wins = sel.reduce((a, r) => a + r.wins, 0);
+    return {
+      trades,
+      wins,
+      losses: sel.reduce((a, r) => a + r.losses, 0),
+      winRate: trades > 0 ? wins / trades : 0,
+      grossPnl: sel.reduce((a, r) => a + r.grossPnl, 0),
+      netPnl: sel.reduce((a, r) => a + r.netPnl, 0),
+    };
+  };
+  return {
+    long: acc((r) => r.side === "LONG"),
+    short: acc((r) => r.side === "SHORT"),
+    total: acc(() => true),
+  };
+}
+
 export async function fetchStrategyReport(
   client: CoreClient,
   filters: ReportFilters,
-): Promise<CoreStrategyRow[]> {
-  const res = await client.get<{ rows?: CoreStrategyRow[] }>(
+): Promise<CoreStrategyReport> {
+  const res = await client.get<{ rows?: CoreStrategyRow[]; bySide?: CoreBySide }>(
     `/api/reports/strategy${reportQuery(filters)}`,
   );
-  return res.rows ?? [];
+  const rows = (res.rows ?? []).map((r) => ({ ...r, side: asSide(r.side) }));
+  return { rows, bySide: res.bySide ?? summariseBySide(rows) };
 }
 
 /** Stream the core's CSV export for a report kind (text passthrough, no JSON parse). */
@@ -258,4 +335,178 @@ export async function fetchReportCsv(
   filters: ReportFilters,
 ): Promise<string> {
   return client.getText(`/api/reports/${kind}${reportQuery(filters, { format: "csv" })}`);
+}
+
+// ── traces + latency (v2 Batch A core API) ───────────────────────────────────
+// Confirmed against src/server/traces.ts and the /api/metrics handler in
+// src/server/dashboard.ts. Every duration the core sends is in MICROSECONDS (µs);
+// the UI converts to ms for display.
+
+/** A JSON value as the core serialises it (keeps the server-fn return serialisable). */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+type Attrs = { [key: string]: JsonValue };
+
+/** GET /api/traces?limit=N → { traces: RecentTrace[] } (newest first). */
+export interface CoreRecentTrace {
+  traceId: string;
+  receivedAt: string;
+  symbol: string | null;
+  /** BUY (opens a long) / SELL (opens a short), as parsed from the alert. */
+  action: string | null;
+  strategyId: string | null;
+  /** The webhook's response: PLACE / SKIP + reason. null if the handler never answered. */
+  outcome: { status: number | null; decision: string | null; reason: string | null } | null;
+  /** Key stage durations in µs; null when the stage did not happen. */
+  durationsUs: {
+    handler: number | null;
+    decide: number | null;
+    broker: number | null;
+    tvDelivery: number | null;
+    ltpAge: number | null;
+    toFill: number | null;
+    fillToProtected: number | null;
+  };
+  position: { stage: string; attrs: Attrs | null } | null;
+  eventCount: number;
+}
+
+/** One stage on a trace timeline. */
+export interface CoreTimelineEvent {
+  seq: number;
+  stage: string;
+  tsUs: number;
+  at: string;
+  /** The stage's own duration (µs) when it measured one. */
+  durUs: number | null;
+  /** Offset from the first event (µs). */
+  sinceStartUs: number;
+  /** Gap since the previous event (µs). */
+  sincePrevUs: number;
+  attrs: Attrs | null;
+}
+
+/** GET /api/traces/:id → one alert's ordered timeline + its audit rows and position. */
+export interface CoreTraceTimeline {
+  traceId: string;
+  startedAt: string;
+  startUs: number;
+  totalUs: number;
+  events: CoreTimelineEvent[];
+  /** Raw audit_log rows (snake_case columns) carrying the same trace id. */
+  audit: Array<{ [key: string]: JsonValue }>;
+  /** The position row (snake_case columns) opened by this alert, if any. */
+  position: { [key: string]: JsonValue } | null;
+}
+
+export interface CoreStageStats {
+  count: number;
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+}
+
+export interface CoreRecorderStats {
+  buffered: number;
+  dropped: number;
+  flushed: number;
+  flushErrors: number;
+  badEvents: number;
+}
+
+/** src/observability/clock.ts ClockHealth. */
+export interface CoreClockHealth {
+  checkedAt: string;
+  source: "chrony" | "timedatectl" | "none";
+  ntpEnabled: boolean | null;
+  ntpSynchronized: boolean | null;
+  /** System − NTP (µs); positive = our clock is ahead. */
+  offsetUs: number | null;
+  error: string | null;
+  /** Wall clock − tracer clock (µs). The core warns above 5 ms. */
+  driftUs?: number;
+}
+
+/** The latency screen's view of GET /api/metrics?window=S. */
+export interface CoreLatencyMetrics {
+  /** false when the core runs without a trace recorder (no `traces` block). */
+  tracing: boolean;
+  windowSec: number;
+  rows: number;
+  /** The core's row cap cut the window short (oldest rows dropped). */
+  truncated: boolean;
+  /** Per-stage dur_us percentiles, keyed by stage name. */
+  stages: Record<string, CoreStageStats>;
+  recorder: CoreRecorderStats | null;
+  clock: CoreClockHealth | null;
+}
+
+export interface CoreHealth {
+  ok: boolean;
+  /** Deployment identity (e.g. prod / dev); null on a core that predates it. */
+  instance: string | null;
+}
+
+export async function fetchRecentTraces(client: CoreClient, limit: number): Promise<CoreRecentTrace[]> {
+  const res = await client.get<{ traces?: CoreRecentTrace[] }>(`/api/traces?limit=${limit}`);
+  return res.traces ?? [];
+}
+
+export async function fetchTrace(client: CoreClient, traceId: string): Promise<CoreTraceTimeline> {
+  return client.get<CoreTraceTimeline>(`/api/traces/${encodeURIComponent(traceId)}`);
+}
+
+export async function fetchLatencyMetrics(client: CoreClient, windowSec: number): Promise<CoreLatencyMetrics> {
+  const res = await client.get<{
+    traces?: {
+      window_sec?: number;
+      rows?: number;
+      truncated?: boolean;
+      stages?: Record<string, CoreStageStats>;
+      recorder?: CoreRecorderStats;
+    };
+    clock?: CoreClockHealth | null;
+  }>(`/api/metrics?window=${windowSec}`);
+  const t = res.traces;
+  return {
+    tracing: t !== undefined,
+    windowSec: t?.window_sec ?? windowSec,
+    rows: t?.rows ?? 0,
+    truncated: t?.truncated ?? false,
+    stages: t?.stages ?? {},
+    recorder: t?.recorder ?? null,
+    clock: res.clock ?? null,
+  };
+}
+
+export async function fetchCoreHealth(client: CoreClient): Promise<CoreHealth> {
+  const res = await client.get<{ ok?: boolean; instance?: unknown }>("/health");
+  return {
+    ok: res.ok === true,
+    instance: typeof res.instance === "string" ? res.instance : null,
+  };
+}
+
+// ── input parsers for the trace server fns (pure, unit-tested) ──────────────
+
+/** Same charset + length the core accepts (traces.ts TRACE_ID_RE). */
+const TRACE_ID_RE = /^[0-9A-Za-z:_-]{1,64}$/;
+
+export function parseTraceId(input: unknown): string {
+  const id = input && typeof input === "object" && "id" in input ? (input as { id: unknown }).id : undefined;
+  if (typeof id !== "string" || !TRACE_ID_RE.test(id)) throw new Error("invalid trace id");
+  return id;
+}
+
+export { LATENCY_WINDOWS, type LatencyWindowKey } from "@/lib/latency-windows";
+
+const DEFAULT_WINDOW_SEC = 86_400;
+
+/** Only the offered windows pass; anything else falls back to 24 h. */
+export function parseLatencyWindow(input: unknown): number {
+  const raw =
+    input && typeof input === "object" && "windowSec" in input
+      ? (input as { windowSec: unknown }).windowSec
+      : undefined;
+  return LATENCY_WINDOWS.some((w) => w.sec === raw) ? (raw as number) : DEFAULT_WINDOW_SEC;
 }

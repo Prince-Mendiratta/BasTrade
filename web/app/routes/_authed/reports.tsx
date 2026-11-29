@@ -81,14 +81,14 @@ function ReportsPage() {
           ) : strategy.data ? (
             <>
               <StrategyTable
-                rows={strategy.data}
+                rows={strategy.data.rows}
                 onDownloadCsv={() => handleDownload("strategy")}
               />
               <div className="grid gap-6 lg:grid-cols-2">
-                <EquityCurveChart rows={strategy.data} />
-                <PnlByGroupChart rows={strategy.data} />
-                <WinRateChart rows={strategy.data} />
-                <DrawdownChart rows={strategy.data} />
+                <EquityCurveChart rows={strategy.data.rows} />
+                <PnlByGroupChart rows={strategy.data.rows} />
+                <WinRateChart rows={strategy.data.rows} />
+                <DrawdownChart rows={strategy.data.rows} />
               </div>
             </>
           ) : (

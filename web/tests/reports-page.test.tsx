@@ -10,6 +10,7 @@ import { render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { CoreStrategyRow, CoreSystemReport, CoreSymbol } from "@/server/core-data";
+import { summariseBySide } from "@/server/core-data";
 
 const useSymbols = vi.fn();
 const useStrategyReport = vi.fn();
@@ -46,6 +47,8 @@ const SYMBOLS: CoreSymbol[] = [
     bandUpperPct: 5,
     paperMode: false,
     paperSlippageTicks: 1,
+    allowLong: true,
+    allowShort: false,
   },
 ];
 
@@ -54,6 +57,7 @@ const STRATEGY_ROWS: CoreStrategyRow[] = [
     symbol: "RELIANCE",
     strategyId: "ema-cross",
     mode: "live",
+    side: "LONG",
     trades: 10,
     wins: 6,
     losses: 4,
@@ -95,7 +99,10 @@ beforeEach(() => {
   // async download from a prior test can't bleed its downloadCsv call forward.
   vi.clearAllMocks();
   useSymbols.mockReturnValue({ data: SYMBOLS });
-  useStrategyReport.mockReturnValue({ data: STRATEGY_ROWS, isError: false });
+  useStrategyReport.mockReturnValue({
+    data: { rows: STRATEGY_ROWS, bySide: summariseBySide(STRATEGY_ROWS) },
+    isError: false,
+  });
   useSystemReport.mockReturnValue({ data: SYSTEM_REPORT, isError: false });
   getReportCsv.mockResolvedValue("metric,value\r\n");
 });

@@ -20,24 +20,36 @@ import {
   fetchSystemReport,
   fetchStrategyReport,
   fetchReportCsv,
+  fetchRecentTraces,
+  fetchTrace,
+  fetchLatencyMetrics,
+  fetchCoreHealth,
+  parseTraceId,
+  parseLatencyWindow,
   type CoreStatus,
   type CoreSymbol,
   type CorePositions,
   type CoreLogEntry,
   type CoreSettings,
   type CoreSystemReport,
-  type CoreStrategyRow,
+  type CoreStrategyReport,
+  type CoreRecentTrace,
+  type CoreTraceTimeline,
+  type CoreLatencyMetrics,
+  type CoreHealth,
   type ReportFilters,
 } from "./core-data";
 import {
   setSymbolEnabled,
   saveSymbolConfig,
   setSymbolMode,
+  setSymbolSides,
   updateSettings,
   setKillSwitch,
   confirmCapital,
   generateSession,
   type SymbolConfigInput,
+  type SymbolSidesInput,
   type SettingsPatchInput,
   type CapitalConfirmInput,
 } from "./core-mutations";
@@ -90,11 +102,13 @@ function asReportFilters(input: unknown): ReportFilters {
   const to = str(o.to);
   const symbol = str(o.symbol);
   const strategyId = str(o.strategyId);
+  const side = o.side === "LONG" || o.side === "SHORT" ? o.side : undefined;
   if (from) filters.from = from;
   if (to) filters.to = to;
   if (mode) filters.mode = mode;
   if (symbol) filters.symbol = symbol;
   if (strategyId) filters.strategyId = strategyId;
+  if (side) filters.side = side;
   return filters;
 }
 
@@ -104,7 +118,7 @@ export const getSystemReport = createServerFn({ method: "GET" })
 
 export const getStrategyReport = createServerFn({ method: "GET" })
   .validator(asReportFilters)
-  .handler(({ data }): Promise<CoreStrategyRow[]> => fetchStrategyReport(getCoreClient(), data));
+  .handler(({ data }): Promise<CoreStrategyReport> => fetchStrategyReport(getCoreClient(), data));
 
 /** Stream the core's CSV export for a report kind. Returns the raw CSV text. */
 export const getReportCsv = createServerFn({ method: "GET" })
@@ -114,6 +128,47 @@ export const getReportCsv = createServerFn({ method: "GET" })
     return { kind, filters: asReportFilters(o.filters) };
   })
   .handler(({ data }): Promise<string> => fetchReportCsv(getCoreClient(), data.kind, data.filters));
+
+// ── traces + latency (v2 Batch D) ───────────────────────────────────────────────
+// Trace attrs carry order ids and prices, so these reads verify the operator's
+// session like the mutations do (the route guard only protects navigation).
+
+/** Recent alert traces (newest first), clamped to 1..200. */
+export const getRecentTraces = createServerFn({ method: "GET" })
+  .validator((input: unknown): { limit: number } => {
+    const raw =
+      input && typeof input === "object" && "limit" in input
+        ? (input as { limit: unknown }).limit
+        : undefined;
+    const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 50;
+    return { limit: Math.min(200, Math.max(1, n)) };
+  })
+  .handler(async ({ data }): Promise<CoreRecentTrace[]> => {
+    await requireOperatorSession();
+    return fetchRecentTraces(getCoreClient(), data.limit);
+  });
+
+/** One alert's timeline. The id is checked against the core's own charset first. */
+export const getTrace = createServerFn({ method: "GET" })
+  .validator((input: unknown): { id: string } => ({ id: parseTraceId(input) }))
+  .handler(async ({ data }): Promise<CoreTraceTimeline> => {
+    await requireOperatorSession();
+    return fetchTrace(getCoreClient(), data.id);
+  });
+
+/** Per-stage percentiles + clock health for one of the offered windows. */
+export const getLatencyMetrics = createServerFn({ method: "GET" })
+  .validator((input: unknown): { windowSec: number } => ({ windowSec: parseLatencyWindow(input) }))
+  .handler(async ({ data }): Promise<CoreLatencyMetrics> => {
+    await requireOperatorSession();
+    return fetchLatencyMetrics(getCoreClient(), data.windowSec);
+  });
+
+/** The core's /health (deployment instance). */
+export const getCoreHealth = createServerFn({ method: "GET" }).handler(async (): Promise<CoreHealth> => {
+  await requireOperatorSession();
+  return fetchCoreHealth(getCoreClient());
+});
 
 // ── mutations (Batch 5) ────────────────────────────────────────────────────────
 //
@@ -173,6 +228,27 @@ export const saveSymbol = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireOperatorSession();
     return saveSymbolConfig(getCoreClient(), data);
+  });
+
+/** Turn long and/or short entries on or off for a symbol (v2 Batch D). */
+export const changeSymbolSides = createServerFn({ method: "POST" })
+  .validator((input: unknown): { symbol: string; sides: SymbolSidesInput } => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    if (typeof o.symbol !== "string" || o.symbol.length === 0) throw new Error("symbol required");
+    const sides: SymbolSidesInput = {};
+    for (const key of ["allowLong", "allowShort"] as const) {
+      if (o[key] === undefined) continue;
+      if (typeof o[key] !== "boolean") throw new Error(`${key} must be a boolean`);
+      sides[key] = o[key] as boolean;
+    }
+    if (sides.allowLong === undefined && sides.allowShort === undefined) {
+      throw new Error("allowLong and/or allowShort required");
+    }
+    return { symbol: o.symbol, sides };
+  })
+  .handler(async ({ data }) => {
+    await requireOperatorSession();
+    return setSymbolSides(getCoreClient(), data.symbol, data.sides);
   });
 
 /** Flip a symbol's lane (Promote to Live / Switch to Paper). */
