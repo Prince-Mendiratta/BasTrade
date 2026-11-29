@@ -166,7 +166,7 @@ function normaliseAction(raw: unknown): unknown {
 }
 
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
-function parseSignal(body: unknown, strategyId: string | null): Signal {
+export function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
   return {
     secret: typeof b.secret === "string" ? b.secret : "",

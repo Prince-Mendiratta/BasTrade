@@ -61,6 +61,28 @@ bun run dev              # http://localhost:8080/health
 bun test                 # unit + integration + e2e (built TDD)
 ```
 
+### TradingView alerts and the emulator
+
+The exact text to paste into the TradingView alert dialog lives in
+`contracts/tv-alert.buy.json` (Condition 3) and `contracts/tv-alert.sell.json` (Condition 4).
+`tests/contract/alertContract.test.ts` checks it against `parseSignal` and `decide()`. The trader's
+setup guide is `docs/specs/tradingview-alert-setup.md`. Note that the Pine script's own built-in
+messages are plain text and are rejected as `invalid_json`.
+
+`scripts/tv-emulate.ts` sends the same alert TradingView would. It checks for a 200 within 3 s,
+prints the `x-trace-id`, and with `--follow` prints the trace timeline:
+
+```bash
+export TV_EMULATE_SECRET=…    # or --secret-file; never on argv
+bun scripts/tv-emulate.ts --one --symbol RELIANCE --action BUY --price 1245.25 [--follow]
+bun scripts/tv-emulate.ts --duplicate | --bad-secret | --text-plain   --symbol … --price …
+bun scripts/tv-emulate.ts --csv <List-of-Trades.csv> --symbol KALYANKJIL --speed 60 [--dry-run]
+```
+
+The default target is `http://127.0.0.1:8799/webhook`. The emulator refuses any target whose
+`/health` is not BasTrade. It also refuses production (the public host, the static IP, or
+loopback `:8080`) unless you pass `--i-know-this-is-prod`. The full options are in the setup guide.
+
 ## Hosting
 
 Runs on **Azure, Central India**, static IP `20.219.30.202` (register it in the SmartAPI portal — order
