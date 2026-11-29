@@ -157,6 +157,10 @@ describe("reconciler", () => {
       targetOrderId: target.orderId,
     });
     dayStateRepo.update(db, TODAY, { deployedCapital: 25000 });
+    // R1b — the supervisor also checks the broker still HOLDS the position (it closes rows the
+    // broker is flat on, cancelling their legs). The mock's synthesised net book only counts
+    // working entries, so state the premise — the broker holds the filled 10 — explicitly.
+    broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
 
     await reconcile({ broker, db, now: () => NOW_INTRADAY });
 
