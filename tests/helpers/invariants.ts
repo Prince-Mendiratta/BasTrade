@@ -99,3 +99,24 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
   }
   return v;
 }
+
+/**
+ * I7 for MockBroker-based tests: for every open live position, each of its WORKING exit legs can
+ * close at most what is still held (held = filled entry − executed exit legs).
+ */
+export function checkMockExitQty(db: Database, broker: import("../../src/broker/mock.ts").MockBroker): string[] {
+  const v: string[] = [];
+  const open = db.query<{ id: number; qty: number }, []>("SELECT id, qty FROM positions WHERE status = 'open'").all();
+  for (const p of open) {
+    const exited = ordersRepo.listForPosition(db, p.id).reduce((n, i) => n + (i.role === "E" ? 0 : i.filledQty), 0);
+    const held = p.qty - exited;
+    for (const o of broker.getOrders()) {
+      if (o.status !== "OPEN" || o.purpose === "entry" || !o.ordertag) continue;
+      const t = parseOrdertag(o.ordertag);
+      if (!t || t.seq !== p.id) continue;
+      const left = o.qty - broker.filledOf(o.id);
+      if (left > held) v.push(`I7: ${o.id} (${o.purpose}) can close ${left}, held ${held}`);
+    }
+  }
+  return v;
+}
