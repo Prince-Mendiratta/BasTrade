@@ -11,6 +11,22 @@ export function numberFromEnv(raw: string | undefined, fallback: number, min: nu
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
+/**
+ * R1 re-verify addendum — NSE_HOLIDAYS: comma-separated ISO dates (IST), e.g.
+ * "2026-12-25,2027-01-26". Anything that is not a real YYYY-MM-DD date is ignored.
+ */
+export function parseHolidays(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((d) => d.trim())
+    .filter((d) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+      const t = Date.parse(`${d}T00:00:00.000Z`);
+      return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+    });
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
   dbPath: process.env.DB_PATH ?? "./data/bastrade.db",
@@ -57,6 +73,8 @@ export const config = {
   liveRequiresOrdertagEcho: process.env.LIVE_REQUIRES_ORDERTAG_ECHO !== "0",
   /** R1 re-verify N1(b) — a held position with no working stop for longer than this is flattened. */
   nakedMaxMs: numberFromEnv(process.env.NAKED_MAX_MS, 120_000, 15_000),
+  /** NSE holidays (IST dates) on which the supervisor is read-only (the R3 calendar replaces this). */
+  nseHolidays: parseHolidays(process.env.NSE_HOLIDAYS),
   /**
    * Periodic reconciler interval (ms). Default 5 minutes — well under the 1 req/s budget
    * for getOrderBook. Env-overridable so the operator can crank it up during go-live.

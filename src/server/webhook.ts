@@ -59,6 +59,12 @@ import { getTracer, TraceRecorder, type Trace } from "../observability/trace.ts"
 import { runWithTrace } from "../observability/traceContext.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
+/**
+ * R1 re-verify addendum — the live-entry readiness answer: true / false (legacy), or the reason
+ * live entries are refused ("no_session" / "session_stale" / "tag_sequence_unverified").
+ */
+export type LiveReadiness = boolean | { ready: true } | { ready: false; reason: string };
+
 export interface AppDeps {
   broker: Broker;
   db: Database;
@@ -111,7 +117,7 @@ export interface AppDeps {
    * the broker saw today (a same-day DB restore would otherwise re-use tags). LIVE entries are
    * refused (503) until it does. Omitted → no gate (tests, paper-only).
    */
-  ensureLiveEntriesReady?: () => Promise<boolean>;
+  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
   /**
    * R1 re-verify N1(a) — `required` (LIVE_REQUIRES_ORDERTAG_ECHO, production default on) and
    * `verified` (ORDERTAG_ECHO_VERIFIED): while required and not verified, LIVE entries are skipped
@@ -281,6 +287,17 @@ function guardTrace(t: Trace): Trace {
 }
 
 /** YYYY-MM-DD of `d` in IST. */
+/**
+ * R1 re-verify addendum — an alert LOST to a missing / yesterday's session: P1, once a day. The
+ * alert consumed its idempotency key and TradingView does not retry (R2's inbox fixes that).
+ */
+function sessionRefusedP1Once(db: Database, now: Date, symbol: string, reason: string): void {
+  const seen = `seen:live_refused_session_stale:${istDateOf(now)}`;
+  if (db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+  auditRepo.append(db, "decision", null, "SEEN", seen);
+  auditRepo.append(db, "error", JSON.stringify({ symbol, reason }), "P1", "alert:P1:live_refused_session_stale");
+}
+
 function istDateOf(d: Date): string {
   return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
@@ -328,6 +345,13 @@ export function createApp(deps: AppDeps): App {
     // decision) records the elapsed ms. Read once at entry; helper closes over t0.
     const t0 = performance.now();
     const elapsed = (): number => performance.now() - t0;
+    const sessionRefusedP1 = (symbol: string, reason: string): void => {
+      try {
+        sessionRefusedP1Once(db, now(), symbol, reason);
+      } catch {
+        /* an alert write must not change the response */
+      }
+    };
     const log = getLogger();
     const metrics = getMetrics();
 
@@ -404,6 +428,7 @@ export function createApp(deps: AppDeps): App {
     const hasSession = angelSessionRepo.get(db) !== undefined;
     trace.mark("session.gate", { ok: hasSession });
     if (!hasSession) {
+      sessionRefusedP1(signal.symbol, "no_session");
       trace.setOutcome("SKIP", "no_session");
       auditRepo.append(db, "decision", auditPayload, "SKIP", "no_session", elapsed());
       metrics.incWebhook("no_session");
@@ -524,17 +549,19 @@ export function createApp(deps: AppDeps): App {
     // protective OCO placement that depends on its price) arrives later via the broker's
     // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
     if (deps.ensureLiveEntriesReady && (decision.order.mode ?? "live") === "live") {
-      let ready = false;
+      let reason: string | null = "tag_sequence_unverified";
       try {
-        ready = await deps.ensureLiveEntriesReady();
+        const r = await deps.ensureLiveEntriesReady();
+        reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
       } catch {
-        ready = false;
+        reason = "tag_sequence_unverified";
       }
-      if (!ready) {
-        trace.setOutcome("ERROR", "tag_sequence_unverified");
-        auditRepo.append(db, "error", auditPayload, "REJECT", "tag_sequence_unverified", elapsed());
-        log.error("webhook_place_refused", { symbol: signal.symbol, reason: "tag_sequence_unverified" });
-        return Response.json({ ok: false, error: "tag_sequence_unverified" }, { status: 503 });
+      if (reason !== null) {
+        trace.setOutcome("ERROR", reason);
+        auditRepo.append(db, "error", auditPayload, "REJECT", reason, elapsed());
+        log.error("webhook_place_refused", { symbol: signal.symbol, reason });
+        if (reason === "session_stale" || reason === "no_session") sessionRefusedP1(signal.symbol, reason);
+        return Response.json({ ok: false, error: reason }, { status: 503 });
       }
     }
     let entryOrderId: string;
@@ -610,6 +637,8 @@ export function createApp(deps: AppDeps): App {
           connectLtpFeed: deps.connectLtpFeed,
           enabledSubscriptions: deps.enabledSubscriptions,
           startOrderUpdates: deps.startOrderUpdates,
+          // R1 re-verify addendum — eager: the tag-sequence read happens at login, not on the first alert.
+          onSessionReady: deps.ensureLiveEntriesReady,
         });
       }
 

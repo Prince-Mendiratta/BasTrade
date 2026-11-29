@@ -169,7 +169,7 @@ export class PositionSupervisor {
     this.graceMs = deps.inFlightGraceMs ?? DEFAULT_GRACE_MS;
     this.tracer = deps.tracer ?? getTracer();
     this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
-    this.windowFn = deps.inTradingWindow ?? defaultTradingWindow;
+    this.windowFn = deps.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
     this.nakedMaxMs = deps.nakedMaxMs ?? config.nakedMaxMs;
     this.flatMaxMs = deps.flatUncorroboratedMaxMs ?? 5 * 60_000;
   }
@@ -303,7 +303,13 @@ export class PositionSupervisor {
         const o = s.byId.get(entryId);
         const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
         if (o && filled > 0) {
-          if (!this.canAct(s)) continue; // H3 — read-only outside the trading window
+          if (!this.canAct(s)) {
+            // H3 — read-only outside the trading window; a held, unprotected fill still re-pages.
+            if (s.net !== null && heldQty(s, pos.symbol, pos.side, null) - this.openQty(s.lane, pos.symbol, pos.side, id) >= filled) {
+              await this.nakedDeadline(id, s, false, filled);
+            }
+            continue;
+          }
           // R01 — filled while nobody was listening: the same idempotent fill handler.
           const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
           this.touched.add(id);
@@ -395,7 +401,12 @@ export class PositionSupervisor {
         if (attributable >= expected) {
           // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
-          if (!this.canAct(s)) continue; // H3 — read-only outside the trading window
+          if (!this.canAct(s)) {
+            // H3 — read-only outside the trading window; a naked hold still re-pages.
+            const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");
+            await this.nakedDeadline(id, s, stopUp, expected);
+            continue;
+          }
           // M2 / N3 — the trader has manual EXPOSURE in this symbol today (untracked trades netting
           // to non-zero): never place legs against their shares. A round trip (net 0) is no reason.
           const manualNet = this.untrackedNet(s, pos.symbol);
@@ -551,7 +562,14 @@ export class PositionSupervisor {
       positionsRepo.setNakedSince(this.db, id, s.at);
       return;
     }
-    if (s.at.getTime() - Date.parse(since) <= this.nakedMaxMs || !this.canAct(s)) return;
+    const nakedForMs = s.at.getTime() - Date.parse(since);
+    if (nakedForMs <= this.nakedMaxMs) return;
+    // R1 re-verify addendum — an unresolved naked hold RE-PAGES once per NAKED_MAX_MS it lasts
+    // (the per-day alertOnce of the hold itself is not enough), inside the window or not.
+    const bucket = Math.floor(nakedForMs / this.nakedMaxMs);
+    const canAct = this.canAct(s);
+    this.alertOnce(`naked_hold:${id}:${since}:${bucket}`, "P1", "naked_hold_escalation", { positionId: id, since, nakedForMs, flattening: canAct });
+    if (!canAct) return;
     this.alertOnce(`naked_deadline:${id}:${this.today()}`, "P1", "naked_deadline_flatten", { positionId: id, since });
     await this.mgr.deadlineFlatten(id, filled, s.book);
     this.report.flattened += 1;
@@ -731,23 +749,36 @@ export class PositionSupervisor {
    * (closed, or the intent superseded). Null when nothing — or more than one — fits.
    */
   private watchListMatch(s: Snapshot, o: BrokerOrder): OrderIntentRecord | null {
-    if (this.trackedOrderIds().has(o.orderId)) return null;
+    const tracked = this.trackedOrderIds();
+    if (tracked.has(o.orderId)) return null;
     const cands = ordersRepo.listByState(this.db, ["unknown"]).filter((i) => {
       if (i.mode !== s.lane || (i.role !== "S" && i.role !== "T") || i.positionId === null) return false;
       const pos = positionsRepo.getById(this.db, i.positionId);
       if (!pos) return false;
-      const owned = (pos.status === "open" || pos.status === "pending") && [pos.slOrderId, pos.targetOrderId].includes(i.brokerOrderId);
+      // A null broker id is never "the current leg" (a null pointer would otherwise match it).
+      const owned = i.brokerOrderId !== null && (pos.status === "open" || pos.status === "pending") && [pos.slOrderId, pos.targetOrderId].includes(i.brokerOrderId);
       if (owned) return false;
-      const sameInstrument = o.instrument && i.instToken ? o.instrument.token === i.instToken : o.symbol.replace(/-EQ$/, "") === i.symbol;
-      if (!sameInstrument || o.side !== i.side || o.qty - (o.filledQty ?? 0) !== i.qty - i.filledQty) return false;
-      const tick = pos.instrument?.tickSize ?? 0.05;
-      if (i.role === "S") {
-        if (o.triggerPrice === undefined || i.triggerPrice === null || Math.abs(o.triggerPrice - i.triggerPrice) > tick + 1e-9) return false;
-      } else if (o.limitPrice === undefined || i.limitPrice === null || Math.abs(o.limitPrice - i.limitPrice) > tick + 1e-9) return false;
-      if (o.placedAtMs !== undefined && o.placedAtMs < Date.parse(i.createdAt) - 2000) return false;
-      return true;
+      return this.shapeFit(i, pos, o);
     });
-    return cands.length === 1 ? cands[0]! : null;
+    if (cands.length !== 1) return null;
+    // Unique both ways: the intent must fit exactly ONE untracked, untagged working order —
+    // with two identical candidates we cannot know which is ours (one may be the trader's).
+    const intent = cands[0]!;
+    const pos = positionsRepo.getById(this.db, intent.positionId!)!;
+    const fits = s.book.filter((b) => b.status === "open" && !b.ordertag && !tracked.has(b.orderId) && this.shapeFit(intent, pos, b));
+    return fits.length === 1 && fits[0]!.orderId === o.orderId ? intent : null;
+  }
+
+  /** Does working order `o` have the shape of stop/target intent `i` (of position `pos`)? */
+  private shapeFit(i: OrderIntentRecord, pos: PositionRecord, o: BrokerOrder): boolean {
+    const sameInstrument = o.instrument && i.instToken ? o.instrument.token === i.instToken : o.symbol.replace(/-EQ$/, "") === i.symbol;
+    if (!sameInstrument || o.side !== i.side || o.qty - (o.filledQty ?? 0) !== i.qty - i.filledQty) return false;
+    const tick = pos.instrument?.tickSize ?? 0.05;
+    if (i.role === "S") {
+      if (o.triggerPrice === undefined || i.triggerPrice === null || Math.abs(o.triggerPrice - i.triggerPrice) > tick + 1e-9) return false;
+    } else if (o.limitPrice === undefined || i.limitPrice === null || Math.abs(o.limitPrice - i.limitPrice) > tick + 1e-9) return false;
+    if (o.placedAtMs !== undefined && o.placedAtMs < Date.parse(i.createdAt) - 2000) return false;
+    return true;
   }
 
   /** H2 — would `o` reduce a net position the broker currently holds in its symbol? */
@@ -979,6 +1010,15 @@ export function defaultTradingWindow(now: Date): boolean {
   const day = ist.getUTCDay();
   const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   return day >= 1 && day <= 5 && m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
+}
+
+/**
+ * R1 re-verify addendum — the trading window minus NSE holidays (IST `YYYY-MM-DD`, e.g. from
+ * NSE_HOLIDAYS). On a holiday the supervisor is read-only. The full exchange calendar is R3.
+ */
+export function makeTradingWindow(holidays: readonly string[]): (now: Date) => boolean {
+  const off = new Set(holidays);
+  return (now) => defaultTradingWindow(now) && !off.has(new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10));
 }
 
 /**

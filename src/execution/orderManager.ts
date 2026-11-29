@@ -96,8 +96,11 @@ interface SendOpts {
   role?: OrderRole;
   /** The held quantity to guard against when the DB does not have it yet (a pending row's fill). */
   held?: number;
-  /** Only for X (outside the position's quantity). */
-  skipGuard?: boolean;
+  /**
+   * Role X only — the entry's CUMULATIVE executed quantity: X is guarded against
+   * entryFilled − pos.qty − ΣX (see excessCapacity). Absent → an X is refused (fail closed).
+   */
+  entryFilled?: number;
 }
 
 /** R1a — a follow-up's final outcome, after any lookup / single re-place. */
@@ -516,9 +519,15 @@ export class OrderManager {
   ): Promise<(SendOutcome | { kind: "refused"; error: Error }) & { ordertag: string; intentId: number }> {
     const role = opts.role ?? roleForPurpose(spec.purpose);
     // R1 review (GUARD) — no exit-side order may exceed what the position can still close.
-    if (!opts.skipGuard && role !== "E" && role !== "X") {
+    if (role !== "E") {
       const pos = positionsRepo.getById(this.db, positionId);
-      const cap = pos ? this.exitCapacity(pos, role, opts.held !== undefined ? { held: opts.held } : {}) : 0;
+      // Role X (an excess flatten) has its OWN bound: what the entry executed beyond the
+      // position's quantity and beyond every earlier X. It never shares the S/T/F slots.
+      const cap = !pos
+        ? 0
+        : role === "X"
+          ? opts.entryFilled !== undefined ? this.excessCapacity(pos, opts.entryFilled) : 0
+          : this.exitCapacity(pos, role, opts.held !== undefined ? { held: opts.held } : {});
       if (spec.qty > cap) {
         auditRepo.append(
           this.db,
@@ -777,14 +786,14 @@ export class OrderManager {
     if (!pos || pos.status !== "closed") return;
     const entry = ordersRepo.latestForRole(this.db, positionId, "E");
     const cumulative = update.status === "FILLED" ? (update.filledQty ?? pos.entryQty) : (update.filledQty ?? 0);
-    const flattened = pos.qty + ordersRepo.listForPosition(this.db, positionId).filter((i) => i.role === "X").reduce((n, i) => n + i.qty, 0);
+    const flattened = pos.qty + this.excessCommitted(positionId);
     const extra = cumulative - flattened;
     if (extra <= 0) return;
     const spec = withInstrument(
       this.policy.flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
       pos.instrument,
     );
-    const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why: "late_entry_fill" }, undefined, { role: "X", skipGuard: true });
+    const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why: "late_entry_fill" }, undefined, { role: "X", entryFilled: cumulative });
     if (out.kind === "placed") ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
     auditRepo.append(
       this.db,
@@ -802,6 +811,29 @@ export class OrderManager {
    * Working = intent / unknown / placed (unknown counts — conservative). One stop and one target
    * may coexist (an OCO pair); a flatten next to a working stop may not.
    */
+  /**
+   * R1 re-verify addendum — Σ quantity already committed to the position's role-X excess
+   * flattens: a working / unknown / not-yet-sent X counts in FULL (it will, or may, sell all of it);
+   * a done X by what it executed; a failed X (definitely never at the broker) not at all.
+   */
+  excessCommitted(positionId: number): number {
+    let n = 0;
+    for (const i of ordersRepo.listForPosition(this.db, positionId)) {
+      if (i.role !== "X") continue;
+      if (i.state === "intent" || i.state === "unknown" || i.state === "placed") n += i.qty;
+      else if (i.state === "done") n += i.filledQty;
+    }
+    return n;
+  }
+
+  /**
+   * R1 re-verify addendum — how much a NEW role-X order may still sell: the entry's cumulative
+   * executed qty − what the position itself holds (its legs protect / closed that) − ΣX committed.
+   */
+  excessCapacity(pos: PositionRecord, entryFilled: number): number {
+    return entryFilled - pos.qty - this.excessCommitted(pos.id);
+  }
+
   exitCapacity(pos: PositionRecord, role: OrderRole, opts: { held?: number; exclude?: number } = {}): number {
     const held = opts.held ?? this.heldQty(pos);
     let S = 0, T = 0, F = 0;
@@ -1748,8 +1780,12 @@ export class OrderManager {
    * grown, the extra quantity is unprotected → flatten exactly that extra (never naked) and keep
    * the position at its protected size. A target that cannot be grown is only audited.
    */
-  private async growPosition(pos: PositionRecord, avgPrice: number, filled: number): Promise<void> {
+  private async growPosition(pos: PositionRecord, avgPrice: number, entryFilled: number): Promise<void> {
+    // R1 re-verify addendum (C) — quantity an earlier X already sells / sold is NOT ours to grow
+    // into, nor to sell again: the position may grow to entryFilled − ΣX, by what is left.
+    const filled = entryFilled - this.excessCommitted(pos.id);
     const extra = filled - pos.qty;
+    if (extra <= 0) return;
     const leg = { symbol: pos.symbol, qty: filled, product: pos.product, positionSide: pos.side, mode: pos.mode };
     const modify = async (orderId: OrderId | null, spec: OrderSpec): Promise<void> => {
       if (orderId === null) throw new Error("no working order to grow");
@@ -1785,7 +1821,7 @@ export class OrderManager {
           pos.instrument,
         );
         // Role X: the extra is NOT part of the position's quantity (held math / guard exclude it).
-        const out = await this.placeFollowUp(pos.id, flat, "flatten.sent", false, { why: "partial_fill_growth_unprotected" }, undefined, { role: "X", skipGuard: true });
+        const out = await this.placeFollowUp(pos.id, flat, "flatten.sent", false, { why: "partial_fill_growth_unprotected" }, undefined, { role: "X", entryFilled });
         if (out.kind === "placed") ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
         else throw out.error;
       } catch (e2) {

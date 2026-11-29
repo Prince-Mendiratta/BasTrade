@@ -130,8 +130,9 @@ describe("C — role X never re-sells the same extra", () => {
   });
 
   it("X has its own capacity guard: an X above entry fill − pos.qty − ΣX is refused (P1), never sent", async () => {
-    const { positionId, fill } = await entry();
+    const { positionId, entryOrderId, fill } = await entry();
     await fill(5);
+    broker.fillSilently(entryOrderId, 2500, 7); // 2 more executed; the update is not delivered yet
     const pos = positionsRepo.getById(db, positionId)!;
     const spec = { symbol: "RELIANCE", side: "SELL", qty: 3, kind: "MARKET", product: "MIS", purpose: "flatten", positionSide: "LONG", mode: "live" };
     const send = (mgr as unknown as { sendFollowUp: (...a: unknown[]) => Promise<{ kind: string }> }).sendFollowUp.bind(mgr);
@@ -287,10 +288,28 @@ describe("B — boot gate", () => {
     expect(auditRepo.getAll(db).some((a) => (a.reason ?? "").startsWith("live_entries_not_ready"))).toBe(true);
   });
 
+  it("bootstrap readiness: no session / yesterday's session are refused with a reason (never throws)", async () => {
+    const { wireApp } = await import("../../src/bootstrap.ts");
+    const { buildResolver } = await import("../../src/broker/instruments.ts");
+    const wired = wireApp({
+      dbPath: ":memory:",
+      auth: { password: "p", sessionSecret: "s".repeat(32) },
+      angel: { apiKey: "k", clientCode: "C", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: `http://127.0.0.1:${server.port}`, wsUrl: "ws://127.0.0.1:1" },
+      resolver: buildResolver([{ token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000" }]),
+      now: () => new Date(clock),
+    });
+    expect(await wired.ensureLiveEntriesReady()).toEqual({ ready: false, reason: "no_session" });
+    wired.db.query("INSERT OR REPLACE INTO angel_session (id, jwt_token, feed_token, generated_at) VALUES (1, 'j', 'f', ?)").run(new Date(clock - 86_400_000).toISOString());
+    expect(await wired.ensureLiveEntriesReady()).toEqual({ ready: false, reason: "session_stale" });
+    wired.db.close();
+  });
+
   it("live alerts refused for a stale session raise a P1 (once a day) and say why", async () => {
     settingsRepo.update(db, { killSwitch: true, totalCapital: 1_000_000, paperTotalCapital: 1_000_000, webhookSecret: "sek", globalPaperMode: false, tradingStart: "00:00", tradingEnd: "23:59" });
     symbolsRepo.upsert(db, { symbol: "RELIANCE", enabled: true, product: "MIS", qty: 10, slPct: 1, targetPct: 2, bandLowerPct: 0, bandUpperPct: 50, paperMode: false });
     dayStateRepo.update(db, "2026-11-30", { capitalConfirmed: true });
+    // Yesterday's session row: the webhook's row-exists gate passes, the readiness gate refuses.
+    db.query("INSERT OR REPLACE INTO angel_session (id, jwt_token, feed_token, generated_at) VALUES (1, 'j', 'f', ?)").run(new Date(clock - 86_400_000).toISOString());
     const app = createApp({
       broker, db, now: () => new Date(clock), auth: { password: "p", sessionSecret: "s".repeat(32) }, ordertagEcho: { required: true, verified: true },
       ensureLiveEntriesReady: async () => ({ ready: false, reason: "session_stale" }),

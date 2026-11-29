@@ -217,8 +217,8 @@ statement. A row whose flatten is in an earlier day's book is audited once
 - **One missed read is never proof:** a stop missing from one order-book snapshot is re-armed only
   if it is missing again on the next pass (or its id shows a terminal status; legs from an earlier
   day are known expired).
-- **No order placement outside 09:15–15:30 IST** (Mon–Fri; inject a holiday calendar via
-  `inTradingWindow`). A failed flatten never closes a row the broker still holds.
+- **No order placement outside 09:15–15:30 IST** (Mon–Fri, minus `NSE_HOLIDAYS`; a custom calendar can be
+  injected via `inTradingWindow`). A failed flatten never closes a row the broker still holds.
 - **Same-day DB restore:** live entries wait (503 `tag_sequence_unverified`) until today's order
   and trade books were read and the positions sequence moved past every ordertag seen.
 - **Partly filled entry + failed stop:** the entry is cancelled first and the final filled qty is
@@ -245,3 +245,24 @@ statement. A row whose flatten is in an earlier day's book is audited once
   the legs are cancelled (P1 `flat_uncorroborated_cancel`) and the next pass closes or re-arms.
 - **Mixed account:** the hold applies only while the trader's own trades in the symbol net to
   non-zero.
+
+### R1 re-verify addendum — excess flattens, re-pages, the boot gate, holidays
+
+- **Role X (excess flatten) never re-sells.** Quantity an earlier X sells or sold (working /
+  unknown at full qty, done by what executed, failed not at all) is excluded when a later entry
+  fill grows the position: the legs grow to `entry filled − ΣX`, and a new X may sell at most
+  `entry filled − position qty − ΣX` (its own guard; a refusal is P1 `exit_capacity_refused`).
+- **Naked holds re-page.** A held position with no working stop pages P1 `naked_hold_escalation`
+  once per `NAKED_MAX_MS` it lasts. Inside the trading window the first escalation also flattens
+  (`naked_deadline_flatten`); outside it (or on a holiday) the supervisor only pages.
+- **Live readiness is checked at login.** `POST /api/session` success runs the tag-sequence read at
+  once (`live_entries_not_ready: …` is audited if the book is unreadable; the supervisor retries on
+  every pass), so the first live alert does not pay two rate-limited REST reads.
+- **A refused live alert is LOST.** A live alert refused by the readiness gate (503
+  `no_session` / `session_stale` / `tag_sequence_unverified`) or the session gate has already
+  consumed its idempotency key, and TradingView does not retry it: the trade for that bar will not
+  happen. A missing / yesterday's session raises P1 `live_refused_session_stale` (once a day) —
+  log in (`POST /api/session`) before 09:15 IST. R2's inbox will make refused alerts replayable.
+- **NSE holidays:** set `NSE_HOLIDAYS` to comma-separated IST dates (e.g.
+  `NSE_HOLIDAYS=2026-12-25,2027-01-26`; invalid entries are ignored). On those dates the supervisor
+  is read-only, exactly as outside 09:15–15:30 Mon–Fri. The full exchange calendar arrives with R3.

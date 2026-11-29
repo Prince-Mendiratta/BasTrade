@@ -24,7 +24,8 @@ import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
-import { bumpTagSequence } from "./execution/supervisor.ts";
+import { bumpTagSequence, makeTradingWindow } from "./execution/supervisor.ts";
+import type { LiveReadiness } from "./server/webhook.ts";
 import { config } from "./config.ts";
 import type { ReconcileOutcome } from "./execution/reconcilerLoop.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
@@ -130,6 +131,8 @@ export interface WiredApp {
   tracer: TraceRecorder;
   /** Wave 2 R1b — called on every LTP / order-update feed REconnect (point it at the supervisor's kick). */
   setReconnectHandler: (fn: () => void) => void;
+  /** R1 re-verify addendum — live-entry readiness (session today + tag sequence verified); never throws. */
+  ensureLiveEntriesReady: () => Promise<LiveReadiness>;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -215,14 +218,26 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // R1 review (part 1, H2) — LIVE entries wait until the positions sequence is known to be past
   // every ordertag the broker saw today (a same-day DB restore would re-use tags). One read of the
   // order book + trade book, needing today's session; retried until it succeeds.
+  // R1 re-verify addendum — run EAGERLY on POST /api/session success and on the supervisor's
+  // passes (so the first live alert does not pay the two rate-limited reads); never throws.
   let tagSequenceVerified = false;
-  async function ensureLiveEntriesReady(): Promise<boolean> {
-    if (tagSequenceVerified) return true;
-    if (!angelSessionRepo.get(db)) return false; // no session → no live orders possible yet
-    await bumpTagSequence(db, broker, now, "live"); // throws (→ not ready) if the book is unreadable
+  async function ensureLiveEntriesReady(): Promise<LiveReadiness> {
+    const session = angelSessionRepo.get(db);
+    if (!session) return { ready: false, reason: "no_session" }; // no live orders possible yet
+    // A session row from an earlier IST day: its JWT is dead — live orders would be rejected.
+    // (Earlier day only: a generatedAt AHEAD of the injected clock — wall-clock stamp vs a test clock — is not stale.)
+    if (isEarlierIstDay(session.generatedAt, now())) return { ready: false, reason: "session_stale" };
+    if (tagSequenceVerified) return { ready: true };
+    try {
+      await bumpTagSequence(db, broker, now, "live");
+    } catch {
+      return { ready: false, reason: "tag_sequence_unverified" }; // the book is unreadable: retried
+    }
     tagSequenceVerified = true;
-    return true;
+    return { ready: true };
   }
+  // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
+  const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
 
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
@@ -342,7 +357,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
       // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
       if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
-      await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries
+      await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries (never throws)
       // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
       // the app's own order manager, so its repairs share the live handlers' per-position locks
       // and route by each position's mode.
@@ -355,12 +370,13 @@ export function wireApp(cfg: WireConfig): WiredApp {
         supervisor: {
           ordertagEchoVerified: config.ordertagEchoVerified,
           nakedMaxMs: config.nakedMaxMs,
-          ...(cfg.inTradingWindow ? { inTradingWindow: cfg.inTradingWindow } : {}),
+          inTradingWindow,
         },
       });
       return "ok";
     },
     tracer,
+    ensureLiveEntriesReady,
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },
@@ -369,6 +385,13 @@ export function wireApp(cfg: WireConfig): WiredApp {
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const istDate = (ms: number): string => new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+
+/** True iff ISO `generatedAt` falls on an EARLIER IST calendar date than `now`. Unparseable → true. */
+function isEarlierIstDay(generatedAt: string, now: Date): boolean {
+  const t = Date.parse(generatedAt);
+  if (!Number.isFinite(t)) return true;
+  return istDate(t) < istDate(now.getTime());
+}
 
 /** True iff ISO `generatedAt` falls on the same IST calendar date as `now`. Unparseable → false. */
 function isTodayIst(generatedAt: string, now: Date): boolean {
