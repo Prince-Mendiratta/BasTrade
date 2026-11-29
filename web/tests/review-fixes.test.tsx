@@ -282,6 +282,29 @@ describe("L3 — stacked cards at phone width", () => {
     expect(card).toHaveTextContent(/p95\s*0\.06 ms/);
   });
 
+  it("recent alerts show a swipe hint for the timings", async () => {
+    const { RecentAlertsTable } = await import("@/components/latency/recent-alerts-table");
+    render(
+      <RecentAlertsTable
+        traces={[
+          {
+            traceId: "t1",
+            receivedAt: "2026-11-28T04:00:00.000Z",
+            symbol: "SBIN",
+            action: "SELL",
+            strategyId: null,
+            outcome: { status: 200, decision: "PLACE", reason: null },
+            durationsUs: { handler: 1, decide: 1, broker: 1, tvDelivery: 1, ltpAge: 1, toFill: 1, fillToProtected: 1 },
+            position: null,
+            eventCount: 1,
+          },
+        ]}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText(/swipe the table sideways/i)).toBeInTheDocument();
+  });
+
   it("desktop keeps the tables", () => {
     render(
       <SymbolsTable

@@ -1,5 +1,6 @@
 import { createRouter as createTanStackRouter } from "@tanstack/react-router";
 import { routeTree } from "./routeTree.gen";
+import { RouteErrorComponent } from "./components/root-error";
 
 /**
  * Router factory. TanStack Start's server/client entries import this as
@@ -12,6 +13,8 @@ export function getRouter() {
     defaultPreload: "intent",
     scrollRestoration: true,
     defaultPreloadStaleTime: 0,
+    // L5 — any route without its own errorComponent gets the app error screen.
+    defaultErrorComponent: RouteErrorComponent,
   });
 }
 

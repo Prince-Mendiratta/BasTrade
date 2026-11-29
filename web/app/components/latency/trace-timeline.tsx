@@ -8,9 +8,27 @@ import { SideBadge } from "@/components/side-badge";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { formatInr, formatPnl, formatTs, pnlTone } from "@/lib/format";
-import { formatOffsetUs, formatUs, reasonLabel, stageLabel, waterfall } from "@/lib/latency";
+import {
+  formatOffsetUs,
+  formatUs,
+  reasonLabel,
+  stageLabel,
+  waterfall,
+  type WaterfallRow,
+} from "@/lib/latency";
 
 const pctStyle = (n: number) => `${Number(n.toFixed(2))}%`;
+
+/** A plain-words note for measured stages whose duration began before this point (L2). */
+function stageNote(r: WaterfallRow): string | null {
+  if (r.durUs === null) return null;
+  if (r.stage === "tv.delivery") {
+    return `Alert fired on TradingView ${formatUs(r.durUs)} before it reached the server.`;
+  }
+  if (r.stage === "ltp.tick_age") return `Price was ${formatUs(r.durUs)} old.`;
+  if (r.clippedStart) return `Measured over ${formatUs(r.durUs)}, starting before this alert's first event.`;
+  return null;
+}
 
 function attrText(v: JsonValue): string {
   if (v === null) return "null";
@@ -131,10 +149,10 @@ export function TraceTimeline({ trace }: { trace: CoreTraceTimeline }) {
                   }}
                 />
               </div>
-              {r.clippedStart ? (
+              {stageNote(r) ? (
                 <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
                   <CornerDownLeft className="size-3" aria-hidden="true" />
-                  Started before the alert reached the server (measured, {formatUs(r.durUs)}).
+                  {stageNote(r)}
                 </p>
               ) : null}
               {r.later ? (

@@ -21,8 +21,28 @@ export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
 });
 
+/** The core's 400 when short is on and the product is (or would become) CNC. */
+const SHORT_NEEDS_MIS_RE = /allowShort requires product MIS/i;
+
+/** Short is on AND possible (MIS) — the symbol can open real shorts once live. */
+function shortsEffective(s: CoreSymbol | undefined): boolean {
+  return s !== undefined && s.allowShort && s.product === "MIS";
+}
+
 /** Turn any thrown mutation error into the message the operator should see. */
-function errorMessage(err: unknown, fallback: string): string {
+function errorMessage(
+  err: unknown,
+  fallback: string,
+  context: "edit" | "sides" | "other" = "other",
+): string {
+  if (err instanceof CoreClientError) {
+    const raw = (err.body as { error?: string } | undefined)?.error ?? err.message;
+    if (SHORT_NEEDS_MIS_RE.test(raw)) {
+      return context === "edit"
+        ? "Turn Short off first — shorts are intraday (MIS) only."
+        : "Shorts are intraday (MIS) only — change this symbol's product to MIS first.";
+    }
+  }
   // The core's open-position mode-flip block (409 { reason: "open_position" }).
   if (err instanceof CoreClientError) {
     const body = err.body as { reason?: string; error?: string } | undefined;
@@ -84,7 +104,7 @@ function SymbolsPage() {
           setConfirmShort(null);
         },
         onError: (e) => {
-          toast.error(errorMessage(e, "Could not change the sides."));
+          toast.error(errorMessage(e, "Could not change the sides.", "sides"));
           setConfirmShort(null);
         },
       },
@@ -114,7 +134,7 @@ function SymbolsPage() {
         toast.success(`${cfg.symbol} updated.`);
         setEditing(null);
       },
-      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.")),
+      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit")),
     });
   }
 
@@ -200,6 +220,7 @@ function SymbolsPage() {
           open={pendingMode !== null}
           symbol={pendingMode.symbol}
           targetMode={pendingMode.mode}
+          shortsOn={shortsEffective(symbols.data?.find((x) => x.symbol === pendingMode.symbol))}
           pending={changeMode.isPending}
           error={modeError}
           onConfirm={handleConfirmMode}

@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { formatNumber } from "@/lib/format";
+import { useIsMobile } from "@/lib/use-is-mobile";
 
 /** A coloured PAPER / LIVE pill matching the existing dashboard's mode column. */
 function ModePill({ paperMode }: { paperMode?: boolean }) {
@@ -43,6 +44,58 @@ function ModePill({ paperMode }: { paperMode?: boolean }) {
     >
       {isPaper ? "PAPER" : "LIVE"}
     </Badge>
+  );
+}
+
+function StatusPill({ enabled }: { enabled: boolean }) {
+  return (
+    <Badge
+      variant="outline"
+      className={cn(
+        "font-medium",
+        enabled ? "border-profit/40 text-profit" : "border-border text-muted-foreground",
+      )}
+    >
+      {enabled ? "On" : "Off"}
+    </Badge>
+  );
+}
+
+function RowActions({
+  symbol: s,
+  isPaper,
+  busy,
+  onToggleEnabled,
+  onEdit,
+  onChangeMode,
+  className,
+}: {
+  symbol: CoreSymbol;
+  isPaper: boolean;
+  busy: boolean;
+  onToggleEnabled: (symbol: string, enabled: boolean) => void;
+  onEdit: (symbol: CoreSymbol) => void;
+  onChangeMode: (symbol: string, targetMode: "paper" | "live") => void;
+  className?: string;
+}) {
+  return (
+    <div className={cn("flex flex-wrap items-center gap-2", className)}>
+      <Button variant="ghost" size="sm" disabled={busy} onClick={() => onToggleEnabled(s.symbol, !s.enabled)}>
+        {s.enabled ? "Disable" : "Enable"}
+      </Button>
+      <Button variant="outline" size="sm" disabled={busy} onClick={() => onEdit(s)}>
+        <Pencil data-icon="inline-start" />
+        Edit
+      </Button>
+      <Button
+        variant={isPaper ? "default" : "outline"}
+        size="sm"
+        disabled={busy}
+        onClick={() => onChangeMode(s.symbol, isPaper ? "live" : "paper")}
+      >
+        {isPaper ? "Promote to Live" : "Switch to Paper"}
+      </Button>
+    </div>
   );
 }
 
@@ -121,6 +174,7 @@ export function SymbolsTable({
   onChangeSides,
   busySymbol = null,
 }: SymbolsTableProps) {
+  const isMobile = useIsMobile();
   return (
     <Card>
       <CardHeader>
@@ -143,6 +197,54 @@ export function SymbolsTable({
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
+        ) : isMobile ? (
+          // L3 — at phone width: one stacked card per symbol, every control reachable.
+          <ul aria-label="Symbol universe" className="flex flex-col gap-3">
+            {symbols.map((s) => {
+              const isPaper = s.paperMode === true;
+              const busy = busySymbol === s.symbol;
+              return (
+                <li key={s.symbol} className="flex flex-col gap-3 rounded-2xl border p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{s.symbol}</span>
+                    <Badge variant="secondary" title="Product">
+                      {s.product}
+                    </Badge>
+                    <StatusPill enabled={s.enabled} />
+                    <ModePill paperMode={s.paperMode} />
+                  </div>
+                  <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+                    <SideSwitches
+                      symbol={s}
+                      disabled={busy || !onChangeSides}
+                      onChange={(sides) => onChangeSides?.(s, sides)}
+                    />
+                    <dl className="grid grid-cols-[auto_auto] gap-x-3 gap-y-1 text-sm">
+                      <dt className="text-muted-foreground">Qty</dt>
+                      <dd className="tabular-nums">{formatNumber(s.qty)}</dd>
+                      <dt className="text-muted-foreground">Stop / Target</dt>
+                      <dd className="tabular-nums">
+                        {pct(s.slPct)} / {pct(s.targetPct)}
+                      </dd>
+                      <dt className="text-muted-foreground">Band − / +</dt>
+                      <dd className="tabular-nums">
+                        {pct(s.bandLowerPct)} / {pct(s.bandUpperPct)}
+                      </dd>
+                    </dl>
+                  </div>
+                  <RowActions
+                    symbol={s}
+                    isPaper={isPaper}
+                    busy={busy}
+                    onToggleEnabled={onToggleEnabled}
+                    onEdit={onEdit}
+                    onChangeMode={onChangeMode}
+                    className="justify-start"
+                  />
+                </li>
+              );
+            })}
+          </ul>
         ) : (
           <div className="overflow-x-auto">
             <Table aria-label="Symbol universe">
@@ -174,17 +276,7 @@ export function SymbolsTable({
                         </div>
                       </TableCell>
                       <TableCell>
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "font-medium",
-                            s.enabled
-                              ? "border-profit/40 text-profit"
-                              : "border-border text-muted-foreground",
-                          )}
-                        >
-                          {s.enabled ? "On" : "Off"}
-                        </Badge>
+                        <StatusPill enabled={s.enabled} />
                       </TableCell>
                       <TableCell>
                         <ModePill paperMode={s.paperMode} />
@@ -206,33 +298,15 @@ export function SymbolsTable({
                         {pct(s.bandLowerPct)} / {pct(s.bandUpperPct)}
                       </TableCell>
                       <TableCell>
-                        <div className="flex items-center justify-end gap-2">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => onToggleEnabled(s.symbol, !s.enabled)}
-                          >
-                            {s.enabled ? "Disable" : "Enable"}
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => onEdit(s)}
-                          >
-                            <Pencil data-icon="inline-start" />
-                            Edit
-                          </Button>
-                          <Button
-                            variant={isPaper ? "default" : "outline"}
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => onChangeMode(s.symbol, isPaper ? "live" : "paper")}
-                          >
-                            {isPaper ? "Promote to Live" : "Switch to Paper"}
-                          </Button>
-                        </div>
+                        <RowActions
+                          symbol={s}
+                          isPaper={isPaper}
+                          busy={busy}
+                          onToggleEnabled={onToggleEnabled}
+                          onEdit={onEdit}
+                          onChangeMode={onChangeMode}
+                          className="justify-end"
+                        />
                       </TableCell>
                     </TableRow>
                   );

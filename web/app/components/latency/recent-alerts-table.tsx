@@ -50,7 +50,10 @@ export function RecentAlertsTable({
     );
   }
   return (
-    <div className="overflow-x-auto">
+    <div className="flex flex-col gap-2">
+      {/* L3 — a visible scroll affordance at phone width (the timings sit to the right). */}
+      <p className="text-xs text-muted-foreground sm:hidden">Swipe the table sideways for the timings →</p>
+      <div className="overflow-x-auto">
       <Table aria-label="Recent alerts">
         <TableHeader>
           <TableRow>
@@ -113,6 +116,7 @@ export function RecentAlertsTable({
           })}
         </TableBody>
       </Table>
+      </div>
     </div>
   );
 }

@@ -31,9 +31,21 @@ export function ClockHealthCard({
         ? "NTP not synchronised"
         : "NTP status unknown";
   return (
-    <Card className="min-w-0">
+    <Card
+      data-testid="clock-card"
+      data-tone={status.level === "warn" ? "warn" : "ok"}
+      className={cn("min-w-0", status.level === "warn" && "border-warning ring-1 ring-warning/60")}
+    >
       <CardHeader>
-        <CardTitle className="text-base">Clock health</CardTitle>
+        <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+          Clock health
+          {status.level === "warn" ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-warning px-2 py-0.5 text-xs font-semibold text-warning-foreground">
+              <AlertTriangle className="size-3.5" aria-hidden="true" />
+              Needs attention
+            </span>
+          ) : null}
+        </CardTitle>
         <CardDescription>Timings are only as accurate as the server clock.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
