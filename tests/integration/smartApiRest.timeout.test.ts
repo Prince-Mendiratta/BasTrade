@@ -91,7 +91,7 @@ describe("SmartApiRest — hard timeouts", () => {
     delayMs = 400;
     expect(await codeOf(rest({ readTimeoutMs: 100 }).post(BOOK, {}))).toBe("TIMEOUT");
     delayMs = 10;
-    expect(await rest({ readTimeoutMs: 400 }).post(BOOK, {})).toEqual({ orderid: "A-1" });
+    expect(await rest({ readTimeoutMs: 400 }).post<{ orderid: string }>(BOOK, {})).toEqual({ orderid: "A-1" });
   });
 
   it("a per-call timeout overrides the default", async () => {
