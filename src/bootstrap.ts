@@ -34,6 +34,7 @@ import type { AngelSession } from "./store/repositories.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
 import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
+import { DeferredResolver } from "./broker/deferredResolver.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -390,6 +391,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     ...(pushClientEnabled ? { startOrderUpdates } : {}),
     ...(cfg.inbox ? { inbox: cfg.inbox } : {}),
     ...(cfg.faults ? { faults: cfg.faults } : {}),
+    // R2 review L4 — the listen-first boot's resolver is deferred: no login until it is loaded.
+    ...(cfg.resolver instanceof DeferredResolver ? { bootReady: () => (cfg.resolver as DeferredResolver).isReady() } : {}),
   });
   const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
 

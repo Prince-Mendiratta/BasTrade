@@ -178,6 +178,8 @@ export const config = {
    * long (ms) instead of skipped outside_price_band. Still bounded by MAX_ALERT_AGE_S.
    */
   ltpWarmupMs: numberFromEnv(process.env.LTP_WARMUP_MS, 15_000, 0),
+  /** R2 review M2 — P1 `boot_not_ready` if the alert worker has not started this long after listening. */
+  bootNotReadyMs: numberFromEnv(process.env.BOOT_NOT_READY_MS, 60_000, 5_000),
   // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
   recorder: recorderConfigFromEnv(process.env),
 } as const;

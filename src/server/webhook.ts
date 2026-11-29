@@ -23,6 +23,7 @@ import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
+import { RejectTally } from "./rejectTally.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
@@ -132,6 +133,10 @@ export interface AppDeps {
    * A hook that throws SimulatedCrash aborts the flow there, as a SIGKILL would. Absent in production.
    */
   faults?: (point: string) => void;
+  /** Review L4 — false while the boot has not loaded the instrument master (POST /api/session → 503). */
+  bootReady?: () => boolean;
+  /** Review M1 — coalesced reject-audit cadence (ms); default 60 000. 0 disables the timer (tests). */
+  rejectFlushMs?: number;
 }
 
 export interface App {
@@ -140,6 +145,8 @@ export interface App {
   orderManager: OrderManager;
   /** Wave 2 R2 — the serial decide + reserve worker that drains alert_inbox. */
   worker: AlertWorker;
+  /** Wave 2 R2 review M1 — the coalesced reject audit (flush() on the drain). */
+  rejects: RejectTally;
 }
 
 /**
@@ -305,6 +312,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.faults ? { fault: deps.faults } : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();
+  const rejects = new RejectTally(db, deps.rejectFlushMs);
 
   /**
    * v2 Batch A — one trace per alert. Mint the ULID at receipt, run the handler inside the
@@ -342,14 +350,14 @@ export function createApp(deps: AppDeps): App {
     const elapsed = (): number => performance.now() - t0;
     const log = getLogger();
     const metrics = getMetrics();
+    // Review M1 — NO database write on any path before the secret is verified: a reject is a log
+    // line (the caller's), a metrics counter and an in-memory tally that is written as ONE coalesced
+    // audit row per reason later, off the request path (a junk flood cannot delay a real alert).
     const reject = (status: number, error: string, auditReason: string | null = error): Response => {
       trace.setOutcome("ERROR", error);
       if (auditReason !== null) {
-        try {
-          auditRepo.append(db, "error", null, null, auditReason, elapsed());
-        } catch {
-          /* the DB may be the problem; the response stands */
-        }
+        rejects.note("error", auditReason);
+        metrics.incWebhook(auditReason);
       }
       metrics.incError();
       return Response.json({ ok: false, error }, { status });
@@ -429,11 +437,7 @@ export function createApp(deps: AppDeps): App {
     trace.mark("secret.checked", { ok: secretOk });
     if (!secretOk) {
       trace.setOutcome("SKIP", "bad_secret");
-      try {
-        auditRepo.append(db, "decision", auditPayload, "SKIP", "bad_secret", elapsed());
-      } catch {
-        /* the response stands */
-      }
+      rejects.note("decision", "bad_secret"); // coalesced off the request path (review M1)
       metrics.incWebhook("bad_secret");
       log.warn("webhook_decision", { symbol: signal.symbol, reason: "bad_secret" });
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -530,6 +534,11 @@ export function createApp(deps: AppDeps): App {
       }
 
       if (pathname === "/api/session" && req.method === "POST") {
+        // Review L4 — a login during boot (instrument master not loaded yet) would open an LTP feed
+        // with zero subscriptions: refuse until the boot has loaded it.
+        if (deps.bootReady && !deps.bootReady()) {
+          return Response.json({ ok: false, error: "booting" }, { status: 503 });
+        }
         if (!deps.sessionRest || !deps.totpProvider || !deps.sessionCredentials) {
           return Response.json({ ok: false, error: "session_not_configured" }, { status: 503 });
         }
@@ -558,7 +567,10 @@ export function createApp(deps: AppDeps): App {
 
     // ── Public routes (no cookie): /health and the webhook (own shared secret) ──
     if (pathname === "/health") {
-      return Response.json({ ok: true, service: "bastrade", instance, ts: Date.now() });
+      // Review M2 — `ready`: the alert worker has started (recovery is done). The status stays 200 on
+      // purpose: listen-first means alerts must be ACCEPTED into the inbox during boot, and a 503 here
+      // would make any health-checking proxy stop routing /webhook exactly then. Monitors read `ready`.
+      return Response.json({ ok: true, service: "bastrade", instance, ready: worker.isStarted(), ts: Date.now() });
     }
 
     if (pathname === "/webhook" && req.method === "POST") {
@@ -581,5 +593,5 @@ export function createApp(deps: AppDeps): App {
     return new Response("Not found", { status: 404 });
   }
 
-  return { fetch, orderManager, worker };
+  return { fetch, orderManager, worker, rejects };
 }

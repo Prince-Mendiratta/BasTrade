@@ -46,29 +46,145 @@ export interface BootSteps {
   startWorker: () => void;
   /** Called when recovery failed fatally (index.ts: drain + exit 1). */
   onFatal?: (e: FatalBootError) => void | Promise<void>;
+  /**
+   * Review M2 — if the worker has not started this long after the listener came up, onNotReady is
+   * called ONCE (index.ts: P1 `boot_not_ready`): alerts are being accepted but nothing decides them.
+   */
+  notReadyAfterMs?: number;
+  onNotReady?: (ms: number) => void;
+  /** Review L2 — a drain that began during recovery: the worker is not started. */
+  shuttingDown?: () => boolean;
   log?: Logger;
 }
 
-export type BootOutcome = "ready" | "fatal";
+export type BootOutcome = "ready" | "fatal" | "aborted";
 
 export async function listenFirstBoot(steps: BootSteps): Promise<BootOutcome> {
   const log = steps.log ?? getLogger();
   const t0 = performance.now();
   steps.listen();
   log.info("boot_listening_first", { ms: Math.round(performance.now() - t0) });
+  let watchdog: ReturnType<typeof setTimeout> | null = null;
+  if (steps.notReadyAfterMs !== undefined && steps.notReadyAfterMs > 0) {
+    watchdog = setTimeout(() => {
+      watchdog = null;
+      const ms = Math.round(performance.now() - t0);
+      log.error("boot_not_ready", { ms });
+      try {
+        steps.onNotReady?.(ms);
+      } catch {
+        /* an alarm must not break the boot */
+      }
+    }, steps.notReadyAfterMs);
+    (watchdog as { unref?: () => void }).unref?.();
+  }
+  const clearWatchdog = (): void => {
+    if (watchdog) clearTimeout(watchdog);
+    watchdog = null;
+  };
   try {
     await steps.recover();
   } catch (e) {
     if (e instanceof FatalBootError) {
+      clearWatchdog();
       log.error("boot_recovery_fatal", { message: e.message });
       await steps.onFatal?.(e);
       return "fatal";
     }
-    log.error("boot_recovery_error", { message: e instanceof Error ? e.message : String(e) });
+    // Review L1 — recovery guards its own optional steps (runRecovery); anything that still escapes
+    // is unexpected: the safety steps may not have run, so the worker must NOT start.
+    clearWatchdog();
+    const fatal = new FatalBootError(`unexpected recovery error: ${e instanceof Error ? e.message : String(e)}`);
+    log.error("boot_recovery_fatal", { message: fatal.message });
+    await steps.onFatal?.(fatal);
+    return "fatal";
+  }
+  clearWatchdog();
+  if (steps.shuttingDown?.()) {
+    log.info("boot_aborted_by_shutdown", {});
+    return "aborted";
   }
   steps.startWorker();
   log.info("boot_worker_started", { ms: Math.round(performance.now() - t0) });
   return "ready";
+}
+
+/** A named recovery step. */
+export interface RecoveryStep {
+  name: string;
+  run: () => unknown;
+}
+
+export interface RecoverySteps {
+  /** The scrip master (fatal when it cannot be loaded at all: the loader already falls back to a stale cache). */
+  loadInstruments: () => Promise<void>;
+  /** Optional, each guarded: a throw is logged and the step skipped (recorders, maintenance). */
+  optional: readonly RecoveryStep[];
+  /**
+   * The boot supervisor pass (R1: reconcile, tag-sequence bump, re-arm). Run through the supervisor
+   * loop's runOnce so the drain waits for it. A broker failure inside the pass is the loop's to log
+   * and retry; a THROW out of here is fatal.
+   */
+  bootPass: () => Promise<void>;
+  /** Optional, each guarded (the LTP feed, the order-update push client). */
+  feeds: readonly RecoveryStep[];
+  /** Safety steps (the OrderPoller fallback, the periodic supervisor loop): a throw is fatal. */
+  mandatory: readonly RecoveryStep[];
+  /** Review L2 — checked before the boot pass, the feeds and the safety steps. */
+  shuttingDown: () => boolean;
+  log?: Logger;
+}
+
+/**
+ * Wave 2 R2 review L1/L2 — the recovery sequence of the listen-first boot. Optional steps can never
+ * make the safety steps be skipped; a failing safety step aborts the boot (FatalBootError → drain +
+ * exit 1) rather than letting the worker trade unsupervised; a drain that begins meanwhile stops it
+ * before it starts anything new ("aborted").
+ */
+export async function runRecovery(steps: RecoverySteps): Promise<"done" | "aborted"> {
+  const log = steps.log ?? getLogger();
+  const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+  try {
+    await steps.loadInstruments();
+  } catch (e) {
+    throw e instanceof FatalBootError ? e : new FatalBootError(`instrument master: ${message(e)}`);
+  }
+  const optional = async (list: readonly RecoveryStep[]): Promise<void> => {
+    for (const s of list) {
+      try {
+        await s.run();
+      } catch (e) {
+        log.error("boot_optional_step_failed", { step: s.name, message: message(e) });
+      }
+    }
+  };
+  await optional(steps.optional);
+  if (steps.shuttingDown()) return "aborted";
+  try {
+    await steps.bootPass();
+  } catch (e) {
+    throw new FatalBootError(`boot supervisor pass: ${message(e)}`);
+  }
+  if (steps.shuttingDown()) return "aborted";
+  await optional(steps.feeds);
+  if (steps.shuttingDown()) return "aborted";
+  for (const s of steps.mandatory) {
+    try {
+      await s.run();
+    } catch (e) {
+      throw new FatalBootError(`${s.name}: ${message(e)}`);
+    }
+  }
+  return "done";
+}
+
+/**
+ * Review L3 — Bun.serve options for the core: the socket refuses (413) a body larger than a small
+ * multiple of the webhook cap before it is buffered (the handler's own cap stays the precise one).
+ * The dashboard API's JSON bodies are far below it.
+ */
+export function coreServeOptions(webhookMaxBodyBytes: number): { maxRequestBodySize: number } {
+  return { maxRequestBodySize: Math.max(64 * 1024, webhookMaxBodyBytes * 4) };
 }
 
 export interface DrainSteps {

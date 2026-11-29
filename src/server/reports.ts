@@ -92,6 +92,13 @@ function buildCsv(header: readonly string[], rows: readonly (readonly unknown[])
 
 // ── /api/reports/system ─────────────────────────────────────────────────────
 
+/**
+ * Wave 2 R2 review M1 — rejected webhooks are audited as ONE coalesced row per reason per window
+ * (payload `{"coalesced": n, …}`): such a row counts n, any other row 1.
+ */
+const COALESCED_COUNT =
+  "CASE WHEN json_valid(payload) AND json_extract(payload, '$.coalesced') IS NOT NULL THEN json_extract(payload, '$.coalesced') ELSE 1 END";
+
 function buildSystemReport(
   db: Database,
   filters: ParsedFilters,
@@ -133,7 +140,7 @@ function buildSystemReport(
 
   const byReasonRows = db
     .query<{ reason: string; n: number }, [string, string]>(
-      `SELECT reason, COUNT(*) AS n FROM audit_log
+      `SELECT reason, SUM(${COALESCED_COUNT}) AS n FROM audit_log
        WHERE type='decision' AND decision='SKIP' AND reason IS NOT NULL
          AND ts BETWEEN ? AND ?
        GROUP BY reason`,
@@ -171,7 +178,7 @@ function buildSystemReport(
 
   const errorsTotal = db
     .query<{ n: number }, [string, string]>(
-      "SELECT COUNT(*) AS n FROM audit_log WHERE type='error' AND ts BETWEEN ? AND ?",
+      `SELECT COALESCE(SUM(${COALESCED_COUNT}), 0) AS n FROM audit_log WHERE type='error' AND ts BETWEEN ? AND ?`,
     )
     .get(tsFrom, tsTo)!.n;
 

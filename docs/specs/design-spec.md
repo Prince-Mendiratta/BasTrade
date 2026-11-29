@@ -139,7 +139,9 @@ the body and cancels after 3 s; it resends on any 5xx except 504 (up to 3 times)
 
 A business outcome (any SKIP reason, a broker rejection) is never an HTTP error: it is recorded on
 the inbox row (`GET /api/inbox`), in the audit log and on the alert's trace (`inbox.done`). Error
-bodies are generic; broker text is never echoed. The decision a row gets, and the staleness rule
+bodies are generic; broker text is never echoed. Nothing is written to the DB before the secret is verified: rejects are
+counted in memory and audited as one coalesced row per reason per minute (review M1). `GET /health`
+carries `ready` (the worker has started) and stays 200 while booting so intake keeps flowing. The decision a row gets, and the staleness rule
 (`MAX_ALERT_AGE_S`, default 60 s, the trader's decision), are in docs/deploy/README.md.
 
 Set the TradingView alert to **"Once Per Bar Close"** so it can't repeat-fire intrabar.

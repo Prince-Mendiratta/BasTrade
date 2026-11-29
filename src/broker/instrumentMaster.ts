@@ -44,12 +44,23 @@ export interface LoadResolverDeps {
    * recorder) without parsing the 38 MB file a second time. Must not throw; keep only what you need.
    */
   onRows?: (rows: readonly ScripMasterRow[]) => void;
+  /** Wave 2 R2 review M2 — hard timeout on the download (ms). Default 30 s. */
+  timeoutMs?: number;
+  /**
+   * Wave 2 R2 review M2 — called when the download failed / timed out and the STALE on-disk cache
+   * was used instead (the caller raises a P1). Absent → the fallback still happens, silently.
+   */
+  onStale?: (why: string) => void;
 }
+
+/** Default download timeout: the boot must never hang on Angel's CDN. */
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
 
 /**
  * Build an InstrumentResolver from the on-disk cache when fresh, else download the latest
- * scrip master, write the cache, and build from the fresh data. Throws on any network/IO
- * failure (the operator must investigate; we never silently trade with stale instrument data).
+ * scrip master (bounded by `timeoutMs`), write the cache, and build from the fresh data. Wave 2
+ * R2 review M2: if the download fails or times out, the STALE cache is used and `onStale` is
+ * called (the caller raises a P1 — never silent); only with no usable cache does it throw.
  */
 export async function loadInstrumentResolver(
   deps: LoadResolverDeps,
@@ -66,11 +77,24 @@ export async function loadInstrumentResolver(
     return buildResolver(cached, exchanges);
   }
 
-  const res = await doFetch(url);
-  if (!res.ok) {
-    throw new Error(`instrumentMaster: HTTP ${res.status} fetching ${url}`);
+  let rows: ScripMasterRow[];
+  try {
+    const res = await doFetch(url, { signal: AbortSignal.timeout(deps.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS) });
+    if (!res.ok) {
+      throw new Error(`instrumentMaster: HTTP ${res.status} fetching ${url}`);
+    }
+    rows = (await res.json()) as ScripMasterRow[];
+  } catch (e) {
+    // R2 review M2 — a failed or timed-out download falls back to the stale cache (yesterday's
+    // tokens are almost always still right for equity; every position also stores its own contract
+    // snapshot). Only with no usable cache at all does the load fail.
+    const why = e instanceof Error ? e.message : String(e);
+    const stale = readCache(cachePath, Number.POSITIVE_INFINITY);
+    if (!stale) throw e instanceof Error ? e : new Error(why);
+    deps.onStale?.(why);
+    deps.onRows?.(stale);
+    return buildResolver(stale, exchanges);
   }
-  const rows = (await res.json()) as ScripMasterRow[];
   writeCache(cachePath, rows);
   deps.onRows?.(rows);
   return buildResolver(rows, exchanges);

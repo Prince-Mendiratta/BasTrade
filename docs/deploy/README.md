@@ -328,7 +328,8 @@ statement. A row whose flatten is in an earlier day's book is audited once
 
 `POST /webhook` answers **200 = "accepted and durable"**, not "placed". The handler only:
 
-1. caps the body at `WEBHOOK_MAX_BODY_BYTES` (16 KB) → **413** `payload_too_large`;
+1. caps the body at `WEBHOOK_MAX_BODY_BYTES` (16 KB) → **413** `payload_too_large` (the socket
+   itself refuses anything over 4× that, 64 KB minimum, before buffering it);
 2. parses it → **400** `invalid_json` / `invalid_strategy_id`;
 3. checks the shared secret in constant time, **before anything is stored** → **401**
    `unauthorized` (a forged alert can no longer burn a real idempotency key or fill the inbox);
@@ -339,7 +340,11 @@ statement. A row whose flatten is in an earlier day's book is audited once
    This is the ONLY 5xx, and the only case where we WANT TradingView's resend.
 
 Bodies are generic codes; broker / internal error text is never returned (it stays in
-`audit_log`). A business outcome — any SKIP, a broker rejection — is decided later by the worker
+`audit_log`). **Nothing is written to the DB before the secret is verified** (review M1): a reject
+(400 / 401 / 413) is a log line, a metrics counter (`webhooks_by_reason`) and an in-memory tally;
+once a minute (and on the drain) ONE coalesced audit row per reason is written with
+`{"coalesced": n, from, to}` — reports count it as n. A flood of 1500 junk requests delays a real
+alert's 200 by ~70–160 ms (it was ~5.5 s, past TradingView's 3 s cancel). A business outcome — any SKIP, a broker rejection — is decided later by the worker
 and is visible in `GET /api/inbox`, the audit log and the alert's trace, never as an HTTP error.
 
 Measured on this VM (file DB, WAL + FULL, 150 alerts, `tests/integration/inbox.latency.test.ts`):
@@ -400,14 +405,32 @@ price; the age bound protects against acting on a stale intent.
 
 1. **Listen at once.** The app is built with a deferred instrument resolver and the worker NOT
    started; `Bun.serve` binds immediately (`boot_listening_first`). From here alerts are durably
-   accepted — a slow boot no longer loses them (audit R08).
-2. **Recover.** Load the scrip master (if it cannot be loaded: drain + exit 1, systemd restarts;
-   accepted alerts stay in the inbox), start the recorders / maintenance, run the boot supervisor
-   pass (R1: reconcile, tag-sequence bump, re-arm, readiness), bring the LTP feed and order
-   updates up, start the periodic supervisor.
+   accepted — a slow boot no longer loses them (audit R08). `POST /api/session` answers 503
+   `booting` until the scrip master is loaded.
+2. **Recover** (`runRecovery`):
+   - the scrip master: the download is bounded (30 s); if it fails or times out the **stale on-disk
+     cache** is used with P1 `scrip_master_stale`; only with no usable cache at all is the boot
+     fatal (drain + exit 1, systemd restarts; accepted alerts stay in the inbox);
+   - optional steps, each guarded (a failure is logged, never skips what follows): recorders,
+     maintenance, then — after the boot pass — the LTP feed and the order-update push client;
+   - the boot supervisor pass (R1: reconcile, tag-sequence bump, re-arm, readiness), run through the
+     supervisor loop so a drain waits for it; a broker failure inside it is logged and retried by the
+     loop;
+   - the safety steps — the OrderPoller (when `ANGEL_USE_ORDER_POLLER=1`) and the periodic supervisor
+     loop: a throw here, or any unexpected throw out of recovery, is **fatal**: the worker never
+     starts unsupervised;
+   - a drain that begins during recovery stops it before the feeds / poller / loop, and the worker
+     is not started.
 3. **Start the worker** (`boot_worker_started`): settle `processing` rows from their positions
    (an entry R1 found by tag → `done`; proven absent → `failed`; still unknown → left for the
    supervisor), then replay `received` rows oldest first, subject to `MAX_ALERT_AGE_S`.
+
+**Readiness is visible.** `GET /health` returns `{ok, service, instance, ready, ts}`; `ready` is
+true once the worker has started. The status stays **200** while booting on purpose: listen-first
+exists so alerts are ACCEPTED during boot, and a 503 would make a health-checking proxy stop routing
+`/webhook` exactly then. Monitors (R4's watchdog) must read `ready`. If the worker has not started
+`BOOT_NOT_READY_MS` (60 s) after the listener came up, the core logs and audits P1 `boot_not_ready`
+(alerts are being accepted but nothing decides them; they will go stale).
 
 ### Graceful SIGTERM drain (`SHUTDOWN_DRAIN_MS`, default 20 s)
 
@@ -418,7 +441,9 @@ price; the age bound protects against acting on a stale intent.
 2. the supervisor loop / poller / maintenance stop; a supervisor pass already running and every
    fill / exit handler in flight finish (`orderManager.idle`);
 3. the order-update client and the LTP feeds close;
-4. the HTTP listener stops (in-flight requests complete);
+4. the HTTP listener stops accepting NEW connections (`server.stop(false)`). It does not wait for
+   requests on already-open keep-alive connections (Bun keeps serving those for ~10 s); one cut off
+   mid-way before its commit is a Caddy 502, which TradingView resends — never a lost accepted alert;
 5. the recorders and the tracer flush; `PRAGMA wal_checkpoint(TRUNCATE)`; the DB closes; exit 0.
 
 If the deadline passes, the remaining steps still run (flush, checkpoint, close) and the process
@@ -435,6 +460,7 @@ an alert burst during boot and a SIGTERM mid-processing.
 | `WEBHOOK_MAX_BODY_BYTES` | 16384 | POST /webhook body cap (413 above it) |
 | `SHUTDOWN_DRAIN_MS` | 20000 | SIGTERM drain bound |
 | `LTP_WARMUP_MS` | 15000 | after a start, hold cold-LTP alerts this long |
+| `BOOT_NOT_READY_MS` | 60000 | P1 `boot_not_ready` if the worker has not started by then |
 
 ### Rollback note
 
