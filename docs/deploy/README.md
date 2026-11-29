@@ -510,10 +510,13 @@ Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure,
     worker re-decides it from scratch (fresh price, caps, lockout, band; a new position and
     ordertag), still bounded by `MAX_ALERT_AGE_S` from the ORIGINAL receipt. A second rejection, or
     AB1010/AB1011, or an ambiguous outcome, is not re-queued;
-  - **a stop / target / flatten** rejected with a session error is re-placed ONCE (attempt bumped)
+  - **a stop / target / flatten** rejected at the gateway for its token (the same 401 /
+    AG8001–AG8003 set; AB1010/AB1011 keep R1's existing path) is re-placed ONCE (attempt bumped)
     after waiting up to 10 s for the re-mint — a token blip at fill time no longer flattens the
     trade. Only if that fails does the old path (flatten) run;
-  - alerts arriving while the re-mint runs or is owed are HELD (`session_reminting`), not sent.
+  - alerts arriving while the re-mint runs or is owed are HELD (`session_reminting`), not sent. When
+    no re-mint will happen (re-mint disabled, a daily cap reached, credentials rejected) they are held
+    `session_dead` (and go stale) until a manual Generate Session.
 - **The mint never waits on the sockets.** The persisted session is the mint; the socket hot-swap
   runs detached. Both sockets have a 10 s handshake timeout. P1 `session_mint_stuck` if one login
   stays in flight more than 30 s.
@@ -521,7 +524,8 @@ Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure,
   automatic login ATTEMPTS per IST day, auto-mint and re-mint together (P1
   `session_mint_attempts_exhausted`). A **credential rejection** (AB1000–AB1002, or an invalid
   TOTP / MPIN / password message) stops them at once: manual only for the day, P1
-  `session_credentials_rejected`. A successful manual Generate Session clears it. (A changed MPIN
+  `session_credentials_rejected` (both "Invalid totp" and Angel's "Login Id or password is invalid"
+  word orders are recognised). A successful manual Generate Session clears it. (A changed MPIN
   or TOTP secret would otherwise hammer Angel's login from our registered IP and risk a block.)
   Guards against a loop: a token rejected within `SESSION_REMINT_COOLDOWN_MS` of its mint is not
   re-minted at once (P1 `session_rejected_after_mint`, retried after backoff); at most
@@ -579,7 +583,8 @@ A LIVE entry needs all of the following:
 - the order-update socket open (or `ANGEL_USE_ORDER_POLLER=1`);
 - a tick for the symbol within `LIVE_FRESH_TICK_MS`.
 
-Otherwise the alert is **held** (`order_stream_down`, `ltp_unhealthy`, `session_reminting`) and
+Otherwise the alert is **held** (`order_stream_down`, `ltp_unhealthy`, `session_reminting`,
+`session_dead`) and
 retried. It is still bounded by `MAX_ALERT_AGE_S`: an alert that waits too long ends `stale` and is
 never traded. With `HOLD_LIVE_ON_MISSING_LTP` (default on), a live alert with no fresh LTP is also
 held rather than skipped `outside_price_band`. Paper is unchanged.
