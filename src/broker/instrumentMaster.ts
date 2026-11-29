@@ -11,7 +11,7 @@
 // fixture array of ScripMasterRow records (or via buildResolver). This loader is invoked
 // ONLY from src/bootstrap.ts (production) so the test path stays hermetic.
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   buildResolver,
@@ -119,6 +119,25 @@ function readCache(path: string, maxAgeMs: number): ScripMasterRow[] | null {
 }
 
 function writeCache(path: string, rows: ScripMasterRow[]): void {
+  writeCacheAtomic(path, JSON.stringify(rows));
+}
+
+/**
+ * Wave 2 R3a — write `text` to `path` atomically: a temp file in the same directory, then a rename
+ * (atomic on one filesystem). A crash mid-write leaves the previous file intact, never a torn one.
+ */
+export function writeCacheAtomic(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(rows));
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, path);
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw e;
+  }
 }
