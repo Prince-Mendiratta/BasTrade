@@ -128,4 +128,16 @@ describe("M1 — a session error on a protective leg is re-placed once, not flat
     await broker.markFilled(entryOrderId, 2500);
     expect(pos().exit_reason).toBe("protect_failed");
   });
+
+  for (const code of ["AB1010", "AB1011"]) {
+    it(`${code} (post-gateway) is NOT re-placed after a wait — R1's existing path runs`, async () => {
+      broker.code = code;
+      const m = mgr();
+      const { entryOrderId } = await m.placeEntry(INTENT);
+      broker.fail.stop = 1;
+      await broker.markFilled(entryOrderId, 2500);
+      expect(waits).toEqual([]);
+      expect(pos().exit_reason).toBe("protect_failed");
+    });
+  }
 });
