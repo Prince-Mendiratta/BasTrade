@@ -96,6 +96,8 @@ export class FeedManager {
   private noTickEpisode = false;
   private lastForcedAt = 0;
   private readonly staleSymbols = new Set<string>();
+  /** When the watchdog first saw each subscribed symbol in market hours (the baseline before a tick). */
+  private readonly watchedSince = new Map<string, number>();
   private ordersDownAlerted = false;
 
   constructor(private readonly deps: FeedManagerDeps) {
@@ -258,6 +260,7 @@ export class FeedManager {
     if (this.deps.marketOpen && !this.deps.marketOpen()) {
       this.noTickEpisode = false;
       this.staleSymbols.clear();
+      this.watchedSince.clear();
       this.ordersDownAlerted = false;
       return;
     }
@@ -280,7 +283,10 @@ export class FeedManager {
           this.noTickEpisode = false;
         }
         for (const s of subs) {
-          const last = Math.max(feed.lastTickAt(s.symbol) ?? 0, h.openSince);
+          // Measured from the symbol's last tick (or since we started watching it) — NOT from the
+          // latest socket open: a feed that keeps reconnecting without ticks must still alarm.
+          if (!this.watchedSince.has(s.symbol)) this.watchedSince.set(s.symbol, h.openSince);
+          const last = feed.lastTickAt(s.symbol) ?? this.watchedSince.get(s.symbol)!;
           if (now - last > this.staleAlertMs) {
             if (!this.staleSymbols.has(s.symbol)) {
               this.staleSymbols.add(s.symbol);
@@ -289,6 +295,10 @@ export class FeedManager {
           } else {
             this.staleSymbols.delete(s.symbol);
           }
+        }
+        if (this.watchedSince.size > subs.length) {
+          const live = new Set(subs.map((x) => x.symbol));
+          for (const k of [...this.watchedSince.keys()]) if (!live.has(k)) this.watchedSince.delete(k);
         }
       }
     }
