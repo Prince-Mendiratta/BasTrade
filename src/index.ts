@@ -18,6 +18,7 @@ import { assertAuthConfigured } from "./server/auth.ts";
 import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
+import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
@@ -158,6 +159,8 @@ function shutdown(): void {
   obsMaintenance.stop();
   // v2 Batch A — final synchronous flush of buffered trace events before exit.
   wired.tracer.stop();
+  // Wave 2 R1b — fold the WAL back into bastrade.db so the file alone is a complete copy.
+  closeDb(wired.db);
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

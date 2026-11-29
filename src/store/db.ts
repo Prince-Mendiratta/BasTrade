@@ -122,8 +122,44 @@ function migrate(db: Database): void {
   }
 }
 
+/** Wave 2 R1b — how long a connection waits on a lock before SQLITE_BUSY (ms). */
+export const BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Wave 2 R1b (R14, pulled forward from R2) — durability + latency pragmas.
+ *   • journal_mode=WAL: a commit appends to the -wal file instead of rewriting a rollback
+ *     journal (one fsync instead of several, readers never block the writer). Persistent: the
+ *     DB file stays in WAL mode. BACKUPS must now copy bastrade.db together with -wal/-shm, or
+ *     use `VACUUM INTO` (see docs/deploy/README.md). closeDb() checkpoints on graceful shutdown.
+ *   • synchronous=FULL: every commit is fsynced — a committed write-ahead order intent survives
+ *     a power loss. (NORMAL would be faster but can lose the last commits on power failure.)
+ *   • busy_timeout: a second connection (a backup, a CLI) waits instead of failing a money write.
+ * ":memory:" DBs keep their in-memory journal.
+ */
+function applyPragmas(db: Database, path: string): void {
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  if (path !== ":memory:" && path !== "") {
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = FULL");
+  }
+}
+
+/**
+ * Wave 2 R1b — graceful close: fold the WAL back into the main file (TRUNCATE checkpoint) so
+ * a plain copy of the DB file is complete, then close. Never throws.
+ */
+export function closeDb(db: Database): void {
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    /* not in WAL mode, or busy — closing is still correct */
+  }
+  db.close();
+}
+
 export function openDb(path: string): Database {
   const db = new Database(path);
+  applyPragmas(db, path);
   // Safe on an existing DB: schema.sql uses CREATE TABLE IF NOT EXISTS (idempotent).
   db.exec(SCHEMA_SQL);
   // Then bring any pre-existing tables up to the current column set (additive only).

@@ -153,3 +153,19 @@ sudo systemctl restart bastrade-web      # after a rebuild (npm run build) to pi
 ```
 
 After deploying new code: `git pull` → `npm ci` → `npm run build` → `sudo systemctl restart bastrade-web`.
+
+## SQLite durability (Wave 2 R1b)
+
+Since R1b the core opens `data/bastrade.db` in **WAL mode** with `synchronous=FULL` and a
+5 s `busy_timeout` (`src/store/db.ts`). The first boot on the new code converts the file in
+place (persistent; no data change). Consequences for operations:
+
+- **Backups must include the WAL.** While the core runs, committed data can live in
+  `bastrade.db-wal` (+ `bastrade.db-shm`). Copy all three files together, or — preferred —
+  take a consistent snapshot with `sqlite3 data/bastrade.db "VACUUM INTO '/path/backup.db'"`
+  (works while the core is running; the snapshot is a single self-contained file).
+- **Graceful shutdown checkpoints.** On SIGINT/SIGTERM the core runs
+  `PRAGMA wal_checkpoint(TRUNCATE)` before exiting, so after a clean stop `bastrade.db` alone
+  is complete. After a crash/kill the `-wal` file is replayed automatically on the next open —
+  never delete it by hand.
+- Measured on this VM: one commit ≈ 3.1 ms (WAL + FULL) vs ≈ 12.6 ms before (rollback journal).

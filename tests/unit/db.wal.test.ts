@@ -34,7 +34,7 @@ describe("openDb — durability pragmas", () => {
 
   it("an old rollback-journal DB is converted on open, idempotently, without touching its rows", () => {
     const old = new Database(path);
-    old.exec("CREATE TABLE positions (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, qty INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open'); INSERT INTO positions (symbol, qty) VALUES ('RELIANCE', 10);");
+    old.exec("CREATE TABLE positions (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, qty INTEGER NOT NULL, entry_order_id TEXT, sl_order_id TEXT, target_order_id TEXT, status TEXT NOT NULL DEFAULT 'open'); INSERT INTO positions (symbol, qty) VALUES ('RELIANCE', 10);");
     expect(String(pragma(old, "journal_mode")).toLowerCase()).toBe("delete");
     old.close();
     for (let i = 0; i < 2; i++) {
