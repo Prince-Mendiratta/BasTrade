@@ -92,6 +92,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "flat_seen_at", def: "TEXT" },
   // R1 review (part 1, H1) — when the supervisor first saw a leg MISSING from the order book.
   { table: "positions", column: "leg_missing_at", def: "TEXT" },
+  // R1 re-verify — since when a held position has had no working stop.
+  { table: "positions", column: "naked_since", def: "TEXT" },
 ];
 
 /**

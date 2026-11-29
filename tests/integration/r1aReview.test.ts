@@ -125,19 +125,29 @@ describe("C1 — an adopted, filled entry is protected", () => {
 });
 
 describe("H1 — 'absent' needs proof that the book echoes ordertag", () => {
-  it("default (unverified): a not-found stop is NOT re-placed; it is treated as unresolved (flatten path)", async () => {
-    // Nothing we placed today shows a tag in the read → no proof → unresolved.
+  it("default (unverified): a not-found stop is never re-placed on a missed TAG — only once its absence is proven by SHAPE (R1 re-verify N1b)", async () => {
+    // Nothing we placed today shows a tag in the read → no echo proof. A blind re-place is
+    // forbidden; with the broker holding the qty, no order of the stop's shape working and no
+    // matching execution, the stop is proven absent by shape and re-placed (exactly one).
     const { entryOrderId } = await mgr.placeEntry(INTENT);
-    const entry = broker.getOrders()[0]!;
-    // Simulate a book that does NOT echo tags.
     const orig = broker.listOrders.bind(broker);
     broker.listOrders = async () => (await orig()).map(({ ordertag: _t, ...o }) => o);
-    void entry;
     holdLong();
     broker.timeoutNextPlace("stop", { accepted: false });
     await broker.markFilled(entryOrderId, 2500);
-    expect(of("stop")).toHaveLength(0); // never re-placed blind
-    expect(ordersRepo.listForPosition(db, 1).find((i) => i.role === "S")!.state).toBe("unknown");
+    expect(working("stop")).toHaveLength(1);
+    expect(ordersRepo.listForPosition(db, 1).filter((i) => i.role === "S").map((i) => i.state)).toEqual(["failed", "placed"]);
+  });
+
+  it("…and with an order of the stop's shape working (untagged), that order IS the stop — no second one", async () => {
+    const { entryOrderId } = await mgr.placeEntry(INTENT);
+    const orig = broker.listOrders.bind(broker);
+    broker.listOrders = async () => (await orig()).map(({ ordertag: _t, ...o }) => o);
+    holdLong();
+    broker.timeoutNextPlace("stop", { accepted: true });
+    await broker.markFilled(entryOrderId, 2500);
+    expect(of("stop")).toHaveLength(1);
+    expect(pos().status).toBe("open");
   });
 
   it("default (unverified): an entry not found is NOT marked failed", async () => {

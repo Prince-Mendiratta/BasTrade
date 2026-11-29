@@ -25,6 +25,7 @@ import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
 import { bumpTagSequence } from "./execution/supervisor.ts";
+import { config } from "./config.ts";
 import type { ReconcileOutcome } from "./execution/reconcilerLoop.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
 import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
@@ -35,6 +36,13 @@ import { TraceRecorder } from "./observability/trace.ts";
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
   dbPath: string;
+  /**
+   * R1 re-verify — the trading-window predicate the supervisor obeys (no order placement outside
+   * it). Default: Mon–Fri 09:15–15:30 IST. Production injects the NSE holiday calendar here (R3).
+   */
+  inTradingWindow?: (now: Date) => boolean;
+  /** R1 re-verify N1(a) — override the config echo gate (tests; default from config). */
+  ordertagEcho?: { required: boolean; verified: boolean };
   /** Dashboard auth: password + HMAC session secret. */
   auth: AuthConfig;
   /** Angel One credentials + REST/WS endpoints. */
@@ -302,6 +310,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.
     instruments: cfg.resolver,
     ensureLiveEntriesReady,
+    ordertagEcho: cfg.ordertagEcho ?? { required: config.liveRequiresOrdertagEcho, verified: config.ordertagEchoVerified },
     // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
@@ -337,7 +346,18 @@ export function wireApp(cfg: WireConfig): WiredApp {
       // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
       // the app's own order manager, so its repairs share the live handlers' per-position locks
       // and route by each position's mode.
-      await reconcile({ broker, db, now, tracer, orderManager: app.orderManager });
+      await reconcile({
+        broker,
+        db,
+        now,
+        tracer,
+        orderManager: app.orderManager,
+        supervisor: {
+          ordertagEchoVerified: config.ordertagEchoVerified,
+          nakedMaxMs: config.nakedMaxMs,
+          ...(cfg.inTradingWindow ? { inTradingWindow: cfg.inTradingWindow } : {}),
+        },
+      });
       return "ok";
     },
     tracer,

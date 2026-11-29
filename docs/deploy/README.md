@@ -227,3 +227,21 @@ statement. A row whose flatten is in an earlier day's book is audited once
   (filled + remaining) — we send `leg.filled + held`; (2) the order book's time fields (we do not
   yet parse a placement time from Angel's book; the "placed before the intent" check is active
   only where the broker reports one); (3) whether `getHolding` is reduced by today's sale.
+
+### The live-lane switch: `ORDERTAG_ECHO_VERIFIED` (R1 re-verify N1)
+
+- **Default: the LIVE lane is closed.** With `LIVE_REQUIRES_ORDERTAG_ECHO` on (the default) and
+  `ORDERTAG_ECHO_VERIFIED` off (the default), every LIVE entry is skipped with
+  `live_blocked_echo_unverified` (a P1 once a day). Paper trading is unaffected.
+- **The canary flips it.** Once the live canary has proven that Angel's order book (and the push
+  feed) echo `ordertag`, set `ORDERTAG_ECHO_VERIFIED=1` and restart. Only then do live entries flow.
+  Setting `LIVE_REQUIRES_ORDERTAG_ECHO=0` instead is a deliberate override: an ambiguous live order
+  can then be found / proven absent only by shape.
+- **Never stranded.** Without echo proof an unknown stop is proven absent by SHAPE (the broker holds
+  the qty, no working/complete order of the stop's shape, no matching execution) and re-placed. A
+  held position with no working stop for longer than `NAKED_MAX_MS` (default 2 min) is flattened
+  (P1 `naked_deadline_flatten`).
+- **Flat but our legs still working:** corroborated by the trade book's net; otherwise after ~5 min
+  the legs are cancelled (P1 `flat_uncorroborated_cancel`) and the next pass closes or re-arms.
+- **Mixed account:** the hold applies only while the trader's own trades in the symbol net to
+  non-zero.

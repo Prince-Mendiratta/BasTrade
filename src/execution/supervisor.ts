@@ -96,6 +96,10 @@ export interface SupervisorDeps {
    * window a pass is read-only. Default: Mon–Fri 09:15–15:30 IST (inject a holiday-aware one).
    */
   inTradingWindow?: (now: Date) => boolean;
+  /** R1 re-verify N1(b) — a held position with no working stop for longer is flattened. Default 2 min. */
+  nakedMaxMs?: number;
+  /** R1 re-verify N2 — flat-but-uncorroborated for longer → our legs are cancelled anyway. Default 5 min. */
+  flatUncorroboratedMaxMs?: number;
   tracer?: TraceRecorder;
 }
 
@@ -128,6 +132,8 @@ interface Snapshot {
   byId: Map<string, BrokerOrder>;
   byTag: Map<string, BrokerOrder>;
   trades: BrokerTrade[];
+  /** False when the trade book could not be read this pass. */
+  tradesReadable: boolean;
   /** null = the net-position book could not be read: nothing may be closed or re-armed. */
   net: BrokerPosition[] | null;
   /** null = no holdings API (CNC from earlier days cannot be proven gone). */
@@ -146,6 +152,8 @@ export class PositionSupervisor {
   private readonly tracer: TraceRecorder;
   private readonly echoVerified: boolean;
   private readonly windowFn: (now: Date) => boolean;
+  private readonly nakedMaxMs: number;
+  private readonly flatMaxMs: number;
   private report!: SupervisorReport;
   /** Rows a rule acted on in THIS pass: later rules must not judge them from the (older) snapshot. */
   private touched = new Set<number>();
@@ -162,6 +170,8 @@ export class PositionSupervisor {
     this.tracer = deps.tracer ?? getTracer();
     this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
     this.windowFn = deps.inTradingWindow ?? defaultTradingWindow;
+    this.nakedMaxMs = deps.nakedMaxMs ?? config.nakedMaxMs;
+    this.flatMaxMs = deps.flatUncorroboratedMaxMs ?? 5 * 60_000;
   }
 
   /** Placement allowed in this pass? */
@@ -202,9 +212,11 @@ export class PositionSupervisor {
       if (o.ordertag) byTag.set(o.ordertag, o);
     }
     let trades: BrokerTrade[] = [];
+    let tradesReadable = !!this.broker.listTrades;
     try {
       trades = this.broker.listTrades ? await this.broker.listTrades(lane) : [];
     } catch (e) {
+      tradesReadable = false;
       this.alert("P2", "tradebook_unreadable", { lane, message: errMsg(e) });
     }
     let net: BrokerPosition[] | null = null;
@@ -219,7 +231,7 @@ export class PositionSupervisor {
     } catch (e) {
       this.alert("P2", "holdings_unreadable", { lane, message: errMsg(e) });
     }
-    return { lane, at, book, byId, byTag, trades, net, holdings };
+    return { lane, at, book, byId, byTag, trades, tradesReadable, net, holdings };
   }
 
   // ── leftover entry intents (a crash between the intent commit and the REST response) ──
@@ -295,10 +307,15 @@ export class PositionSupervisor {
           // R01 — filled while nobody was listening: the same idempotent fill handler.
           const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
           this.touched.add(id);
-        await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
+          await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
           if (positionsRepo.getById(this.db, id)!.status === "open") {
             this.report.promoted += 1;
+            positionsRepo.setNakedSince(this.db, id, null);
             this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
+          } else if (positionsRepo.getById(this.db, id)!.status === "pending" && s.net !== null) {
+            // Filled, the broker holds it, and still no stop (held / unresolvable): the deadline.
+            const held = heldQty(s, pos.symbol, pos.side, null) - this.openQty(s.lane, pos.symbol, pos.side, id);
+            if (held >= filled) await this.nakedDeadline(id, s, false, filled);
           }
           continue;
         }
@@ -379,9 +396,11 @@ export class PositionSupervisor {
           // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
           if (!this.canAct(s)) continue; // H3 — read-only outside the trading window
-          if (this.untrackedTrades(s, pos.symbol).length > 0) {
-            // M2 — the trader also trades this symbol today: never place legs against their shares.
-            this.alertOnce(`mixed_account_hold:${id}:${this.today()}`, "P1", "mixed_account_hold", { positionId: id, symbol: pos.symbol });
+          // M2 / N3 — the trader has manual EXPOSURE in this symbol today (untracked trades netting
+          // to non-zero): never place legs against their shares. A round trip (net 0) is no reason.
+          const manualNet = this.untrackedNet(s, pos.symbol);
+          if (manualNet !== 0) {
+            this.alertOnce(`mixed_account_hold:${id}:${this.today()}`, "P1", "mixed_account_hold", { positionId: id, symbol: pos.symbol, manualNet });
             continue;
           }
           await this.mgr.fitLegs(id, s.book);
@@ -407,6 +426,13 @@ export class PositionSupervisor {
             } else if (r.held) this.alertOnce(`rearm_held:${id}:${this.today()}`, "P1", "rearm_held", { positionId: id, reason: r.held });
             if (r.rearmed > 0) this.traced(id, { kind: "protection_rearmed", legs: r.rearmed });
           }
+          // N1(b) — a held position must have a working stop; past the deadline it is flattened.
+          const after = positionsRepo.getById(this.db, id)!;
+          const stopWorking =
+            after.status !== "open" ||
+            (!!after.slOrderId &&
+              (after.slOrderId !== pos.slOrderId || (sl !== undefined && sl.status === "open") || (sl === undefined && !confirmed)));
+          if (after.status === "open") await this.nakedDeadline(id, s, stopWorking, this.mgr.heldQty(after));
           continue;
         }
         if (attributable > 0) {
@@ -424,21 +450,33 @@ export class PositionSupervisor {
         }
         const legsWorking = [sl, tg].some((o) => !!o && o.status === "open");
         const exitTrade = this.exitPriceFromTrades(s, now);
-        if (legsWorking && exitTrade === null) {
+        // N2 — the trade book's NET (ours + untracked, today) agreeing with the net position book
+        // also proves the flat.
+        const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol) === this.positionNet(s, pos.symbol);
+        if (legsWorking && exitTrade === null && !netAgrees) {
+          if (s.at.getTime() - Date.parse(firstSeen) >= this.flatMaxMs && this.canAct(s)) {
+            // Still uncorroborated after ~5 min: cancel our legs anyway (a SELL stop on a flat
+            // account is the worse risk). Self-correcting: if the broker does hold it, the next
+            // pass sees "held" and re-arms.
+            this.alertOnce(`flat_uncorroborated_cancel:${id}:${this.today()}`, "P1", "flat_uncorroborated_cancel", { positionId: id, symbol: pos.symbol });
+            await this.mgr.cancelLegs(id);
+            continue;
+          }
           this.alertOnce(`flat_uncorroborated:${id}:${this.today()}`, "P1", "flat_uncorroborated", { positionId: id, symbol: pos.symbol });
           continue;
         }
+        const exitPrice = exitTrade ?? this.untrackedExitVwap(s, now);
         const reason = afterClose ? "eod" : "manual";
         // Outside the trading window nothing is sent: a row whose legs are all gone may still be
         // closed (a book entry only); one with working legs waits for the window.
         if (!this.canAct(s) && legsWorking) continue;
-        if (await this.mgr.bookExternalExit(id, { price: exitTrade, reason, cancelLegs: this.canAct(s) })) {
+        if (await this.mgr.bookExternalExit(id, { price: exitPrice, reason, cancelLegs: this.canAct(s) })) {
           this.report.closed += 1;
           this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
             auditRepo.append(
               this.db,
               "order",
-              JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: exitTrade }),
+              JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice }),
               "RECONCILE",
               `open_gone_from_broker:${reason}`,
             ),
@@ -463,8 +501,60 @@ export class PositionSupervisor {
   private isFresh(pos: PositionRecord, s: Snapshot): boolean {
     if (this.touched.has(pos.id)) return true;
     const cutoff = s.at.getTime() - this.graceMs;
-    const touched = [pos.openedAt, ordersRepo.lastChangeAt(this.db, pos.id)].filter((t): t is string => !!t);
+    // A pending row is fresh only through its ENTRY (an ack / fill after the snapshot); our own
+    // protective attempts on it must not keep deferring it.
+    const legsChange =
+      pos.status === "pending"
+        ? (ordersRepo.latestForRole(this.db, pos.id, "E")?.updatedAt ?? null)
+        : ordersRepo.lastChangeAt(this.db, pos.id);
+    const touched = [pos.openedAt, legsChange].filter((t): t is string => !!t);
     return touched.some((t) => Date.parse(t) > cutoff);
+  }
+
+  /** N3 — the signed net (BUY − SELL) of today's untracked executions in `symbol`. */
+  private untrackedNet(s: Snapshot, symbol: string): number {
+    return this.untrackedTrades(s, symbol).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
+  }
+
+  /** N2 — the signed net of ALL of today's executions in `symbol` (ours + untracked). */
+  private tradeNet(s: Snapshot, symbol: string): number {
+    return s.trades.filter((t) => t.symbol === symbol).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
+  }
+
+  /** N2 — the signed net the position book shows for `symbol` today (longs − shorts). */
+  private positionNet(s: Snapshot, symbol: string): number {
+    return (s.net ?? [])
+      .filter((p) => p.symbol === symbol && !p.holdingSale)
+      .reduce((n, p) => n + (p.side === "SHORT" ? -p.qty : p.qty), 0);
+  }
+
+  /** The VWAP of today's untracked exit-side executions (any qty), for the P&L of a manual exit. */
+  private untrackedExitVwap(s: Snapshot, pos: PositionRecord): number | null {
+    const side = exitOrderSide(pos.side);
+    const c = this.untrackedTrades(s, pos.symbol).filter((t) => t.side === side && t.price !== undefined);
+    const q = c.reduce((n, t) => n + t.qty, 0);
+    return q > 0 ? c.reduce((v, t) => v + t.qty * t.price!, 0) / q : null;
+  }
+
+  /**
+   * N1(b) — the naked deadline. `stopWorking` false while the broker holds the position starts
+   * (or continues) the clock; past nakedMaxMs the position is flattened (through the guard,
+   * unknown legs swept first) with a P1. A working stop clears it.
+   */
+  private async nakedDeadline(id: number, s: Snapshot, stopWorking: boolean, filled: number): Promise<void> {
+    if (stopWorking) {
+      if (positionsRepo.getNakedSince(this.db, id)) positionsRepo.setNakedSince(this.db, id, null);
+      return;
+    }
+    const since = positionsRepo.getNakedSince(this.db, id);
+    if (!since) {
+      positionsRepo.setNakedSince(this.db, id, s.at);
+      return;
+    }
+    if (s.at.getTime() - Date.parse(since) <= this.nakedMaxMs || !this.canAct(s)) return;
+    this.alertOnce(`naked_deadline:${id}:${this.today()}`, "P1", "naked_deadline_flatten", { positionId: id, since });
+    await this.mgr.deadlineFlatten(id, filled, s.book);
+    this.report.flattened += 1;
   }
 
   /** M2 — today's executions in `symbol` that are not ours (no tracked id, no tag of ours). */
@@ -752,7 +842,7 @@ export class PositionSupervisor {
     const cutoff = new Date(this.now().getTime() - this.graceMs).toISOString();
     const rows = this.db
       .query<{ id: number; ordertag: string; role: string; state: string; position_id: number | null; updated_at: string }, [string, string]>(
-        "SELECT id, ordertag, role, state, position_id, updated_at FROM orders WHERE state IN ('intent','unknown') AND mode = ? AND updated_at < ?",
+        "SELECT id, ordertag, role, state, position_id, created_at AS updated_at FROM orders WHERE state IN ('intent','unknown') AND mode = ? AND created_at < ?",
       )
       .all(lane, cutoff);
     for (const r of rows) {

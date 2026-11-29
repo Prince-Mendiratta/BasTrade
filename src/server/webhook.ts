@@ -112,6 +112,12 @@ export interface AppDeps {
    * refused (503) until it does. Omitted → no gate (tests, paper-only).
    */
   ensureLiveEntriesReady?: () => Promise<boolean>;
+  /**
+   * R1 re-verify N1(a) — `required` (LIVE_REQUIRES_ORDERTAG_ECHO, production default on) and
+   * `verified` (ORDERTAG_ECHO_VERIFIED): while required and not verified, LIVE entries are skipped
+   * (`live_blocked_echo_unverified`, P1 once a day). Omitted → no gate.
+   */
+  ordertagEcho?: { required: boolean; verified: boolean };
 }
 
 export interface App {
@@ -272,6 +278,11 @@ function guardTrace(t: Trace): Trace {
     }
   };
   return g;
+}
+
+/** YYYY-MM-DD of `d` in IST. */
+function istDateOf(d: Date): string {
+  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 export function createApp(deps: AppDeps): App {
@@ -484,6 +495,24 @@ export function createApp(deps: AppDeps): App {
       metrics.incWebhook(decision.reason);
       log.info("webhook_decision", { symbol: signal.symbol, reason: decision.reason });
       return Response.json({ ok: true, decision: "SKIP", reason: decision.reason });
+    }
+
+    // R1 re-verify N1(a) — LIVE entries wait for a VERIFIED ordertag echo (the live canary flips
+    // ORDERTAG_ECHO_VERIFIED): until then an ambiguous live order can neither be found reliably
+    // nor proven absent. The paper lane is unaffected.
+    if (deps.ordertagEcho?.required && !deps.ordertagEcho.verified && (decision.order.mode ?? "live") === "live") {
+      const reason = "live_blocked_echo_unverified";
+      trace.setOutcome("SKIP", reason);
+      auditRepo.append(db, "decision", auditPayload, "SKIP", reason, elapsed());
+      const day = istDateOf(now());
+      const seenKey = `seen:live_blocked_echo_unverified:${day}`;
+      if (!db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seenKey)) {
+        auditRepo.append(db, "decision", null, "SEEN", seenKey);
+        auditRepo.append(db, "error", JSON.stringify({ symbol: signal.symbol }), "P1", "alert:P1:live_blocked_echo_unverified");
+      }
+      metrics.incWebhook(reason);
+      log.warn("webhook_decision", { symbol: signal.symbol, reason });
+      return Response.json({ ok: true, decision: "SKIP", reason });
     }
 
     // PLACE: write the (intermediate) decision row sans latency — the order row below is

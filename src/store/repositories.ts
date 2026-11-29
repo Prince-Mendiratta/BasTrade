@@ -737,6 +737,15 @@ export const positionsRepo = {
     db.query("UPDATE positions SET flat_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
   },
 
+  /** R1 re-verify N1(b) — since when a held position has had NO working stop (null clears). */
+  setNakedSince(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET naked_since = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  getNakedSince(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT naked_since AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
   setLegMissing(db: Database, id: number, at: Date | null): void {
     db.query("UPDATE positions SET leg_missing_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
   },
@@ -1397,7 +1406,7 @@ export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X";
 /** `done` (R1 review) — the order is no longer working at the broker (filled / cancelled). */
 export type OrderIntentState = "intent" | "placed" | "failed" | "unknown" | "done";
 /** How an `unknown` intent was settled. */
-export type OrderResolvedVia = "orderbook" | "tradebook" | "absent";
+export type OrderResolvedVia = "orderbook" | "tradebook" | "shape" | "absent";
 
 interface OrderIntentRow {
   id: number;
@@ -1573,11 +1582,9 @@ export const ordersRepo = {
 
   /** An `unknown` stays unknown after a lookup that proved nothing: record why. */
   noteUnresolved(db: Database, id: number, detail: string, at: Date): void {
-    db.query("UPDATE orders SET error = ?, updated_at = ? WHERE id = ? AND state = 'unknown'").run(
-      detail,
-      at.toISOString(),
-      id,
-    );
+    // Not a state change: updated_at is left alone (it marks real changes the supervisor reacts to).
+    void at;
+    db.query("UPDATE orders SET error = ? WHERE id = ? AND state = 'unknown'").run(detail, id);
   },
 
   /** Ambiguous outcome: 'unknown' (+ the error). Only from 'intent'. */

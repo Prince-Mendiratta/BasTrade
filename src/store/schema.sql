@@ -98,7 +98,10 @@ CREATE TABLE IF NOT EXISTS positions (
   flat_seen_at       TEXT,
   -- R1 review (part 1, H1): when a leg was first seen missing from the book (re-armed only on a
   -- second consecutive miss, or a terminal status).
-  leg_missing_at     TEXT
+  leg_missing_at     TEXT,
+  -- R1 re-verify N1(b): since when the broker has held this position with NO working stop. Past
+  -- NAKED_MAX_MS the supervisor flattens it (never naked beats a stranded position).
+  naked_since        TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

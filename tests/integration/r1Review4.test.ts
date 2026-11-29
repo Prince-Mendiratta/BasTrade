@@ -98,19 +98,22 @@ describe("N1(b) — never stranded without a stop", () => {
   it("the naked deadline: no working stop for > 2 min while held → flattened (P1 naked_deadline_flatten)", async () => {
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
-    broker.timeoutNextPlace("stop", { accepted: false });
-    await broker.markFilled(entryOrderId, 2500);
-    // Every stop placement is rejected: protection cannot be restored.
+    stripTags(); // no echo …
+    broker.listTrades = async () => {
+      throw new Error("tradebook down"); // … and no trade book: absence can never be fully proven
+    };
+    const { BrokerError } = await import("../../src/broker/smartApiRest.ts");
     const realPlace = broker.placeOrder.bind(broker);
     broker.placeOrder = async (spec) => {
-      if (spec.purpose === "stop") throw new (await import("../../src/broker/smartApiRest.ts")).BrokerError("TIMEOUT", "slow");
+      if (spec.purpose === "stop") throw new BrokerError("TIMEOUT", "slow"); // never reaches the broker
       return realPlace(spec);
     };
-    broker.failNextOrderBookReads(0);
+    await broker.markFilled(entryOrderId, 2500);
+    expect(positionsRepo.getById(db, positionId)!.status).toBe("pending"); // held: unprovable
     await passes(12, false); // 3 minutes
     expect(broker.getOrders().filter((o) => o.purpose === "flatten").length).toBeGreaterThanOrEqual(1);
     expect(auditRepo.getAll(db).some((a) => a.reason === "alert:P1:naked_deadline_flatten")).toBe(true);
-    void positionId;
+    expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");
   });
 });
 
@@ -183,7 +186,7 @@ describe("N3 — mixed account", () => {
 describe("N1(a) — LIVE entries need a verified ordertag echo", () => {
   async function webhook(requireEcho: boolean, verified: boolean, paper = false) {
     setup(false);
-    settingsRepo.update(db, { killSwitch: true, totalCapital: 1_000_000, webhookSecret: "sek", globalPaperMode: paper, tradingStart: "00:00", tradingEnd: "23:59" });
+    settingsRepo.update(db, { killSwitch: true, totalCapital: 1_000_000, paperTotalCapital: 1_000_000, webhookSecret: "sek", globalPaperMode: paper, tradingStart: "00:00", tradingEnd: "23:59" });
     symbolsRepo.upsert(db, { symbol: "RELIANCE", enabled: true, product: "MIS", qty: 10, slPct: 1, targetPct: 2, bandLowerPct: 0, bandUpperPct: 50, paperMode: paper });
     dayStateRepo.update(db, "2026-11-30", { capitalConfirmed: true });
     db.query("INSERT OR REPLACE INTO angel_session (id, jwt_token, feed_token, generated_at) VALUES (1, 'j', 'f', ?)").run(new Date(clock).toISOString());

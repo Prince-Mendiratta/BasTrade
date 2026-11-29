@@ -50,6 +50,14 @@ export const config = {
    */
   ordertagEchoVerified: process.env.ORDERTAG_ECHO_VERIFIED === "1",
   /**
+   * R1 re-verify N1(a) — while ORDERTAG_ECHO_VERIFIED is off, refuse LIVE entries (paper is
+   * unaffected). Default ON; set to 0 only deliberately. The live canary proving the echo is what
+   * flips ORDERTAG_ECHO_VERIFIED=1 and opens the live lane.
+   */
+  liveRequiresOrdertagEcho: process.env.LIVE_REQUIRES_ORDERTAG_ECHO !== "0",
+  /** R1 re-verify N1(b) — a held position with no working stop for longer than this is flattened. */
+  nakedMaxMs: numberFromEnv(process.env.NAKED_MAX_MS, 120_000, 15_000),
+  /**
    * Periodic reconciler interval (ms). Default 5 minutes — well under the 1 req/s budget
    * for getOrderBook. Env-overridable so the operator can crank it up during go-live.
    */

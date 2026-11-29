@@ -987,13 +987,19 @@ export class OrderManager {
       // R1a review H4 — the stop is held because the broker shows our quantity gone (re-checked).
       // Loud: the supervisor re-examines this pending row on its next pass.
       mark("protect.sl.held", { positionId: pos.id, message: held ?? "no stop" });
-      auditRepo.append(
-        this.db,
-        "error",
-        JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: held }),
-        "P1",
-        heldReason === "evidence" ? "alert:P1:stop_evidence_hold" : "alert:P1:stop_unresolved_hold",
-      );
+      // Once per stop intent per day (the supervisor re-examines the row every pass).
+      const sIntent = ordersRepo.latestForRole(this.db, pos.id, "S");
+      const seenKey = `seen:stop_hold:${sIntent?.ordertag ?? pos.id}:${this.today()}`;
+      if (!this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seenKey)) {
+        auditRepo.append(this.db, "decision", null, "SEEN", seenKey);
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: held }),
+          "P1",
+          heldReason === "evidence" ? "alert:P1:stop_evidence_hold" : "alert:P1:stop_unresolved_hold",
+        );
+      }
       return;
     }
     // Outside the try: nothing but a failed placeStopLoss may take the flatten path.
@@ -1272,6 +1278,61 @@ export class OrderManager {
     if (held > 0 && remainderPrice === null) return null;
     const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty), 0);
     return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held) : 0) + legs;
+  }
+
+  /**
+   * R1 re-verify N2 — cancel an OPEN row's legs (flat at the broker but uncorroborated for too
+   * long). Proven-cancelled legs are marked done and their pointers cleared, so the next pass either
+   * closes the row (still flat, nothing working) or re-arms it (the broker does hold it).
+   */
+  async cancelLegs(positionId: number): Promise<void> {
+    await this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open") return;
+      for (const [id, kind] of [[pos.slOrderId, "stop"], [pos.targetOrderId, "target"]] as const) {
+        if (!id) continue;
+        const gone = await this.cancelProven(id, kind === "stop" ? "STOPLOSS" : "NORMAL", pos.mode);
+        if (!gone.proven) continue;
+        const intent = ordersRepo.getByBrokerOrderId(this.db, id);
+        if (intent) {
+          if (gone.filledQty !== undefined && gone.filledQty > intent.filledQty) {
+            ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice ?? null, this.now());
+          }
+          ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled: flat at the broker");
+        }
+        positionsRepo.clearLeg(this.db, pos.id, kind);
+      }
+    });
+  }
+
+  /**
+   * R1 re-verify N1(b) — the naked deadline: a held position has had NO working stop for too
+   * long. An unknown stop that matches a working order by shape is ADOPTED (it was protected after
+   * all); unknown legs with no shape match in `book` are proven absent (the broker still holds the
+   * qty, so they did not execute); then the position is flattened through the guard. P1.
+   */
+  async deadlineFlatten(positionId: number, filled: number, book: readonly BrokerOrder[]): Promise<void> {
+    await this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || (pos.status !== "open" && pos.status !== "pending")) return;
+      for (const i of ordersRepo.listForPosition(this.db, pos.id).filter((x) => (x.role === "S" || x.role === "T") && x.state === "unknown")) {
+        const m = this.resolver.shapeMatches(i, book).filter((o) => o.status === "open");
+        if (m.length === 1 && i.role === "S" && pos.status === "open") {
+          ordersRepo.markPlaced(this.db, i.id, m[0]!.orderId, this.now(), "shape");
+          positionsRepo.setLegs(this.db, pos.id, { slOrderId: m[0]!.orderId });
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId, ordertag: i.ordertag, orderId: m[0]!.orderId }), "P1", "alert:P1:naked_deadline_stop_adopted");
+          return;
+        }
+        if (m.length === 0) ordersRepo.markFailed(this.db, i.id, "absent by shape at the naked deadline", this.now(), "absent");
+      }
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, filled, status: pos.status }), "P1", "alert:P1:naked_deadline_flatten");
+      if (pos.status === "open") {
+        await this.flattenOpenPosition(pos, "naked_deadline");
+        return;
+      }
+      const price = (await this.lookupEntryPrice(pos)) ?? 0;
+      await this.flatten({ ...pos, qty: filled }, price, "naked_deadline");
+    });
   }
 
   /** Flatten a position nobody owns (orphan policy "flatten"): a tagged exit on an 'orphan' row. */

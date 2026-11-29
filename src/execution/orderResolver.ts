@@ -17,7 +17,7 @@
 // book only.
 
 import type { Database } from "bun:sqlite";
-import type { Broker, BrokerOrder, BrokerOrderStatus, BrokerPosition, OrderId } from "../broker/types.ts";
+import type { Broker, BrokerOrder, BrokerOrderStatus, BrokerPosition, BrokerTrade, OrderId } from "../broker/types.ts";
 import { auditRepo, type OrderIntentRecord } from "../store/repositories.ts";
 import { config } from "../config.ts";
 import { istYYMMDD } from "./ordertag.ts";
@@ -33,7 +33,8 @@ export const DEFAULT_PROTECTIVE_LOOKUP_DELAYS_MS: readonly number[] = [0, 1500, 
 export type Resolution =
   | {
       kind: "found";
-      via: "orderbook" | "tradebook";
+      /** "shape" (R1 re-verify N1): echo unproven, matched by shape — exactly one candidate. */
+      via: "orderbook" | "tradebook" | "shape";
       orderId: OrderId;
       /** The broker's view of the order (order-book hits; trade-book hits are "complete"). */
       status: BrokerOrderStatus;
@@ -136,6 +137,7 @@ export class UnknownOrderResolver {
     let failedReads = 0;
     let lastError = "";
     let echoProven = this.echoVerified;
+    let lastBook: readonly BrokerOrder[] | null = null;
     const schedule = opts.book ? [0] : (opts.delaysMs ?? (intent.role === "E" ? this.delaysMs : this.protectiveDelaysMs));
     for (const delay of schedule) {
       if (!opts.book) await this.sleep(Math.max(delay, this.limiterWaitMs()));
@@ -153,6 +155,7 @@ export class UnknownOrderResolver {
           lastBookReadAt.set(this.broker, performance.now());
         }
       }
+      lastBook = book;
       const hit = book.find((o) => o.ordertag === tag);
       if (hit) {
         // R1 review (part 1, H2) — an order placed BEFORE this intent existed cannot be it (a tag
@@ -180,9 +183,11 @@ export class UnknownOrderResolver {
     }
 
     // 2. The trade book, by tag (an order that filled and dropped off a lagging order book).
+    let trades: BrokerTrade[] | null = null;
     if (this.broker.listTrades) {
       try {
-        const hits = (await this.broker.listTrades(lane, read)).filter((t) => t.ordertag === tag);
+        trades = await this.broker.listTrades(lane, read);
+        const hits = trades.filter((t) => t.ordertag === tag);
         if (hits.length > 0) {
           const first = hits[0]!;
           const qty = hits.reduce((n, t) => n + t.qty, 0);
@@ -211,6 +216,35 @@ export class UnknownOrderResolver {
     // not being in today's book is conclusive without any echo proof.
     const priorDay = intent.role !== "E" && intent.ordertag.slice(1, 7) < istYYMMDD(this.now());
     // H1 — "not found" proves absence only if the book is known to echo our tags.
+    if (!echoProven && !priorDay && (intent.role === "S" || intent.role === "T")) {
+      // R1 re-verify N1(b) — without a proven echo, a protective leg is judged by SHAPE: exactly
+      // one untracked matching order in the book IS it; none, with the broker holding the qty
+      // (checked above) and no matching execution in the trade book, proves it absent.
+      const matches = lastBook ? this.shapeMatches(intent, lastBook) : [];
+      if (matches.length === 1) {
+        const m = matches[0]!;
+        const found: Resolution = { kind: "found", via: "shape", orderId: m.orderId, status: m.status };
+        if (m.triggerPrice !== undefined) found.triggerPrice = m.triggerPrice;
+        if (m.limitPrice !== undefined) found.limitPrice = m.limitPrice;
+        if (m.avgPrice !== undefined) found.avgPrice = m.avgPrice;
+        if (m.filledQty !== undefined) found.filledQty = m.filledQty;
+        return found;
+      }
+      if (matches.length > 1) {
+        return { kind: "unresolved", reason: "echo_unverified", detail: `${matches.length} orders match its shape` };
+      }
+      if (trades === null) {
+        return { kind: "unresolved", reason: "echo_unverified", detail: "no echo and no trade book: absence cannot be proven" };
+      }
+      const tracked = this.trackedIds();
+      const executions = trades.filter(
+        (t) => t.side === intent.side && bareSymbol(t.symbol) === bareSymbol(intent.symbol) && !tracked.has(t.orderId),
+      );
+      if (executions.length > 0) {
+        return { kind: "unresolved", reason: "echo_unverified", detail: "an untracked execution could be it" };
+      }
+      return { kind: "absent" };
+    }
     if (!echoProven && !priorDay) {
       return {
         kind: "unresolved",
@@ -259,6 +293,39 @@ export class UnknownOrderResolver {
       }
     }
     return { kind: "absent" };
+  }
+
+  /** N1(b) — untracked working / complete orders in `book` shaped exactly like `intent`. */
+  shapeMatches(intent: OrderIntentRecord, book: readonly BrokerOrder[]): BrokerOrder[] {
+    const tracked = this.trackedIds();
+    const pos = intent.positionId !== null ? this.db.query<{ t: number | null }, [number]>("SELECT inst_tick_size AS t FROM positions WHERE id = ?").get(intent.positionId) : null;
+    const tick = (pos?.t ?? 0.05) + 1e-9;
+    return book.filter((o) => {
+      if (o.status !== "open" && o.status !== "complete") return false;
+      if (tracked.has(o.orderId) || o.side !== intent.side) return false;
+      const same = o.instrument && intent.instToken ? o.instrument.token === intent.instToken : bareSymbol(o.symbol) === bareSymbol(intent.symbol);
+      if (!same || o.qty !== intent.qty) return false;
+      if (intent.role === "S") {
+        if (o.triggerPrice === undefined || intent.triggerPrice === null || Math.abs(o.triggerPrice - intent.triggerPrice) > tick) return false;
+      } else if (o.triggerPrice !== undefined || o.limitPrice === undefined || intent.limitPrice === null || Math.abs(o.limitPrice - intent.limitPrice) > tick) {
+        return false;
+      }
+      return !(o.placedAtMs !== undefined && o.placedAtMs < Date.parse(intent.createdAt) - 2000);
+    });
+  }
+
+  /** Every broker order id our books already own (positions legs + intents). */
+  private trackedIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const r of this.db.query<{ b: string }, []>("SELECT broker_order_id AS b FROM orders WHERE broker_order_id IS NOT NULL").all()) ids.add(r.b);
+    for (const r of this.db
+      .query<{ e: string | null; s: string | null; t: string | null; f: string | null }, []>(
+        "SELECT entry_order_id AS e, sl_order_id AS s, target_order_id AS t, flatten_order_id AS f FROM positions",
+      )
+      .all()) {
+      for (const id of [r.e, r.s, r.t, r.f]) if (id) ids.add(id);
+    }
+    return ids;
   }
 
   /** How long until the shared 1 req/s order-book budget allows another read. */
