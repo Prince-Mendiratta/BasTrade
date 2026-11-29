@@ -1597,6 +1597,24 @@ export const ordersRepo = {
     return r ? toOrderIntentRecord(r) : undefined;
   },
 
+  /**
+   * Wave 2 R1b (R13) — unresolved ('intent' / 'unknown') intents in a lane, optionally for one
+   * symbol: orders whose existence at the broker is not yet known.
+   */
+  countUnresolved(db: Database, mode: PositionMode, symbol?: string): number {
+    const r =
+      symbol === undefined
+        ? db
+            .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM orders WHERE state IN ('intent','unknown') AND mode = ?")
+            .get(mode)
+        : db
+            .query<{ n: number }, [string, string]>(
+              "SELECT COUNT(*) AS n FROM orders WHERE state IN ('intent','unknown') AND mode = ? AND symbol = ?",
+            )
+            .get(mode, symbol);
+    return r?.n ?? 0;
+  },
+
   /** Is the position's entry order still in flight / unresolved ('intent' or 'unknown')? */
   entryInFlight(db: Database, positionId: number): boolean {
     const r = db

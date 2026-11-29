@@ -26,6 +26,7 @@ import {
   dayStateRepo,
   lockoutRepo,
   auditRepo,
+  ordersRepo,
   angelSessionRepo,
 } from "../store/repositories.ts";
 import { getMetrics } from "../observability/metrics.ts";
@@ -337,6 +338,17 @@ export async function handleDashboardApi(
       );
       return Response.json({ ok: false, reason: "open_position" }, { status: 409 });
     }
+    // R1b (R13) — nor while one of the symbol's live orders is unresolved (it may be working).
+    if (ordersRepo.countUnresolved(db, "live", symbol) > 0) {
+      auditRepo.append(
+        db,
+        "decision",
+        JSON.stringify({ symbol, requestedMode: newMode }),
+        "REJECT",
+        "mode_change_rejected:unresolved_order",
+      );
+      return Response.json({ ok: false, reason: "unresolved_order" }, { status: 409 });
+    }
     // K.4 — atomic: the symbols.paper_mode flip + the audit row MUST both land or neither.
     // Pre-K.4 they were two separate statements; an audit insert failure would silently
     // flip the mode without a trail. The whole route is read-only on the wire if the
@@ -367,6 +379,26 @@ export async function handleDashboardApi(
       if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
       const parsed = parseSettingsPartial(raw);
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      // R1b (audit R13) — refuse to FLIP the global lane while live exposure exists (an active
+      // live position, or a live order whose existence is still unresolved). Protection routes by
+      // each position's own mode regardless; this keeps the operator's picture honest. The whole
+      // PUT is refused (nothing applied) so a partial save cannot hide the rejection.
+      const current = settingsRepo.get(db);
+      if (parsed.partial.globalPaperMode !== undefined && parsed.partial.globalPaperMode !== current.globalPaperMode) {
+        const activeLive =
+          db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status IN ('open','pending') AND mode = 'live'").get()?.n ?? 0;
+        const unresolved = ordersRepo.countUnresolved(db, "live");
+        if (activeLive > 0 || unresolved > 0) {
+          auditRepo.append(
+            db,
+            "decision",
+            JSON.stringify({ requested: parsed.partial.globalPaperMode, activeLive, unresolved }),
+            "REJECT",
+            "paper_flip_rejected:live_exposure",
+          );
+          return Response.json({ ok: false, reason: "live_exposure", activeLive, unresolved }, { status: 409 });
+        }
+      }
       settingsRepo.update(db, parsed.partial);
       return Response.json({ ok: true, settings: redactedSettings(settingsRepo.get(db)) });
     }
