@@ -50,6 +50,7 @@ describe("POST /webhook (skeleton)", () => {
   let db: Database;
   let broker: MockBroker;
   let fetch: (req: Request) => Promise<Response>;
+  let app: ReturnType<typeof createApp>;
 
   beforeEach(() => {
     db = openDb(":memory:");
@@ -59,7 +60,8 @@ describe("POST /webhook (skeleton)", () => {
     broker.setLtp("RELIANCE", 2500);
     // Pin the clock inside IST trading hours (04:30 UTC = 10:00 IST) so the gauntlet's
     // trading-hours gate is deterministic regardless of when the suite runs.
-    fetch = settledFetch(createApp({ broker, db, now: () => new Date("2026-05-23T04:30:00.000Z") }), db);
+    app = createApp({ broker, db, now: () => new Date("2026-05-23T04:30:00.000Z") });
+    fetch = settledFetch(app, db);
   });
 
   afterEach(() => db.close());
@@ -133,9 +135,12 @@ describe("POST /webhook (skeleton)", () => {
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
     expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM alert_inbox").get()!.n).toBe(0);
-    expect(
-      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='decision' AND reason='bad_secret'").get()!.n,
-    ).toBe(1);
+    // Review M1: no write on the request path; the audit row is coalesced off it (timer / drain).
+    const badSecretRows = () =>
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE type='decision' AND reason='bad_secret'").get()!.n;
+    expect(badSecretRows()).toBe(0);
+    app.rejects.flush();
+    expect(badSecretRows()).toBe(1);
 
     const orders = broker.getOrders().filter((o) => o.type === "MARKET_BUY");
     expect(orders.length).toBe(0);

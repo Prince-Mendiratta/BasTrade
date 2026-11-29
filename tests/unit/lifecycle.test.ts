@@ -3,7 +3,7 @@
 // instrument resolver).
 
 import { describe, it, expect } from "bun:test";
-import { FatalBootError, listenFirstBoot, makeShutdown, type DrainSteps } from "../../src/server/lifecycle.ts";
+import { FatalBootError, listenFirstBoot, makeShutdown, runRecovery, coreServeOptions, type DrainSteps, type RecoverySteps } from "../../src/server/lifecycle.ts";
 import { Logger } from "../../src/observability/logger.ts";
 import { ReconcilerLoop } from "../../src/execution/reconcilerLoop.ts";
 import { DeferredResolver } from "../../src/broker/deferredResolver.ts";
@@ -170,5 +170,184 @@ describe("DeferredResolver", () => {
     expect(d.isReady()).toBe(true);
     expect(d.resolve("RELIANCE").symboltoken).toBe("2885");
     expect(d.byKey({ exchange: "NSE", token: "2885" }).underlying).toBe("RELIANCE");
+  });
+});
+
+// ── Wave 2 R2 review: M2 (a silent hung boot), L1 + L2 (recovery safety), L3 (body cap at the socket) ──
+
+
+describe("listenFirstBoot — readiness watchdog + shutdown during boot (review M2, L2)", () => {
+  it("raises onNotReady once when the worker has not started N ms after the listener", async () => {
+    const notReady: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const boot = listenFirstBoot({
+      listen: () => {},
+      recover: () => gate,
+      startWorker: () => {},
+      notReadyAfterMs: 30,
+      onNotReady: (ms) => void notReady.push(ms),
+      log: quiet,
+    });
+    await Bun.sleep(80);
+    expect(notReady).toHaveLength(1);
+    release();
+    await boot;
+    expect(notReady).toHaveLength(1);
+  });
+
+  it("a fast boot never raises it", async () => {
+    const notReady: number[] = [];
+    await listenFirstBoot({ listen: () => {}, recover: async () => {}, startWorker: () => {}, notReadyAfterMs: 30, onNotReady: (ms) => void notReady.push(ms), log: quiet });
+    await Bun.sleep(60);
+    expect(notReady).toEqual([]);
+  });
+
+  it("a shutdown that began during recovery: the worker is NOT started", async () => {
+    let shutting = false;
+    const steps: string[] = [];
+    const out = await listenFirstBoot({
+      listen: () => {},
+      recover: async () => {
+        shutting = true;
+      },
+      startWorker: () => void steps.push("worker"),
+      shuttingDown: () => shutting,
+      log: quiet,
+    });
+    expect(out).toBe("aborted");
+    expect(steps).toEqual([]);
+  });
+});
+
+describe("runRecovery (review L1, L2)", () => {
+  function steps(over: Partial<RecoverySteps> = {}) {
+    const ran: string[] = [];
+    const s: RecoverySteps = {
+      loadInstruments: async () => void ran.push("instruments"),
+      optional: [
+        { name: "recorders", run: () => void ran.push("recorders") },
+        { name: "maintenance", run: () => void ran.push("maintenance") },
+      ],
+      bootPass: async () => void ran.push("bootPass"),
+      feeds: [{ name: "ltpFeed", run: () => void ran.push("ltpFeed") }],
+      mandatory: [
+        { name: "poller", run: () => void ran.push("poller") },
+        { name: "reconcilerLoop", run: () => void ran.push("loop") },
+      ],
+      shuttingDown: () => false,
+      log: quiet,
+      ...over,
+    };
+    return { s, ran };
+  }
+
+  it("runs instruments → optional → boot supervisor pass → feeds → poller + supervisor loop", async () => {
+    const { s, ran } = steps();
+    expect(await runRecovery(s)).toBe("done");
+    expect(ran).toEqual(["instruments", "recorders", "maintenance", "bootPass", "ltpFeed", "poller", "loop"]);
+  });
+
+  it("an optional step that throws is logged and skipped — the safety steps still run (L1)", async () => {
+    const { s, ran } = steps({
+      optional: [
+        {
+          name: "recorders",
+          run: () => {
+            throw new Error("disk full");
+          },
+        },
+      ],
+      feeds: [
+        {
+          name: "ltpFeed",
+          run: () => {
+            throw new Error("ws refused");
+          },
+        },
+      ],
+    });
+    expect(await runRecovery(s)).toBe("done");
+    expect(ran).toEqual(["instruments", "bootPass", "poller", "loop"]);
+  });
+
+  it("a safety step that throws is FATAL (the worker must not start unsupervised)", async () => {
+    for (const bad of ["bootPass", "poller", "reconcilerLoop"] as const) {
+      const { s } = steps(
+        bad === "bootPass"
+          ? { bootPass: async () => { throw new Error("boom"); } }
+          : {
+              mandatory: [
+                {
+                  name: bad,
+                  run: () => {
+                    throw new Error("boom");
+                  },
+                },
+              ],
+            },
+      );
+      await expect(runRecovery(s)).rejects.toBeInstanceOf(FatalBootError);
+    }
+    const { s } = steps({ loadInstruments: async () => { throw new Error("no master"); } });
+    await expect(runRecovery(s)).rejects.toBeInstanceOf(FatalBootError);
+  });
+
+  it("a shutdown that begins during the boot pass skips the feeds, the poller and the loop (L2)", async () => {
+    let shutting = false;
+    const { s, ran } = steps({
+      bootPass: async () => {
+        ran.push("bootPass");
+        shutting = true;
+      },
+      shuttingDown: () => shutting,
+    });
+    expect(await runRecovery(s)).toBe("aborted");
+    expect(ran).toEqual(["instruments", "recorders", "maintenance", "bootPass"]);
+  });
+});
+
+describe("ReconcilerLoop after stop() (review L2)", () => {
+  it("start() and runOnce() are refused once the drain has stopped the loop", async () => {
+    let runs = 0;
+    const loop = new ReconcilerLoop({ reconcileOnce: async () => void (runs += 1), intervalMs: 5, onError: () => {} });
+    loop.stop();
+    loop.start();
+    await loop.runOnce();
+    await Bun.sleep(30);
+    expect(runs).toBe(0);
+  });
+});
+
+describe("coreServeOptions (review L3)", () => {
+  it("the socket refuses a huge streamed body without buffering it (413), small bodies pass", async () => {
+    let handled = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      ...coreServeOptions(16 * 1024),
+      fetch: async (req) => {
+        handled += 1;
+        await req.text();
+        return new Response("ok");
+      },
+    });
+    try {
+      const url = `http://127.0.0.1:${server.port}/webhook`;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          for (let i = 0; i < 64; i += 1) c.enqueue(new Uint8Array(64 * 1024));
+          c.close();
+        },
+      });
+      const big = await fetch(url, { method: "POST", body: stream });
+      expect(big.status).toBe(413);
+      const small = await fetch(url, { method: "POST", body: "{}" });
+      expect(small.status).toBe(200);
+      expect(coreServeOptions(16 * 1024).maxRequestBodySize).toBeGreaterThanOrEqual(16 * 1024);
+      expect(handled).toBeGreaterThanOrEqual(1);
+    } finally {
+      server.stop(true);
+    }
   });
 });
