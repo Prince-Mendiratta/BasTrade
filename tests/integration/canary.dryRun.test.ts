@@ -204,12 +204,31 @@ describe("runCanary safety paths", () => {
 
 describe("scripts/live-canary.ts CLI", () => {
   const script = join(import.meta.dir, "../../scripts/live-canary.ts");
+  // Network safety: the child runs in a temp cwd (so no .env is auto-loaded), with every Angel
+  // credential blanked and every Angel URL pointed at a closed local port. Even if a guard
+  // regressed, the child could not reach Angel, the live core or any production address.
+  const CLOSED = "127.0.0.1:9";
+  const safeEnv = (): Record<string, string> => ({
+    PATH: process.env.PATH ?? "",
+    HOME: process.env.HOME ?? "",
+    ANGEL_API_KEY: "",
+    ANGEL_CLIENT_CODE: "",
+    ANGEL_MPIN: "",
+    ANGEL_TOTP_SECRET: "",
+    ANGEL_REST_BASE_URL: `http://${CLOSED}`,
+    ANGEL_WS_URL: `ws://${CLOSED}`,
+    ANGEL_ORDER_UPDATE_URL: `ws://${CLOSED}`,
+    ANGEL_INSTRUMENT_MASTER_URL: `http://${CLOSED}/master.json`,
+    ANGEL_INSTRUMENT_MASTER_CACHE_PATH: join(out, "scripmaster.json"),
+    DB_PATH: join(out, "none.db"),
+  });
 
   it("--dry-run exits 0 and prints the observed-field summary", async () => {
     const p = Bun.spawn(["bun", "run", script, "--dry-run", "--settle-ms", "20", "--out", out], {
+      cwd: out,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, ANGEL_API_KEY: "", ANGEL_CLIENT_CODE: "" },
+      env: safeEnv(),
     });
     const code = await p.exited;
     const stdout = await new Response(p.stdout).text();
@@ -220,7 +239,12 @@ describe("scripts/live-canary.ts CLI", () => {
   }, 20_000);
 
   it("refuses a live run without --confirm-live (exit 2, no network)", async () => {
-    const p = Bun.spawn(["bun", "run", script, "--mode", "equity", "--symbol", "SBIN"], { stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn(["bun", "run", script, "--mode", "equity", "--symbol", "SBIN"], {
+      cwd: out,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: safeEnv(),
+    });
     const code = await p.exited;
     const stderr = await new Response(p.stderr).text();
     expect(code).toBe(2);

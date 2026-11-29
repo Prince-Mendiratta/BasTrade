@@ -143,7 +143,7 @@ describe("order-update recorder (wired through wireApp)", () => {
     const wired = wireApp({
       dbPath: ":memory:",
       auth: { password: "pw", sessionSecret: "s" },
-      angel: { apiKey: API_KEY, clientCode: CLIENT, mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:1", wsUrl: "ws://127.0.0.1:1" },
+      angel: { apiKey: API_KEY, clientCode: CLIENT, mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:9", wsUrl: "ws://127.0.0.1:9" },
       resolver: buildResolver([]),
       orderUpdates: { url },
       trace: { flushIntervalMs: 0 },
@@ -198,7 +198,7 @@ describe("order-update recorder (wired through wireApp)", () => {
     const wired = wireApp({
       dbPath: ":memory:",
       auth: { password: "pw", sessionSecret: "s" },
-      angel: { apiKey: API_KEY, clientCode: CLIENT, mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:1", wsUrl: "ws://127.0.0.1:1" },
+      angel: { apiKey: API_KEY, clientCode: CLIENT, mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:9", wsUrl: "ws://127.0.0.1:9" },
       resolver: buildResolver([]),
       trace: { flushIntervalMs: 0 },
       rawRecorder: rec,

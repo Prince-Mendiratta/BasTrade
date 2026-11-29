@@ -83,7 +83,7 @@ describe("startRecorders", () => {
       db: dbWithSymbols(),
       apiKey: "k",
       clientCode: "c",
-      wsUrl: "ws://127.0.0.1:1",
+      wsUrl: "ws://127.0.0.1:9",
       resolver: buildResolver(EQ_ROWS),
       futuresRows: () => FUT_ROWS,
       raw: null,
@@ -104,7 +104,7 @@ describe("startRecorders", () => {
       db: dbWithSymbols(),
       apiKey: "k",
       clientCode: "c",
-      wsUrl: "ws://127.0.0.1:1",
+      wsUrl: "ws://127.0.0.1:9",
       resolver: buildResolver(EQ_ROWS),
       futuresRows: () => FUT_ROWS,
       raw,
@@ -132,7 +132,11 @@ describe("loadInstrumentResolver onRows hook", () => {
     let got: readonly ScripMasterRow[] = [];
     const resolver = await loadInstrumentResolver({
       cachePath,
-      url: "http://127.0.0.1:1/never",
+      url: "http://127.0.0.1:9/never",
+      // Network safety: the cache hit means no fetch happens; if one ever did, it fails here.
+      fetchImpl: (async () => {
+        throw new Error("network not allowed in this test");
+      }) as unknown as typeof fetch,
       onRows: (rows) => {
         got = rows;
       },
@@ -152,7 +156,7 @@ describe("startRecorders robustness", () => {
       db: dbWithSymbols(),
       apiKey: "k",
       clientCode: "c",
-      wsUrl: "ws://127.0.0.1:1",
+      wsUrl: "ws://127.0.0.1:9",
       resolver: buildResolver(EQ_ROWS),
       futuresRows: () => FUT_ROWS,
       raw: null,
