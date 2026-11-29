@@ -169,3 +169,24 @@ place (persistent; no data change). Consequences for operations:
   is complete. After a crash/kill the `-wal` file is replayed automatically on the next open —
   never delete it by hand.
 - Measured on this VM: one commit ≈ 3.1 ms (WAL + FULL) vs ≈ 12.6 ms before (rollback journal).
+
+## PositionSupervisor (Wave 2 R1b) — what it does on its own
+
+The supervisor (`src/execution/supervisor.ts`) replaces the reconciler. It runs at boot, on every
+LTP / order-update feed reconnect, and every 15 s in market hours (5 min otherwise). It will:
+
+- protect an entry that filled while the core was down (place its stop + target);
+- re-arm a missing stop/target on a position the broker still holds (adopting a tagged order
+  first); if a stop cannot be re-armed it **flattens** the position and raises a P1;
+- book a stop/target that filled while the core was down (sibling cancelled, lockout written);
+- close a row only when the broker is flat on it (P&L from the trade book when available);
+- cancel working orders carrying our `B…` tag that no live position owns; **orders tagged
+  `BTCANARY…` (the canary) and untagged orders are never touched** (untagged → alert only);
+- orphan positions (broker quantity no row explains): **alert only** by default.
+
+**protect_failed settlement caveat.** When a flatten failed to place, the row is settled from the
+trade book: first our own tagged flatten, otherwise an untracked exit-side execution of the same
+symbol and quantity — usually the operator's manual square-off, but it could be an unrelated
+manual trade of the same size. Check the audit row (`protect_failed_settled`) against the broker
+statement. A row whose flatten is in an earlier day's book is audited once
+(`protect_failed_unsettled:stale_previous_day`) and then left for the operator.
