@@ -24,7 +24,12 @@ export function countCommits(db: Database): CommitCounter {
       if (!db.inTransaction) n += 1;
       return (t as (...x: unknown[]) => unknown)(...a);
     };
-    return Object.assign(wrapped, t);
+    // .deferred / .immediate / .exclusive are transactions too.
+    const variant = (k: "deferred" | "immediate" | "exclusive") => (...a: unknown[]) => {
+      if (!db.inTransaction) n += 1;
+      return (t[k] as (...x: unknown[]) => unknown)(...a);
+    };
+    return Object.assign(wrapped, t, { deferred: variant("deferred"), immediate: variant("immediate"), exclusive: variant("exclusive") });
   }) as Database["transaction"];
   (db as { query: unknown }).query = ((sql: string) => {
     const stmt = origQuery(sql);

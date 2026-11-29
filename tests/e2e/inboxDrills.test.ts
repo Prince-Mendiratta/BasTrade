@@ -376,6 +376,23 @@ describe("inbox drills K1, K2, K19, K24 (+ invariants I1–I7)", () => {
     }
   });
 
+  it("K24c (review N5) — the same burst where the CAPITAL cap binds before max-open: exactly what fits is placed", async () => {
+    const db0 = openDb(dbPath);
+    settingsRepo.update(db0, { maxOpenPositions: 50, totalCapital: 60_000 }); // 2 entries of 25 000
+    db0.close();
+    const c = new Core();
+    await c.boot();
+    const burst = ["RELIANCE", "TCS", "INFY", "SBIN", "ITC", "HDFCBANK", "RELIANCE", "TCS", "INFY", "SBIN"];
+    const res = await Promise.all(burst.map((s, i) => c.post(s, `k24c-${i}`)));
+    expect(res.every((r) => r.status === 200)).toBe(true);
+    await c.wired.app.worker.idle();
+    expect(entries()).toHaveLength(2);
+    expect(positionsRepo.deployedCapital(c.db, "live")).toBeLessThanOrEqual(60_000);
+    expect(inboxRepo.listByState(c.db, ["done"]).filter((r) => r.reason === "insufficient_capital").length).toBeGreaterThanOrEqual(4);
+    invariants(c);
+    c.kill();
+  });
+
   it("K24b (audit K24) — 10 alerts in 50 ms, 3 for one symbol, through the real wiring: one entry per symbol; caps hold", async () => {
     const db0 = openDb(dbPath);
     settingsRepo.update(db0, { maxOpenPositions: 4, totalCapital: 100_000 }); // 4 entries of 25 000 at most
