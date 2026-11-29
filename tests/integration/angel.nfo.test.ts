@@ -112,7 +112,7 @@ describe("F3 Angel NFO — refused BEFORE anything is sent", () => {
     } catch (e) {
       err = e;
     }
-    expect((err as { code?: string })?.code).toBe(code);
+    expect((err as { errorcode?: string })?.errorcode).toBe(code);
     if (msg) expect(String((err as Error).message)).toMatch(msg);
     expect(places()).toHaveLength(0);
   };

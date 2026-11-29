@@ -39,7 +39,7 @@ import type { InstrumentKey, Product } from "../engine/types.ts";
 import { BrokerError, type SmartApiRest } from "./smartApiRest.ts";
 import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
-import { assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
+import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
 import { auditRepo, ordersRepo, positionsRepo } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 
@@ -223,7 +223,8 @@ export class AngelBroker implements Broker {
    * waits up to 8 s, so a slow-but-successful placement is not turned into an "unknown".
    */
   placeTimeoutMs(purpose: OrderSpec["purpose"]): number {
-    return purpose === "entry" ? this.rest.timeoutMsFor(PLACE_ORDER) : this.protectiveTimeoutMs;
+    // F3 — a roll ENTRY is an entry (never re-sent); a roll exit closes a position we hold.
+    return purpose === "entry" || purpose === "roll_entry" ? this.rest.timeoutMsFor(PLACE_ORDER) : this.protectiveTimeoutMs;
   }
 
   /**
@@ -247,6 +248,24 @@ export class AngelBroker implements Broker {
     const limit = needsLimit(spec)
       ? roundToTickDirected(spec.limitPrice!, inst.tickSize, spec.limitRounding ?? "nearest")
       : undefined;
+    // Wave 2 F3 — NFO: lot multiple, freeze quantity, no MARKET / SL-M, SL-L gap — BEFORE sending.
+    // The payload shape is the equity one with the contract's identifiers; fields marked
+    // "pending F0 canary" are unverified on a real NFO order:
+    //   exchange "NFO", tradingsymbol "NIFTY29DEC26FUT", symboltoken    verified (scrip master)
+    //   producttype INTRADAY / CARRYFORWARD, ordertype LIMIT / STOPLOSS_LIMIT  verified (SmartAPI enums)
+    //   price / triggerprice on the contract tick (₹0.10 NIFTY)           verified (master tick_size)
+    //   quantity in UNITS (lots × lotsize)                                 pending F0 canary
+    //   variety STOPLOSS for an NFO SL-L; duration DAY; squareoff/stoploss "0"  pending F0 canary
+    //   ordertag accepted (and echoed) on NFO                              pending F0 canary
+    if (inst.exchange === "NFO") {
+      const facts: { lotSize?: number; freezeQty?: number } = {};
+      if (inst.lotSize !== undefined) facts.lotSize = inst.lotSize;
+      if (inst.freezeQty !== undefined) facts.freezeQty = inst.freezeQty;
+      const prices: { trigger?: number; limit?: number } = {};
+      if (trigger !== undefined) prices.trigger = trigger;
+      if (limit !== undefined) prices.limit = limit;
+      assertNfoOrder(spec, facts, prices);
+    }
     const payload: Record<string, string> = {
       variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",
       ordertype: spec.kind,
@@ -273,14 +292,17 @@ export class AngelBroker implements Broker {
    * contract, whatever the symbol maps to today). Only a legacy spec with no key re-resolves its
    * symbol (v1 equity behaviour). Every failure throws before anything is sent.
    */
-  private instrumentFor(spec: OrderSpec): Instrument {
+  private instrumentFor(spec: OrderSpec): TradedInstrument {
     const key = spec.instrument;
     if (key === undefined) return this.resolver.resolve(spec.symbol);
     // R1a review LOW — the position's stored contract, when the master cannot supply it.
-    const stored = (): Instrument | null =>
-      key.tradingsymbol && key.tickSize && key.tickSize > 0
-        ? { tradingsymbol: key.tradingsymbol, symboltoken: key.token, tickSize: key.tickSize, exchange: key.exchange }
-        : null;
+    // F3 — with its stored lot size (an NFO order is still lot-checked; its freeze is unknown).
+    const stored = (): TradedInstrument | null => {
+      if (!(key.tradingsymbol && key.tickSize && key.tickSize > 0)) return null;
+      const s: TradedInstrument = { tradingsymbol: key.tradingsymbol, symboltoken: key.token, tickSize: key.tickSize, exchange: key.exchange };
+      if (key.lotSize !== undefined) s.lotSize = key.lotSize;
+      return s;
+    };
     if (this.resolver.byKey) {
       let c;
       try {
@@ -296,6 +318,14 @@ export class AngelBroker implements Broker {
         throw new BrokerError(
           "INSTRUMENT_MISMATCH",
           `AngelBroker: key ${key.exchange}:${key.token} is ${c.underlying}, not ${spec.symbol}`,
+        );
+      }
+      // F3 — the snapshot's lot size must be the master's for the same token (a token's lot size
+      // never changes; a disagreement is a wiring bug, and the quantity would be wrong).
+      if (c.kind === "FUT" && key.lotSize !== undefined && key.lotSize !== c.lotSize) {
+        throw new BrokerError(
+          "INSTRUMENT_MISMATCH",
+          `AngelBroker: ${key.exchange}:${key.token} has lot size ${c.lotSize} in the master, the spec says ${key.lotSize}`,
         );
       }
       return c;
@@ -413,7 +443,7 @@ export class AngelBroker implements Broker {
         continue;
       }
       const pos: BrokerPosition = {
-        symbol: r.symbolname ?? r.tradingsymbol,
+        symbol: this.viewSymbol(r, r.symbolname ?? r.tradingsymbol),
         qty: Math.abs(net),
         product,
       };
@@ -444,6 +474,25 @@ export class AngelBroker implements Broker {
       out.push(h);
     }
     return out;
+  }
+
+  /**
+   * Wave 2 F3 — the symbol a broker-book row is reported under. Equity: `equitySymbol` (unchanged).
+   * NFO: Angel's `symbolname` is the UNDERLYING ("NIFTY"), shared by every expiry, and our rows are
+   * keyed by the alert symbol ("NIFTY1!"). So an NFO row reports the symbol of the LIVE position that
+   * holds that exact contract (exchange + token; open / pending first, then the newest), else the
+   * contract's full tradingsymbol — never the bare underlying. The supervisor's symbol matching then
+   * sees our futures position as ours, and an unknown one as an orphan of a specific contract.
+   */
+  private viewSymbol(r: { exchange?: string; symboltoken?: string; tradingsymbol: string }, equitySymbol: string): string {
+    if (r.exchange !== "NFO" || !r.symboltoken) return equitySymbol;
+    const row = this.db
+      .query<{ symbol: string }, [string]>(
+        `SELECT symbol FROM positions WHERE mode = 'live' AND inst_exchange = 'NFO' AND inst_token = ?
+          ORDER BY CASE WHEN status IN ('open', 'pending') THEN 0 ELSE 1 END, id DESC LIMIT 1`,
+      )
+      .get(r.symboltoken);
+    return row?.symbol ?? r.tradingsymbol;
   }
 
   /** Rows already alerted as unmappable (one audit row per row per process). */
@@ -477,7 +526,7 @@ export class AngelBroker implements Broker {
       const status = normaliseOrderStatus(r.orderstatus);
       const side: "BUY" | "SELL" = r.transactiontype === "SELL" ? "SELL" : "BUY";
       // R1 review nit — the bare symbol, like the trade book (the book may omit symbolname).
-      const symbol = r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, "");
+      const symbol = this.viewSymbol(r, r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, ""));
       const out: BrokerOrder = {
         orderId: r.orderid,
         symbol,
@@ -513,7 +562,7 @@ export class AngelBroker implements Broker {
       const t: BrokerTrade = {
         orderId: r.orderid,
         // The trade book may carry only the tradingsymbol ("RELIANCE-EQ"): use the bare name.
-        symbol: r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, ""),
+        symbol: this.viewSymbol(r, r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, "")),
         side: r.transactiontype === "SELL" ? "SELL" : "BUY",
         qty: Number(r.fillsize ?? 0),
       };
@@ -566,6 +615,9 @@ export class AngelBroker implements Broker {
     return id;
   }
 }
+
+/** F3 — the contract an order trades, with the NFO facts the adapter validates against. */
+type TradedInstrument = Instrument & { lotSize?: number; freezeQty?: number };
 
 /** A read's explicit timeout as SmartApiRest.post options (absent → the client's default). */
 function timeoutOf(opts: ReadOpts): { timeoutMs?: number } {

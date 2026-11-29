@@ -214,8 +214,11 @@ describe("product mapping", () => {
         { tradingsymbol: "NIFTY29DEC26FUT", symbolname: "NIFTY", symboltoken: "58875", exchange: "NFO", netqty: "65", producttype: "CARRYFORWARD" },
       ],
     });
+    // F3 — an NFO row no longer reads back as the bare underlying ("NIFTY" is shared by every
+    // expiry): with no position of ours on the contract it is the contract's tradingsymbol
+    // (tests/integration/angel.nfo.test.ts covers the mapping to our row's symbol).
     expect(await makeAngel(switchableResolver()).listOpenPositions()).toEqual([
-      { symbol: "NIFTY", qty: 65, product: "NRML", instrument: { exchange: "NFO", token: "58875" } },
+      { symbol: "NIFTY29DEC26FUT", qty: 65, product: "NRML", instrument: { exchange: "NFO", token: "58875" } },
     ]);
   });
 });

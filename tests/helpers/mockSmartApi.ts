@@ -42,6 +42,9 @@ export interface MockTrade {
   producttype: string;
   fillsize: number;
   fillprice: number;
+  /** F3 — NFO trades only (Angel's tradebook carries them; equity rows keep the pre-F3 mock shape). */
+  exchange?: string;
+  symboltoken?: string;
 }
 
 const ok = (data: unknown): Response => Response.json({ status: true, message: "SUCCESS", errorcode: "", data });
@@ -90,6 +93,7 @@ export class MockSmartApi {
     this.trades.push({
       orderid: o.orderid, ordertag: o.ordertag, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
       transactiontype: o.transactiontype, producttype: o.producttype, fillsize: q, fillprice: price,
+      ...(o.exchange === "NFO" ? { exchange: o.exchange, symboltoken: o.symboltoken } : {}),
     });
   }
 
