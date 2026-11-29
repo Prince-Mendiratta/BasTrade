@@ -141,6 +141,29 @@ describe("webhook body recorder", () => {
     expect(lines[0]!.bytes).toBe(100);
   });
 
+  it("a non-2xx response is metadata only even with a valid secret (non_2xx)", async () => {
+    const { app } = seededApp();
+    const rec = new RawRecorder({ root, flushIntervalMs: 0, webhookSecret: () => WEBHOOK_SECRET });
+    const wrapped = wrapWithWebhookRecorder(app, rec);
+    const res = await wrapped.fetch(
+      new Request("http://localhost/webhook", { method: "POST", body: `{"secret":"${WEBHOOK_SECRET}","symbol":"SBIN","strategyId":"bad id!"}` }),
+    );
+    expect(res.status).toBe(400);
+    await rec.flush();
+    const [line] = readLines(todayFile("webhooks"));
+    expect(line!.body_omitted).toBe("non_2xx");
+    expect(line!.body).toBeUndefined();
+  });
+
+  it("the webhook buffer is small (default 2 000) so a burst cannot pile up in memory", () => {
+    const rec = new RawRecorder({ root, flushIntervalMs: 0, maxBuffer: 50_000 });
+    for (let i = 0; i < 2_100; i += 1) rec.recordWebhook({ recvTsUs: nowUs(), body: "{}", status: 200 });
+    expect(rec.stats().webhooks.buffered).toBe(2_000);
+    expect(rec.stats().webhooks.dropped).toBe(100);
+    for (let i = 0; i < 2_100; i += 1) rec.recordOrderUpdate("{}", nowUs());
+    expect(rec.stats().orderUpdates.buffered).toBe(2_100); // order updates keep the larger cap
+  });
+
   it("caps webhook bytes per IST day: beyond the cap lines are dropped and counted", async () => {
     const rec = new RawRecorder({ root, flushIntervalMs: 0, maxWebhookBytesPerDay: 1000, webhookSecret: () => WEBHOOK_SECRET });
     const t = nowUs();

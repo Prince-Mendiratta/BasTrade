@@ -138,12 +138,12 @@ describe("pruneRecordings", () => {
     for (const f of files) writeFileSync(join(root, day, f), "{}\n");
   }
 
-  it("deletes only the named files older than the retention window, and empty day dirs", () => {
+  it("deletes only the named files older than the retention window, and empty day dirs", async () => {
     seedDay("2026-10-01", ["webhooks.ndjson", "ticks.ndjson"]);
     seedDay("2026-11-20", ["webhooks.ndjson"]);
     seedDay("2026-11-29", ["webhooks.ndjson"]);
     seedDay("not-a-date", ["webhooks.ndjson"]);
-    const deleted = pruneRecordings({ root, fileNames: ["webhooks.ndjson"], retentionDays: 7, today: "2026-11-29" });
+    const deleted = await pruneRecordings({ root, fileNames: ["webhooks.ndjson"], retentionDays: 7, today: "2026-11-29" });
     expect(deleted.sort()).toEqual([join(root, "2026-10-01", "webhooks.ndjson"), join(root, "2026-11-20", "webhooks.ndjson")].sort());
     expect(existsSync(join(root, "2026-10-01", "ticks.ndjson"))).toBe(true); // other recorders untouched
     expect(existsSync(join(root, "2026-11-20"))).toBe(false); // emptied → removed
@@ -151,11 +151,11 @@ describe("pruneRecordings", () => {
     expect(existsSync(join(root, "not-a-date", "webhooks.ndjson"))).toBe(true);
   });
 
-  it("retentionDays 0 keeps everything; a missing root is a no-op", () => {
+  it("retentionDays 0 keeps everything; a missing root is a no-op", async () => {
     seedDay("2020-01-01", ["ticks.ndjson"]);
-    expect(pruneRecordings({ root, fileNames: ["ticks.ndjson"], retentionDays: 0, today: "2026-11-29" })).toEqual([]);
+    expect(await pruneRecordings({ root, fileNames: ["ticks.ndjson"], retentionDays: 0, today: "2026-11-29" })).toEqual([]);
     expect(readdirSync(root)).toEqual(["2020-01-01"]);
-    expect(pruneRecordings({ root: join(root, "nope"), fileNames: ["x"], retentionDays: 1, today: "2026-11-29" })).toEqual([]);
+    expect(await pruneRecordings({ root: join(root, "nope"), fileNames: ["x"], retentionDays: 1, today: "2026-11-29" })).toEqual([]);
   });
 });
 
@@ -249,10 +249,12 @@ describe("compressFinishedDays (R2)", () => {
 });
 
 describe("pruneRecordings removes compressed days too (R2)", () => {
-  it("deletes <name>.gz alongside <name>", () => {
+  it("deletes <name>.gz alongside <name> (async — never blocks the event loop)", async () => {
     mkdirSync(join(root, "2026-01-01"), { recursive: true });
     writeFileSync(join(root, "2026-01-01", "ticks.ndjson.gz"), "x");
-    const deleted = pruneRecordings({ root, fileNames: ["ticks.ndjson"], retentionDays: 30, today: "2026-11-30" });
+    const p = pruneRecordings({ root, fileNames: ["ticks.ndjson"], retentionDays: 30, today: "2026-11-30" });
+    expect(p).toBeInstanceOf(Promise);
+    const deleted = await p;
     expect(deleted).toEqual([join(root, "2026-01-01", "ticks.ndjson.gz")]);
     expect(existsSync(join(root, "2026-01-01"))).toBe(false);
   });

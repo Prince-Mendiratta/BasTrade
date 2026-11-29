@@ -22,7 +22,8 @@ process.on("exit", () => rmSync(out, { recursive: true, force: true }));
 type Row = Record<string, unknown>;
 
 interface Script {
-  quote?: () => unknown;
+  /** n = 1 for the first quote, 2 for the quote before the modify. */
+  quote?: (n: number) => unknown;
   /** Order-book rows for the Nth getOrderBook call (1-based), given the call log so far. */
   book?: (n: number, calls: string[]) => Row[] | null;
   place?: () => unknown;
@@ -36,14 +37,17 @@ function harness(s: Script, opts: Partial<CanaryOptions> = {}) {
   const bodies: { path: string; body: Row }[] = [];
   const lines: string[] = [];
   let ob = 0;
+  let qn = 0;
   const ac = new AbortController();
   const rest: CanaryRest = {
     async post<T>(path: string, body: unknown): Promise<T> {
       const p = path.split("/").filter(Boolean).pop()!;
       calls.push(p);
       bodies.push({ path: p, body: body as Row });
-      if (p === "quote")
-        return (s.quote?.() ?? { fetched: [{ symbolToken: "3045", ltp: 800, lowerCircuit: 640, upperCircuit: 960, exchFeedTime: FRESH_FEED }] }) as T;
+      if (p === "quote") {
+        qn += 1;
+        return (s.quote?.(qn) ?? { fetched: [{ symbolToken: "3045", ltp: 800, lowerCircuit: 640, upperCircuit: 960, exchFeedTime: FRESH_FEED }] }) as T;
+      }
       if (p === "getOrderBook") {
         ob += 1;
         return (s.book ? s.book(ob, calls) : []) as T;
@@ -189,6 +193,42 @@ describe("C5 — the quote must be fresh and for our token", () => {
     const r = await h.run();
     expect(r.outcome.status).toBe("refused");
     expect(h.calls).not.toContain("placeOrder");
+  });
+});
+
+// Review addendum — the modify is priced from a FRESH quote, re-checked for staleness and offset.
+describe("C5 (extra) — a fresh quote before the modify", () => {
+  const q = (ltp: number, feed = FRESH_FEED) => ({ fetched: [{ symbolToken: "3045", ltp, lowerCircuit: 640, upperCircuit: 960, exchFeedTime: feed }] });
+  const book = (n: number, calls: string[]): Row[] => (n === 1 ? [] : [open({ orderstatus: calls.includes("cancelOrder") ? "cancelled" : "open" })]);
+
+  it("re-quotes before the modify and prices the modify from the NEW LTP (≤ 0.9 × fresh LTP)", async () => {
+    const h = harness({ quote: (n) => (n === 1 ? q(800) : q(790)), book });
+    const r = await h.run();
+    expect(r.outcome.status).toBe("ok");
+    expect(h.calls.filter((c) => c === "quote")).toHaveLength(2);
+    expect(h.calls.indexOf("quote", 1)).toBeLessThan(h.calls.indexOf("modifyOrder"));
+    const modify = h.bodies.find((b) => b.path === "modifyOrder")!.body;
+    // placed at 720 (0.9 × 800); 1 % lower would be 712.8 > 0.9 × 790 = 711 → 711.
+    expect(Number(modify.price)).toBe(711);
+    expect(r.prices.modify).toBe(711);
+  });
+
+  it("skips the modify (and cancels) if the market moved towards the working order", async () => {
+    // Placed at 720; LTP drops to 780 → 720 is now 0.923 × LTP, above the 0.9 guard.
+    const h = harness({ quote: (n) => (n === 1 ? q(800) : q(780)), book });
+    const r = await h.run();
+    expect(h.calls).not.toContain("modifyOrder");
+    expect(h.calls).toContain("cancelOrder");
+    expect(r.outcome.warnings.join(" ")).toMatch(/moved/i);
+    expect(r.outcome.status).toBe("ok");
+  });
+
+  it("skips the modify (and cancels) if the fresh quote is stale", async () => {
+    const h = harness({ quote: (n) => (n === 1 ? q(800) : q(800, "01-Jan-2020 10:00:00")), book });
+    const r = await h.run();
+    expect(h.calls).not.toContain("modifyOrder");
+    expect(h.calls).toContain("cancelOrder");
+    expect(r.outcome.warnings.join(" ")).toMatch(/stale|old/i);
   });
 });
 

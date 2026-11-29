@@ -35,7 +35,7 @@ describe("runDryRun (the --dry-run flow)", () => {
       const r = reports[0]!;
       expect(r.outcome.status).toBe("ok");
       expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
-      expect(r.steps.map((s) => s.name)).toEqual(["quote", "orderbook_preflight", "place", "orderbook_after_place", "modify", "orderbook_after_modify", "cancel", "orderbook_final"]);
+      expect(r.steps.map((s) => s.name)).toEqual(["quote", "orderbook_preflight", "place", "orderbook_after_place", "quote_before_modify", "modify", "orderbook_after_modify", "cancel", "orderbook_final"]);
 
       const place = mock.requests.find((q) => q.path.endsWith("/placeOrder"))!.body;
       expect(place).toMatchObject({ variety: "NORMAL", ordertype: "LIMIT", transactiontype: "BUY", quantity: "1", exchange: "NSE", duration: "DAY" });

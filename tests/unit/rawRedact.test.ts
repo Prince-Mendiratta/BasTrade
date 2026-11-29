@@ -46,8 +46,29 @@ describe("redactRawText", () => {
     expect(redactRawText(body, [])).toBe('{"secret":"***","symbol":"X"}');
   });
 
-  it("ignores empty and too-short secret values (never shreds ordinary text)", () => {
-    expect(redactRawText("same text", ["", "s", "ab"])).toBe("same text");
+  it("ignores empty and too-short (< 4 chars) secret values (never shreds ordinary text)", () => {
+    expect(redactRawText("same text abc", ["", "s", "ab", "abc"])).toBe("same text abc");
+  });
+
+  // Review addendum — a 4-digit MPIN is scrubbed by VALUE too, but only as a whole token, so
+  // order ids / prices that merely contain the digits survive.
+  it("scrubs a 4-digit MPIN by value as a whole token only", () => {
+    expect(redactRawText("pin is 1234, order 261130000001234, price 12345, x1234y", ["1234"])).toBe(
+      "pin is ***, order 261130000001234, price 12345, x1234y",
+    );
+    expect(JSON.parse(redactRawText('{"note":"pin is 1234","orderid":"261130000001234"}', ["1234"]))).toEqual({
+      note: "pin is ***",
+      orderid: "261130000001234",
+    });
+  });
+
+  it("redacts auth / apikey / api_key keys", () => {
+    expect(JSON.parse(redactRawText('{"auth":"unkauth1","apikey":"k-1","api_key":"k-2","author":"me"}', []))).toEqual({
+      auth: "***",
+      apikey: "***",
+      api_key: "***",
+      author: "me",
+    });
   });
 
   // T0b review R5 — non-string values under secret keys (from /tmp/t0b-review/redact.ts).
