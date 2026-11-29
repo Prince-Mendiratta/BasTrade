@@ -93,7 +93,7 @@ describe("PositionsView — side", () => {
     const closed = screen.getByRole("table", { name: /closed trades/i });
     const row = within(closed).getByText("SBIN").closest("tr")!;
     expect(within(row).getByText("Short")).toBeInTheDocument();
-    const pnl = within(row).getByText(/₹80/);
+    const pnl = within(row).getByText("₹80.00");
     expect(pnl.className).toMatch(/text-profit/);
   });
 });

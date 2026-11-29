@@ -38,12 +38,13 @@ function row(over: Partial<CoreStrategyRow>): CoreStrategyRow {
 }
 
 describe("groupLabel", () => {
-  test("composes symbol · strategy · mode", () => {
-    expect(groupLabel(row({}))).toBe("RELIANCE · ema-cross · live");
+  test("composes symbol · strategy · mode · side", () => {
+    expect(groupLabel(row({}))).toBe("RELIANCE · ema-cross · live · long");
+    expect(groupLabel(row({ side: "SHORT" }))).toBe("RELIANCE · ema-cross · live · short");
   });
   test("uses 'default' for the null-strategy bucket", () => {
     expect(groupLabel(row({ strategyId: null, mode: "paper" }))).toBe(
-      "RELIANCE · default · paper",
+      "RELIANCE · default · paper · long",
     );
   });
 });

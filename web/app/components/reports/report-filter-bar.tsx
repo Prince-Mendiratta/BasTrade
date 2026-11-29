@@ -1,6 +1,6 @@
 // Filter controls for the Reports screen. Presentational + controlled: it takes
 // the current filters and emits a merged update on every change. Honours the
-// core's parsed filters (from / to / mode / symbol / strategyId).
+// core's parsed filters (from / to / mode / symbol / strategyId / side).
 
 import type { ReportFilters } from "@/server/core-data";
 import { FieldGroup, Field, FieldLabel } from "@/components/ui/field";
@@ -38,7 +38,7 @@ export function ReportFilterBar({
 
   return (
     <FieldGroup className="gap-4">
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <Field>
           <FieldLabel htmlFor="report-from">From</FieldLabel>
           <Input
@@ -107,6 +107,25 @@ export function ReportFilterBar({
             </ToggleGroupItem>
             <ToggleGroupItem value="paper">Paper</ToggleGroupItem>
             <ToggleGroupItem value="live">Live</ToggleGroupItem>
+          </ToggleGroup>
+        </Field>
+
+        <Field>
+          <FieldLabel>Side</FieldLabel>
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            value={value.side ?? ALL}
+            onValueChange={(v) =>
+              patch({ side: v === "LONG" || v === "SHORT" ? v : undefined })
+            }
+            aria-label="Filter by side"
+          >
+            <ToggleGroupItem value={ALL} aria-label="All sides">
+              All
+            </ToggleGroupItem>
+            <ToggleGroupItem value="LONG">Long</ToggleGroupItem>
+            <ToggleGroupItem value="SHORT">Short</ToggleGroupItem>
           </ToggleGroup>
         </Field>
       </div>

@@ -1,7 +1,9 @@
 // Open + closed trades tables for the Positions screen. Presentational: takes the
 // fetched arrays. Renders ONLY the fields the core actually sends:
-//   • active  ← OpenPosition (symbol, qty, entryPrice, slPrice, targetPrice, product, openedAt)
-//   • closed  ← ClosedPosition (symbol, qty, product, entryPrice, exitReason, pnl, closedAt)
+//   • active  ← OpenPosition (symbol, side, qty, entryPrice, slPrice, targetPrice, product, openedAt)
+//   • closed  ← ClosedPosition (symbol, side, qty, product, entryPrice, exitReason, pnl, closedAt)
+// v2: a SHORT's stop sits above its entry and its target below; P&L is the core's
+// signed number for either side (a short that falls to target is a profit).
 // The core's OpenPosition / ClosedPosition shapes do NOT carry mode or strategyId
 // (they are stripped in src/store/repositories.ts), so those columns are not shown.
 
@@ -9,6 +11,7 @@ import { Briefcase, Inbox } from "lucide-react";
 import type { CoreActivePosition, CoreClosedPosition } from "@/server/core-data";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { SideBadge } from "@/components/side-badge";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Table,
@@ -116,6 +119,7 @@ export function PositionsView({
                 <TableHeader>
                   <TableRow>
                     <TableHead>Symbol</TableHead>
+                    <TableHead>Side</TableHead>
                     <TableHead className="text-right">Qty</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
                     <TableHead className="text-right">Stop</TableHead>
@@ -128,6 +132,9 @@ export function PositionsView({
                   {active.map((p) => (
                     <TableRow key={p.symbol}>
                       <TableCell className="font-medium">{p.symbol}</TableCell>
+                      <TableCell>
+                        <SideBadge side={p.side} />
+                      </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatNumber(p.qty)}
                       </TableCell>
@@ -175,6 +182,7 @@ export function PositionsView({
                 <TableHeader>
                   <TableRow>
                     <TableHead>Symbol</TableHead>
+                    <TableHead>Side</TableHead>
                     <TableHead className="text-right">Qty</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
                     <TableHead>Exit reason</TableHead>
@@ -187,6 +195,9 @@ export function PositionsView({
                   {closed.map((p) => (
                     <TableRow key={p.id}>
                       <TableCell className="font-medium">{p.symbol}</TableCell>
+                      <TableCell>
+                        <SideBadge side={p.side} />
+                      </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatNumber(p.qty)}
                       </TableCell>

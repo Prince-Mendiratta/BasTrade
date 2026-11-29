@@ -4,6 +4,10 @@
 //   • Edit               → onEdit(symbol)  (opens the edit dialog)
 //   • Promote to Live /  → onChangeMode(symbol, targetMode) (opens the confirm
 //     Switch to Paper       modal; the loud paper→live path routes real money)
+//   • Long / Short       → onChangeSides(symbol, { allowLong } | { allowShort })
+//     switches (v2)          BUY alerts open longs, SELL alerts open shorts. Shorts
+//                            are intraday (MIS) only, so the Short switch is
+//                            disabled — with the reason — on a CNC symbol.
 //
 // Presentational: the route owns the dialog/modal state + mutation hooks and
 // passes these callbacks in.
@@ -13,6 +17,7 @@ import type { CoreSymbol } from "@/server/core-data";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Table,
@@ -41,6 +46,55 @@ function ModePill({ paperMode }: { paperMode?: boolean }) {
   );
 }
 
+/** The reason the Short switch is off-limits on a delivery (CNC) symbol. */
+export const SHORT_MIS_ONLY = "Shorts are intraday (MIS) only";
+
+function SideSwitches({
+  symbol,
+  disabled,
+  onChange,
+}: {
+  symbol: CoreSymbol;
+  disabled: boolean;
+  onChange: (sides: { allowLong?: boolean; allowShort?: boolean }) => void;
+}) {
+  const id = `sides-${symbol.symbol.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+  const cnc = symbol.product !== "MIS";
+  return (
+    <div className="flex min-w-32 flex-col gap-1.5">
+      <label className="flex items-center gap-2 text-sm">
+        <Switch
+          size="sm"
+          checked={symbol.allowLong}
+          disabled={disabled}
+          aria-label={`Allow long (BUY) for ${symbol.symbol}`}
+          onCheckedChange={(v) => onChange({ allowLong: v })}
+        />
+        <span aria-hidden="true">Long</span>
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        <Switch
+          size="sm"
+          // A CNC symbol can never have shorts on — show the effective state.
+          checked={symbol.allowShort && !cnc}
+          disabled={disabled || cnc}
+          aria-label={`Allow short (SELL) for ${symbol.symbol}`}
+          aria-describedby={cnc ? `${id}-short-why` : undefined}
+          onCheckedChange={(v) => onChange({ allowShort: v })}
+        />
+        <span aria-hidden="true" className={cn(cnc && "text-muted-foreground")}>
+          Short
+        </span>
+      </label>
+      {cnc ? (
+        <p id={`${id}-short-why`} className="max-w-36 text-xs leading-snug text-muted-foreground">
+          {SHORT_MIS_ONLY}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function pct(n: number): string {
   return `${formatNumber(n)}%`;
 }
@@ -50,6 +104,11 @@ export interface SymbolsTableProps {
   onToggleEnabled: (symbol: string, enabled: boolean) => void;
   onEdit: (symbol: CoreSymbol) => void;
   onChangeMode: (symbol: string, targetMode: "paper" | "live") => void;
+  /** Flip one per-side switch. Omitted → the switches are read-only. */
+  onChangeSides?: (
+    symbol: CoreSymbol,
+    sides: { allowLong?: boolean; allowShort?: boolean },
+  ) => void;
   /** The symbol currently being mutated (disables its row controls). */
   busySymbol?: string | null;
 }
@@ -59,6 +118,7 @@ export function SymbolsTable({
   onToggleEnabled,
   onEdit,
   onChangeMode,
+  onChangeSides,
   busySymbol = null,
 }: SymbolsTableProps) {
   return (
@@ -92,6 +152,7 @@ export function SymbolsTable({
                   <TableHead>Status</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Product</TableHead>
+                  <TableHead>Sides</TableHead>
                   <TableHead className="text-right">Qty</TableHead>
                   <TableHead className="text-right">SL%</TableHead>
                   <TableHead className="text-right">Target%</TableHead>
@@ -125,6 +186,13 @@ export function SymbolsTable({
                       </TableCell>
                       <TableCell>
                         <Badge variant="secondary">{s.product}</Badge>
+                      </TableCell>
+                      <TableCell>
+                        <SideSwitches
+                          symbol={s}
+                          disabled={busy || !onChangeSides}
+                          onChange={(sides) => onChangeSides?.(s, sides)}
+                        />
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatNumber(s.qty)}

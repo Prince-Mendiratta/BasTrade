@@ -12,6 +12,7 @@ import { downloadCsv, reportCsvName } from "@/lib/csv-download";
 import { ReportFilterBar } from "@/components/reports/report-filter-bar";
 import { StrategyTable } from "@/components/reports/strategy-table";
 import { SystemReport } from "@/components/reports/system-report";
+import { SideSplit } from "@/components/reports/side-split";
 import {
   EquityCurveChart,
   PnlByGroupChart,
@@ -80,6 +81,7 @@ function ReportsPage() {
             <ScreenError error={strategy.error} onRetry={() => strategy.refetch()} />
           ) : strategy.data ? (
             <>
+              <SideSplit bySide={strategy.data.bySide} />
               <StrategyTable
                 rows={strategy.data.rows}
                 onDownloadCsv={() => handleDownload("strategy")}
