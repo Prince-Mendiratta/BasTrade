@@ -43,6 +43,26 @@
 //   trade-list per symbol, same order). One --trades file with one --symbols entry is the
 //   common case.
 //
+// ── Futures (Wave 2 F5): --kind fut ─────────────────────────────────────────────────────
+//   bun run scripts/backtest-run.ts --kind fut \
+//     --symbols NIFTY1! --trades ./nifty1-trades.csv --qty-unit lots|units \   # qty unit REQUIRED
+//     --from 2026-11-02 --to 2026-11-27 \
+//     [--underlying NIFTY] [--lots 1] [--holding mis|nrml] \
+//     [--exit pct --sl 1 --target 2 | --exit points --sl-points 60 --target-points 120] \
+//     [--signal-chart contract|spot] [--band-ref traded|chart_contract|spot] [--band 0.5] \
+//     [--roll-days 3] [--rollover close-at-cutoff] [--roll-cutoff 14:30] \
+//     [--margin-pct 11.3] [--margin-as-of "<label>"] [--basis linear:4.1 | constant:90] \
+//     [--recorded-dir ./data/recorded-candles] [--holidays 2026-12-25,...] [--lot-size 65 --tick 0.1] \
+//     --fut-config ./fut-risk.json   # FuturesRiskSettings JSON (or the flags below); NO defaults:
+//     [--leverage-cap 2 --max-risk-per-trade 20000 --margin-budget 500000 --last-entry 15:00 \
+//      --expiry-cutoff 14:30 --carry-buffer-pct 10 --gap-pct 1 --risk-budget daily|off \
+//      --max-basis-pct 2 --margin-max-age-s 600]
+//   Without the futures risk settings every signal SKIPs futures_not_configured (said in the report).
+//   Holidays: the built-in NSE calendar (src/backtest/futuresCalendar.ts) unless --holidays replaces it.
+//   Candles: Angel getCandleData on NFO per (contract, day) → <recorded-dir>/<TRADINGSYMBOL>/<date>.json
+//   (a Candle[] array) → spot index (NSE) + the basis model, labelled APPROXIMATE (spot + basis).
+//   See src/backtest/futuresRun.ts and futuresReplay.ts.
+//
 // Required env (same .env the server reads, via src/config.ts): ANGEL_API_KEY,
 // ANGEL_CLIENT_CODE, ANGEL_MPIN, ANGEL_TOTP_SECRET. WEBHOOK_SECRET stamps the signals so the
 // engine's secret gate passes (a backtest is single-tenant; we use the configured secret).
@@ -67,6 +87,16 @@ import {
 import { tradeCost } from "../src/backtest/costs.ts";
 import type { ReplayResult } from "../src/backtest/replay.ts";
 import type { Settings, SymbolConfig } from "../src/engine/types.ts";
+import { existsSync } from "node:fs";
+import { getCandleData } from "../src/broker/candles.ts";
+import { extractFuturesRows } from "../src/broker/futuresContracts.ts";
+import type { ScripMasterRow } from "../src/broker/instruments.ts";
+import { argMap, futuresRunWarnings, futuresSetupLines, parseFuturesArgs } from "../src/backtest/futuresRun.ts";
+import { parseFuturesTradeList } from "../src/backtest/futuresIngest.ts";
+import { contractsFromMaster, resolveContract, syntheticContracts, type BacktestContract } from "../src/backtest/contractResolver.ts";
+import { makeContractCandleSource, replayFutures } from "../src/backtest/futuresReplay.ts";
+import { buildFuturesReport, renderFuturesReportConsole, renderFuturesReportMarkdown } from "../src/backtest/futuresReport.ts";
+import type { FuturesRiskSettings } from "../src/engine/types.ts";
 
 /**
  * One day's gross AND net realized P&L from its replay outcomes. Net applies the SAME realistic
@@ -193,6 +223,7 @@ function fail(msg: string): never {
 
 // ── Main ────────────────────────────────────────────────────────────────────────────────
 async function main(): Promise<void> {
+  if ((argMap(Bun.argv.slice(2)).get("kind") ?? "eq").toLowerCase() === "fut") return mainFutures();
   const args = parseArgs(Bun.argv.slice(2));
 
   // Validate creds up-front so we fail loud before any network work.
@@ -427,6 +458,163 @@ async function main(): Promise<void> {
   writeFileSync(jsonPath, JSON.stringify(jsonArtifact, null, 2));
   console.log(`[backtest] wrote ${mdPath}`);
   console.log(`[backtest] wrote ${jsonPath}`);
+}
+
+// ── Futures runner (Wave 2 F5) ─────────────────────────────────────────────────────────────
+// READ-ONLY like the equity path: mints a session, reads the scrip master, fetches candles.
+async function mainFutures(): Promise<void> {
+  const m = argMap(Bun.argv.slice(2));
+  let futJson: Partial<FuturesRiskSettings> = {};
+  const futPath = m.get("fut-config");
+  if (futPath) {
+    try {
+      futJson = JSON.parse(readFileSync(futPath, "utf-8")) as Partial<FuturesRiskSettings>;
+    } catch (e) {
+      fail(`could not read --fut-config "${futPath}": ${msgOf(e)}`);
+    }
+  }
+  let c: ReturnType<typeof parseFuturesArgs>;
+  try {
+    c = parseFuturesArgs(m, futJson);
+  } catch (e) {
+    fail(msgOf(e));
+  }
+  c.settings.webhookSecret = config.webhookSecret;
+  const { apiKey, clientCode, mpin, totpSecret } = config.angel;
+  if (!apiKey || !clientCode || !mpin || !totpSecret) {
+    fail("Angel credentials not configured. Set ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_MPIN, ANGEL_TOTP_SECRET in .env.");
+  }
+  console.log(`[backtest:fut] ${c.symbol} (${c.underlying}) ${c.from}..${c.to} holding=${c.config.product} lots=${c.config.lots}`);
+
+  let jwt = "";
+  const rest = new SmartApiRest({ baseUrl: config.angel.restBaseUrl, apiKey, getJwt: () => jwt });
+  try {
+    jwt = (await generateSession(rest, clientCode, mpin, totp(totpSecret))).jwtToken;
+  } catch (e) {
+    fail(`session login failed: ${msgOf(e)}. Check ANGEL_* creds and that this host's IP is registered in the SmartAPI portal.`);
+  }
+
+  // Contracts: the live master's FUTIDX rows, plus rule-derived months it no longer lists.
+  let futRows: ScripMasterRow[] = [];
+  await loadInstrumentResolver({
+    url: config.angel.instrumentMasterUrl,
+    cachePath: config.angel.instrumentMasterCachePath,
+    onRows: (rows) => {
+      futRows = extractFuturesRows(rows, [c.underlying]);
+    },
+  }).catch((e) => fail(`could not load instrument master: ${msgOf(e)}`));
+  const live = contractsFromMaster(futRows, c.underlying);
+  if (live.length === 0) fail(`no ${c.underlying} FUTIDX contracts in the scrip master`);
+  const synth = syntheticContracts({
+    underlying: c.underlying,
+    from: c.from,
+    to: c.to,
+    lotSize: c.syntheticLotSize ?? live[0]!.lotSize,
+    tickSize: c.syntheticTick ?? live[0]!.tickSize,
+    holidays: c.holidays,
+    existing: live,
+  });
+  const contracts: BacktestContract[] = [...synth, ...live];
+  console.log(`[backtest:fut] contracts: ${contracts.map((k) => `${k.tradingsymbol}${k.synthetic ? "(synthetic)" : ""}`).join(", ")}`);
+
+  // Trade list → signals + baseline; the lot size of each trade is its date's traded contract's.
+  let ingest: ReturnType<typeof parseFuturesTradeList>;
+  try {
+    ingest = parseFuturesTradeList(readFileSync(c.tradesPath, "utf-8"), {
+      secret: config.webhookSecret,
+      symbol: c.symbol,
+      sides: c.sides,
+      qtyUnit: c.qtyUnit,
+      lotSizeFor: (entryTime) =>
+        resolveContract(contracts, { date: istDateOf(entryTime), rollDays: c.rollDays, holidays: c.holidays })?.traded.lotSize ??
+        live[0]!.lotSize, // out-of-window rows only (they are dropped below)
+    });
+  } catch (e) {
+    fail(`trade-list parse failed ("${c.tradesPath}"): ${msgOf(e)}`);
+  }
+  const inWin = (ts: string) => inWindow(istDateOf(ts), c.from, c.to);
+  const signals = ingest.signals.filter((sg) => inWin(sg.barTime));
+  const windowed = { ...ingest, futuresTrades: ingest.futuresTrades.filter((t) => inWin(t.entryTime)) };
+  console.log(`[backtest:fut] ${signals.length} signal(s) in window; qty unit ${c.qtyUnit} (the column reads like: ${ingest.unitHint})`);
+
+  // Candle sources: Angel NFO (live contract) → recorded file → spot + basis.
+  const fetchWindow = (exchange: string, token: string, date: string) =>
+    getCandleData(rest, { exchange, symboltoken: token, interval: c.timeframe as CandleInterval, fromdate: `${date} 09:15`, todate: `${date} 15:30` });
+  const paced = async (label: string, f: () => Promise<Candle[]>): Promise<DayCandleFetch> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (c.fetchDelayMs > 0) await sleep(attempt === 0 ? c.fetchDelayMs : Math.max(c.fetchDelayMs, 2000));
+      try {
+        const candles = await f();
+        console.log(`[backtest:fut] ${label}: ${candles.length} candles`);
+        return { ok: true, candles };
+      } catch (e) {
+        if (attempt === 1) return { ok: false, error: msgOf(e) };
+        console.warn(`[backtest:fut] ${label} failed (${msgOf(e)}); retrying after a pause`);
+      }
+    }
+    return { ok: false, error: "unreachable" };
+  };
+  const spotCache = new Map<string, DayCandleFetch>();
+  const fetchSpot = async (_u: string, date: string): Promise<DayCandleFetch> => {
+    if (!c.spotToken) return { ok: false, error: "no spot token for this underlying (--spot-token)" };
+    const hit = spotCache.get(date);
+    if (hit) return hit;
+    const f = await paced(`spot ${c.underlying} ${date}`, () => fetchWindow("NSE", c.spotToken!, date));
+    spotCache.set(date, f);
+    return f;
+  };
+  const source = makeContractCandleSource({
+    fetchLive: (k, date) => paced(`${k.tradingsymbol} ${date}`, () => fetchWindow("NFO", k.token, date)),
+    fetchRecorded: (k, date) => {
+      if (!c.recordedDir) return { ok: false, error: "no --recorded-dir" };
+      const path = join(c.recordedDir, k.tradingsymbol, `${date}.json`);
+      if (!existsSync(path)) return { ok: false, error: `no ${path}` };
+      try {
+        return { ok: true, candles: JSON.parse(readFileSync(path, "utf-8")) as Candle[] };
+      } catch (e) {
+        return { ok: false, error: `${path}: ${msgOf(e)}` };
+      }
+    },
+    fetchSpot,
+    basis: c.basis,
+  });
+
+  const replayResult = await replayFutures({
+    from: c.from,
+    to: c.to,
+    holidays: c.holidays,
+    signals,
+    symbols: { [c.symbol]: { config: c.config, signalChart: c.signalChart } },
+    settings: c.settings,
+    contracts,
+    rollDays: c.rollDays,
+    rollPolicy: c.rollPolicy,
+    rollCutoff: c.rollCutoff,
+    marginPct: c.marginPct,
+    capitalConfirmed: true,
+    getContractCandles: source,
+    getSpotCandles: fetchSpot,
+  });
+  const setup = futuresSetupLines(c);
+  setup.push(["Contracts considered", contracts.map((k) => `${k.tradingsymbol} (exp ${k.expiry}, lot ${k.lotSize}${k.synthetic ? ", synthetic" : ""})`).join("; ")]);
+  const report = buildFuturesReport({
+    replay: replayResult,
+    ingest: windowed,
+    setup,
+    title: `${c.symbol} ${c.from}..${c.to} (${c.config.product})`,
+    config: c.config,
+    settings: c.settings,
+    warnings: futuresRunWarnings(c, contracts),
+  });
+  console.log("\n" + renderFuturesReportConsole(report) + "\n");
+  mkdirSync(c.out, { recursive: true });
+  const stamp = `fut_${c.from}_${c.to}_${c.symbol.replace(/[^A-Za-z0-9]/g, "")}_${c.config.product}`;
+  const mdPath = join(c.out, `report_${stamp}.md`);
+  const jsonPath = join(c.out, `report_${stamp}.json`);
+  writeFileSync(mdPath, renderFuturesReportMarkdown(report));
+  writeFileSync(jsonPath, JSON.stringify({ ...report, trades: report.trades.map(({ decision: _d, ...t }) => t) }, null, 2));
+  console.log(`[backtest:fut] wrote ${mdPath}`);
+  console.log(`[backtest:fut] wrote ${jsonPath}`);
 }
 
 function msgOf(e: unknown): string {
