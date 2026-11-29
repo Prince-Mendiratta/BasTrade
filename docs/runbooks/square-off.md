@@ -9,7 +9,8 @@
 | `futSquareOffTime` | **15:10** | Our own square-off of every open **MIS futures** position. Must be before 15:15. On a contract's expiry day the expiring contract is out by 15:15 at the latest. |
 
 Set them from the dashboard API (`PUT /api/settings`); the API refuses `squareOffTime ≥ 15:10`,
-`futSquareOffTime ≥ 15:15`, and a `lastEntryTime` after `squareOffTime`.
+`futSquareOffTime ≥ 15:15`, either square-off before 09:15, and a `lastEntryTime` that is not
+strictly before `squareOffTime`. The futures backtest refuses `--last-entry` after `--square-off`.
 
 **Why the old 15:15 is wrong.** v1 squared paper MIS off at `tradingEnd` (15:15) and did nothing
 live. Since 3 Aug 2026 Angel auto-squares equity MIS at **15:10** (₹20 per executed order), so a
@@ -25,8 +26,11 @@ Every supervisor-loop tick (15 s in market hours) and once at boot:
 1. For each open MIS row (CNC and NRML are **never** squared off):
    1. `eod_state='squaring'` is written first, so the supervisor will not re-arm the legs.
    2. Unknown legs are swept (R1's rules), then the **target**, then the **stop** are cancelled and
-      each cancel is **proven** (acknowledged, or the book shows it terminal). A leg that executed
-      meanwhile is booked as that exit (a stop keeps its lockout) and nothing else is sent.
+      each cancel is **proven**: the ORDER BOOK must show the leg cancelled / rejected / complete.
+      **An acknowledged cancel is not proof** — Angel can hold it "cancel pending" and the leg can
+      still fill; the book is re-read with a short backoff, and a leg still working ends the round
+      (`squareoff_cancel_unproven`): it keeps protecting and the guard keeps counting it. A leg that
+      executed meanwhile is booked as that exit (a stop keeps its lockout) and nothing else is sent.
    3. ONE exit for the **held** quantity (partial exits excluded) is sent through the order policy's
       `flatten` (MARKET today) as role **Q** (`B<yymmdd>Q…` tag), through the exit-capacity guard.
    4. Its fill books the row **`eod`**, no lockout, P&L at the real average fill.
@@ -38,10 +42,21 @@ keeping the stop working while selling risks a double sell, which opens a short)
 ### Restarts and catch-up
 
 - **Down at 15:00, up before 15:10:** the boot tick squares off at once (the catch-up).
-- **Up at or after 15:10 (equity) / 15:15 (futures):** **no order** (Angel's RMS owns the position);
-  P1 `squareoff_missed`, `eod_run='missed'`. The supervisor books what Angel's RMS did as `eod`, at
-  the trade-book price.
-- **Idempotent:** a `done` day never re-runs; a square-off order already sent is settled (read back)
+- **Up at or after 15:10 (equity) / 15:15 (futures):** **no exit** (Angel's RMS owns the position);
+  P1 `squareoff_missed`, `eod_run='missed'`. A held row with no stop and no exit in flight gets its
+  **stop re-armed** right away (`squareoff_missed_stop_rearmed`) so Angel's RMS is not the only
+  backstop. The supervisor books what Angel's RMS did as `eod`, at the trade-book price.
+- **Down across the close (overnight):** a LIVE MIS row still open in the DB next morning was
+  squared off by Angel's RMS while we were down. The supervisor sees it flat, cancels any leg still
+  working and books it **`eod`** with P&L **null** (Angel's trade book only covers today) and P1
+  `mis_overnight_eod_unpriced`: take the price from that day's contract note. A PAPER MIS row from
+  an earlier day is squared off at the next tick instead (P2 `eod_late`).
+- **The supervisor pass failing does not stop the square-off:** each loop tick runs the square-off
+  after the supervisor pass even when that pass throws (an order-book outage, a session error).
+  With Angel unreadable, the live square-off holds (`squareoff_cancel_unproven`, nothing blind is
+  sent) and paper still squares off.
+- **Idempotent:** a `done` day does nothing more unless a MIS row turns up open again (a late
+  entry fill), which is squared off too; a square-off order already sent is settled (read back)
   before anything new is sent, so a restart never sells twice. A square-off whose send outcome is
   unknown is resolved by tag first; if that cannot be proven either way it stays counted by the
   guard and pages `squareoff_unresolved` (nothing new is sent).
@@ -61,6 +76,11 @@ the same run. An open row's still-working entry remainder is cancelled before it
   rounds a held MIS position always has a working stop or an exit in flight. The next round repeats
   cancel → exit. After **3** rounds P1 `squareoff_gave_up` fires and the protection stays; Angel's
   15:10 RMS is then the backstop. `eod_run='failed'`.
+- The supervisor leaves a `squaring` row to the watchdog only while it is protected (a stop or an
+  exit in flight). A `squaring` row with neither (e.g. killed between a refused exit and its
+  re-arm) is treated as naked: re-armed, then the naked deadline.
+- A square-off proven absent and NOT re-sent because the position is no longer held in that
+  product (the trader closed it) re-arms nothing (P1 `squareoff_not_held`); the supervisor settles it.
 - An exit still working after 60 s → `squareoff_stuck` (P1 live, P2 paper).
 - No Angel session today → P1 `squareoff_no_session` (no live order can be placed).
 
@@ -105,8 +125,10 @@ worker (an alert on a non-trading day SKIPs `outside_hours`) and the futures bac
 - **2027:** NSE had **not** published it on 29 Nov 2026. Only 26 Jan 2027 is included,
   provisionally (the scrip master's Monday 25 Jan 2027 expiry implies it). From **1 Dec 2026** the
   watchdog pages P1 `calendar_coverage_low` daily. **Action:** when NSE publishes the 2027 circular,
-  set `NSE_HOLIDAYS` (comma-separated `YYYY-MM-DD`) in `.env` and restart, then update the built-in
-  list (`NSE_HOLIDAY_LIST`, `NSE_CALENDAR_COMPLETE_UNTIL`).
+  (1) add its weekday holidays to `NSE_HOLIDAYS` (comma-separated `YYYY-MM-DD`) in `.env`, (2) set
+  `NSE_CALENDAR_COMPLETE_UNTIL=2027-12-31` to declare that coverage — setting `NSE_HOLIDAYS` alone
+  does NOT stop the P1 — and (3) restart. Later, fold them into the built-in list
+  (`NSE_HOLIDAY_LIST`, `NSE_CALENDAR_COMPLETE_UNTIL` in `src/util/calendar.ts`).
 - Expiries come from the scrip master (authoritative): e.g. the Nov 2026 contract expired Mon 23 Nov
   because 24 Nov was a holiday.
 
