@@ -279,6 +279,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
     auth: cfg.auth,
     tracer,
+    // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.
+    instruments: cfg.resolver,
     // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).

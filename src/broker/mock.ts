@@ -45,7 +45,7 @@ import type {
   OrderUpdate,
   OrderUpdateHandler,
 } from "./types.ts";
-import type { Product } from "../engine/types.ts";
+import type { InstrumentKey, Product } from "../engine/types.ts";
 import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
 import { nowUs } from "../observability/trace.ts";
 
@@ -70,6 +70,8 @@ export interface MockOrder {
   limitPrice?: number;
   /** Populated when markFilled() is called. */
   fillPrice?: number;
+  /** Wave 2 F1 — the spec's instrument key, when it carried one. */
+  instrument?: InstrumentKey;
 }
 
 export class MockBroker implements Broker {
@@ -123,6 +125,7 @@ export class MockBroker implements Broker {
     };
     if (spec.triggerPrice !== undefined) order.triggerPrice = spec.triggerPrice;
     if (spec.limitPrice !== undefined) order.limitPrice = spec.limitPrice;
+    if (spec.instrument !== undefined) order.instrument = { ...spec.instrument };
     this.orders.push(order);
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;

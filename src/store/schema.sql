@@ -74,7 +74,19 @@ CREATE TABLE IF NOT EXISTS positions (
   -- (fills, protective orders, exits, reconciler repairs) find their trace through this row.
   -- Index idx_positions_trace_id is created in db.ts INDEX_MIGRATIONS (after the column is
   -- ensured on old DBs), NOT here — an index on a not-yet-migrated column would fail boot.
-  trace_id        TEXT
+  trace_id        TEXT,
+  -- Wave 2 F1: the contract this position traded, frozen at entry. Every follow-up order (stop,
+  -- target, flatten) is placed by (inst_exchange, inst_token) — never by re-resolving `symbol`,
+  -- which after a futures roll maps to a different contract. EQ rows get today's resolver values
+  -- at insert; pre-F1 rows stay NULL (legacy: follow-ups re-resolve the symbol as in v1).
+  inst_kind          TEXT,                          -- 'EQ' | 'FUT'
+  inst_underlying    TEXT,                          -- EQ: the symbol; FUT: e.g. 'NIFTY'
+  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO'
+  inst_token         TEXT,                          -- SmartAPI symboltoken
+  inst_tradingsymbol TEXT,                          -- e.g. 'RELIANCE-EQ', 'NIFTY29DEC26FUT'
+  inst_expiry        TEXT,                          -- FUT only, YYYY-MM-DD
+  inst_lot_size      INTEGER,                       -- units per lot (EQ: 1)
+  inst_tick_size     REAL                           -- RUPEES (the scrip master stores paise)
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -146,7 +158,10 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   fill_price    REAL,                                -- set on markFilled
   placed_at     TEXT NOT NULL,
   filled_at     TEXT,
-  mode_at_place TEXT NOT NULL DEFAULT 'paper'        -- always 'paper' (stored for clarity)
+  mode_at_place TEXT NOT NULL DEFAULT 'paper',       -- always 'paper' (stored for clarity)
+  -- Wave 2 F1: the instrument key the spec carried (NULL for a legacy symbol-only spec).
+  exchange      TEXT,
+  symboltoken   TEXT
 );
 
 -- v2 Batch A: append-only high-resolution trace events. One row per stage mark. Written in

@@ -66,6 +66,18 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // v2 Batch A — trace id linkage (positions → async events; audit rows → their flow).
   { table: "positions", column: "trace_id", def: "TEXT" },
   { table: "audit_log", column: "trace_id", def: "TEXT" },
+  // Wave 2 F1 — the contract snapshot on positions, the instrument key on paper orders. All
+  // nullable with no default: pre-F1 rows read as "legacy" (follow-ups re-resolve the symbol).
+  { table: "positions", column: "inst_kind", def: "TEXT" },
+  { table: "positions", column: "inst_underlying", def: "TEXT" },
+  { table: "positions", column: "inst_exchange", def: "TEXT" },
+  { table: "positions", column: "inst_token", def: "TEXT" },
+  { table: "positions", column: "inst_tradingsymbol", def: "TEXT" },
+  { table: "positions", column: "inst_expiry", def: "TEXT" },
+  { table: "positions", column: "inst_lot_size", def: "INTEGER" },
+  { table: "positions", column: "inst_tick_size", def: "REAL" },
+  { table: "paper_orders", column: "exchange", def: "TEXT" },
+  { table: "paper_orders", column: "symboltoken", def: "TEXT" },
 ];
 
 /**

@@ -52,7 +52,8 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
-import type { OrderIntent } from "../engine/types.ts";
+import type { ContractSnapshot, OrderIntent } from "../engine/types.ts";
+import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import type { PositionMode, PositionRecord } from "../store/repositories.ts";
@@ -84,6 +85,16 @@ export interface PlaceEntryResult {
   positionId: number;
 }
 
+/** Optional collaborators (Wave 2). Every field is optional so v1 call sites stay valid. */
+export interface OrderManagerOptions {
+  /**
+   * F1 — the instrument source used to snapshot an EQUITY entry's contract when the intent does
+   * not carry one. Absent → positions are written without a snapshot and every order stays on
+   * the legacy symbol-resolved path (v1 behaviour).
+   */
+  instruments?: InstrumentResolver;
+}
+
 export class OrderManager {
   constructor(
     private readonly broker: Broker,
@@ -94,6 +105,7 @@ export class OrderManager {
     private readonly policy: OrderTypePolicy = CURRENT_ORDER_POLICY,
     /** v2 Batch A — tracer used to resume an alert's trace on asynchronous order updates. */
     private readonly tracer: TraceRecorder = getTracer(),
+    private readonly opts: OrderManagerOptions = {},
   ) {}
 
   /**
@@ -103,6 +115,8 @@ export class OrderManager {
    */
   async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
     const side = positionSideFor(intent.side);
+    // F1 — the contract this position will trade, frozen now and stored on the row.
+    const instrument = intent.instrument ?? this.equitySnapshotFor(intent.symbol);
     // K.3 — forward the gauntlet-resolved lane (spec.mode) so RoutingBroker doesn't re-resolve
     // under a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST
     // agree with intent.mode: the intent's mode chose the broker, and that broker's order-id
@@ -116,6 +130,7 @@ export class OrderManager {
       // Lazy: only a LIMIT-entry policy reads it (warm in-memory LTP; throws if cold).
       quote: () => this.broker.getLtp(intent.symbol),
     });
+    withInstrument(spec, instrument);
     mark("broker.sent", specAttrs(spec));
     let entryOrderId: OrderId;
     try {
@@ -146,6 +161,7 @@ export class OrderManager {
       side,
       // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
       traceId: currentTraceId(),
+      instrument,
     });
     mark("position.pending", { positionId, side, mode: spec.mode ?? null });
 
@@ -262,7 +278,7 @@ export class OrderManager {
     try {
       // The spec is built INSIDE the try (a policy throw must still take the flatten path);
       // mark() never throws, so the sent-mark cannot trip it.
-      const slSpec = this.policy.stop({ ...leg, level: slLevel });
+      const slSpec = withInstrument(this.policy.stop({ ...leg, level: slLevel }), pos.instrument);
       mark("protect.sl.sent", specAttrs(slSpec));
       const placed = await this.broker.placeOrder(slSpec);
       sl = { orderId: placed.orderId, price: heldStopPrice(placed, slLevel) };
@@ -285,7 +301,7 @@ export class OrderManager {
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number } | null = null;
     try {
-      const targetSpec = this.policy.target({ ...leg, level: targetLevel });
+      const targetSpec = withInstrument(this.policy.target({ ...leg, level: targetLevel }), pos.instrument);
       mark("protect.target.sent", specAttrs(targetSpec));
       const placed = await this.broker.placeOrder(targetSpec);
       target = { orderId: placed.orderId, price: heldTargetPrice(placed, targetLevel) };
@@ -452,14 +468,17 @@ export class OrderManager {
     const closedAt = this.now();
     let flattenOrderId: OrderId | null = null;
     try {
-      const flattenSpec = this.policy.flatten({
-        symbol: pos.symbol,
-        qty: pos.qty,
-        product: pos.product,
-        positionSide: pos.side,
-        mode: pos.mode, // the position's lane, never a fresh lookup
-        ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
-      });
+      const flattenSpec = withInstrument(
+        this.policy.flatten({
+          symbol: pos.symbol,
+          qty: pos.qty,
+          product: pos.product,
+          positionSide: pos.side,
+          mode: pos.mode, // the position's lane, never a fresh lookup
+          ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
+        }),
+        pos.instrument, // the position's contract, never a fresh symbol lookup
+      );
       mark("flatten.sent", { ...specAttrs(flattenSpec), why });
       const placed = await this.broker.placeOrder(flattenSpec);
       flattenOrderId = placed.orderId;
@@ -504,6 +523,20 @@ export class OrderManager {
     await this.flatten(pos, 0, "entry_fill_no_price");
   }
 
+  /**
+   * F1 — the equity snapshot for `symbol` from the injected instrument source, or null (no source,
+   * or the symbol is unknown to it — the broker then fails the order exactly as v1 did).
+   */
+  private equitySnapshotFor(symbol: string): ContractSnapshot | null {
+    const src = this.opts.instruments;
+    if (!src) return null;
+    try {
+      return equitySnapshot(symbol, src.resolve(symbol));
+    } catch {
+      return null;
+    }
+  }
+
   /** Today's date (YYYY-MM-DD) from the injected clock. */
   private today(): string {
     return this.now().toISOString().slice(0, 10);
@@ -537,9 +570,19 @@ function specAttrs(spec: OrderSpec): Record<string, unknown> {
     positionSide: spec.positionSide,
     kind: spec.kind,
     mode: spec.mode ?? null,
+    ...(spec.instrument !== undefined ? { instrument: `${spec.instrument.exchange}:${spec.instrument.token}` } : {}),
     ...(spec.triggerPrice !== undefined ? { trigger: spec.triggerPrice } : {}),
     ...(spec.limitPrice !== undefined ? { limit: spec.limitPrice } : {}),
   };
+}
+
+/**
+ * F1 — stamp the contract key on a policy-built spec (the policy chooses order TYPES only; the
+ * identity is the position's). A null snapshot leaves the spec on the legacy symbol path.
+ */
+function withInstrument(spec: OrderSpec, instrument: ContractSnapshot | null): OrderSpec {
+  if (instrument) spec.instrument = { exchange: instrument.exchange, token: instrument.token };
+  return spec;
 }
 
 /** Compact error message for an audit reason string. */

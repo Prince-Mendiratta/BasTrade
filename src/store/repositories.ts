@@ -18,6 +18,8 @@ import type {
   DayState,
   Product,
   PositionSide,
+  ContractSnapshot,
+  InstrumentExchange,
 } from "../engine/types.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
@@ -72,6 +74,14 @@ interface PositionRow {
   side: string;
   flatten_order_id: string | null;
   trace_id?: string | null;
+  inst_kind?: string | null;
+  inst_underlying?: string | null;
+  inst_exchange?: string | null;
+  inst_token?: string | null;
+  inst_tradingsymbol?: string | null;
+  inst_expiry?: string | null;
+  inst_lot_size?: number | null;
+  inst_tick_size?: number | null;
 }
 
 interface DayStateRow {
@@ -341,6 +351,8 @@ export interface InsertPendingInput {
   side?: PositionSide;
   /** v2 Batch A — trace id of the alert that placed the entry (null outside a trace). */
   traceId?: string | null;
+  /** Wave 2 F1 — the contract the entry trades (null/absent = legacy, symbol-resolved). */
+  instrument?: ContractSnapshot | null;
 }
 
 /** v2 Batch A — which leg of a position an order id is, and that position's trace. */
@@ -386,6 +398,47 @@ export interface PositionRecord {
   strategyId: string | null;
   /** Batch B — drives exit order sides, protective-level direction and the P&L sign. */
   side: PositionSide;
+  /**
+   * Wave 2 F1 — the contract this position traded (every follow-up order uses its key). Null
+   * for a pre-F1 row or one placed without an instrument source: follow-ups then re-resolve
+   * the symbol exactly as v1 did.
+   */
+  instrument: ContractSnapshot | null;
+}
+
+const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
+
+/**
+ * The stored snapshot, or null when the row has none. A partially written snapshot (some
+ * identity column missing) also reads as null — and is never "repaired" with guesses.
+ */
+function toSnapshot(row: PositionRow): ContractSnapshot | null {
+  const kind = row.inst_kind;
+  if (
+    (kind !== "EQ" && kind !== "FUT") ||
+    !row.inst_exchange ||
+    !INST_EXCHANGES.has(row.inst_exchange) ||
+    !row.inst_token ||
+    !row.inst_tradingsymbol ||
+    !row.inst_underlying ||
+    row.inst_lot_size === null ||
+    row.inst_lot_size === undefined ||
+    row.inst_tick_size === null ||
+    row.inst_tick_size === undefined
+  ) {
+    return null;
+  }
+  const s: ContractSnapshot = {
+    kind,
+    underlying: row.inst_underlying,
+    exchange: row.inst_exchange as InstrumentExchange,
+    token: row.inst_token,
+    tradingsymbol: row.inst_tradingsymbol,
+    lotSize: row.inst_lot_size,
+    tickSize: row.inst_tick_size,
+  };
+  if (row.inst_expiry) s.expiry = row.inst_expiry;
+  return s;
 }
 
 function toPositionRecord(row: PositionRow): PositionRecord {
@@ -403,6 +456,7 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     mode: row.mode as PositionMode,
     strategyId: row.strategy_id,
     side: toSide(row.side),
+    instrument: toSnapshot(row),
   };
 }
 
@@ -475,10 +529,31 @@ export const positionsRepo = {
     const strategyId = p.strategyId ?? null;
     const side = p.side ?? "LONG";
     const traceId = p.traceId ?? null;
+    const i = p.instrument ?? null;
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, side, traceId);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
+                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      p.symbol,
+      p.qty,
+      p.product,
+      p.entryOrderId,
+      p.slPct,
+      p.targetPct,
+      mode,
+      strategyId,
+      side,
+      traceId,
+      i?.kind ?? null,
+      i?.underlying ?? null,
+      i?.exchange ?? null,
+      i?.token ?? null,
+      i?.tradingsymbol ?? null,
+      i?.expiry ?? null,
+      i?.lotSize ?? null,
+      i?.tickSize ?? null,
+    );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -543,6 +618,12 @@ export const positionsRepo = {
             ? "target"
             : "flatten";
     return { positionId: row.id, traceId: row.trace_id, leg, side: row.side === "SHORT" ? "SHORT" : "LONG" };
+  },
+
+  /** Find a position by id (any status). */
+  getById(db: Database, id: number): PositionRecord | undefined {
+    const row = db.query<PositionRow, [number]>("SELECT * FROM positions WHERE id = ?").get(id);
+    return row ? toPositionRecord(row) : undefined;
   },
 
   /** Find a position by its entry order id (any status). Used by the entry-fill handler. */
@@ -1174,6 +1255,8 @@ interface PaperOrderRow {
   placed_at: string;
   filled_at: string | null;
   mode_at_place: string;
+  exchange?: string | null;
+  symboltoken?: string | null;
 }
 
 export interface PaperOrderRecord {
@@ -1190,6 +1273,9 @@ export interface PaperOrderRecord {
   placedAt: string;
   filledAt: string | null;
   modeAtPlace: "paper";
+  /** Wave 2 F1 — the spec's instrument key (null for a legacy symbol-only spec). */
+  exchange: string | null;
+  symboltoken: string | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -1202,6 +1288,9 @@ export interface InsertPaperOrderInput {
   triggerPrice: number | null;
   limitPrice: number | null;
   placedAt: Date;
+  /** Wave 2 F1 — the spec's instrument key, when it carried one. */
+  exchange?: string | null;
+  symboltoken?: string | null;
 }
 
 function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
@@ -1219,6 +1308,8 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     placedAt: row.placed_at,
     filledAt: row.filled_at,
     modeAtPlace: "paper",
+    exchange: row.exchange ?? null,
+    symboltoken: row.symboltoken ?? null,
   };
 }
 
@@ -1230,8 +1321,8 @@ export const paperOrdersRepo = {
   insert(db: Database, p: InsertPaperOrderInput): void {
     db.query(
       `INSERT INTO paper_orders
-         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper')`,
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?)`,
     ).run(
       p.id,
       p.symbol,
@@ -1242,6 +1333,8 @@ export const paperOrdersRepo = {
       p.triggerPrice,
       p.limitPrice,
       p.placedAt.toISOString(),
+      p.exchange ?? null,
+      p.symboltoken ?? null,
     );
   },
 

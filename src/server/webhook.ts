@@ -26,6 +26,7 @@
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import type { SmartApiRest } from "../broker/smartApiRest.ts";
+import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { decide } from "../engine/decide.ts";
 import { OrderManager } from "../execution/orderManager.ts";
@@ -100,6 +101,11 @@ export interface AppDeps {
    * existing callers pay nothing and leak no timers.
    */
   tracer?: TraceRecorder;
+  /**
+   * Wave 2 F1 — instrument source: each new position snapshots its equity contract from it, and
+   * every follow-up order is then placed by that contract's key. Omitted → legacy symbol path.
+   */
+  instruments?: InstrumentResolver;
 }
 
 export interface App {
@@ -230,7 +236,9 @@ export function createApp(deps: AppDeps): App {
     sessionSecret: config.sessionSecret,
   };
   const tracer = deps.tracer ?? getTracer();
-  const orderManager = new OrderManager(broker, db, now, undefined, tracer);
+  const orderManager = new OrderManager(broker, db, now, undefined, tracer, {
+    ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
+  });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
   // drive. handleOrderUpdate decides entry-fill vs protective-fill and acts accordingly.

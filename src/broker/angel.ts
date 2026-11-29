@@ -33,9 +33,9 @@ import type {
   OrderUpdate,
   OrderUpdateHandler,
 } from "./types.ts";
-import type { Product } from "../engine/types.ts";
-import type { SmartApiRest } from "./smartApiRest.ts";
-import type { InstrumentResolver } from "./instruments.ts";
+import type { InstrumentKey, Product } from "../engine/types.ts";
+import { BrokerError, type SmartApiRest } from "./smartApiRest.ts";
+import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
 import { positionsRepo } from "../store/repositories.ts";
@@ -47,14 +47,45 @@ const CANCEL_ORDER = "/rest/secure/angelbroking/order/v1/cancelOrder";
 const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
 const GET_ORDER_BOOK = "/rest/secure/angelbroking/order/v1/getOrderBook";
 
-/** SmartAPI producttype enum for our two supported products. */
-function productType(product: Product): "INTRADAY" | "DELIVERY" {
-  return product === "MIS" ? "INTRADAY" : "DELIVERY";
+/** SmartAPI producttype for each of our products. */
+export type SmartApiProductType = "INTRADAY" | "DELIVERY" | "CARRYFORWARD";
+
+/**
+ * Product → SmartAPI producttype. Total: MIS → INTRADAY, CNC → DELIVERY, NRML → CARRYFORWARD.
+ * An unknown value THROWS (it used to fall through to DELIVERY).
+ */
+export function productType(product: Product): SmartApiProductType {
+  switch (product) {
+    case "MIS":
+      return "INTRADAY";
+    case "CNC":
+      return "DELIVERY";
+    case "NRML":
+      return "CARRYFORWARD";
+    default:
+      throw new BrokerError("UNKNOWN_PRODUCT", `productType: unknown product "${String(product)}"`);
+  }
 }
 
-/** Inverse mapping: SmartAPI producttype → our Product (for getPosition rows). */
-function toProduct(producttype: string): Product {
-  return producttype === "DELIVERY" || producttype === "CNC" ? "CNC" : "MIS";
+/**
+ * SmartAPI producttype → Product (getPosition / order-book rows). Total over the three we trade
+ * (our own names are accepted as aliases). Anything else — MARGIN, BO, "" — THROWS: it used to
+ * read back as MIS, so a CARRYFORWARD position looked intraday.
+ */
+export function toProduct(producttype: string): Product {
+  switch (producttype) {
+    case "INTRADAY":
+    case "MIS":
+      return "MIS";
+    case "DELIVERY":
+    case "CNC":
+      return "CNC";
+    case "CARRYFORWARD":
+    case "NRML":
+      return "NRML";
+    default:
+      throw new BrokerError("UNKNOWN_PRODUCT", `toProduct: unknown SmartAPI producttype "${producttype}"`);
+  }
 }
 
 interface PlaceOrderResponse {
@@ -66,6 +97,8 @@ interface PlaceOrderResponse {
 interface PositionRow {
   tradingsymbol: string;
   symbolname?: string;
+  symboltoken?: string;
+  exchange?: string;
   netqty: string;
   producttype: string;
 }
@@ -78,6 +111,8 @@ interface OrderBookRow {
   transactiontype: string; // "BUY" | "SELL"
   tradingsymbol: string;
   symbolname?: string;
+  symboltoken?: string;
+  exchange?: string;
   quantity: string | number;
   averageprice?: string | number;
   filledshares?: string | number;
@@ -127,7 +162,8 @@ export class AngelBroker implements Broker {
    *   variety      STOPLOSS for STOPLOSS_MARKET / STOPLOSS_LIMIT, else NORMAL
    *   ordertype    spec.kind (SmartAPI uses the same enum)
    *   transaction  spec.side (BUY | SELL — a SHORT entry is a SELL, its protective orders BUYs)
-   *   producttype  MIS → INTRADAY, CNC → DELIVERY
+   *   producttype  MIS → INTRADAY, CNC → DELIVERY, NRML → CARRYFORWARD (unknown throws)
+   *   instrument   spec.instrument (by key — the position's contract), else resolve(spec.symbol)
    *   triggerprice spec.triggerPrice tick-rounded per spec.triggerRounding, else "0"
    *   price        spec.limitPrice tick-rounded per spec.limitRounding, else "0"
    *   (an absent rounding means "nearest" — v1 half-up)
@@ -135,7 +171,7 @@ export class AngelBroker implements Broker {
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
-    const inst = this.resolver.resolve(spec.symbol);
+    const inst = this.instrumentFor(spec);
     const trigger = needsTrigger(spec)
       ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.triggerRounding ?? "nearest")
       : undefined;
@@ -161,6 +197,42 @@ export class AngelBroker implements Broker {
     if (trigger !== undefined) out.triggerPrice = trigger;
     if (limit !== undefined) out.limitPrice = limit;
     return out;
+  }
+
+  /**
+   * Wave 2 F1 — the contract a spec trades. A keyed spec resolves BY KEY (the position's own
+   * contract, whatever the symbol maps to today). Only a legacy spec with no key re-resolves its
+   * symbol (v1 equity behaviour). Every failure throws before anything is sent.
+   */
+  private instrumentFor(spec: OrderSpec): Instrument {
+    const key = spec.instrument;
+    if (key === undefined) return this.resolver.resolve(spec.symbol);
+    if (this.resolver.byKey) {
+      let c;
+      try {
+        c = this.resolver.byKey(key);
+      } catch (e) {
+        throw new BrokerError("INSTRUMENT_UNKNOWN", e instanceof Error ? e.message : String(e));
+      }
+      // An equity key must belong to the spec's symbol — a mismatch means a wiring bug, and an
+      // order on the wrong stock is worse than no order.
+      if (c.kind === "EQ" && c.underlying !== spec.symbol) {
+        throw new BrokerError(
+          "INSTRUMENT_MISMATCH",
+          `AngelBroker: key ${key.exchange}:${key.token} is ${c.underlying}, not ${spec.symbol}`,
+        );
+      }
+      return c;
+    }
+    // A resolver without byKey (small fixtures): accept the key only if the symbol agrees.
+    const inst = this.resolver.resolve(spec.symbol);
+    if (inst.exchange !== key.exchange || inst.symboltoken !== key.token) {
+      throw new BrokerError(
+        "INSTRUMENT_MISMATCH",
+        `AngelBroker: ${spec.symbol} resolves to ${inst.exchange}:${inst.symboltoken}, spec key is ${key.exchange}:${key.token}`,
+      );
+    }
+    return inst;
   }
 
   // ── v1 LONG conveniences (fixed specs through placeOrder; payloads unchanged) ─────────
@@ -246,6 +318,8 @@ export class AngelBroker implements Broker {
       };
       // Batch B — a negative netqty is a net SHORT (intraday). Longs keep the v1 shape.
       if (net < 0) pos.side = "SHORT";
+      const instrument = rowKey(r);
+      if (instrument) pos.instrument = instrument;
       out.push(pos);
     }
     return out;
@@ -274,6 +348,8 @@ export class AngelBroker implements Broker {
       };
       const avg = r.averageprice === undefined ? NaN : Number(r.averageprice);
       if (Number.isFinite(avg) && avg > 0) out.avgPrice = avg;
+      const instrument = rowKey(r);
+      if (instrument) out.instrument = instrument;
       return out;
     });
   }
@@ -301,6 +377,12 @@ export class AngelBroker implements Broker {
     const data = await this.rest.post<PlaceOrderResponse>(PLACE_ORDER, payload);
     return data.orderid;
   }
+}
+
+/** The instrument key of a getPosition / getOrderBook row, when it carries exchange + token. */
+function rowKey(r: { exchange?: string; symboltoken?: string }): InstrumentKey | undefined {
+  if (!r.symboltoken || (r.exchange !== "NSE" && r.exchange !== "BSE" && r.exchange !== "NFO")) return undefined;
+  return { exchange: r.exchange, token: r.symboltoken };
 }
 
 /** Map SmartAPI's free-form orderstatus string to the normalised BrokerOrderStatus enum. */

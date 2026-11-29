@@ -136,6 +136,9 @@ export class PaperBroker implements Broker {
       triggerPrice: spec.triggerPrice ?? null,
       limitPrice: spec.limitPrice ?? null,
       placedAt: this.now(),
+      // Wave 2 F1 — paper keeps the instrument key too (NULL for a legacy symbol-only spec).
+      exchange: spec.instrument?.exchange ?? null,
+      symboltoken: spec.instrument?.token ?? null,
     });
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;

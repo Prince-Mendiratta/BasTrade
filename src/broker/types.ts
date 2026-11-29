@@ -6,7 +6,7 @@
  * only trading intent.
  */
 
-import type { PositionSide, Product } from "../engine/types.ts";
+import type { InstrumentKey, PositionSide, Product } from "../engine/types.ts";
 
 /** Opaque string alias for a broker-assigned order id. */
 export type OrderId = string;
@@ -63,6 +63,13 @@ export interface OrderSpec {
    * Absent → RoutingBroker resolves the symbol's current lane (legacy callers only).
    */
   mode?: "paper" | "live";
+  /**
+   * Wave 2 F1 — the exact contract to trade. Entry: the intent's instrument. Stop / target /
+   * flatten: the POSITION's snapshot — never a re-resolved symbol (after a futures roll the
+   * symbol maps to a different contract). Live brokers place by this key; absent = a legacy
+   * equity spec, resolved from `symbol` as in v1.
+   */
+  instrument?: InstrumentKey;
 }
 
 /**
@@ -139,6 +146,8 @@ export interface BrokerPosition {
   mode?: "paper" | "live";
   /** Batch B — present ('SHORT') for a net-short position; absent means LONG. */
   side?: PositionSide;
+  /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
+  instrument?: InstrumentKey;
 }
 
 /**
@@ -161,6 +170,8 @@ export interface BrokerOrder {
   avgPrice?: number;
   /** Phase 4: set by RoutingBroker when merging paper + live order books. */
   mode?: "paper" | "live";
+  /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
+  instrument?: InstrumentKey;
 }
 
 /**

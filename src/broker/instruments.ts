@@ -1,12 +1,29 @@
-// Instrument resolution: symbol → SmartAPI order identifiers.
+// Instrument resolution: symbol → SmartAPI order identifiers, and (Wave 2 F1) the instrument
+// identity seam.
 //
 // SmartAPI orders need a `tradingsymbol` (e.g. "RELIANCE-EQ"), a numeric `symboltoken`
 // ("2885"), and the `tickSize` (in rupees) to round prices to. These come from the
 // published instrument master (OpenAPIScripMaster.json), refreshed daily — see
 // research §5. The adapter only depends on this small port so tests inject a tiny
 // fixture instead of downloading the real (large) scrip master.
+//
+// Identity (F1): a position stores the contract it traded (its InstrumentKey + snapshot).
+// Follow-up orders are placed by KEY (`byKey`), never by re-resolving the alert symbol: once
+// futures exist, "NIFTY" maps to a different contract after every roll. `resolve(symbol)` stays
+// for equity entries and legacy specs. `resolveFuture` picks the contract a NEW futures entry
+// should trade; it is not wired into the webhook yet (batch F4).
+//
+// Scrip-master facts (checked against a real file, Nov 2026):
+//   • tick_size is in PAISE ("10.000000" = ₹0.10); lotsize is a string ("65").
+//   • expiry is "DDMMMYYYY" ("29DEC2026"); blank for equity.
+//   • the exchange publishes "<n>NSETEST" test instruments on NSE and NFO — never tradeable,
+//     filtered out of every index here.
 
-export type Exchange = "NSE" | "BSE";
+import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey } from "../engine/types.ts";
+
+export type { ContractKind, ContractSnapshot, InstrumentKey } from "../engine/types.ts";
+
+export type Exchange = InstrumentExchange;
 
 export interface Instrument {
   /** SmartAPI trading symbol, e.g. "RELIANCE-EQ". */
@@ -18,47 +35,198 @@ export interface Instrument {
   exchange: Exchange;
 }
 
+/** A fully described contract: the order identifiers plus what a position snapshots. */
+export interface Contract extends Instrument {
+  kind: ContractKind;
+  /** EQ: the bare symbol. FUT: the underlying name (e.g. "NIFTY"). */
+  underlying: string;
+  /** FUT only: ISO YYYY-MM-DD. */
+  expiry?: string;
+  /** Units per lot (EQ: 1). */
+  lotSize: number;
+  /** FUT only: the scrip-master instrument type. */
+  instrumentType?: "FUTIDX";
+}
+
+export interface ResolveFutureOptions {
+  /** ISO date → is the exchange open that day. Default: Monday–Friday (no holiday calendar). */
+  isTradingDay?: (isoDate: string) => boolean;
+}
+
 /**
- * Resolves an alert symbol (e.g. "RELIANCE") to its SmartAPI Instrument.
- * Throws if the symbol is unknown.
+ * Resolves instruments. `resolve` is the v1 equity lookup (throws if unknown). `byKey` and
+ * `resolveFuture` are optional on the port so small test fixtures stay valid; the real
+ * resolver (buildResolver) implements all three.
  */
 export interface InstrumentResolver {
   resolve(symbol: string): Instrument;
+  /** The contract behind an exchange + token. Throws if unknown. */
+  byKey?(key: InstrumentKey): Contract;
+  /**
+   * The futures contract a new entry on `underlying` should trade on `onDate` (IST, YYYY-MM-DD):
+   * the nearest unexpired contract, or the next one when the nearest is within `rollDays`
+   * trading days of expiry (expiry day included). Throws if there is none.
+   */
+  resolveFuture?(underlying: string, onDate: string, rollDays: number, opts?: ResolveFutureOptions): Contract;
 }
+
+/** The resolver buildResolver returns: every lookup implemented. */
+export type FullInstrumentResolver = Required<InstrumentResolver>;
 
 /** A minimal subset of an OpenAPIScripMaster.json row (the fields we consume). */
 export interface ScripMasterRow {
   token: string;
-  symbol: string; // e.g. "RELIANCE-EQ"
-  name: string; // e.g. "RELIANCE"
-  exch_seg: string; // e.g. "NSE"
+  symbol: string; // e.g. "RELIANCE-EQ", "NIFTY29DEC26FUT"
+  name: string; // e.g. "RELIANCE", "NIFTY"
+  exch_seg: string; // e.g. "NSE", "NFO"
   tick_size: string; // PAISE, e.g. "5.000000" = ₹0.05
+  /** "29DEC2026" for derivatives, "" for equity. */
+  expiry?: string;
+  /** Units per lot as a string, e.g. "65". */
+  lotsize?: string;
+  /** "FUTIDX" | "FUTSTK" | "OPTIDX" | "OPTSTK" | "" (equity). */
+  instrumenttype?: string;
+  strike?: string;
 }
 
+/** "NSE:2885" — the stringified key (feed maps, logs, trace attrs). */
+export function instrumentKeyString(k: InstrumentKey): string {
+  return `${k.exchange}:${k.token}`;
+}
+
+/** The key of a snapshot / contract. */
+export function keyOf(c: { exchange: Exchange; token: string } | Instrument): InstrumentKey {
+  return "symboltoken" in c ? { exchange: c.exchange, token: c.symboltoken } : { exchange: c.exchange, token: c.token };
+}
+
+/** Freeze a contract into the snapshot a position stores. */
+export function snapshotOf(c: Contract): ContractSnapshot {
+  const s: ContractSnapshot = {
+    kind: c.kind,
+    underlying: c.underlying,
+    exchange: c.exchange,
+    token: c.symboltoken,
+    tradingsymbol: c.tradingsymbol,
+    lotSize: c.lotSize,
+    tickSize: c.tickSize,
+  };
+  if (c.expiry !== undefined) s.expiry = c.expiry;
+  return s;
+}
+
+/** The EQ snapshot of an equity instrument resolved for `symbol` (lot size 1). */
+export function equitySnapshot(symbol: string, inst: Instrument): ContractSnapshot {
+  return {
+    kind: "EQ",
+    underlying: symbol,
+    exchange: inst.exchange,
+    token: inst.symboltoken,
+    tradingsymbol: inst.tradingsymbol,
+    lotSize: 1,
+    tickSize: inst.tickSize,
+  };
+}
+
+/** The exchange's never-tradeable test instruments ("011NSETEST", "N1NSETEST", …). */
+function isExchangeTestRow(row: ScripMasterRow): boolean {
+  return row.name.endsWith("NSETEST");
+}
+
+/** Futures types the resolver holds. Stock futures (FUTSTK) are a trader decision (F7). */
+const HELD_FUTURE_TYPES: ReadonlySet<string> = new Set(["FUTIDX"]);
+
+const MONTHS: Record<string, string> = {
+  JAN: "01", FEB: "02", MAR: "03", APR: "04", MAY: "05", JUN: "06",
+  JUL: "07", AUG: "08", SEP: "09", OCT: "10", NOV: "11", DEC: "12",
+};
+
+/** "29DEC2026" → "2026-12-29"; undefined when malformed. */
+function parseExpiry(raw: string | undefined): string | undefined {
+  const m = /^(\d{2})([A-Z]{3})(\d{4})$/.exec(raw ?? "");
+  if (!m) return undefined;
+  const month = MONTHS[m[2]!];
+  return month === undefined ? undefined : `${m[3]}-${month}-${m[1]}`;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Default trading-day rule: Monday–Friday. A real NSE holiday calendar can be injected. */
+function isWeekday(isoDate: string): boolean {
+  const day = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
+  return day !== 0 && day !== 6;
+}
+
+/** Trading days d with from ≤ d ≤ to (ISO dates, UTC-calendar arithmetic). */
+function tradingDaysInclusive(from: string, to: string, isTradingDay: (d: string) => boolean): number {
+  let n = 0;
+  const end = Date.parse(`${to}T00:00:00Z`);
+  for (let t = Date.parse(`${from}T00:00:00Z`); t <= end; t += 86_400_000) {
+    if (isTradingDay(new Date(t).toISOString().slice(0, 10))) n += 1;
+  }
+  return n;
+}
+
+const EQUITY_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE"]);
+
 /**
- * Build an in-memory InstrumentResolver from scrip-master rows.
+ * Build an in-memory resolver from scrip-master rows.
  *
- * Keys by the row `name` (the bare ticker the alert carries, e.g. "RELIANCE"), filtered
- * to equity (`-EQ`) rows on the given exchanges. `tick_size` is converted paise → rupees.
- * If two rows share a name, the first equity match wins.
+ * Equity: keyed by the row `name` (the bare ticker the alert carries), filtered to `-EQ` rows on
+ * the requested equity exchanges; if two rows share a name the first wins. Futures (only when
+ * "NFO" is requested): FUTIDX rows with a valid expiry, a positive integer lot size and a
+ * positive tick — malformed rows are skipped, never guessed. `tick_size` is paise → rupees.
  */
 export function buildResolver(
   rows: readonly ScripMasterRow[],
   exchanges: readonly Exchange[] = ["NSE"],
-): InstrumentResolver {
+): FullInstrumentResolver {
   const allowed = new Set<string>(exchanges);
   const byName = new Map<string, Instrument>();
+  const byKeyMap = new Map<string, Contract>();
+  const futuresByUnderlying = new Map<string, Contract[]>();
+
   for (const row of rows) {
-    if (!allowed.has(row.exch_seg)) continue;
-    if (!row.symbol.endsWith("-EQ")) continue;
-    if (byName.has(row.name)) continue;
-    byName.set(row.name, {
-      tradingsymbol: row.symbol,
-      symboltoken: row.token,
-      tickSize: Number(row.tick_size) / 100,
-      exchange: row.exch_seg as Exchange,
-    });
+    if (!allowed.has(row.exch_seg) || isExchangeTestRow(row)) continue;
+    const tickSize = Number(row.tick_size) / 100;
+
+    if (EQUITY_EXCHANGES.has(row.exch_seg)) {
+      if (!row.symbol.endsWith("-EQ")) continue;
+      const exchange = row.exch_seg as Exchange;
+      const inst: Instrument = { tradingsymbol: row.symbol, symboltoken: row.token, tickSize, exchange };
+      if (!byName.has(row.name)) byName.set(row.name, inst);
+      const key = instrumentKeyString({ exchange, token: row.token });
+      if (!byKeyMap.has(key)) byKeyMap.set(key, { ...inst, kind: "EQ", underlying: row.name, lotSize: 1 });
+      continue;
+    }
+
+    if (row.exch_seg === "NFO") {
+      if (!HELD_FUTURE_TYPES.has(row.instrumenttype ?? "")) continue;
+      const expiry = parseExpiry(row.expiry);
+      const lotSize = Number(row.lotsize);
+      if (expiry === undefined || !Number.isInteger(lotSize) || lotSize <= 0 || !(tickSize > 0)) continue;
+      const contract: Contract = {
+        tradingsymbol: row.symbol,
+        symboltoken: row.token,
+        tickSize,
+        exchange: "NFO",
+        kind: "FUT",
+        underlying: row.name,
+        expiry,
+        lotSize,
+        instrumentType: "FUTIDX",
+      };
+      const key = instrumentKeyString({ exchange: "NFO", token: row.token });
+      if (byKeyMap.has(key)) continue;
+      byKeyMap.set(key, contract);
+      const list = futuresByUnderlying.get(row.name) ?? [];
+      list.push(contract);
+      futuresByUnderlying.set(row.name, list);
+    }
   }
+  for (const list of futuresByUnderlying.values()) {
+    list.sort((a, b) => (a.expiry! < b.expiry! ? -1 : a.expiry! > b.expiry! ? 1 : 0));
+  }
+
   return {
     resolve(symbol: string): Instrument {
       const inst = byName.get(symbol);
@@ -66,6 +234,34 @@ export function buildResolver(
         throw new Error(`InstrumentResolver: no equity instrument for symbol "${symbol}"`);
       }
       return inst;
+    },
+
+    byKey(key: InstrumentKey): Contract {
+      const c = byKeyMap.get(instrumentKeyString(key));
+      if (!c) throw new Error(`InstrumentResolver: no instrument for key "${instrumentKeyString(key)}"`);
+      return c;
+    },
+
+    resolveFuture(underlying: string, onDate: string, rollDays: number, opts: ResolveFutureOptions = {}): Contract {
+      if (!ISO_DATE_RE.test(onDate) || !Number.isFinite(Date.parse(`${onDate}T00:00:00Z`))) {
+        throw new Error(`InstrumentResolver.resolveFuture: onDate must be YYYY-MM-DD, got "${onDate}"`);
+      }
+      if (!Number.isInteger(rollDays) || rollDays < 0) {
+        throw new Error(`InstrumentResolver.resolveFuture: rollDays must be a non-negative integer, got ${rollDays}`);
+      }
+      const live = (futuresByUnderlying.get(underlying) ?? []).filter((c) => c.expiry! >= onDate);
+      const near = live[0];
+      if (!near) throw new Error(`InstrumentResolver: no unexpired future for "${underlying}" on ${onDate}`);
+      if (rollDays === 0) return near;
+      const left = tradingDaysInclusive(onDate, near.expiry!, opts.isTradingDay ?? isWeekday);
+      if (left > rollDays) return near;
+      const next = live[1];
+      if (!next) {
+        throw new Error(
+          `InstrumentResolver: "${underlying}" ${near.tradingsymbol} is inside its roll window and no next contract exists`,
+        );
+      }
+      return next;
     },
   };
 }

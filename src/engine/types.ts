@@ -2,7 +2,42 @@
 // These encode the alert contract + data model from docs/specs/design-spec.md.
 // Entry-only. Since v2 / Batch B: BUY opens a LONG and SELL opens a SHORT (never "close a long").
 
-export type Product = "MIS" | "CNC";
+/**
+ * MIS (intraday), CNC (equity delivery) and — since Wave 2 F1 — NRML (F&O carry-forward). NRML is
+ * representable so the broker mapping is total; the dashboard still only offers MIS / CNC.
+ */
+export type Product = "MIS" | "CNC" | "NRML";
+
+// ── Instrument identity (Wave 2 F1) ─────────────────────────────────────────────────
+// A position stores the exact contract it traded. Every follow-up order (stop, target,
+// flatten, square-off) is keyed by this snapshot, never by re-resolving the alert symbol —
+// after a futures roll the symbol maps to a DIFFERENT contract. Types only: the engine does
+// not read them yet (F2 adds kind-aware gates).
+
+/** Exchange segment of an instrument. Tokens are unique only WITHIN an exchange. */
+export type InstrumentExchange = "NSE" | "BSE" | "NFO";
+
+/** The identity of one tradeable contract: exchange + numeric token (stringified "NFO:58875"). */
+export interface InstrumentKey {
+  exchange: InstrumentExchange;
+  token: string;
+}
+
+export type ContractKind = "EQ" | "FUT";
+
+/** The contract a position traded, frozen at entry (positions.inst_* columns). */
+export interface ContractSnapshot extends InstrumentKey {
+  kind: ContractKind;
+  /** EQ: the symbol itself. FUT: the index/stock the future is on (e.g. NIFTY). */
+  underlying: string;
+  tradingsymbol: string;
+  /** FUT only: expiry date, ISO YYYY-MM-DD. */
+  expiry?: string;
+  /** Units per lot (EQ: 1). */
+  lotSize: number;
+  /** Tick in RUPEES (the scrip master stores paise). */
+  tickSize: number;
+}
 
 /** The entry action on the wire. BUY = open a LONG; SELL = open a SHORT. Never an exit. */
 export type Action = "BUY" | "SELL";
@@ -140,6 +175,10 @@ export interface OrderIntent {
   // mode-resolution read and the broker's own re-read. Optional only for back-compat with
   // any test that builds an intent inline; live + paper code paths SHOULD always set it.
   mode?: "paper" | "live";
+  // Wave 2 F1 — the contract to trade, when the caller resolved it (F4 wires futures). Absent →
+  // the order manager snapshots the equity contract itself (or falls back to the legacy
+  // symbol-resolved path when it has no instrument source).
+  instrument?: ContractSnapshot;
 }
 
 /** What the pure engine returns. */
