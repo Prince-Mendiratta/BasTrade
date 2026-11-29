@@ -12,7 +12,8 @@
 //     open is checked first (07 §3.5 rearmPlan). An open through the stop exits AT THE OPEN
 //     (`gap_stop`, a stop for the lockout); an open through the target exits at the open
 //     (`gap_target`, no lockout). Otherwise the stop and target are live again for the day.
-//   • MIS positions square off at the tradingEnd candle's close (`eod`), as in the equity replay.
+//   • MIS positions square off at the futSquareOffTime candle's close (`eod`; absent = tradingEnd),
+//     as live (R3b); the CLI defaults it to the live 15:10.
 //   • Rollover policy `close-at-cutoff` (the default; the trader has not decided the roll rules):
 //     on the day the resolver moves new entries to the next month, a position still on the old
 //     contract is closed at the first candle at or after `rollCutoff` (`roll_close`, no lockout).
@@ -63,7 +64,7 @@ import type { Candle } from "../broker/candles.ts";
 import type { BacktestSignal } from "./replay.ts";
 import type { DayCandleFetch } from "./multiday.ts";
 import { resolveContract, type BacktestContract } from "./contractResolver.ts";
-import { NSE_TRADING_HOLIDAYS, tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
+import { nseHolidays, tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
 
 // ── Data sources ────────────────────────────────────────────────────────────────────────────
 
@@ -333,8 +334,9 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
   if (input.rollPolicy !== "close-at-cutoff") throw new Error(`unknown rollPolicy ${String(input.rollPolicy)}`);
 
   const s = input.settings;
-  const holidays = input.holidays ?? NSE_TRADING_HOLIDAYS;
-  const tradingEndMin = hhmmToMinutes(s.tradingEnd);
+  const holidays = input.holidays ?? nseHolidays(); // R3b review L3 — live's merged calendar
+  // R3b — MIS futures square off at futSquareOffTime, as live (absent = the pre-R3b tradingEnd).
+  const tradingEndMin = hhmmToMinutes(s.futSquareOffTime ?? s.tradingEnd);
   const cutoffMin = hhmmToMinutes(input.rollCutoff ?? s.futExpiryCutoff ?? "15:00");
 
   // Signals grouped by IST day, inside the window.

@@ -100,7 +100,7 @@ describe("C1 — an adopted, filled entry is protected", () => {
   it("B': found complete with NO price in the book → priced from the trade book", async () => {
     broker.timeoutNextPlace("entry", { accepted: true, status: "FILLED" });
     const e = () => broker.getOrders().find((o) => o.purpose === "entry")!;
-    broker.addExternalTrade({ orderId: "will-be-replaced", symbol: "X", side: "BUY", qty: 1, price: 1 });
+    broker.addExternalTrade({ orderId: "will-be-replaced", symbol: "X", side: "BUY", qty: 1, price: 1, product: "MIS" });
     const orig = broker.listTrades.bind(broker);
     broker.listTrades = async () => [...(await orig()), { orderId: e().id, symbol: "RELIANCE", side: "BUY", qty: 10, price: 2501 }];
     const { positionId } = await mgr.placeEntry(INTENT);

@@ -49,6 +49,9 @@ interface SettingsRow {
   webhook_secret: string;
   global_paper_mode: number;
   paper_total_capital: number;
+  last_entry_time: string;
+  square_off_time: string;
+  fut_square_off_time: string;
 }
 
 interface PositionRow {
@@ -250,13 +253,16 @@ function toSettings(row: SettingsRow): Settings {
     webhookSecret: row.webhook_secret,
     globalPaperMode: row.global_paper_mode === 1,
     paperTotalCapital: row.paper_total_capital,
+    lastEntryTime: row.last_entry_time,
+    squareOffTime: row.square_off_time,
+    futSquareOffTime: row.fut_square_off_time,
   };
 }
 
 // Maps camelCase Settings keys → (column, value-coercer) so update() builds a
 // dynamic SET clause from only the keys present in the partial.
 const SETTINGS_COLUMNS: {
-  [K in keyof Settings]: { col: string; toDb: (v: Settings[K]) => unknown };
+  [K in keyof Settings]-?: { col: string; toDb: (v: Settings[K]) => unknown };
 } = {
   killSwitch: { col: "kill_switch", toDb: (v) => (v ? 1 : 0) },
   maxOpenPositions: { col: "max_open_positions", toDb: (v) => v },
@@ -267,6 +273,9 @@ const SETTINGS_COLUMNS: {
   webhookSecret: { col: "webhook_secret", toDb: (v) => v },
   globalPaperMode: { col: "global_paper_mode", toDb: (v) => (v ? 1 : 0) },
   paperTotalCapital: { col: "paper_total_capital", toDb: (v) => v },
+  lastEntryTime: { col: "last_entry_time", toDb: (v) => v },
+  squareOffTime: { col: "square_off_time", toDb: (v) => v },
+  futSquareOffTime: { col: "fut_square_off_time", toDb: (v) => v },
 };
 
 export const settingsRepo = {
@@ -785,6 +794,21 @@ export const positionsRepo = {
   /** R1 re-verify N1(b) — since when a held position has had NO working stop (null clears). */
   setNakedSince(db: Database, id: number, at: Date | null): void {
     db.query("UPDATE positions SET naked_since = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  /** R3b — the row's end-of-day square-off state (see schema.sql) and its round count. */
+  getEod(db: Database, id: number): { state: string | null; attempts: number } {
+    const r = db.query<{ s: string | null; a: number | null }, [number]>("SELECT eod_state AS s, eod_attempts AS a FROM positions WHERE id = ?").get(id);
+    return { state: r?.s ?? null, attempts: r?.a ?? 0 };
+  },
+
+  /** R3b nit N1 — a closed row is no longer being squared off. */
+  markEodDoneIfSquaring(db: Database, id: number): void {
+    db.query("UPDATE positions SET eod_state = 'done' WHERE id = ? AND eod_state = 'squaring'").run(id);
+  },
+
+  setEodState(db: Database, id: number, state: string | null, bumpAttempts = false): void {
+    db.query(`UPDATE positions SET eod_state = ?${bumpAttempts ? ", eod_attempts = eod_attempts + 1" : ""} WHERE id = ?`).run(state, id);
   },
 
   getNakedSince(db: Database, id: number): string | null {
@@ -2286,5 +2310,46 @@ export const paperOrdersRepo = {
       .query<PaperOrderRow, []>("SELECT * FROM paper_orders ORDER BY placed_at, id")
       .all()
       .map(toPaperOrderRecord);
+  },
+};
+
+// ── eod_run (Wave 2 R3b — the square-off's run-once record) ──────────────────────
+
+export type EodRunState = "running" | "done" | "missed" | "failed";
+
+export interface EodRunRecord {
+  date: string;
+  lane: PositionMode;
+  segment: "EQ" | "FUT";
+  state: EodRunState;
+  rounds: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+  detail: string | null;
+}
+
+export const eodRunRepo = {
+  get(db: Database, date: string, lane: PositionMode, segment: "EQ" | "FUT"): EodRunRecord | null {
+    const r = db
+      .query<{ date: string; lane: string; segment: string; state: string; rounds: number; started_at: string | null; finished_at: string | null; detail: string | null }, [string, string, string]>(
+        "SELECT * FROM eod_run WHERE date = ? AND lane = ? AND segment = ?",
+      )
+      .get(date, lane, segment);
+    if (!r) return null;
+    return {
+      date: r.date, lane: r.lane as PositionMode, segment: r.segment as "EQ" | "FUT", state: r.state as EodRunState, rounds: r.rounds,
+      startedAt: r.started_at, finishedAt: r.finished_at, detail: r.detail,
+    };
+  },
+
+  /** Insert or move the run to `state` (a round bumps `rounds`; a terminal state stamps finished_at). */
+  set(db: Database, date: string, lane: PositionMode, segment: "EQ" | "FUT", state: EodRunState, at: Date, opts: { round?: boolean; detail?: string } = {}): void {
+    const ts = at.toISOString();
+    const finished = state === "running" ? null : ts;
+    db.query(
+      `INSERT INTO eod_run (date, lane, segment, state, rounds, started_at, finished_at, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(date, lane, segment) DO UPDATE SET state = excluded.state, rounds = eod_run.rounds + ?,
+         finished_at = excluded.finished_at, detail = COALESCE(excluded.detail, eod_run.detail)`,
+    ).run(date, lane, segment, state, opts.round ? 1 : 0, ts, finished, opts.detail ?? null, opts.round ? 1 : 0);
   },
 };

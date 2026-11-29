@@ -29,6 +29,7 @@ import {
   ordersRepo,
   angelSessionRepo,
 } from "../store/repositories.ts";
+import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -135,6 +136,21 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
       return { error: "tradingEnd must be HH:MM (24h)" };
     }
     partial.tradingEnd = raw.tradingEnd;
+  }
+  // R3b — end-of-day times (THE TRADER'S DECISION). Our square-off must run BEFORE Angel's own
+  // cut-offs: equity MIS is auto-squared at 15:10 (₹20/order) and SmartAPI refuses orders
+  // 15:15–15:20, so the old 15:15 would always lose to Angel's RMS; F&O intraday is squared at
+  // 15:20 and the expiring contract must be out by 15:15. Cross-field checks run in the handler.
+  for (const [key, before, why] of [
+    ["lastEntryTime", null, ""],
+    ["squareOffTime", ANGEL_EQ_MIS_SQUAREOFF, "Angel's 15:10 MIS auto square-off"],
+    ["futSquareOffTime", FUT_SQUAREOFF_LATEST, "15:15 (SmartAPI refuses orders 15:15–15:20; Angel squares F&O at 15:20)"],
+  ] as const) {
+    const v = raw[key];
+    if (v === undefined) continue;
+    if (typeof v !== "string" || !HHMM_RE.test(v)) return { error: `${key} must be HH:MM (24h)` };
+    if (before !== null && v >= before) return { error: `${key} must be before ${why} (got ${v})` };
+    partial[key] = v;
   }
   if (raw.webhookSecret !== undefined) {
     // M1: an empty webhook secret makes the webhook gate trivially matchable (decide compares
@@ -384,6 +400,17 @@ export async function handleDashboardApi(
       // each position's own mode regardless; this keeps the operator's picture honest. The whole
       // PUT is refused (nothing applied) so a partial save cannot hide the rejection.
       const current = settingsRepo.get(db);
+      // R3b — no entry after the square-off: lastEntryTime ≤ squareOffTime, merged with the stored values.
+      const lastEntry = parsed.partial.lastEntryTime ?? current.lastEntryTime;
+      const squareOff = parsed.partial.squareOffTime ?? current.squareOffTime;
+      // R3b review L5 / nit N3 — the shared order checks, on the MERGED (stored + requested) values:
+      // last entry strictly before the square-off, square-offs on/after 09:15, and futLastEntry ≤
+      // futSquareOffTime once futLastEntry is a stored setting (F4).
+      const merged = { ...current, ...parsed.partial } as typeof current & { futLastEntry?: string };
+      const orderError = validateEodOrder({
+        lastEntryTime: lastEntry, squareOffTime: squareOff, futLastEntry: merged.futLastEntry, futSquareOffTime: merged.futSquareOffTime,
+      });
+      if (orderError) return Response.json({ ok: false, error: orderError }, { status: 400 });
       if (parsed.partial.globalPaperMode !== undefined && parsed.partial.globalPaperMode !== current.globalPaperMode) {
         const activeLive =
           db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status IN ('open','pending') AND mode = 'live'").get()?.n ?? 0;

@@ -19,7 +19,7 @@
 import { statSync } from "node:fs";
 import { buildResolver, type Exchange, type InstrumentResolver, type ScripMasterRow } from "./instruments.ts";
 import { DEFAULT_DOWNLOAD_TIMEOUT_MS, SCRIP_MASTER_URL, writeCacheAtomic } from "./instrumentMaster.ts";
-import { istDate, istMinute, parseHhmm, weekdayTradingDay } from "../util/istClock.ts";
+import { istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
 import { getLogger } from "../observability/logger.ts";
 
 export interface ScripRefreshDeps {
@@ -83,7 +83,7 @@ export class ScripMasterRefresher {
   constructor(private readonly deps: ScripRefreshDeps) {
     this.now = deps.now ?? (() => new Date());
     this.refreshAt = parseHhmm(deps.refreshAt ?? "08:30");
-    this.isTradingDay = deps.isTradingDay ?? weekdayTradingDay();
+    this.isTradingDay = deps.isTradingDay ?? ((d) => nseCalendar().isTradingDay(d));
     this.minFraction = Math.min(1, Math.max(0, deps.minFractionOfPrevious ?? 0.5));
     this.retryEveryMs = Math.max(1_000, deps.retryEveryMs ?? 5 * 60_000);
     this.noRefreshAfter = parseHhmm(deps.noRefreshAfter ?? "09:15");

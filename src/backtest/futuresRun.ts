@@ -15,7 +15,9 @@ import { describeBasis } from "./futuresReplay.ts";
 import { FUTURES_COST_SCHEDULES } from "./costs.ts";
 import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
-import { NSE_HOLIDAYS_COMPLETE_UNTIL, NSE_TRADING_HOLIDAYS } from "./futuresCalendar.ts";
+import { NSE_HOLIDAYS_COMPLETE_UNTIL } from "./futuresCalendar.ts";
+import { nseCalendar } from "../util/calendar.ts";
+import { DEFAULT_FUT_SQUARE_OFF_TIME, validateEodOrder } from "../execution/eodTimes.ts";
 import type { BacktestContract } from "./contractResolver.ts";
 
 /** Spot index tokens on NSE for the band reference and the spot + basis fallback (06 §8). */
@@ -205,8 +207,15 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     webhookSecret: "", // the runner stamps the configured secret
     globalPaperMode: false,
     paperTotalCapital: 0,
+    // R3b — MIS futures square off when live would: --square-off, default the live 15:10.
+    futSquareOffTime: m.get("square-off") ?? DEFAULT_FUT_SQUARE_OFF_TIME,
     ...fut,
   };
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.futSquareOffTime!)) bad(`--square-off must be HH:MM (got "${settings.futSquareOffTime}")`);
+  // R3b review L5 / nit N3 — the shared end-of-day order checks (no futures entry the square-off
+  // would have to undo).
+  const eodError = validateEodOrder({ futLastEntry: settings.futLastEntry, futSquareOffTime: settings.futSquareOffTime });
+  if (eodError) bad(`${eodError} (--last-entry / --square-off)`);
 
   const rollDays = numArg(m, "roll-days", 3);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
@@ -239,7 +248,7 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     // Built-in NSE calendar unless --holidays replaces it (review N1).
     holidays: m.has("holidays")
       ? (m.get("holidays") ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "" && s !== "true")
-      : [...NSE_TRADING_HOLIDAYS],
+      : nseCalendar().holidays(), // R3b review L3 — the merged calendar live uses (built-in + NSE_HOLIDAYS)
     holidaysGiven: m.has("holidays"),
     syntheticLotSize: synthLot !== undefined ? numArg(m, "lot-size", NaN) : null,
     syntheticTick: synthTick !== undefined ? numArg(m, "tick", NaN) : null,
@@ -266,7 +275,7 @@ export function futuresSetupLines(c: FuturesRunConfig): [string, string][] {
     ["Trade list", `${c.tradesPath}`],
     ["TradingView qty unit", `${c.qtyUnit} (verify once on a real export)`],
     ["Sides", `${c.sides} (allowLong ${cfg.allowLong}, allowShort ${cfg.allowShort})`],
-    ["Holding", `${cfg.product === "NRML" ? "carry-forward (NRML)" : "intraday (MIS), squared off at tradingEnd"} ${PENDING}`],
+    ["Holding", `${cfg.product === "NRML" ? "carry-forward (NRML)" : `intraday (MIS), squared off at ${s.futSquareOffTime ?? s.tradingEnd} IST (--square-off; live default 15:10)`} ${PENDING}`],
     ["Lots", `${cfg.lots} per trade; units = lots × the contract's lot size`],
     ["Exit", `${exit} ${PENDING}`],
     ["Band", `±${cfg.bandLowerPct}% / ±${cfg.bandUpperPct}%`],

@@ -68,7 +68,7 @@ function lateStop(positionId: number, id = "late"): void {
 describe("1 — re-open vs the surplus cancel", () => {
   it("F1 (reviewer): a 'manual' close whose stop cancel failed, then held again → the still-working stop is kept and is the pointer on every pass", async () => {
     const id = await openPosition();
-    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490 });
+    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490, product: "MIS" });
     broker.setNetPositions([]);
     const real = broker.cancelOrder.bind(broker);
     let fails = 2;
@@ -93,7 +93,7 @@ describe("1 — re-open vs the surplus cancel", () => {
     const id = await openPosition();
     const sl = positionsRepo.getById(db, id)!.slOrderId!;
     // A manual square-off corroborates the flat; the close's leg cancels fail (the stop stays working).
-    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490 });
+    broker.addExternalTrade({ orderId: "M1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490, product: "MIS" });
     const real = broker.cancelOrder.bind(broker);
     broker.cancelOrder = async () => {
       throw new Error("NETWORK");

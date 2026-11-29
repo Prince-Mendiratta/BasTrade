@@ -30,7 +30,6 @@ import { isSessionAuthError } from "./broker/authErrors.ts";
 import { auditRepo } from "./store/repositories.ts";
 import { getLogger } from "./observability/logger.ts";
 import { getMetrics } from "./observability/metrics.ts";
-import { weekdayTradingDay } from "./util/istClock.ts";
 import { reconcile } from "./execution/reconciler.ts";
 import { bumpTagSequence, makeTradingWindow } from "./execution/supervisor.ts";
 import type { LiveReadiness } from "./server/webhook.ts";
@@ -43,6 +42,8 @@ import { angelSessionRepo } from "./store/repositories.ts";
 import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
+import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
+import { nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -113,8 +114,6 @@ export interface WireConfig {
   // ── Wave 2 R3a — session + feeds ────────────────────────────────────────────────────
   /** SessionManager options (auto-mint default OFF; re-mint on, 60 s cooldown, 3/day). */
   session?: Pick<SessionManagerDeps, "autoMint" | "remint" | "retry" | "noSessionAlertAt" | "dayEndAt" | "maxAttemptsPerDay" | "mintStuckMs">;
-  /** IST date → exchange open (default Mon–Fri minus NSE_HOLIDAYS). */
-  isTradingDay?: (isoDate: string) => boolean;
   /** FeedManager options. */
   feeds?: Pick<
     FeedManagerDeps,
@@ -129,6 +128,14 @@ export interface WireConfig {
   };
   /** P1 sink for the managers (default: an `alert:P1:<kind>` audit row + an error log line). */
   alert?: (kind: string, payload: Record<string, unknown>) => void;
+  // ── Wave 2 R3b ──
+  /** The NSE calendar (default: the shared one — built-in holidays + NSE_HOLIDAYS). */
+  calendar?: TradingCalendar;
+  /**
+   * Override the trading-day test (default: `calendar.isTradingDay`). ONE predicate for the alert
+   * worker (R3b) and the R3a managers (SessionManager auto-mint / no-session alarm, scrip refresh).
+   */
+  isTradingDay?: (istDate: string) => boolean;
 }
 
 export interface WiredApp {
@@ -184,10 +191,23 @@ export interface WiredApp {
   /** Wave 2 R3a — the sockets owner (LTP + order updates). index.ts starts its watchdog. */
   feedManager: FeedManager;
   /**
-   * R3a review M3 — THE trading-day predicate the managers use (IST date → open). index.ts hands it
-   * to the scrip refresher instead of building its own; the R3b merge points it at the calendar.
+   * R3a review M3 — THE trading-day predicate (IST date → open; R3b's NSE calendar by default) used by
+   * the worker and the R3a managers. index.ts hands it to the scrip refresher.
    */
   isTradingDay: (isoDate: string) => boolean;
+  /**
+   * Wave 2 R3b — our own end-of-day square-off (live + paper, the NSE calendar). index.ts runs it
+   * on every supervisor-loop tick (boot = the catch-up), replacing PaperBroker.runEodSquareOff.
+   */
+  squareOff: SquareOffWatchdog;
+  squareOffOnce: () => Promise<SquareOffReport>;
+  /**
+   * R3b review H2 — ONE supervisor-loop tick: the supervisor pass, then the square-off — which runs
+   * EVEN WHEN the pass throws (an order-book outage, a session error), so neither lane misses its
+   * square-off. The pass's error is re-thrown afterwards (the loop logs it); a square-off error is
+   * logged + paged by the watchdog itself and never masks the pass's outcome.
+   */
+  supervisorTick: () => Promise<ReconcileOutcome>;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -321,11 +341,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
     tagSequenceVerified = true;
     return { ready: true };
   }
-  // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
-  const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
+  // The supervisor obeys this window (read-only outside it): 09:15–15:30 IST on an NSE trading day
+  // (R3b: the shared calendar — built-in holidays + NSE_HOLIDAYS).
+  const calendar = cfg.calendar ?? nseCalendar();
+  const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays, calendar);
 
-  // R3a review M3 — one trading-day predicate for every R3a manager (R3b's calendar replaces it).
-  const isTradingDay = cfg.isTradingDay ?? weekdayTradingDay(config.nseHolidays);
+  // R3a review M3 + the R3b merge — ONE trading-day predicate (the NSE calendar) for the alert worker
+  // and every R3a manager (session auto-mint / no-session alarm, scrip refresh).
+  const isTradingDay = cfg.isTradingDay ?? ((d: string) => calendar.isTradingDay(d));
 
   // R3a — the FeedManager is the ONE owner of the trading LTP feed and the order-update socket. A
   // second login hot-swaps their tokens (the old code built a new LtpFeed and left the old one
@@ -502,8 +525,58 @@ export function wireApp(cfg: WireConfig): WiredApp {
     ...(cfg.faults ? { faults: cfg.faults } : {}),
     // R2 review L4 — the listen-first boot's resolver is deferred: no login until it is loaded.
     ...(cfg.resolver instanceof DeferredResolver ? { bootReady: () => (cfg.resolver as DeferredResolver).isReady() } : {}),
+    // R3b — no entries on a non-trading IST day (the NSE calendar).
+    isTradingDay,
   });
   const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
+
+  // ── Wave 2 R3b — the end-of-day square-off watchdog (both lanes, the app's order manager so
+  //    it shares the per-position locks). Live orders need TODAY's Angel session.
+  const squareOff = new SquareOffWatchdog({
+    db,
+    orderManager: coreApp.orderManager,
+    now,
+    calendar,
+    // The R3b/R3a merge — the SAME session picture as the worker: usable today. While a re-mint is in
+    // flight / owed (it WILL be retried) wait for it briefly rather than page squareoff_no_session; a
+    // dead session (no re-mint coming) or none at all is not ready.
+    liveReady: async () => {
+      if (sessionManager.isUsable()) return true;
+      if (sessionManager.unusableReason() === "session_reminting") return sessionManager.waitUsable(10_000);
+      return false;
+    },
+  });
+
+  // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
+  // rows live in our own paper_orders table and never need broker-side reconcile.
+  const reconcileOnce = async (): Promise<ReconcileOutcome> => {
+    const session = angelSessionRepo.get(db);
+    if (!session) return "skipped_no_session";
+    // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
+    // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
+    // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
+    if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
+    await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries (never throws)
+    // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
+    // the app's own order manager, so its repairs share the live handlers' per-position locks
+    // and route by each position's mode.
+    await reconcile({
+      broker,
+      db,
+      now,
+      tracer,
+      orderManager: app.orderManager,
+      supervisor: {
+        // R2 — the same echo flag the live-entry gate uses (an override in tests applies to both).
+        ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
+        nakedMaxMs: config.nakedMaxMs,
+        inTradingWindow,
+      },
+    });
+    // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
+    app.worker.notify();
+    return "ok";
+  };
 
   return {
     app,
@@ -514,43 +587,31 @@ export function wireApp(cfg: WireConfig): WiredApp {
     connectLtpFeed,
     startOrderUpdates,
     shutdownOrderUpdates,
-    // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position
-    // book). Paper rows live in our own paper_orders table and never need broker-side
-    // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
-    // open paper MIS at trading_end — done in src/index.ts, not here.)
-    reconcileOnce: async (): Promise<ReconcileOutcome> => {
-      const session = angelSessionRepo.get(db);
-      if (!session) return "skipped_no_session";
-      // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
-      // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
-      // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
-      if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
-      await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries (never throws)
-      // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
-      // the app's own order manager, so its repairs share the live handlers' per-position locks
-      // and route by each position's mode.
-      await reconcile({
-        broker,
-        db,
-        now,
-        tracer,
-        orderManager: app.orderManager,
-        supervisor: {
-          // R2 — the same echo flag the live-entry gate uses (an override in tests applies to both).
-          ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
-          nakedMaxMs: config.nakedMaxMs,
-          inTradingWindow,
-        },
-      });
-      // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
-      app.worker.notify();
-      return "ok";
+    supervisorTick: async (): Promise<ReconcileOutcome> => {
+      let failure: unknown = null;
+      let outcome: ReconcileOutcome = "ok";
+      try {
+        outcome = await reconcileOnce();
+      } catch (e) {
+        failure = e;
+      }
+      try {
+        await squareOff.tick();
+      } catch (e) {
+        if (e instanceof Error && e.name === "SimulatedCrash") throw e;
+        getLogger().error("squareoff_error", { message: e instanceof Error ? e.message : String(e) });
+      }
+      if (failure !== null) throw failure;
+      return outcome;
     },
+    reconcileOnce,
     tracer,
     ensureLiveEntriesReady,
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },
+    squareOff,
+    squareOffOnce: () => squareOff.tick(),
     shutdownLtpFeeds: () => feedManager.stopLtp(),
     sessionManager,
     feedManager,

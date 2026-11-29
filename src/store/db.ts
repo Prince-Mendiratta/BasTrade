@@ -102,6 +102,12 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "inbox_id", def: "INTEGER" },
   // R3a review — the once-only auth re-queue of an entry (alert_inbox).
   { table: "alert_inbox", column: "auth_requeued", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Wave 2 R3b — end-of-day settings (the trader's decision) and the square-off marker.
+  { table: "settings", column: "last_entry_time", def: "TEXT NOT NULL DEFAULT '14:55'" },
+  { table: "settings", column: "square_off_time", def: "TEXT NOT NULL DEFAULT '15:00'" },
+  { table: "settings", column: "fut_square_off_time", def: "TEXT NOT NULL DEFAULT '15:10'" },
+  { table: "positions", column: "eod_state", def: "TEXT" },
+  { table: "positions", column: "eod_attempts", def: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**

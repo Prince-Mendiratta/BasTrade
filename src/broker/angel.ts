@@ -149,6 +149,8 @@ interface TradeBookRow {
   fillprice?: string | number;
   /** Unverified: the trade book may not echo the client tag. */
   ordertag?: string;
+  /** R3b — INTRADAY / DELIVERY / CARRYFORWARD (anything else → unknown). */
+  producttype?: string;
 }
 
 export interface AngelBrokerDeps {
@@ -520,6 +522,15 @@ export class AngelBroker implements Broker {
       const instrument = rowKey(r);
       if (instrument) t.instrument = instrument;
       if (typeof r.ordertag === "string" && r.ordertag !== "") t.ordertag = r.ordertag;
+      // R3b — the product, so the supervisor never mistakes the trader's CNC trades for our MIS
+      // ones. An unmapped producttype (MARGIN, BO …) stays UNKNOWN — never guessed as MIS.
+      if (typeof r.producttype === "string") {
+        try {
+          t.product = toProduct(r.producttype);
+        } catch {
+          /* unknown product: left absent */
+        }
+      }
       return t;
     });
   }

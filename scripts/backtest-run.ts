@@ -35,6 +35,7 @@
 //     --trades ./data/backtest/reliance-trades.csv \
 //     [--timeframe ONE_MINUTE] [--qty 1] [--sl 1] [--target 2] [--band 0.5] \
 //     [--capital 1000000] [--max-open 5] [--max-daily-loss 10000] [--out ./data/backtest] \
+//     [--square-off 15:00] [--last-entry 14:55] \  # R3b: the LIVE defaults (June 2026 runs used 15:15)
 //     [--sides both|long|short] \ # which directions to replay (default both; each symbol gets
 //                                  #   allowLong/allowShort to match, MIS)
 //     [--fetch-delay-ms 1500]   # pace per-day candle fetches under SmartAPI's rate limit
@@ -50,7 +51,7 @@
 //     [--underlying NIFTY] [--lots 1] [--holding mis|nrml] \
 //     [--exit pct --sl 1 --target 2 | --exit points --sl-points 60 --target-points 120] \
 //     [--signal-chart contract|spot] [--band-ref traded|chart_contract|spot] [--band 0.5] \
-//     [--roll-days 3] [--rollover close-at-cutoff] [--roll-cutoff 14:30] \
+//     [--roll-days 3] [--rollover close-at-cutoff] [--roll-cutoff 14:30] [--square-off 15:10] \
 //     [--margin-pct 11.3] [--margin-as-of "<label>"] [--basis linear:4.1 | constant:90] \
 //     [--recorded-dir ./data/recorded-candles] [--holidays 2026-12-25,...] [--lot-size 65 --tick 0.1] \
 //     --fut-config ./fut-risk.json   # FuturesRiskSettings JSON (or the flags below); NO defaults:
@@ -93,6 +94,7 @@ import { extractFuturesRows } from "../src/broker/futuresContracts.ts";
 import type { ScripMasterRow } from "../src/broker/instruments.ts";
 import { argMap, futuresRunWarnings, futuresSetupLines, parseFuturesArgs } from "../src/backtest/futuresRun.ts";
 import { parseFuturesTradeList } from "../src/backtest/futuresIngest.ts";
+import { eqEodFlags, type EqEodFlags } from "../src/backtest/eodFlags.ts";
 import { contractsFromMaster, resolveContract, syntheticContracts, type BacktestContract } from "../src/backtest/contractResolver.ts";
 import { makeContractCandleSource, replayFutures } from "../src/backtest/futuresReplay.ts";
 import { buildFuturesReport, renderFuturesReportConsole, renderFuturesReportMarkdown } from "../src/backtest/futuresReport.ts";
@@ -139,6 +141,8 @@ interface Args {
   fetchDelayMs: number;
   /** Batch B — which directions to replay. */
   sides: SideFilter;
+  /** R3b — the live square-off / last-entry times (--square-off / --last-entry). */
+  eod: EqEodFlags;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -199,6 +203,13 @@ function parseArgs(argv: readonly string[]): Args {
     // run under the limit. Set 0 to disable (e.g. a single-day run).
     fetchDelayMs: num(m.get("fetch-delay-ms"), 1500),
     sides: sidesRaw as SideFilter,
+    eod: (() => {
+      try {
+        return eqEodFlags(m);
+      } catch (e) {
+        return fail(msgOf(e));
+      }
+    })(),
   };
 }
 
@@ -329,6 +340,10 @@ async function main(): Promise<void> {
     totalCapital: args.capital,
     tradingStart: "09:15",
     tradingEnd: "15:15",
+    // R3b — square off / stop entries when LIVE would (defaults 15:00 / 14:55; the June 2026 runs
+    // used 15:15 — pass --square-off 15:15 to reproduce them).
+    squareOffTime: args.eod.squareOffTime,
+    lastEntryTime: args.eod.lastEntryTime,
     webhookSecret: config.webhookSecret,
     globalPaperMode: false,
     paperTotalCapital: 0,
@@ -336,8 +351,9 @@ async function main(): Promise<void> {
   console.log(
     `[backtest] settings: capital=${args.capital} max-open=${args.maxOpen} ` +
       `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"}) ` +
-      `sides=${args.sides}`,
+      `sides=${args.sides} square-off=${args.eod.squareOffTime} last-entry=${args.eod.lastEntryTime}`,
   );
+  for (const w of args.eod.warnings) console.warn(`[backtest] WARNING: ${w}`);
 
   // 5. Run the date-range replay (B3.4): one fresh-state single-day replay() per in-window day
   //    with >= 1 entry signal. Candles are fetched per (symbol, day) on demand and cached; a fetch
@@ -410,6 +426,8 @@ async function main(): Promise<void> {
     symbols: args.symbols,
     maxDailyLoss: args.maxDailyLoss,
     sides: args.sides,
+    squareOffTime: args.eod.squareOffTime,
+    lastEntryTime: args.eod.lastEntryTime,
   });
 
   // 6. Console output + artifacts.

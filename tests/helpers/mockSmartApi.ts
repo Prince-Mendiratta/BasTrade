@@ -64,6 +64,11 @@ export class MockSmartApi {
   readonly authRejects: string[] = [];
   private loginFailures = 0;
   private loginFailureKind: "transient" | "credentials" = "transient";
+  /** R3b review H1 — cancels Angel only ACKNOWLEDGES: the order stays working ("cancel pending"). */
+  private cancelPendingFor: ((o: MockOrder) => boolean) | null = null;
+  readonly pendingCancels = new Set<string>();
+  /** R3b nit N2 — an order-book outage: getOrderBook answers HTTP 503 while true. */
+  bookDown = false;
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -96,6 +101,24 @@ export class MockSmartApi {
   /** Reject (status:false) every placeOrder whose body matches `fn` (null clears). */
   rejectPlaces(fn: ((body: Record<string, unknown>) => boolean) | null): void {
     this.rejectPlace = fn;
+  }
+
+  /**
+   * R3b review H1 — from now on a cancel of an order matching `fn` is ACKNOWLEDGED (status:true)
+   * but NOT applied: the book shows it "cancel pending" (still working — it can still fill) until
+   * applyPendingCancels(). null clears the mode.
+   */
+  cancelPending(fn: ((o: MockOrder) => boolean) | null): void {
+    this.cancelPendingFor = fn;
+  }
+
+  /** The exchange finally processes the acknowledged cancels (an order that filled meanwhile stays filled). */
+  applyPendingCancels(): void {
+    for (const id of this.pendingCancels) {
+      const o = this.get(id);
+      if (o.status === "open") o.status = "cancelled";
+    }
+    this.pendingCancels.clear();
   }
 
   /** Called on a cancel, BEFORE it is applied (e.g. to let the order part-fill first: a race). */
@@ -186,13 +209,20 @@ export class MockSmartApi {
         const o = this.orders.find((x) => x.orderid === String(body.orderid));
         if (o && this.cancelHook) this.cancelHook(o);
         if (!o || o.status !== "open") return Response.json({ status: false, message: "not open", errorcode: "AB4009", data: null });
+        if (this.cancelPendingFor && this.cancelPendingFor(o)) {
+          this.pendingCancels.add(o.orderid); // ack only: the exchange has not cancelled it yet
+          return ok({ orderid: o.orderid });
+        }
         o.status = "cancelled";
         return ok({ orderid: o.orderid });
       }
       case "getOrderBook":
+        if (this.bookDown) return new Response("order book unavailable", { status: 503 });
         return ok(
           this.orders.map((o) => ({
-            orderid: o.orderid, ordertag: o.ordertag, orderstatus: o.status, status: o.status,
+            orderid: o.orderid, ordertag: o.ordertag,
+            orderstatus: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
+            status: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
             transactiontype: o.transactiontype, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
             symboltoken: o.symboltoken, exchange: o.exchange, quantity: String(o.quantity),
             filledshares: String(o.filled), averageprice: o.avg, triggerprice: o.triggerprice, price: o.price,

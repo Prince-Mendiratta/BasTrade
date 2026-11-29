@@ -317,7 +317,7 @@ const CAVEATS: readonly string[] = [
   "Rollover: close-at-cutoff only (no automatic roll). Roll and expiry closes fill at the open of the first candle at the cut-off.",
   "On the roll day the old-month NRML position stays open until the cut-off, so a next-month entry before the cut-off SKIPs position_exists (one position per underlying).",
   "APPROXIMATE (spot + basis) days: fill, exits and band share one synthetic series. The basis is calibrated from the day's first contract-chart signal (signal price − spot); otherwise the modelled basis is used.",
-  "Holidays: the backtest uses the built-in NSE calendar, but the LIVE contract resolver still counts weekdays only until R3's calendar lands, so around a holiday the live roll day can differ by one day.",
+  "Holidays: the backtest and the LIVE contract resolver use the same NSE calendar (src/util/calendar.ts; NSE_HOLIDAYS merges on top in live), so their roll days agree.",
   "Strategy baseline = TradingView's own net P&L, not re-costed; not apples-to-apples.",
 ];
 

@@ -3,6 +3,11 @@
 *A short, non-technical summary of what we've built, what it does, and the first real test. For your review.*
 *Date: 15 June 2026*
 
+> **Note added 29 Nov 2026:** the results below used a **3:15 PM** square-off. BasTrade now squares
+> intraday positions off at **3:00 PM** by default (Angel closes them itself at 3:10 PM) and takes no
+> new entry after **2:55 PM** — both times are yours to confirm. New backtests use those times unless
+> told otherwise, and say which they used.
+
 ---
 
 ## 1. What BasTrade is, in one paragraph

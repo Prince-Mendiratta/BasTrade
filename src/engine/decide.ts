@@ -23,6 +23,7 @@
 //   4a short_requires_mis → EQ only (a FUT short is allowed under MIS and NRML)
 //   5 lockout and 9 one-position → FUT: matched by the symbol OR its underlying (EQ: symbol, as before)
 //   8 outside_hours → FUT ends at the earlier of tradingEnd and futLastEntry
+//     (R3b: an EQ entry window also ends at lastEntryTime when the settings carry it)
 //   8a expiry_cutoff → the contract expires today and (NRML, at any time | MIS, past futExpiryCutoff)
 //   12 band → against bandRef (band_ref_unavailable when that LTP is missing); with a non-traded
 //      bandRef the traded LTP must also sit within futMaxBasisPct (default 2%) of the reference
@@ -161,9 +162,14 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // 8. Trading-hours window (IST). Bounds are inclusive on both ends.
   const nowMin = istMinutesOfDay(market.now);
   const startMin = hhmmToMinutes(settings.tradingStart);
-  const eqEndMin = hhmmToMinutes(settings.tradingEnd);
+  // R3b — the entry window ends at the EARLIER of tradingEnd and lastEntryTime (the trader's
+  // decision, default 14:55); a malformed lastEntryTime fails closed (no entry at all).
+  const tradingEndMin = hhmmToMinutes(settings.tradingEnd);
+  const lastEntryMin = settings.lastEntryTime === undefined ? tradingEndMin : (strictHhmm(settings.lastEntryTime) ?? -1);
+  const eqEndMin = Math.min(tradingEndMin, lastEntryMin);
   // F2: a FUT entry window ends at the EARLIER of tradingEnd and futLastEntry (validated at 4c).
-  const endMin = isFut ? Math.min(eqEndMin, strictHhmm(settings.futLastEntry) as number) : eqEndMin;
+  // R3b: lastEntryTime is the EQUITY cut-off; futures keep their own futLastEntry.
+  const endMin = isFut ? Math.min(tradingEndMin, strictHhmm(settings.futLastEntry) as number) : eqEndMin;
   if (nowMin < startMin || nowMin > endMin) {
     return { type: "SKIP", reason: "outside_hours" };
   }

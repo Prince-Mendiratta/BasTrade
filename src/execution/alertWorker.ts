@@ -50,6 +50,7 @@ import {
 } from "../store/repositories.ts";
 import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { getLogger } from "../observability/logger.ts";
+import { istDate } from "../util/calendar.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
@@ -116,6 +117,11 @@ export interface AlertWorkerDeps {
   authRequeueEntry?: boolean;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
+  /**
+   * R3b — the NSE calendar: an alert on a non-trading IST day (a holiday, a weekend, a read-only
+   * special session) SKIPs `outside_hours`. Production wires src/util/calendar.ts; absent = no check.
+   */
+  isTradingDay?: (istDate: string) => boolean;
 }
 
 /** What processing one row ended in (for the pass loop). */
@@ -130,7 +136,7 @@ function p1Once(db: Database, now: Date, kind: string, payload: Record<string, u
 }
 
 function istDateOf(d: Date): string {
-  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return istDate(d);
 }
 
 function firedAtMs(raw: string | null): number | undefined {
@@ -475,6 +481,12 @@ export class AlertWorker {
       return "held";
     };
 
+    // ── R3b: the exchange calendar (before the session gate: no no_session P1 on a holiday) ──
+    if (this.deps.isTradingDay && !this.deps.isTradingDay(istDate(nowDate))) {
+      trace.mark("calendar.gate", { ok: false, date: istDate(nowDate) });
+      return skip("outside_hours");
+    }
+
     // ── session gate (as before R2: no session row at all → SKIP no_session, P1 once a day) ──
     const hasSession = angelSessionRepo.get(db) !== undefined;
     trace.mark("session.gate", { ok: hasSession });
@@ -500,7 +512,7 @@ export class AlertWorker {
       }
       const at = now();
       const market: MarketContext = { ltp, now: at };
-      const today = at.toISOString().slice(0, 10);
+      const today = istDate(at); // R24 — the IST trading date
       // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
       const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
       // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.

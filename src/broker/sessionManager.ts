@@ -23,7 +23,7 @@
 import type { Database } from "bun:sqlite";
 import { angelSessionRepo, auditRepo, type AngelSession } from "../store/repositories.ts";
 import { Backoff } from "../util/backoff.ts";
-import { isEarlierIstDay, istDate, istMinute, parseHhmm, weekdayTradingDay } from "../util/istClock.ts";
+import { isEarlierIstDay, istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
 import { getLogger } from "../observability/logger.ts";
 
 export type MintReason = "manual" | "auto" | "remint";
@@ -43,7 +43,7 @@ export interface SessionManagerDeps {
   remint?: { enabled?: boolean; cooldownMs?: number; maxPerDay?: number };
   /** Backoff between failed logins. Default 5 s → 5 min. */
   retry?: { baseMs?: number; capMs?: number; random?: () => number };
-  /** IST date → exchange open. Default Mon–Fri. */
+  /** IST date → exchange open. Default: the shared NSE calendar (R3b). */
   isTradingDay?: (isoDate: string) => boolean;
   /** P1 no_session at this IST time on a trading day. Default 09:10. */
   noSessionAlertAt?: string;
@@ -109,7 +109,7 @@ export class SessionManager {
     this.remintEnabled = deps.remint?.enabled !== false;
     this.cooldownMs = Math.max(0, deps.remint?.cooldownMs ?? 60_000);
     this.maxPerDay = Math.max(0, deps.remint?.maxPerDay ?? 3);
-    this.isTradingDay = deps.isTradingDay ?? weekdayTradingDay();
+    this.isTradingDay = deps.isTradingDay ?? ((d) => nseCalendar().isTradingDay(d));
     this.noSessionAt = parseHhmm(deps.noSessionAlertAt ?? "09:10");
     this.dayEnd = parseHhmm(deps.dayEndAt ?? "15:30");
     this.backoff = new Backoff({

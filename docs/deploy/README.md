@@ -217,8 +217,9 @@ statement. A row whose flatten is in an earlier day's book is audited once
 - **One missed read is never proof:** a stop missing from one order-book snapshot is re-armed only
   if it is missing again on the next pass (or its id shows a terminal status; legs from an earlier
   day are known expired).
-- **No order placement outside 09:15–15:30 IST** (Mon–Fri, minus `NSE_HOLIDAYS`; a custom calendar can be
-  injected via `inTradingWindow`). A failed flatten never closes a row the broker still holds.
+- **No order placement outside 09:15–15:30 IST on an NSE trading day** (R3b: the built-in NSE
+  calendar, `src/util/calendar.ts`, plus `NSE_HOLIDAYS`; a custom window can be injected via
+  `inTradingWindow`). A failed flatten never closes a row the broker still holds.
 - **Same-day DB restore:** live entries wait (503 `tag_sequence_unverified`) until today's order
   and trade books were read and the positions sequence moved past every ordertag seen.
 - **Partly filled entry + failed stop:** the entry is cancelled first and the final filled qty is
@@ -318,9 +319,23 @@ statement. A row whose flatten is in an earlier day's book is audited once
   lost. Since R2 it is accepted into the inbox and **held** until live entries are ready, or until
   it goes stale. A missing / yesterday's session still raises P1 `live_refused_session_stale`
   (once a day) — log in (`POST /api/session`) before 09:15 IST.
-- **NSE holidays:** set `NSE_HOLIDAYS` to comma-separated IST dates (e.g.
-  `NSE_HOLIDAYS=2026-12-25,2027-01-26`; invalid entries are ignored). On those dates the supervisor
-  is read-only, exactly as outside 09:15–15:30 Mon–Fri. The full exchange calendar arrives with R3.
+- **NSE holidays:** since R3b the 2026 list is BUILT IN (verified against NSE's primary sources;
+  see `docs/runbooks/square-off.md`). `NSE_HOLIDAYS` (comma-separated IST dates, e.g.
+  `NSE_HOLIDAYS=2027-03-22`; invalid entries are ignored) merges on top — use it for 2027 until the
+  built-in list is updated (P1 `calendar_coverage_low` fires daily from 30 days before the list
+  runs out, i.e. from 1 Dec 2026). On a holiday the supervisor is read-only and alerts SKIP
+  `outside_hours`.
+
+## End-of-day square-off (Wave 2 R3b)
+
+See `docs/runbooks/square-off.md`. In short: our own watchdog squares off every open MIS position
+(live and paper) at `squareOffTime` (default **15:00**, futures `futSquareOffTime` **15:10**) —
+before Angel's 15:10 equity auto square-off (₹20/order) — and no new entry is accepted after
+`lastEntryTime` (default **14:55**). **These times are the trader's decision.** It runs on every
+supervisor-loop tick and once at boot (the catch-up), and is idempotent across restarts
+(`eod_run`). Pages: `squareoff_missed`, `squareoff_failed`, `squareoff_gave_up`,
+`squareoff_cancel_unproven`, `squareoff_unresolved`, `squareoff_stuck`, `squareoff_no_session`,
+`expiry_contract_open`, `calendar_coverage_low` (P1) and `eod_late` (P2).
 
 ## Durable alert intake (Wave 2 R2)
 
