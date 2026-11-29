@@ -183,6 +183,11 @@ export interface WiredApp {
   sessionManager: SessionManager;
   /** Wave 2 R3a — the sockets owner (LTP + order updates). index.ts starts its watchdog. */
   feedManager: FeedManager;
+  /**
+   * R3a review M3 — THE trading-day predicate the managers use (IST date → open). index.ts hands it
+   * to the scrip refresher instead of building its own; the R3b merge points it at the calendar.
+   */
+  isTradingDay: (isoDate: string) => boolean;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -317,6 +322,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
   const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
 
+  // R3a review M3 — one trading-day predicate for every R3a manager (R3b's calendar replaces it).
+  const isTradingDay = cfg.isTradingDay ?? weekdayTradingDay(config.nseHolidays);
+
   // R3a — the FeedManager is the ONE owner of the trading LTP feed and the order-update socket. A
   // second login hot-swaps their tokens (the old code built a new LtpFeed and left the old one
   // reconnecting with dead tokens — R09-C).
@@ -371,7 +379,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     login: () => generateSession(rest, cfg.angel.clientCode, cfg.angel.mpin, totp(cfg.angel.totpSecret)),
     onSession: (session) => feedManager.applySession(session),
     alert,
-    isTradingDay: cfg.isTradingDay ?? weekdayTradingDay(config.nseHolidays),
+    isTradingDay,
     ...(cfg.session ?? {}),
   });
   sessionManagerRef = sessionManager;
@@ -544,6 +552,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     shutdownLtpFeeds: () => feedManager.stopLtp(),
     sessionManager,
     feedManager,
+    isTradingDay,
   };
 }
 

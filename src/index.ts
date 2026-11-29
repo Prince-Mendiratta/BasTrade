@@ -26,7 +26,7 @@ import { assertAuthConfigured } from "./server/auth.ts";
 import { wireApp, feedSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
-import { angelSessionRepo, auditRepo } from "./store/repositories.ts";
+import { angelSessionRepo, auditRepo, symbolsRepo } from "./store/repositories.ts";
 import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
@@ -36,8 +36,7 @@ import { startObservabilityMaintenance } from "./observability/maintenance.ts";
 import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContracts.ts";
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
-import { ScripMasterRefresher } from "./broker/scripMasterRefresh.ts";
-import { weekdayTradingDay } from "./util/istClock.ts";
+import { ScripMasterRefresher, countEquity } from "./broker/scripMasterRefresh.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -49,8 +48,8 @@ const resolver = new DeferredResolver();
 let futuresRows: FuturesMasterRow[] = [];
 /** R3a — the boot master's row count (the refresh's plausibility baseline). */
 let bootScripRows = 0;
+let bootEquityRows = 0;
 let scripRefresher: ScripMasterRefresher | null = null;
-const isTradingDay = weekdayTradingDay(config.nseHolidays);
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
 const rawRecorder = createRawRecorder(
@@ -90,8 +89,7 @@ const wired = wireApp({
     // R3a review — an entry rejected at the gateway for its token is re-decided once after the re-mint.
     authRequeueEntry: config.r3a.authRequeueEntry,
   },
-  // ── R3a — session + feeds ──
-  isTradingDay,
+  // ── R3a — session + feeds (the trading-day predicate is bootstrap's: wired.isTradingDay) ──
   session: {
     autoMint: { enabled: config.r3a.autoMintSession, atIst: config.r3a.autoMintAt },
     remint: { enabled: config.r3a.autoRemintSession, cooldownMs: config.r3a.remintCooldownMs, maxPerDay: config.r3a.remintMaxPerDay },
@@ -207,6 +205,7 @@ await listenFirstBoot({
             onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
             onRows: (rows) => {
               bootScripRows = rows.length;
+              bootEquityRows = countEquity(rows, ["NSE"]);
               if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
             },
           }),
@@ -224,14 +223,23 @@ await listenFirstBoot({
               url: config.angel.instrumentMasterUrl,
               cachePath: config.angel.instrumentMasterCachePath,
               refreshAt: config.r3a.scripRefreshAt,
-              isTradingDay,
+              isTradingDay: wired.isTradingDay,
+              // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.
+              current: resolver,
+              requiredSymbols: () => [
+                ...symbolsRepo.listEnabled(wired.db).map((s) => s.symbol),
+                ...wired.db
+                  .query<{ symbol: string }, []>("SELECT DISTINCT symbol FROM positions WHERE status IN ('open', 'pending') AND COALESCE(inst_kind, 'EQ') = 'EQ'")
+                  .all()
+                  .map((r) => r.symbol),
+              ],
               alert: (kind, payload) => p1(kind, payload),
               apply: (r, rows) => {
                 resolver.set(r);
                 if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
               },
             });
-            scripRefresher.noteRows(bootScripRows);
+            scripRefresher.noteCounts(bootScripRows, bootEquityRows);
             scripRefresher.start(60_000);
           },
         },

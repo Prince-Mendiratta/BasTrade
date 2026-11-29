@@ -95,6 +95,8 @@ export class FeedManager {
   private noTickReconnects = 0;
   private noTickEpisode = false;
   private lastForcedAt = 0;
+  /** R3a review — consecutive forced no-tick reconnects with no tick in between (the gap doubles). */
+  private tickless = 0;
   private readonly staleSymbols = new Set<string>();
   /** When the watchdog first saw each subscribed symbol in market hours (the baseline before a tick). */
   private readonly watchedSince = new Map<string, number>();
@@ -270,8 +272,14 @@ export class FeedManager {
       const subs = feed.subscriptions();
       if (h.state === "open" && h.openSince !== null && subs.length > 0) {
         const lastAny = Math.max(h.openSince, h.lastTickAt ?? 0);
-        if (now - lastAny > this.noTickMs && now - this.lastForcedAt > this.noTickMs) {
+        // R3a review — a tick since the last forced reconnect ends the lull: back to one window.
+        if (h.lastTickAt !== null && h.lastTickAt > this.lastForcedAt) this.tickless = 0;
+        // Each forced reconnect that brings no tick doubles the gap before the next (cap 5 min): a
+        // small book in a lull must not reconnect — and kick the supervisor — every window.
+        const gap = Math.min(this.noTickMs * 2 ** Math.min(this.tickless, 20), Math.max(this.noTickMs, 300_000));
+        if (now - lastAny > this.noTickMs && now - this.lastForcedAt > gap) {
           this.noTickReconnects += 1;
+          this.tickless += 1;
           this.lastForcedAt = now;
           if (!this.noTickEpisode) {
             this.noTickEpisode = true;

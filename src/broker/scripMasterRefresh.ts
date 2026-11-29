@@ -39,6 +39,17 @@ export interface ScripRefreshDeps {
   minFractionOfPrevious?: number;
   /** After a failed daily run, retry at most this often. Default 5 min. */
   retryEveryMs?: number;
+  /**
+   * R3a review — the daily run and its retries happen only before this IST time (default 09:15, the
+   * open): parsing the real master blocks the event loop for ~190 ms. The boot catch-up is exempt.
+   */
+  noRefreshAfter?: string;
+  /** R3a review — refuse a download with fewer than this fraction of the previous EQUITY rows. Default 0.9. */
+  minEquityFraction?: number;
+  /** R3a review — the master in use: every required symbol it resolves must still resolve. */
+  current?: InstrumentResolver;
+  /** R3a review — the enabled symbols ∪ the open-position (equity) symbols. */
+  requiredSymbols?: () => readonly string[];
 }
 
 export interface ScripRefreshStatus {
@@ -63,6 +74,9 @@ export class ScripMasterRefresher {
   private lastRefreshAt: string | null = null;
   private lastError: string | null = null;
   private rows: number | null = null;
+  private equityRows: number | null = null;
+  private readonly noRefreshAfter: number;
+  private readonly minEquityFraction: number;
   private alertedDay: string | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -72,6 +86,8 @@ export class ScripMasterRefresher {
     this.isTradingDay = deps.isTradingDay ?? weekdayTradingDay();
     this.minFraction = Math.min(1, Math.max(0, deps.minFractionOfPrevious ?? 0.5));
     this.retryEveryMs = Math.max(1_000, deps.retryEveryMs ?? 5 * 60_000);
+    this.noRefreshAfter = parseHhmm(deps.noRefreshAfter ?? "09:15");
+    this.minEquityFraction = Math.min(1, Math.max(0, deps.minEquityFraction ?? 0.9));
     try {
       const m = new Date(statSync(deps.cachePath).mtimeMs);
       this.cacheDay = istDate(m);
@@ -84,6 +100,17 @@ export class ScripMasterRefresher {
   /** The row count of the master loaded at boot (the plausibility baseline). */
   noteRows(n: number): void {
     if (Number.isFinite(n) && n > 0) this.rows = n;
+  }
+
+  /** R3a review — the boot master's rows: the total and the equity-row baselines. */
+  noteMaster(rows: readonly ScripMasterRow[]): void {
+    this.noteCounts(rows.length, countEquity(rows, this.deps.exchanges ?? ["NSE"]));
+  }
+
+  /** The same baselines from counts (the boot path does not keep the 38 MB array around). */
+  noteCounts(total: number, equity: number): void {
+    this.noteRows(total);
+    if (Number.isFinite(equity) && equity > 0) this.equityRows = equity;
   }
 
   /** One scheduler step: the boot catch-up (first tick), then the daily run. */
@@ -99,7 +126,8 @@ export class ScripMasterRefresher {
         return;
       }
     }
-    if (!this.isTradingDay(today) || istMinute(now) < this.refreshAt) return;
+    const minute = istMinute(now);
+    if (!this.isTradingDay(today) || minute < this.refreshAt || minute >= this.noRefreshAfter) return;
     const doneToday = this.cacheDay === today && this.cacheMinute >= this.refreshAt;
     if (doneToday) return;
     if (this.lastAttemptAt !== 0 && now.getTime() - this.lastAttemptAt < this.retryEveryMs && this.lastError !== null) return;
@@ -156,13 +184,33 @@ export class ScripMasterRefresher {
       }
       if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("the download is empty");
       rows = parsed as ScripMasterRow[];
-      const allowed = new Set<string>(exchanges);
-      const equity = rows.filter((r) => r && allowed.has(r.exch_seg) && typeof r.symbol === "string" && r.symbol.endsWith("-EQ")).length;
-      if (equity === 0) throw new Error(`no equity rows for ${[...allowed].join(",")}`);
+      const equity = countEquity(rows, exchanges);
+      if (equity === 0) throw new Error(`no equity rows for ${exchanges.join(",")}`);
       if (this.rows !== null && rows.length < this.rows * this.minFraction) {
         throw new Error(`implausibly small: ${rows.length} rows vs ${this.rows} before`);
       }
+      if (this.equityRows !== null && equity < this.equityRows * this.minEquityFraction) {
+        throw new Error(`too few equity rows: ${equity} vs ${this.equityRows} before`);
+      }
       resolver = buildResolver(rows, exchanges);
+      // Every required symbol the master IN USE resolves must still resolve (a symbol it never had —
+      // a typo, a new listing not in yesterday's file — is not a regression).
+      const missing: string[] = [];
+      for (const sym of this.deps.requiredSymbols?.() ?? []) {
+        let had = true;
+        try {
+          this.deps.current?.resolve(sym);
+        } catch {
+          had = false;
+        }
+        if (!had || !this.deps.current) continue;
+        try {
+          resolver.resolve(sym);
+        } catch {
+          missing.push(sym);
+        }
+      }
+      if (missing.length > 0) throw new Error(`required symbols missing from the new master: ${missing.join(",")}`);
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       this.lastError = why;
@@ -190,9 +238,17 @@ export class ScripMasterRefresher {
     this.cacheDay = istDate(now);
     this.cacheMinute = istMinute(now);
     this.rows = rows.length;
+    this.equityRows = countEquity(rows, exchanges);
     this.lastRefreshAt = now.toISOString();
     this.lastError = null;
     log.info("scrip_master_refreshed", { reason, rows: rows.length, ms: Math.round(performance.now() - t0) });
     return "refreshed";
   }
+}
+
+export function countEquity(rows: readonly ScripMasterRow[], exchanges: readonly Exchange[]): number {
+  const allowed = new Set<string>(exchanges);
+  let n = 0;
+  for (const r of rows) if (r && allowed.has(r.exch_seg) && typeof r.symbol === "string" && r.symbol.endsWith("-EQ")) n += 1;
+  return n;
 }
