@@ -119,9 +119,20 @@ export class UnknownOrderResolver {
     } catch (e) {
       return { kind: "unresolved", reason: "lookup_failed", detail: `net position: ${errMsg(e)}` };
     }
-    const held = net
-      .filter((p) => matchesInstrument(p, intent) && (p.side ?? "LONG") === intent.positionSide)
+    let held = net
+      .filter((p) => matchesInstrument(p, intent) && !p.holdingSale && (p.side ?? "LONG") === intent.positionSide)
       .reduce((n, p) => n + p.qty, 0);
+    // R1b — a CNC long bought on an earlier day lives in HOLDINGS, not in the day's net book
+    // (and a DELIVERY sale today reduces it).
+    if (intent.product === "CNC" && intent.positionSide === "LONG" && this.broker.listHoldings) {
+      try {
+        const holdings = await this.broker.listHoldings(lane);
+        held += holdings.filter((h) => matchesInstrument(h, intent)).reduce((n, h) => n + h.qty, 0);
+        held -= net.filter((p) => matchesInstrument(p, intent) && p.holdingSale).reduce((n, p) => n + p.qty, 0);
+      } catch (e) {
+        return { kind: "unresolved", reason: "lookup_failed", detail: `holdings: ${errMsg(e)}` };
+      }
+    }
     const others = this.openQtyExcluding(intent);
     if (intent.role === "E") {
       // Without this entry, the broker should hold exactly our other open quantity.

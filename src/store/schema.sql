@@ -207,7 +207,9 @@ CREATE TABLE IF NOT EXISTS orders (
   updated_at         TEXT    NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ordertag ON orders(ordertag);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_broker_order_id ON orders(broker_order_id) WHERE broker_order_id IS NOT NULL;
+-- NOT unique on purpose: a constraint failure inside the commit that records an ACK would abort
+-- the money path after the order is already live. Lookups take the newest row.
+CREATE INDEX IF NOT EXISTS idx_orders_broker_order_id_lookup ON orders(broker_order_id) WHERE broker_order_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_orders_position ON orders(position_id, role, attempt);
 CREATE INDEX IF NOT EXISTS idx_orders_open_state ON orders(state) WHERE state IN ('intent', 'unknown');
 

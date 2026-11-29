@@ -1554,7 +1554,7 @@ export const ordersRepo = {
 
   getByBrokerOrderId(db: Database, brokerOrderId: string): OrderIntentRecord | undefined {
     const r = db
-      .query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE broker_order_id = ?")
+      .query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE broker_order_id = ? ORDER BY id DESC LIMIT 1")
       .get(brokerOrderId);
     return r ? toOrderIntentRecord(r) : undefined;
   },
