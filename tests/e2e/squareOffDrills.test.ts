@@ -295,6 +295,83 @@ describe("live square-off — the guard and retries", () => {
   });
 });
 
+describe("live square-off — working MIS entries and no naked windows (R3b fix round)", () => {
+  it("a MIS entry still working at 15:00 (nothing filled) is cancelled and the row closed unfilled — no exit sent", async () => {
+    const c = new Core();
+    const { entryOrderId, positionId } = await c.mgr.placeEntry(LONG);
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(api.get(entryOrderId).status).toBe("cancelled");
+    expect(row(c.db, positionId)).toMatchObject({ status: "closed", exit_reason: "unfilled" });
+    expect(squareOffs()).toHaveLength(0);
+    expect(api.working()).toHaveLength(0);
+    await c.watchdog.tick();
+    expect(eodRunRepo.get(c.db, TODAY, "live", "EQ")!.state).toBe("done");
+    invariants(c);
+    c.kill();
+  });
+
+  it("a part-filled working entry (fill never pushed) is cancelled and the FILLED qty squared off in the same run", async () => {
+    const c = new Core();
+    const { entryOrderId, positionId } = await c.mgr.placeEntry(LONG);
+    api.fill(entryOrderId, 2500, 4); // 4 of 10 executed; nobody pushed it; the rest still working
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(api.get(entryOrderId).status).toBe("cancelled");
+    const q = squareOffs();
+    expect(q).toHaveLength(1);
+    expect(q[0]).toMatchObject({ transactiontype: "SELL", quantity: 4, status: "open" });
+    expect(api.working().filter((o) => roleOf(o) === "S" || roleOf(o) === "T")).toHaveLength(0);
+    await fillSquareOff(c, 2510);
+    expect(row(c.db, positionId)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    expect(row(c.db, positionId).pnl).toBeCloseTo(40, 6);
+    invariants(c);
+    c.kill();
+  });
+
+  it("an OPEN row whose entry remainder is still working: the remainder is cancelled before the exit", async () => {
+    const c = new Core();
+    const { entryOrderId, positionId } = await c.mgr.placeEntry(LONG);
+    api.fill(entryOrderId, 2500, 6);
+    await c.push(api.get(entryOrderId)); // opens with 6, stop + target for 6
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(api.get(entryOrderId).status).toBe("cancelled");
+    expect(squareOffs()[0]!.quantity).toBe(6);
+    await fillSquareOff(c, 2500);
+    expect(row(c.db, positionId)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    invariants(c);
+    c.kill();
+  });
+
+  it("3 failing rounds: after EVERY round the held position has a working stop again (re-armed in the same tick) — never naked between rounds", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    api.rejectPlaces((b) => typeof b.ordertag === "string" && parseOrdertag(b.ordertag)?.role === "Q");
+    for (let i = 0; i < 3; i++) {
+      clock = ist("15:00") + i * 20_000;
+      await c.watchdog.tick();
+      const pos = positionsRepo.getById(c.db, id)!;
+      expect(pos.status).toBe("open");
+      const stopWorking = !!pos.slOrderId && api.get(pos.slOrderId).status === "open";
+      const exitInFlight = squareOffs().some((o) => o.status === "open");
+      expect(stopWorking || exitInFlight).toBe(true);
+      expect(api.working().filter((o) => roleOf(o) === "S")).toHaveLength(1); // exactly one stop
+      invariants(c); // I1 (a working stop), I5, I7
+    }
+    expect(c.codes().filter((x) => x === "P1:squareoff_failed")).toHaveLength(3);
+    // Each round cancelled the stop it had re-armed before sending its exit.
+    expect(api.orders.filter((o) => roleOf(o) === "S")).toHaveLength(4);
+    api.rejectPlaces(null);
+    clock = ist("15:01");
+    await c.watchdog.tick(); // attempts exhausted → gave_up, the stop already working
+    expect(c.codes()).toContain("P1:squareoff_gave_up");
+    expect(api.working().filter((o) => roleOf(o) === "S")).toHaveLength(1);
+    invariants(c);
+    c.kill();
+  });
+});
+
 describe("live square-off — restarts (run once per day, catch-up)", () => {
   it("down at 15:00, up at 15:03 → the boot tick catches up ONCE; later ticks and restarts send nothing more", async () => {
     const c1 = new Core();
