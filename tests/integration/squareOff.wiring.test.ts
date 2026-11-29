@@ -7,7 +7,7 @@ import { describe, it, expect } from "bun:test";
 import { wireApp } from "../../src/bootstrap.ts";
 import { buildResolver } from "../../src/broker/instruments.ts";
 import { parseOrdertag } from "../../src/execution/ordertag.ts";
-import { angelSessionRepo, dayStateRepo, inboxRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
+import { angelSessionRepo, auditRepo, dayStateRepo, inboxRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 
 const RESOLVER = buildResolver([{ token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" }]);
 
@@ -56,6 +56,33 @@ describe("square-off wiring", () => {
     await w.app.worker.idle();
     expect(inboxRepo.listByState(db, ["done"])[0]).toMatchObject({ decision: "SKIP", reason: "outside_hours" });
     await w.app.worker.stop(1000);
+    w.tracer.stop();
+  });
+
+  it("H2: the square-off runs even when the supervisor pass THROWS (order book outage at 15:00): paper squared off, live holds with a P1", async () => {
+    const at = Date.parse("2026-11-30T15:00:00.000+05:30");
+    const w = wireApp({
+      dbPath: ":memory:",
+      auth: { password: "pw", sessionSecret: "s".repeat(32) },
+      // A dead REST endpoint: every Angel read / order fails (an outage). Never a real Angel URL.
+      angel: { apiKey: "k", clientCode: "c", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:9", wsUrl: "ws://127.0.0.1:9" },
+      resolver: RESOLVER,
+      now: () => new Date(at),
+      inbox: { autoStart: false },
+      rest: { orderTimeoutMs: 200, readTimeoutMs: 200, readMinIntervalMs: 0 },
+    });
+    const db = w.db;
+    angelSessionRepo.set(db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() }); // today's session
+    const base = { symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS" as const, openedAt: new Date(at - 3 * 3600_000) };
+    positionsRepo.insertOpen(db, { ...base, entryOrderId: "paper-e", slOrderId: "paper-s", targetOrderId: "paper-t", mode: "paper" });
+    const live = positionsRepo.insertOpen(db, { ...base, entryOrderId: "L1", slOrderId: "L2", targetOrderId: "L3", mode: "live" });
+    await expect(w.supervisorTick()).rejects.toThrow(); // the supervisor pass failed …
+    // … and the square-off still ran: the paper row has its exit, the live row is held (no blind exit) with a P1.
+    const paperQ = db.query<{ ordertag: string | null }, []>("SELECT ordertag FROM paper_orders").all();
+    expect(paperQ.map((o) => parseOrdertag(o.ordertag!)?.role)).toEqual(["Q"]);
+    expect(positionsRepo.getById(db, Number(live))!.status).toBe("open");
+    expect(positionsRepo.getById(db, Number(live))!.slOrderId).toBe("L2");
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:squareoff_cancel_unproven")).toBe(true);
     w.tracer.stop();
   });
 });

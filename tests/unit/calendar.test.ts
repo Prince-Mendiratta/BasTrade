@@ -159,3 +159,44 @@ describe("calendar — IST boundaries on a UTC host", () => {
     expect(makeTradingWindow(["2026-12-24"])(new Date("2026-12-24T05:00:00.000Z"))).toBe(false);
   });
 });
+
+describe("calendar — declaring coverage (R3b review L2)", () => {
+  it("NSE_CALENDAR_COMPLETE_UNTIL declares coverage after NSE_HOLIDAYS is set for the next year: the P1 stops", () => {
+    const before = { h: process.env.NSE_HOLIDAYS, u: process.env.NSE_CALENDAR_COMPLETE_UNTIL };
+    process.env.NSE_HOLIDAYS = "2027-03-22";
+    process.env.NSE_CALENDAR_COMPLETE_UNTIL = "2027-12-31";
+    setNseCalendarForTests(null);
+    try {
+      expect(nseCalendar().completeUntil).toBe("2027-12-31");
+      expect(nseCalendar().coverageWarning("2026-12-01")).toBeNull();
+      process.env.NSE_CALENDAR_COMPLETE_UNTIL = "garbage";
+      setNseCalendarForTests(null);
+      expect(nseCalendar().completeUntil).toBe(NSE_CALENDAR_COMPLETE_UNTIL); // invalid → the built-in date
+    } finally {
+      for (const [k, v] of [["NSE_HOLIDAYS", before.h], ["NSE_CALENDAR_COMPLETE_UNTIL", before.u]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      setNseCalendarForTests(null);
+    }
+  });
+
+  it("the coverage alert tells the operator exactly which two settings to make", async () => {
+    const { SquareOffWatchdog } = await import("../../src/execution/squareOff.ts");
+    const { openDb } = await import("../../src/store/db.ts");
+    const { settingsRepo } = await import("../../src/store/repositories.ts");
+    const { OrderManager } = await import("../../src/execution/orderManager.ts");
+    const { MockBroker } = await import("../../src/broker/mock.ts");
+    const db = openDb(":memory:");
+    settingsRepo.ensureDefault(db);
+    const alerts: { code: string; payload: Record<string, unknown> }[] = [];
+    const now = () => new Date("2026-12-01T05:00:00.000Z");
+    const w = new SquareOffWatchdog({ db, orderManager: new OrderManager(new MockBroker(), db, now), now, calendar: new TradingCalendar(), lanes: [], alert: (a) => alerts.push(a) });
+    await w.tick();
+    const a = alerts.find((x) => x.code === "calendar_coverage_low")!;
+    expect(String(a.payload.fix)).toContain("NSE_HOLIDAYS");
+    expect(String(a.payload.fix)).toContain("NSE_CALENDAR_COMPLETE_UNTIL");
+    db.close();
+  });
+});
+

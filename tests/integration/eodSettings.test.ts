@@ -129,6 +129,13 @@ describe("EOD settings — dashboard validation", () => {
   it("rejects malformed times", async () => {
     expect((await put({ lastEntryTime: "2:55" })).status).toBe(400);
   });
+
+  it("L5: a square-off must be on/after 09:15 and AFTER the last entry (strictly)", async () => {
+    expect((await put({ squareOffTime: "09:00", lastEntryTime: "08:30" })).status).toBe(400);
+    expect((await put({ futSquareOffTime: "09:10" })).status).toBe(400);
+    expect((await put({ squareOffTime: "15:00", lastEntryTime: "15:00" })).status).toBe(400);
+    expect((await put({ squareOffTime: "15:00", lastEntryTime: "14:59" })).status).toBe(200);
+  });
 });
 
 describe("EOD settings — the alert worker refuses entries on a non-trading day", () => {

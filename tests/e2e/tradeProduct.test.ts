@@ -170,3 +170,31 @@ describe("supervisor — a manual CNC trade in the same symbol is not ours", () 
     expect(v).toEqual([]);
   });
 });
+
+describe("R3b review L4 — a trade of UNKNOWN product never corroborates or prices our exit", () => {
+  it("MIS row flat at the broker + an untracked SELL whose product is unknown → not corroborated (P1), never closed at that price", async () => {
+    const mdb = openDb(":memory:");
+    settingsRepo.ensureDefault(mdb);
+    dayStateRepo.ensureToday(mdb, TODAY);
+    let now = T0;
+    const broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500);
+    const m = new OrderManager(broker, mdb, () => new Date(now));
+    broker.onOrderUpdate((u) => m.handleOrderUpdate(u));
+    const { entryOrderId, positionId } = await m.placeEntry({ symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" });
+    await broker.markFilled(entryOrderId, 2500);
+    broker.setNetPositions([]); // flat
+    broker.addExternalTrade({ orderId: "X1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 }); // no product (unmapped)
+    const seen: SupervisorAlert[] = [];
+    const pass = () => reconcile({ broker, db: mdb, now: () => new Date(now), orderManager: m, supervisor: { ordertagEchoVerified: true, alert: (a) => seen.push(a), inTradingWindow: () => true } });
+    now += 60_000;
+    await pass();
+    now += 60_000;
+    await pass();
+    const r = mdb.query<{ status: string; pnl: number | null }, [number]>("SELECT status, pnl FROM positions WHERE id = ?").get(positionId)!;
+    expect(r.status).toBe("open");
+    expect(seen.map((a) => a.code)).toContain("flat_uncorroborated");
+    mdb.close();
+  });
+});
+

@@ -26,7 +26,7 @@ import { squareOffWindow } from "../../src/execution/eodTimes.ts";
 import type { SupervisorAlert } from "../../src/execution/supervisor.ts";
 import { parseOrdertag } from "../../src/execution/ordertag.ts";
 import { TradingCalendar } from "../../src/util/calendar.ts";
-import { dayStateRepo, eodRunRepo, lockoutRepo, ordersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
+import { auditRepo, dayStateRepo, eodRunRepo, lockoutRepo, ordersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
 import type { OrderUpdate, TickHandler } from "../../src/broker/types.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
@@ -116,6 +116,8 @@ beforeEach(() => {
   api.rejectPlaces(null);
   api.onCancel(null);
   api.failNextCancels(0);
+  api.cancelPending(null);
+  api.pendingCancels.clear();
   dir = mkdtempSync(join(tmpdir(), "bastrade-eod-"));
   dbPath = join(dir, "bastrade.db");
   clock = ist("11:00");
@@ -368,6 +370,184 @@ describe("live square-off — working MIS entries and no naked windows (R3b fix 
     expect(c.codes()).toContain("P1:squareoff_gave_up");
     expect(api.working().filter((o) => roleOf(o) === "S")).toHaveLength(1);
     invariants(c);
+    c.kill();
+  });
+});
+
+describe("R3b review — H1: an acknowledged cancel is NOT proven (cancel pending)", () => {
+  const sold = () => api.orders.filter((o) => o.transactiontype === "SELL").reduce((n, o) => n + o.filled, 0);
+  const pending = (id: string) => (o: MockOrder) => o.orderid === id;
+
+  it("STOP cancel acked but pending, then the stop fills → no square-off was sent; booked stop_loss; 10 sold, never 20", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const sl = positionsRepo.getById(c.db, id)!.slOrderId!;
+    api.cancelPending(pending(sl));
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    expect(c.codes()).toContain("P1:squareoff_cancel_unproven");
+    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBe(sl); // still the protecting leg
+    invariants(c); // the guard still counts the stop (I7), it still protects (I1)
+    api.fill(sl, 2475); // it triggers before the exchange processes the cancel
+    await c.push(api.get(sl));
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "stop_loss" });
+    expect(sold()).toBe(10);
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    invariants(c);
+    c.kill();
+  });
+
+  it("TARGET cancel acked but pending → the stop is not even touched, no square-off; once the exchange cancels it the next round exits", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const { slOrderId, targetOrderId } = positionsRepo.getById(c.db, id)!;
+    api.cancelPending(pending(targetOrderId!));
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    expect(api.get(slOrderId!).status).toBe("open");
+    invariants(c);
+    api.cancelPending(null);
+    api.applyPendingCancels();
+    clock = ist("15:00") + 20_000;
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(1);
+    await fillSquareOff(c, 2501);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    expect(sold()).toBe(10);
+    invariants(c);
+    c.kill();
+  });
+
+  it("a PARTIAL stop fill after the ack: recorded, no exit while pending; after the cancel lands only the remaining 7 are sold", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const sl = positionsRepo.getById(c.db, id)!.slOrderId!;
+    api.cancelPending(pending(sl));
+    api.fill(sl, 2475, 3);
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    api.cancelPending(null);
+    api.applyPendingCancels(); // cancelled with 3 executed
+    clock = ist("15:00") + 20_000;
+    await c.watchdog.tick();
+    expect(squareOffs()[0]!.quantity).toBe(7);
+    await fillSquareOff(c, 2490);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    expect(row(c.db, id).pnl).toBeCloseTo(3 * -25 + 7 * -10, 6);
+    expect(sold()).toBe(10);
+    invariants(c);
+    c.kill();
+  });
+});
+
+describe("R3b review — M1 / M2: never naked while squaring", () => {
+  const rejectRoles = (roles: string[]) => (b: Record<string, unknown>) => typeof b.ordertag === "string" && roles.includes(parseOrdertag(b.ordertag)?.role ?? "");
+
+  it("M1: squaring with NO working exit and NO stop (the in-round re-arm also refused) → the supervisor treats it as naked and acts", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    api.rejectPlaces(rejectRoles(["Q", "S"]));
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBeNull();
+    expect(row(c.db, id).eod_state).toBe("squaring");
+    clock += 30_000;
+    await c.supervise();
+    // Not skipped: the supervisor tried to re-arm (refused again) and fell back to a flatten (never naked).
+    expect(c.codes()).toContain("P1:rearm_failed");
+    expect(api.orders.some((o) => roleOf(o) === "F")).toBe(true);
+    api.rejectPlaces(null);
+    c.kill();
+  });
+
+  it("M2 (scratch R-B): squareOffTime 15:09, the exit refused twice → at 15:10 (missed) the held position has a WORKING stop", async () => {
+    const c = new Core();
+    settingsRepo.update(c.db, { squareOffTime: "15:09" });
+    const id = await protectedPosition(c);
+    api.rejectPlaces(rejectRoles(["Q"]));
+    clock = ist("15:09");
+    await c.watchdog.tick();
+    clock = ist("15:09") + 30_000;
+    await c.watchdog.tick();
+    clock = ist("15:10");
+    await c.watchdog.tick();
+    expect(c.codes()).toContain("P1:squareoff_missed");
+    const p = positionsRepo.getById(c.db, id)!;
+    expect(p.slOrderId).not.toBeNull();
+    expect(api.get(p.slOrderId!).status).toBe("open");
+    expect(row(c.db, id).eod_state).toBe("gave_up");
+    api.rejectPlaces(null);
+    invariants(c);
+    c.kill();
+  });
+
+  it("M2: the missed branch re-arms EXPLICITLY when the in-round re-arm was refused (no reliance on the supervisor)", async () => {
+    const c = new Core();
+    settingsRepo.update(c.db, { squareOffTime: "15:09" });
+    const id = await protectedPosition(c);
+    api.rejectPlaces(rejectRoles(["Q", "S"]));
+    clock = ist("15:09");
+    await c.watchdog.tick();
+    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBeNull();
+    api.rejectPlaces(rejectRoles(["Q"])); // stops are accepted again
+    clock = ist("15:10");
+    await c.watchdog.tick();
+    const p = positionsRepo.getById(c.db, id)!;
+    expect(p.slOrderId).not.toBeNull();
+    expect(api.get(p.slOrderId!).status).toBe("open");
+    expect(squareOffs()).toHaveLength(0);
+    api.rejectPlaces(null);
+    invariants(c);
+    c.kill();
+  });
+});
+
+describe("R3b review — L1 / L7", () => {
+  it("L1: a live MIS row still open from YESTERDAY, flat at the broker this morning → booked eod (Angel's RMS), P&L null, P1 to check the price", async () => {
+    const c1 = new Core();
+    const id = await protectedPosition(c1);
+    c1.kill();
+    // Next trading day: yesterday's DAY orders and executions are gone from Angel's books.
+    api.orders.length = 0;
+    api.trades.length = 0;
+    clock = ist("09:20", "2026-12-01");
+    const c2 = new Core();
+    await c2.supervise();
+    clock += 30_000;
+    await c2.supervise();
+    expect(row(c2.db, id)).toMatchObject({ status: "closed", exit_reason: "eod", pnl: null });
+    expect(c2.codes()).toContain("P1:mis_overnight_eod_unpriced");
+    c2.kill();
+  });
+
+  it("L7: a square-off proven absent is NOT re-sent when only the trader's own CNC shares are held (the re-check filters by product)", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const manual = (side: "BUY" | "SELL", producttype: string, orderid: string): void => {
+      api.orders.push({
+        orderid, ordertag: undefined, tradingsymbol: "RELIANCE-EQ", symbolname: "RELIANCE", symboltoken: "2885", exchange: "NSE",
+        transactiontype: side, ordertype: "MARKET", variety: "NORMAL", producttype, quantity: 10, price: 0, triggerprice: 0, status: "open", filled: 0, avg: 0,
+      });
+      api.fill(orderid, 2505);
+    };
+    api.onPlaced(async (o) => {
+      if (roleOf(o) !== "Q") return;
+      api.orders.splice(api.orders.indexOf(o), 1); // never reached the exchange
+      manual("SELL", "INTRADAY", "M1"); // meanwhile the trader closed our MIS by hand …
+      manual("BUY", "DELIVERY", "M2"); // … and bought delivery shares
+    });
+    api.faultNextPlace("drop");
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    api.onPlaced(null);
+    expect(squareOffs()).toHaveLength(0); // no re-send: MIS is not held
+    expect(api.orders.filter((o) => o.transactiontype === "SELL" && o.producttype === "INTRADAY").reduce((n, o) => n + o.filled, 0)).toBe(10);
+    expect(auditRepo.getAll(c.db).some((r) => r.reason === "alert:P1:flatten_absent_not_resent")).toBe(true);
+    expect(positionsRepo.getById(c.db, id)!.slOrderId).toBeNull(); // no stop re-armed against a flat MIS
     c.kill();
   });
 });

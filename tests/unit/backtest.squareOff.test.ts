@@ -102,3 +102,30 @@ describe("engine — lastEntryTime is the EQUITY cut-off; futures keep futLastEn
     expect(runFut({ ...over, settings: { lastEntryTime: "15:00", futLastEntry: "14:55" } })).toEqual({ type: "SKIP", reason: "outside_hours" });
   });
 });
+
+describe("R3b review — L3: the backtest uses the SAME merged calendar as live (built-in + NSE_HOLIDAYS)", () => {
+  it("the futures CLI's default holidays include NSE_HOLIDAYS", async () => {
+    const { setNseCalendarForTests } = await import("../../src/util/calendar.ts");
+    const before = process.env.NSE_HOLIDAYS;
+    process.env.NSE_HOLIDAYS = "2027-03-22";
+    setNseCalendarForTests(null);
+    try {
+      const c = parseFuturesArgs(argMap(["--kind", "fut", "--symbols", "NIFTY1!", "--trades", "t", "--date", "2026-12-01", "--qty-unit", "lots"]));
+      expect(c.holidays).toContain("2027-03-22");
+      expect(c.holidays).toContain("2026-12-25");
+    } finally {
+      if (before === undefined) delete process.env.NSE_HOLIDAYS;
+      else process.env.NSE_HOLIDAYS = before;
+      setNseCalendarForTests(null);
+    }
+  });
+});
+
+describe("R3b review — L5: the futures CLI refuses a last entry after the square-off", () => {
+  it("--last-entry 15:12 with --square-off 15:10 → error", () => {
+    const base = ["--kind", "fut", "--symbols", "NIFTY1!", "--trades", "t", "--date", "2026-12-01", "--qty-unit", "lots"];
+    expect(() => parseFuturesArgs(argMap([...base, "--last-entry", "15:12", "--square-off", "15:10"]))).toThrow();
+    expect(parseFuturesArgs(argMap([...base, "--last-entry", "15:00", "--square-off", "15:10"])).settings.futLastEntry).toBe("15:00");
+  });
+});
+
