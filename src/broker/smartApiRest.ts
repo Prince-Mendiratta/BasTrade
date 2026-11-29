@@ -78,7 +78,19 @@ export class SmartApiRest {
       throw new BrokerError(`HTTP_${res.status}`, `SmartAPI ${path} failed: HTTP ${res.status}`);
     }
 
-    const envelope = (await res.json()) as SmartApiEnvelope<T>;
+    // v2 Batch A — a non-JSON body (e.g. an HTML/plain "Invalid Token" page when there is no
+    // session) or a null/non-object envelope is a typed BrokerError, not a raw SyntaxError /
+    // TypeError ("Failed to parse JSON", "null is not an object (evaluating 'envelope.status')").
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new BrokerError("INVALID_JSON", `SmartAPI ${path} returned a non-JSON body (HTTP ${res.status})`);
+    }
+    if (parsed === null || typeof parsed !== "object") {
+      throw new BrokerError("EMPTY_RESPONSE", `SmartAPI ${path} returned an empty/non-object envelope`);
+    }
+    const envelope = parsed as SmartApiEnvelope<T>;
     if (envelope.status !== true) {
       throw new BrokerError(
         envelope.errorcode || "UNKNOWN",

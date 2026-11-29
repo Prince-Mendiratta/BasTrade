@@ -22,6 +22,7 @@ import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
+import { startObservabilityMaintenance } from "./observability/maintenance.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -47,6 +48,19 @@ const wired = wireApp({
     url: config.angel.orderUpdateUrl,
     useOrderPoller: config.useOrderPoller,
   },
+  trace: {
+    flushIntervalMs: config.traceFlushIntervalMs,
+    maxBuffer: config.traceBufferMax,
+    feedTickSampleEvery: config.feedTickSampleEvery,
+  },
+});
+
+// v2 Batch A — clock health (boot + hourly) and trace retention (boot + daily). Fire-and-
+// forget: fails soft and never delays boot.
+const obsMaintenance = startObservabilityMaintenance({
+  tracer: wired.tracer,
+  retentionDays: config.traceRetentionDays,
+  clockIntervalMs: config.clockCheckIntervalMs,
 });
 
 /** Strip any current jwt/feedToken from a log string before printing (defence in depth). */
@@ -60,10 +74,17 @@ const log = getLogger();
 // Bring the DB view in line with the broker before serving traffic. Best-effort: if the broker
 // isn't reachable yet (no session), this throws and we log; the operator then logs in and the
 // next periodic reconciler run (future) or restart will catch up.
+// v2 Batch A — no session yet is a normal pre-login state (one info note); a real failure
+// (session present but the broker call failed) is logged as an error.
 try {
-  await wired.reconcileOnce();
+  const outcome = await wired.reconcileOnce();
+  if (outcome !== "ok") {
+    log.info("boot_reconciler_skipped", {
+      reason: outcome === "skipped_no_session" ? "no_session" : "stale_session",
+    });
+  }
 } catch (e) {
-  log.warn("boot_reconciler_skipped", { message: safeMsg(e) });
+  log.error("boot_reconciler_error", { message: safeMsg(e) });
 }
 
 // If a session was minted on a previous run (persisted in DB), bring the LTP feed up now using
@@ -118,8 +139,11 @@ log.info("boot_listening", { port: server.port });
 // square-off). The PaperBroker no-ops if it's not yet past trading_end.
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
-    await wired.reconcileOnce();
+    // v2 Batch A: a no-session pass now RETURNS "skipped_no_session" instead of throwing, so
+    // the paper EOD square-off below (which needs no Angel session) still runs pre-login.
+    const outcome = await wired.reconcileOnce();
     await wired.paper.runEodSquareOff(new Date());
+    return outcome;
   },
   intervalMs: config.reconcileIntervalMs,
 });
@@ -131,6 +155,9 @@ function shutdown(): void {
   poller?.stop();
   wired.shutdownOrderUpdates();
   reconcilerLoop.stop();
+  obsMaintenance.stop();
+  // v2 Batch A — final synchronous flush of buffered trace events before exit.
+  wired.tracer.stop();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

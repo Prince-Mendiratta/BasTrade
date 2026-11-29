@@ -69,7 +69,12 @@ CREATE TABLE IF NOT EXISTS positions (
   -- Batch B review: the flatten order placed when the mandatory stop could not be placed
   -- (exit_reason='protect_failed'). The reconciler settles the row's P&L from THIS order's fill,
   -- never from a look-alike order of another position. NULL = no flatten placed / legacy row.
-  flatten_order_id TEXT
+  flatten_order_id TEXT,
+  -- v2 Batch A: the ULID trace id of the alert that opened this position. Asynchronous events
+  -- (fills, protective orders, exits, reconciler repairs) find their trace through this row.
+  -- Index idx_positions_trace_id is created in db.ts INDEX_MIGRATIONS (after the column is
+  -- ensured on old DBs), NOT here — an index on a not-yet-migrated column would fail boot.
+  trace_id        TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -114,7 +119,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
   payload    TEXT,
   decision   TEXT,
   reason     TEXT,
-  latency_ms INTEGER                                -- webhook handler latency (only on the final row of a webhook lifecycle)
+  latency_ms INTEGER,                               -- webhook handler latency (only on the final row of a webhook lifecycle)
+  trace_id   TEXT                                   -- v2 Batch A: trace id of the flow that wrote the row (index in db.ts)
 );
 
 CREATE TABLE IF NOT EXISTS angel_session (
@@ -142,3 +148,23 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   filled_at     TEXT,
   mode_at_place TEXT NOT NULL DEFAULT 'paper'        -- always 'paper' (stored for clarity)
 );
+
+-- v2 Batch A: append-only high-resolution trace events. One row per stage mark. Written in
+-- batches off the hot path by src/observability/trace.ts; pruned after TRACE_RETENTION_DAYS.
+--   trace_id  ULID of the alert (or a fixed 'sys:*' id for feed/clock samples)
+--   seq       process-wide monotonic tie-breaker for events in the same microsecond
+--   ts_us     epoch microseconds (performance.timeOrigin + performance.now())
+--   dur_us    monotonic µs since the previous mark on the same handle, or a measured value
+--   attrs     small JSON attribute map (redacted)
+CREATE TABLE IF NOT EXISTS trace_events (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  trace_id TEXT    NOT NULL,
+  seq      INTEGER NOT NULL,
+  stage    TEXT    NOT NULL,
+  ts_us    INTEGER NOT NULL,
+  dur_us   INTEGER,
+  attrs    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trace_events_trace    ON trace_events(trace_id, ts_us, seq);
+CREATE INDEX IF NOT EXISTS idx_trace_events_stage_ts ON trace_events(stage, ts_us);
+CREATE INDEX IF NOT EXISTS idx_trace_events_ts       ON trace_events(ts_us);

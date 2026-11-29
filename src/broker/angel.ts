@@ -225,6 +225,12 @@ export class AngelBroker implements Broker {
     return this.ltpSource.getLtp(symbol);
   }
 
+  /** v2 Batch A — tick age from the warm feed, when the source exposes it. */
+  getLtpAgeUs(symbol: string): number | undefined {
+    const src = this.ltpSource as LtpSource & { getTickAgeUs?: (s: string) => number | undefined };
+    return src.getTickAgeUs?.(symbol);
+  }
+
   async listOpenPositions(): Promise<BrokerPosition[]> {
     const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {});
     if (!rows) return [];

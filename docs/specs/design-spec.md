@@ -96,7 +96,8 @@ Entry-only. Since v2 (Batch B) an alert opens **either** a long or a short. Mini
   "price":      {{close}},         // reference price for the band guard
   "barTime":    "{{time}}",        // signal bar time — the idempotency key component
   "action":     "BUY",             // BUY = open a LONG, SELL = open a SHORT (case-insensitive)
-  "strategyId": "chained-lr"       // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
+  "strategyId": "chained-lr",      // OPTIONAL (Phase 4 / Batch J.1) — string, [A-Za-z0-9_-]{1,32}
+  "firedAt":    "{{timenow}}"      // OPTIONAL (v2 Batch A) — when TradingView fired the alert
 }
 ```
 
@@ -129,6 +130,18 @@ Reports tab can group P&L per strategy. Validated at the webhook (length ≤ 32,
 Absent or empty → stored as `NULL` (rendered as "default" in reports). The idempotency key is
 UNCHANGED (still `symbol+action+barTime`); two strategies firing on the same symbol/bar is a
 configuration concern, not silently both run — the second is a `duplicate` skip.
+
+**`firedAt` (optional, v2 Batch A)** — TradingView's `{{timenow}}` placeholder: the time the alert
+fired, as an ISO-8601 UTC string (e.g. `"2026-05-23T04:30:00Z"`; an epoch-ms number is also accepted).
+The server records it on the alert's trace and derives `tv.delivery` = (our receipt time − `firedAt`),
+i.e. how long TradingView took to reach us. **`{{timenow}}` has only SECOND resolution** — it is
+truncated to the whole second, so `tv.delivery` is only accurate to about ±1 s (it can even read
+slightly negative). Use it to spot multi-second TradingView delays, never for sub-second tuning; our own
+stages are timed in microseconds. It is **metadata only**: the decision engine ignores it, it is not part
+of the idempotency key, and a missing or unparseable value is ignored (never rejected). Accepted shapes: an
+ISO-8601 string with an explicit zone (`Z` or `±hh:mm`), or a 13-digit epoch-ms number/string, at most 40
+characters. Anything else is flagged on the trace (`firedAtInvalid`) and not echoed. A computed delay beyond
+±1 hour is treated as a wrong clock or a replayed alert, and no `tv.delivery` is recorded.
 
 ## 6. Trading rules (locked) → where each lives
 
@@ -226,6 +239,7 @@ loudly) if the session is missing/expired or today's capital is unconfirmed.
   gate; kill-switch; idempotency on webhooks.
 - **Reliability**: persist all state; reconcile against Angel One on startup + periodically; graceful
   handling of missing session, partial fills, and rejected orders (logged + surfaced, never silently dropped).
+- **Observability (v2 Batch A)**: every alert gets a microsecond-resolution trace — see §18.
 
 ## 13. Build phasing (walking skeleton first)
 
@@ -298,3 +312,53 @@ mode (with a global override).
   `GET /api/reports/strategy` (per-group trades, wins, win rate, gross/net P&L, avg win/loss,
   drawdown). Both gated by the dashboard session cookie and both support `?format=csv` for
   spreadsheet export.
+
+## 18. Observability — per-alert tracing (v2 Batch A)
+
+**One trace per alert.** The webhook mints a sortable ULID trace id at receipt and returns it in the
+`x-trace-id` response header. The id is stamped on the position row (`positions.trace_id`), every audit
+row (`audit_log.trace_id`) and every log line (`traceId`) of the flow. Orders link to the trace through
+the position (entry/SL/target order ids), and every broker mark carries its `orderId`. Asynchronous events
+(fills, protective orders, exits, reconciler repairs) resume the trace by looking up the order's position.
+Propagation uses `AsyncLocalStorage` (`src/observability/traceContext.ts`), so call sites stay thin.
+
+**Clock.** Timestamps are epoch microseconds = `performance.timeOrigin + performance.now()`; durations
+come from the monotonic timer only. NTP health (`timedatectl show`, `chronyc tracking`) is checked at boot
+and hourly and recorded as `clock.health` on the `sys:clock` trace; it fails soft if the tools are missing.
+Because the tracer clock is anchored at process start, each check also records `driftUs` (wall clock minus
+tracer clock) and warns (`clock_drift`) above 5 ms: an NTP step after boot biases trace timestamps by that
+much until the next restart.
+
+**Stages.** Hot path: `webhook.received → webhook.parsed (+ tv.delivery) → audit.written →
+idempotency.claimed → session.gate → engine.inputs (+ ltp.tick_age) → decide.start → decide.end →
+broker.sent → broker.ack|broker.error → position.pending → webhook.response (+ webhook.total)`. `decide()`
+stays pure: the marks bracket it in the webhook. Broker marks sit at the `Broker.placeOrder(spec)` call
+sites in `orderManager.ts` (entry, stop, target, flatten) and carry the spec's `purpose`, order `side`,
+`positionSide`, `kind` and `mode`; `webhook.parsed` and every `position.*` mark carry `side` (LONG/SHORT),
+so a trace shows long vs short at a glance. Async: `order.update` (at socket-receipt time;
+`+ order.exchange_lag` when the payload has an exchange time, second resolution), `protect.sl.*`,
+`protect.target.*`, `position.opened`, `oco.cancel.*`, `position.closed`, `flatten.*`, `reconcile.repair`.
+The feed samples `feed.tick_lag` (receipt vs exchange stamp) every Nth tick onto `sys:feed`.
+`dur_us` is the monotonic time since the previous mark on the same handle, or for measure stages
+(`tv.delivery`, `ltp.tick_age`, `webhook.total`, `order.exchange_lag`, `feed.tick_lag`) the measured value.
+
+**Recording never blocks.** A mark is a clock read plus an array push. Events are batch-flushed into the
+append-only `trace_events` table (`trace_id, seq, stage, ts_us, dur_us, attrs`) by a timer, or by a
+deferred flush when the buffer fills; nothing is awaited on the webhook path. The buffer is bounded:
+overflow drops and counts events. SIGTERM flushes. Attrs are redacted at flush time; each event is
+serialised on its own, so one unserialisable value skips only that event (`badEvents`), and flush errors
+are logged as `trace_flush_error` at most once a minute. `mark()` never throws into the code it observes. Measured overhead:
+about 2 µs per alert (budget: well under 100 µs; enforced by `tests/integration/trace.overhead.test.ts`).
+
+**Read API** (core session auth): `GET /api/traces/:id` (ordered timeline with `sinceStartUs` /
+`sincePrevUs`, plus linked audit rows and the position), `GET /api/traces?limit=N` (recent alert traces with
+handler/decide/broker/to-fill/fill-to-protected durations and the outcome), and `GET /api/metrics?window=S`,
+which adds `traces.stages` (count/p50/p95/p99/max per stage, default 24 h, clamped 60 s–30 d),
+`traces.rows` / `traces.truncated` (at most 50 000 newest rows are read), `traces.recorder`
+(buffered/dropped/flushed/flushErrors/badEvents) and `clock`. By default the percentiles exclude `sys:*` traces and
+rejected alerts (`bad_secret`, `invalid_json`, `invalid_strategy_id`); `?include=system,rejected` opts in.
+
+**Retention and config.** `TRACE_RETENTION_DAYS` (30; pruned daily at 16:00 IST, and at boot only when
+boot is outside 09:00–16:00 IST), `TRACE_FLUSH_INTERVAL_MS`
+(250), `TRACE_BUFFER_MAX` (10 000), `FEED_TICK_SAMPLE_EVERY` (100; 0 disables), `CLOCK_CHECK_INTERVAL_MS`
+(3 600 000).

@@ -172,7 +172,8 @@ describe("WSOrderUpdates handshake + message mapping (G.2)", () => {
       filledshares: "10",
     });
     await waitFor(() => f.emitted.length >= 1);
-    expect(f.emitted[0]).toEqual({ orderId: "o-1", status: "FILLED", avgPrice: 2500.5 });
+    // v2 Batch A: the client stamps socket-receipt time (epoch µs) on every emitted update.
+    expect(f.emitted[0]).toEqual({ orderId: "o-1", status: "FILLED", avgPrice: 2500.5, receivedAtUs: expect.any(Number) });
   });
 
   it("maps CANCELLED and REJECTED statuses (no avgPrice)", async () => {
@@ -194,8 +195,8 @@ describe("WSOrderUpdates handshake + message mapping (G.2)", () => {
     server.pushJson({ orderid: "r-1", status: "rejected" });
     await waitFor(() => f.emitted.length >= 2);
     const byId = new Map(f.emitted.map((u) => [u.orderId, u]));
-    expect(byId.get("c-1")).toEqual({ orderId: "c-1", status: "CANCELLED" });
-    expect(byId.get("r-1")).toEqual({ orderId: "r-1", status: "REJECTED" });
+    expect(byId.get("c-1")).toEqual({ orderId: "c-1", status: "CANCELLED", receivedAtUs: expect.any(Number) });
+    expect(byId.get("r-1")).toEqual({ orderId: "r-1", status: "REJECTED", receivedAtUs: expect.any(Number) });
   });
 
   it("one-way guard: a duplicate FILLED for the same orderId is not re-emitted", async () => {
@@ -251,7 +252,7 @@ describe("WSOrderUpdates handshake + message mapping (G.2)", () => {
     server.pushJson({ orderid: "after-reconnect", status: "complete", averageprice: "20" });
     await waitFor(() => f.emitted.some((u) => u.orderId === "after-reconnect"), 3000);
     const after = f.emitted.find((u) => u.orderId === "after-reconnect");
-    expect(after).toEqual({ orderId: "after-reconnect", status: "FILLED", avgPrice: 20 });
+    expect(after).toEqual({ orderId: "after-reconnect", status: "FILLED", avgPrice: 20, receivedAtUs: expect.any(Number) });
   });
 });
 

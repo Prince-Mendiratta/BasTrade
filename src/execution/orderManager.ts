@@ -51,7 +51,7 @@
 // locks the symbol for both sides).
 
 import type { Database } from "bun:sqlite";
-import type { Broker, OrderId, OrderUpdate, PlacedOrder } from "../broker/types.ts";
+import type { Broker, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
 import type { OrderIntent } from "../engine/types.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
@@ -63,6 +63,8 @@ import {
   settingsRepo,
   auditRepo,
 } from "../store/repositories.ts";
+import { getTracer, nowUs, type TraceRecorder } from "../observability/trace.ts";
+import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
 
 /**
  * PaperBroker mints order ids prefixed with "paper-"; live brokers (Angel SmartAPI) use
@@ -90,6 +92,8 @@ export class OrderManager {
     private readonly now: () => Date = () => new Date(),
     /** Batch B — which broker order types to use. The ONLY place order types are chosen. */
     private readonly policy: OrderTypePolicy = CURRENT_ORDER_POLICY,
+    /** v2 Batch A — tracer used to resume an alert's trace on asynchronous order updates. */
+    private readonly tracer: TraceRecorder = getTracer(),
   ) {}
 
   /**
@@ -112,7 +116,15 @@ export class OrderManager {
       // Lazy: only a LIMIT-entry policy reads it (warm in-memory LTP; throws if cold).
       quote: () => this.broker.getLtp(intent.symbol),
     });
-    const { orderId: entryOrderId } = await this.broker.placeOrder(spec);
+    mark("broker.sent", specAttrs(spec));
+    let entryOrderId: OrderId;
+    try {
+      ({ orderId: entryOrderId } = await this.broker.placeOrder(spec));
+    } catch (e) {
+      mark("broker.error", { purpose: "entry", message: errMsg(e) });
+      throw e;
+    }
+    mark("broker.ack", { purpose: "entry", orderId: entryOrderId, side: spec.side, positionSide: side });
 
     // Persist the pending position FIRST so a crash between here and the fill leaves a
     // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
@@ -132,7 +144,10 @@ export class OrderManager {
       // (or null) means "default" bucket in the Reports tab.
       strategyId: intent.strategyId ?? null,
       side,
+      // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
+      traceId: currentTraceId(),
     });
+    mark("position.pending", { positionId, side, mode: spec.mode ?? null });
 
     return { entryOrderId, positionId };
   }
@@ -144,6 +159,30 @@ export class OrderManager {
    * longer track (already-handled, unknown) is a safe no-op — this keeps OCO idempotent.
    */
   async handleOrderUpdate(update: OrderUpdate): Promise<void> {
+    // v2 Batch A — resume the alert's trace via the position this order belongs to (any
+    // status, any leg), mark the update (at socket-receipt time when known), then run the
+    // existing handling inside that trace so marks, audit rows and logs all carry its id.
+    const link = positionsRepo.traceLinkForOrderId(this.db, update.orderId);
+    if (!link?.traceId) return this.applyOrderUpdate(update);
+    const trace = this.tracer.resume(link.traceId);
+    const rxUs = update.receivedAtUs ?? nowUs();
+    trace.markAt("order.update", rxUs, {
+      orderId: update.orderId,
+      status: update.status,
+      leg: link.leg,
+      positionSide: link.side,
+      positionId: link.positionId,
+      ...(update.exitReason !== undefined ? { exitReason: update.exitReason } : {}),
+      ...(update.avgPrice !== undefined ? { avgPrice: update.avgPrice } : {}),
+      ...(update.exchangeTimeMs !== undefined ? { exchangeTimeMs: update.exchangeTimeMs } : {}),
+    });
+    if (update.exchangeTimeMs !== undefined) {
+      trace.measure("order.exchange_lag", rxUs - update.exchangeTimeMs * 1000, { leg: link.leg });
+    }
+    return runWithTrace(trace, () => this.applyOrderUpdate(update));
+  }
+
+  private async applyOrderUpdate(update: OrderUpdate): Promise<void> {
     if (update.status !== "FILLED") return;
 
     // Is this the fill of a pending ENTRY order?
@@ -221,9 +260,14 @@ export class OrderManager {
     // 1. Mandatory stop-loss FIRST. If it fails, we must NOT leave a naked position → flatten.
     let sl: { orderId: OrderId; price: number };
     try {
-      const placed = await this.broker.placeOrder(this.policy.stop({ ...leg, level: slLevel }));
+      // The spec is built INSIDE the try (a policy throw must still take the flatten path);
+      // mark() never throws, so the sent-mark cannot trip it.
+      const slSpec = this.policy.stop({ ...leg, level: slLevel });
+      mark("protect.sl.sent", specAttrs(slSpec));
+      const placed = await this.broker.placeOrder(slSpec);
       sl = { orderId: placed.orderId, price: heldStopPrice(placed, slLevel) };
     } catch (e) {
+      mark("protect.sl.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -234,14 +278,19 @@ export class OrderManager {
       await this.flatten(pos, fillPrice, "stop_loss_place_failed");
       return;
     }
+    // Outside the try: nothing but a failed placeStopLoss may take the flatten path.
+    mark("protect.sl.ack", { orderId: sl.orderId, price: sl.price, positionSide: pos.side });
 
     // 2. Target. If it fails, the position is STILL protected by its SL → keep it open and
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number } | null = null;
     try {
-      const placed = await this.broker.placeOrder(this.policy.target({ ...leg, level: targetLevel }));
+      const targetSpec = this.policy.target({ ...leg, level: targetLevel });
+      mark("protect.target.sent", specAttrs(targetSpec));
+      const placed = await this.broker.placeOrder(targetSpec);
       target = { orderId: placed.orderId, price: heldTargetPrice(placed, targetLevel) };
     } catch (e) {
+      mark("protect.target.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -251,6 +300,8 @@ export class OrderManager {
       );
       // target stays null → open WITH sl, no target.
     }
+    // Outside the try: a tracing problem must not be mistaken for a failed target.
+    if (target) mark("protect.target.ack", { orderId: target.orderId, price: target.price, positionSide: pos.side });
 
     // 3. Atomic DB commit (C2): promote pending → open + bump deployedCapital/tradesCount.
     const openedAt = this.now();
@@ -288,6 +339,7 @@ export class OrderManager {
         });
       }
     })();
+    mark("position.opened", { positionId, side: pos.side, mode, entryPrice: fillPrice, slOrderId, targetOrderId });
   }
 
   /**
@@ -328,10 +380,13 @@ export class OrderManager {
     // 1. OCO: cancel the sibling protective order (NETWORK — kept OUTSIDE the tx; idempotent,
     //    best-effort). Guard the race where the sibling is already gone (also-filled/cancelled).
     if (siblingOrderId) {
+      mark("oco.cancel.sent", { orderId: siblingOrderId });
       try {
         await this.broker.cancelOrder(siblingOrderId);
-      } catch {
+        mark("oco.cancel.ack", { orderId: siblingOrderId });
+      } catch (e) {
         // sibling already terminal — nothing to do; the DB close below is the source of truth.
+        mark("oco.cancel.error", { orderId: siblingOrderId, message: errMsg(e) });
       }
     }
 
@@ -382,6 +437,7 @@ export class OrderManager {
         lockoutRepo.add(this.db, today, symbol);
       }
     })();
+    mark("position.closed", { positionId, side: pos.side, mode: pos.mode, exitReason, exitPrice: exitFill, pnl });
   }
 
   /**
@@ -396,18 +452,19 @@ export class OrderManager {
     const closedAt = this.now();
     let flattenOrderId: OrderId | null = null;
     try {
-      const placed = await this.broker.placeOrder(
-        this.policy.flatten({
-          symbol: pos.symbol,
-          qty: pos.qty,
-          product: pos.product,
-          positionSide: pos.side,
-          mode: pos.mode, // the position's lane, never a fresh lookup
-          ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
-        }),
-      );
+      const flattenSpec = this.policy.flatten({
+        symbol: pos.symbol,
+        qty: pos.qty,
+        product: pos.product,
+        positionSide: pos.side,
+        mode: pos.mode, // the position's lane, never a fresh lookup
+        ...(fillPrice > 0 ? { refPrice: fillPrice } : {}),
+      });
+      mark("flatten.sent", { ...specAttrs(flattenSpec), why });
+      const placed = await this.broker.placeOrder(flattenSpec);
       flattenOrderId = placed.orderId;
     } catch (e) {
+      mark("flatten.error", { message: errMsg(e) });
       auditRepo.append(
         this.db,
         "error",
@@ -416,6 +473,7 @@ export class OrderManager {
         `flatten_sell_failed: ${errMsg(e)}`,
       );
     }
+    if (flattenOrderId !== null) mark("flatten.ack", { orderId: flattenOrderId, positionSide: pos.side });
     // Record the position closed (protect_failed) regardless of the SELL outcome so it never
     // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
     // Persist the flatten order id so the reconciler settles THIS row from THIS order's fill.
@@ -427,6 +485,7 @@ export class OrderManager {
       "FLATTEN",
       "protect_failed",
     );
+    mark("position.closed", { positionId: pos.id, side: pos.side, mode: pos.mode, exitReason: "protect_failed", why });
   }
 
   /**
@@ -462,6 +521,25 @@ function heldStopPrice(placed: PlacedOrder, rawLevel: number): number {
 /** The target level the broker HOLDS: the limit for a limit order; else trigger; else raw. */
 function heldTargetPrice(placed: PlacedOrder, rawLevel: number): number {
   return placed.limitPrice ?? placed.triggerPrice ?? rawLevel;
+}
+
+/**
+ * v2 Batch A — the trace attrs of a broker order: what it is for, which way it trades, which
+ * way the position faces, its order kind and its routing lane.
+ */
+function specAttrs(spec: OrderSpec): Record<string, unknown> {
+  return {
+    purpose: spec.purpose,
+    symbol: spec.symbol,
+    qty: spec.qty,
+    product: spec.product,
+    side: spec.side,
+    positionSide: spec.positionSide,
+    kind: spec.kind,
+    mode: spec.mode ?? null,
+    ...(spec.triggerPrice !== undefined ? { trigger: spec.triggerPrice } : {}),
+    ...(spec.limitPrice !== undefined ? { limit: spec.limitPrice } : {}),
+  };
 }
 
 /** Compact error message for an audit reason string. */

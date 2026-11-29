@@ -63,6 +63,9 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "symbols", column: "allow_short", def: "INTEGER NOT NULL DEFAULT 0" },
   // Batch B review — the protect_failed row's own flatten order (settlement by id).
   { table: "positions", column: "flatten_order_id", def: "TEXT" },
+  // v2 Batch A — trace id linkage (positions → async events; audit rows → their flow).
+  { table: "positions", column: "trace_id", def: "TEXT" },
+  { table: "audit_log", column: "trace_id", def: "TEXT" },
 ];
 
 /**
@@ -76,6 +79,9 @@ const INDEX_MIGRATIONS: string[] = [
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
+  // v2 Batch A — trace lookups (trace view joins its position + audit rows by trace id).
+  "CREATE INDEX IF NOT EXISTS idx_positions_trace_id ON positions(trace_id) WHERE trace_id IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS idx_audit_log_trace_id ON audit_log(trace_id) WHERE trace_id IS NOT NULL",
 ];
 
 function migrate(db: Database): void {

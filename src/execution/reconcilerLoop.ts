@@ -19,12 +19,26 @@ import { getMetrics } from "../observability/metrics.ts";
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
+/**
+ * v2 Batch A — what one reconcile pass did. Both skips are normal pre-login states, not errors:
+ *   "skipped_no_session"    — no angel_session row at all (a DB that has never logged in);
+ *   "skipped_stale_session" — the row was minted on an earlier IST day (its JWT is dead; the
+ *                             morning login has not happened yet).
+ * A plain `void` return (legacy / tests) counts as "ok".
+ */
+export type ReconcileOutcome = "ok" | "skipped_no_session" | "skipped_stale_session";
+
+const SKIP_REASON: Partial<Record<ReconcileOutcome, string>> = {
+  skipped_no_session: "no_session",
+  skipped_stale_session: "stale_session",
+};
+
 export interface ReconcilerLoopDeps {
   /**
    * One iteration of the reconcile. Production wires this to bootstrap's
    * `wired.reconcileOnce`; tests pass a fake that counts/throws.
    */
-  reconcileOnce: () => Promise<void>;
+  reconcileOnce: () => Promise<ReconcileOutcome | void>;
   intervalMs?: number;
   /** Handler called when reconcileOnce throws. Defaults to console.error. */
   onError?: (e: unknown) => void;
@@ -40,6 +54,8 @@ export class ReconcilerLoop {
   private readonly onError: (e: unknown) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /** True while in a no-session stretch whose single info note has already been logged. */
+  private noSessionNoted = false;
 
   constructor(private readonly deps: ReconcilerLoopDeps) {
     this.intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
@@ -83,7 +99,17 @@ export class ReconcilerLoop {
   private async tick(): Promise<void> {
     this.running = true;
     try {
-      await this.deps.reconcileOnce();
+      const outcome = await this.deps.reconcileOnce();
+      const skipReason = outcome ? SKIP_REASON[outcome] : undefined;
+      if (skipReason) {
+        // One quiet info note per no-session stretch — not every 5 minutes, never an error.
+        if (!this.noSessionNoted) {
+          getLogger().info("reconciler_skipped", { reason: skipReason });
+          this.noSessionNoted = true;
+        }
+        return;
+      }
+      this.noSessionNoted = false;
       getMetrics().markReconciled();
     } catch (e) {
       this.onError(e);

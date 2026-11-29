@@ -40,12 +40,30 @@ import {
   auditRepo,
   type ExitReason,
 } from "../store/repositories.ts";
+import { getTracer, type TraceRecorder, type TraceAttrs } from "../observability/trace.ts";
+import { runWithTrace } from "../observability/traceContext.ts";
 
 export interface ReconcileDeps {
   broker: Broker;
   db: Database;
   /** Injected clock so the EOD-vs-manual reason is deterministic in tests. */
   now: () => Date;
+  /** v2 Batch A — repairs are marked on the repaired position's trace. Defaults to the global. */
+  tracer?: TraceRecorder;
+}
+
+/**
+ * v2 Batch A — mark `reconcile.repair` on the row's trace (if it has one) and run `audit`
+ * inside that trace so the repair's audit row carries the trace id too.
+ */
+function traced(tracer: TraceRecorder, traceId: string | null, attrs: TraceAttrs, audit: () => void): void {
+  if (!traceId) {
+    audit();
+    return;
+  }
+  const t = tracer.resume(traceId);
+  t.mark("reconcile.repair", attrs);
+  runWithTrace(t, audit);
 }
 
 /** Internal row shape for the open/pending sweep — only the fields the reconciler needs. */
@@ -59,6 +77,7 @@ interface OpenRow {
   target_order_id: string | null;
   opened_at: string | null;
   status: "open" | "pending";
+  trace_id: string | null;
 }
 
 interface ProtectFailedRow {
@@ -69,6 +88,7 @@ interface ProtectFailedRow {
   entry_order_id: string | null;
   side: string;
   flatten_order_id: string | null;
+  trace_id: string | null;
 }
 
 /**
@@ -78,6 +98,7 @@ interface ProtectFailedRow {
  */
 export async function reconcile(deps: ReconcileDeps): Promise<void> {
   const { broker, db, now } = deps;
+  const tracer = deps.tracer ?? getTracer();
 
   // Pull the broker snapshot once. listOrders is rate-limited (1/s) — we use it 0-1 times here.
   // listOpenPositions is informational for now (the order-book is enough to decide whether a
@@ -101,15 +122,15 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
   // against the live day_state lane. Do NOT remove this predicate.
   const liveRows = db
     .query<OpenRow, []>(
-      "SELECT id, symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, opened_at, status FROM positions WHERE status IN ('open','pending') AND mode='live'",
+      "SELECT id, symbol, qty, entry_price, entry_order_id, sl_order_id, target_order_id, opened_at, status, trace_id FROM positions WHERE status IN ('open','pending') AND mode='live'",
     )
     .all();
 
   for (const row of liveRows) {
     if (row.status === "open") {
-      reconcileOpen(db, byOrderId, row, today, isAfterClose);
+      reconcileOpen(db, byOrderId, row, today, isAfterClose, tracer);
     } else {
-      reconcilePending(db, byOrderId, row, today);
+      reconcilePending(db, byOrderId, row, today, tracer);
     }
   }
 
@@ -121,7 +142,7 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
   // Do NOT remove this predicate.
   const unsettled = db
     .query<ProtectFailedRow, []>(
-      "SELECT id, symbol, qty, entry_price, entry_order_id, side, flatten_order_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL AND mode='live'",
+      "SELECT id, symbol, qty, entry_price, entry_order_id, side, flatten_order_id, trace_id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL AND mode='live'",
     )
     .all();
 
@@ -129,7 +150,7 @@ export async function reconcile(deps: ReconcileDeps): Promise<void> {
     // Every order id ANY positions row owns — the legacy fallback must never pick one of these.
     const tracked = trackedOrderIds(db);
     for (const row of unsettled) {
-      settleProtectFailed(db, brokerOrders, byOrderId, tracked, row, today, settings.maxDailyLoss);
+      settleProtectFailed(db, brokerOrders, byOrderId, tracked, row, today, settings.maxDailyLoss, tracer);
     }
   }
 }
@@ -146,6 +167,7 @@ function reconcileOpen(
   row: OpenRow,
   today: string,
   isAfterClose: boolean,
+  tracer: TraceRecorder,
 ): void {
   const stillLive = [row.entry_order_id, row.sl_order_id, row.target_order_id].some((id) => {
     if (!id) return false;
@@ -171,12 +193,14 @@ function reconcileOpen(
     }
   })();
 
-  auditRepo.append(
-    db,
-    "order",
-    JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
-    "RECONCILE",
-    `open_gone_from_broker:${exitReason}`,
+  traced(tracer, row.trace_id, { positionId: row.id, kind: "open_gone_from_broker", exitReason }, () =>
+    auditRepo.append(
+      db,
+      "order",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
+      "RECONCILE",
+      `open_gone_from_broker:${exitReason}`,
+    ),
   );
 }
 
@@ -191,6 +215,7 @@ function reconcilePending(
   byOrderId: Map<string, BrokerOrder>,
   row: OpenRow,
   today: string,
+  tracer: TraceRecorder,
 ): void {
   if (!row.entry_order_id) {
     // A pending row with no entry order id is a corrupt write — shout and skip.
@@ -218,12 +243,14 @@ function reconcilePending(
     dayStateRepo.ensureToday(db, today);
   })();
 
-  auditRepo.append(
-    db,
-    "order",
-    JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
-    "RECONCILE",
-    `pending_gone_from_broker:${exitReason}`,
+  traced(tracer, row.trace_id, { positionId: row.id, kind: "pending_gone_from_broker", exitReason }, () =>
+    auditRepo.append(
+      db,
+      "order",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol, qty: row.qty, exitReason }),
+      "RECONCILE",
+      `pending_gone_from_broker:${exitReason}`,
+    ),
   );
 }
 
@@ -260,6 +287,7 @@ function settleProtectFailed(
   row: ProtectFailedRow,
   today: string,
   maxDailyLoss: number,
+  tracer: TraceRecorder,
 ): void {
   if (row.entry_price === null) {
     auditRepo.append(
@@ -312,12 +340,14 @@ function settleProtectFailed(
     dayStateRepo.update(db, today, { realizedPnl: newRealizedPnl, halted });
   })();
 
-  auditRepo.append(
-    db,
-    "order",
-    JSON.stringify({ positionId: row.id, symbol: row.symbol, pnl, exitFill: sellFill.avgPrice }),
-    "RECONCILE",
-    "protect_failed_settled",
+  traced(tracer, row.trace_id, { positionId: row.id, kind: "protect_failed_settled", pnl }, () =>
+    auditRepo.append(
+      db,
+      "order",
+      JSON.stringify({ positionId: row.id, symbol: row.symbol, pnl, exitFill: sellFill.avgPrice }),
+      "RECONCILE",
+      "protect_failed_settled",
+    ),
   );
 }
 

@@ -1,6 +1,16 @@
 // Loads configuration from the environment. Bun auto-loads `.env`.
 // Secrets live here only; never hard-code them elsewhere.
 
+/**
+ * Parse a numeric env value; blank / non-numeric / below `min` → `fallback`. Keeps a typo in
+ * an observability knob from turning into NaN timers or a zero-day retention.
+ */
+export function numberFromEnv(raw: string | undefined, fallback: number, min: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
   dbPath: process.env.DB_PATH ?? "./data/bastrade.db",
@@ -38,4 +48,15 @@ export const config = {
    * for getOrderBook. Env-overridable so the operator can crank it up during go-live.
    */
   reconcileIntervalMs: Number(process.env.RECONCILE_INTERVAL_MS ?? 5 * 60 * 1000),
+  // ── v2 Batch A — observability ──────────────────────────────────────────────────
+  /** Keep detailed trace events this many days; pruned once a day. */
+  traceRetentionDays: numberFromEnv(process.env.TRACE_RETENTION_DAYS, 30, 1),
+  /** Trace buffer → SQLite flush cadence (ms). */
+  traceFlushIntervalMs: numberFromEnv(process.env.TRACE_FLUSH_INTERVAL_MS, 250, 10),
+  /** Max buffered trace events before new ones are dropped (and counted). */
+  traceBufferMax: numberFromEnv(process.env.TRACE_BUFFER_MAX, 10_000, 100),
+  /** Record feed tick lag for every Nth LTP tick (0 disables). */
+  feedTickSampleEvery: numberFromEnv(process.env.FEED_TICK_SAMPLE_EVERY, 100, 0),
+  /** NTP sync/offset check cadence (ms). Default hourly. */
+  clockCheckIntervalMs: numberFromEnv(process.env.CLOCK_CHECK_INTERVAL_MS, 3_600_000, 60_000),
 } as const;

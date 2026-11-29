@@ -24,10 +24,12 @@ import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
+import type { ReconcileOutcome } from "./execution/reconcilerLoop.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
 import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
 import type { AngelSession } from "./store/repositories.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
+import { TraceRecorder } from "./observability/trace.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -67,6 +69,12 @@ export interface WireConfig {
     /** When true, the session route does NOT start the push client (poller fallback active). */
     useOrderPoller?: boolean;
   };
+  /** v2 Batch A — tracer tuning (defaults: 250 ms flush, 10 000-event buffer, 1-in-100 ticks). */
+  trace?: {
+    flushIntervalMs?: number;
+    maxBuffer?: number;
+    feedTickSampleEvery?: number;
+  };
 }
 
 export interface WiredApp {
@@ -102,9 +110,15 @@ export interface WiredApp {
   shutdownOrderUpdates: () => void;
   /**
    * Run the startup reconciler (Task 1.11). Production calls this before serving traffic.
-   * Tests can omit it.
+   * Tests can omit it. v2 Batch A: with no Angel session there is nothing to reconcile
+   * against, so it returns "skipped_no_session" without calling the broker.
    */
-  reconcileOnce: () => Promise<void>;
+  reconcileOnce: () => Promise<ReconcileOutcome>;
+  /**
+   * v2 Batch A — the db-backed trace recorder (already started). The caller stops it on
+   * shutdown (final flush) and runs retention/clock maintenance against it.
+   */
+  tracer: TraceRecorder;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -138,6 +152,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
   const db = openDb(cfg.dbPath);
   // A brand-new prod DB boots ready: ensure the singleton settings row exists with safe defaults.
   settingsRepo.ensureDefault(db);
+
+  // v2 Batch A — one batch-flushing recorder for the whole process. Session tokens are
+  // scrubbed from serialised attrs at flush time (defence in depth).
+  const tracer = new TraceRecorder({
+    db,
+    ...(cfg.trace?.flushIntervalMs !== undefined ? { flushIntervalMs: cfg.trace.flushIntervalMs } : {}),
+    ...(cfg.trace?.maxBuffer !== undefined ? { maxBuffer: cfg.trace.maxBuffer } : {}),
+    tokens: () => angelSessionRepo.get(db) ?? null,
+  });
+  tracer.start();
 
   // SmartApiRest: jwt is read from the persisted session row on every call (lazy). Before
   // POST /api/session it returns "" — every authed call then fails with a typed BrokerError,
@@ -186,6 +210,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
       clientCode: cfg.angel.clientCode,
       feedToken: session.feedToken,
       subscriptions,
+      tracer,
+      ...(cfg.trace?.feedTickSampleEvery !== undefined ? { tickSampleEvery: cfg.trace.feedTickSampleEvery } : {}),
     });
     await feed.connect();
     live.setLtpSource(feed);
@@ -252,6 +278,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     totpProvider: () => totp(cfg.angel.totpSecret),
     sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
     auth: cfg.auth,
+    tracer,
     // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
@@ -276,8 +303,27 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // book). Paper rows live in our own paper_orders table and never need broker-side
     // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
     // open paper MIS at trading_end — done in src/index.ts, not here.)
-    reconcileOnce: () => reconcile({ broker: live, db, now }),
+    reconcileOnce: async (): Promise<ReconcileOutcome> => {
+      const session = angelSessionRepo.get(db);
+      if (!session) return "skipped_no_session";
+      // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
+      // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
+      // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
+      if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
+      await reconcile({ broker: live, db, now, tracer });
+      return "ok";
+    },
+    tracer,
   };
+}
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const istDate = (ms: number): string => new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+
+/** True iff ISO `generatedAt` falls on the same IST calendar date as `now`. Unparseable → false. */
+function isTodayIst(generatedAt: string, now: Date): boolean {
+  const t = Date.parse(generatedAt);
+  return Number.isFinite(t) && istDate(t) === istDate(now.getTime());
 }
 
 /**

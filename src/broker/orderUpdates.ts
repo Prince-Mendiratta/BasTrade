@@ -35,6 +35,7 @@
 
 import WebSocket from "ws";
 import type { OrderUpdate, OrderUpdateStatus, OrderId } from "./types.ts";
+import { nowUs } from "../observability/trace.ts";
 
 const DEFAULT_URL = "wss://tns.angelone.in/smart-order-update";
 const DEFAULT_RECONNECT_MS = 1_000;
@@ -162,13 +163,14 @@ export class WSOrderUpdates {
     });
 
     ws.on("message", (data: WebSocket.RawData) => {
+      const rxUs = nowUs(); // v2 Batch A — socket receipt time, before any parsing
       const raw = data.toString("utf8");
       this.resetStaleTimer();
       this.onEvent({ type: "message", raw });
       if (this.debug) {
         process.stderr.write(`[orderUpdates] raw: ${raw}\n`);
       }
-      this.handleMessage(raw);
+      this.handleMessage(raw, rxUs);
     });
 
     ws.on("error", (err) => {
@@ -223,7 +225,7 @@ export class WSOrderUpdates {
     }
   }
 
-  private async handleMessage(raw: string): Promise<void> {
+  private async handleMessage(raw: string, rxUs?: number): Promise<void> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -239,6 +241,7 @@ export class WSOrderUpdates {
     // log clean and matches OrderPoller's behaviour.)
     if (this.terminal.has(update.orderId)) return;
     this.terminal.add(update.orderId);
+    if (rxUs !== undefined) update.receivedAtUs = rxUs;
 
     try {
       await this.deps.broker.emitOrderUpdate(update);
@@ -284,7 +287,42 @@ export function mapOrderUpdate(raw: unknown): OrderUpdate | null {
       update.avgPrice = avg;
     }
   }
+
+  // v2 Batch A — exchange timestamp (observability only). Prefer the exchange's own
+  // order-update time; fall back to exchtime. Absent / unparseable → no field.
+  const exch =
+    parseExchangeTime(r.exchorderupdatetime) ?? parseExchangeTime(r.exchtime) ?? parseExchangeTime(r.exchangeTime);
+  if (exch !== undefined) update.exchangeTimeMs = exch;
   return update;
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+};
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const SMARTAPI_TIME_RE = /^(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{1,2}):(\d{2}):(\d{2})$/;
+
+/**
+ * v2 Batch A — parse a broker exchange timestamp to epoch ms. Accepts SmartAPI's IST
+ * wall-clock "DD-Mon-YYYY HH:mm:ss" (second resolution), ISO-8601 strings, and epoch-ms
+ * numbers / numeric strings. Returns undefined for anything else (never throws).
+ */
+export function parseExchangeTime(raw: unknown): number | undefined {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+  if (typeof raw !== "string") return undefined;
+  const s = raw.trim();
+  if (s === "") return undefined;
+  if (/^\d{12,}$/.test(s)) return Number(s);
+  const m = SMARTAPI_TIME_RE.exec(s);
+  if (m) {
+    const month = MONTHS[m[2]!.toLowerCase()];
+    if (month === undefined) return undefined;
+    const utc = Date.UTC(Number(m[3]), month, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+    return utc - IST_OFFSET_MS;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(s)) return undefined;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : undefined;
 }
 
 /** Map SmartAPI's free-form orderstatus string to a normalised wire status. */

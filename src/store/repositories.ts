@@ -10,6 +10,7 @@
 // call sites terse (`symbolsRepo.get(db, sym)`) without per-request construction.
 
 import type { Database } from "bun:sqlite";
+import { currentTraceId } from "../observability/traceContext.ts";
 import type {
   SymbolConfig,
   Settings,
@@ -70,6 +71,7 @@ interface PositionRow {
   strategy_id: string | null;
   side: string;
   flatten_order_id: string | null;
+  trace_id?: string | null;
 }
 
 interface DayStateRow {
@@ -92,6 +94,8 @@ export interface AuditRow {
   payload: string | null;
   decision: string | null;
   reason: string | null;
+  /** v2 Batch A — trace id of the flow that wrote the row (null outside a trace / old rows). */
+  trace_id?: string | null;
 }
 
 interface AngelSessionRow {
@@ -335,6 +339,17 @@ export interface InsertPendingInput {
   strategyId?: string | null;
   /** Batch B — LONG (entered with a BUY) or SHORT (entered with a SELL). Defaults to 'LONG'. */
   side?: PositionSide;
+  /** v2 Batch A — trace id of the alert that placed the entry (null outside a trace). */
+  traceId?: string | null;
+}
+
+/** v2 Batch A — which leg of a position an order id is, and that position's trace. */
+export interface OrderTraceLink {
+  positionId: number;
+  traceId: string | null;
+  leg: "entry" | "sl" | "target" | "flatten";
+  /** Batch B — which way the position faces. */
+  side: PositionSide;
 }
 
 /**
@@ -459,10 +474,11 @@ export const positionsRepo = {
     const mode = p.mode ?? "live";
     const strategyId = p.strategyId ?? null;
     const side = p.side ?? "LONG";
+    const traceId = p.traceId ?? null;
     db.query(
-      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, side);
+      `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+    ).run(p.symbol, p.qty, p.product, p.entryOrderId, p.slPct, p.targetPct, mode, strategyId, side, traceId);
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
   },
@@ -487,6 +503,46 @@ export const positionsRepo = {
       p.openedAt.toISOString(),
       id,
     );
+  },
+
+  /**
+   * v2 Batch A — map an order id (entry / SL / target, any status) to its position's trace id
+   * and leg, so an asynchronous order update can resume the alert's trace. Index-backed by
+   * the three order-id unique indexes.
+   */
+  traceLinkForOrderId(db: Database, orderId: string): OrderTraceLink | undefined {
+    type Row = {
+      id: number;
+      trace_id: string | null;
+      entry_order_id: string | null;
+      sl_order_id: string | null;
+      target_order_id: string | null;
+      side: string;
+    };
+    const cols = "id, trace_id, entry_order_id, sl_order_id, target_order_id, side";
+    // Index-backed (the three order-id unique indexes). flatten_order_id has no index, so it
+    // is a separate fallback query — OR-ing it in would turn every lookup into a table scan.
+    const row =
+      db
+        .query<Row, [string, string, string]>(
+          `SELECT ${cols} FROM positions
+            WHERE entry_order_id = ? OR sl_order_id = ? OR target_order_id = ?
+            ORDER BY id DESC LIMIT 1`,
+        )
+        .get(orderId, orderId, orderId) ??
+      db
+        .query<Row, [string]>(`SELECT ${cols} FROM positions WHERE flatten_order_id = ? ORDER BY id DESC LIMIT 1`)
+        .get(orderId);
+    if (!row) return undefined;
+    const leg =
+      row.entry_order_id === orderId
+        ? "entry"
+        : row.sl_order_id === orderId
+          ? "sl"
+          : row.target_order_id === orderId
+            ? "target"
+            : "flatten";
+    return { positionId: row.id, traceId: row.trace_id, leg, side: row.side === "SHORT" ? "SHORT" : "LONG" };
   },
 
   /** Find a position by its entry order id (any status). Used by the entry-fill handler. */
@@ -1064,9 +1120,10 @@ export const auditRepo = {
     const latency = latencyMs === null || !Number.isFinite(latencyMs)
       ? null
       : Math.max(0, Math.round(latencyMs));
+    // v2 Batch A — stamp the active trace id (AsyncLocalStorage; null outside a trace).
     db.query(
-      "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(new Date().toISOString(), type, payload, decision, reason, latency);
+      "INSERT INTO audit_log (ts, type, payload, decision, reason, latency_ms, trace_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(new Date().toISOString(), type, payload, decision, reason, latency, currentTraceId());
   },
 
   getAll(db: Database): AuditRow[] {
