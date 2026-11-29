@@ -123,6 +123,8 @@ export const HELD_SQL =
   "p.qty - COALESCE((SELECT SUM(COALESCE(o.filled_qty, 0)) FROM orders o WHERE o.position_id = p.id AND o.role IN ('S','T','F','Q')), 0)";
 const DEFAULT_GRACE_MS = 30_000;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+/** R1 final (G1b) — how long after a supervisor 'manual' close the row may be re-opened. */
+const REOPEN_WINDOW_MS = 30 * 60_000;
 
 interface Snapshot {
   lane: PositionMode;
@@ -459,6 +461,22 @@ export class PositionSupervisor {
           if (!firstSeen) positionsRepo.setFlatSeen(this.db, id, s.at);
           continue;
         }
+        // R1 final (G1) — a READABLE trade book whose net in the symbol today still accounts for
+        // this row's held qty contradicts the flat position book: the position book is wrong (a
+        // glitch / data:null). Never cancel the legs nor close the row; P1, re-paged every
+        // NAKED_MAX_MS. (The blind ~5-min cancel below is only for an unreadable / ambiguous book.)
+        if (s.tradesReadable && expected > 0) {
+          const sign = pos.side === "SHORT" ? -1 : 1;
+          const tradeHeld = sign * this.tradeNet(s, pos.symbol) - this.openQty(s.lane, pos.symbol, pos.side, id);
+          if (tradeHeld >= expected) {
+            const forMs = s.at.getTime() - Date.parse(firstSeen);
+            const bucket = Math.floor(forMs / this.nakedMaxMs);
+            this.alertOnce(`position_book_contradicted:${id}:${firstSeen}:${bucket}`, "P1", "position_book_contradicted", {
+              positionId: id, symbol: pos.symbol, expected, tradeHeld, positionNet: this.positionNet(s, pos.symbol), forMs,
+            });
+            continue;
+          }
+        }
         const legsWorking = [sl, tg].some((o) => !!o && o.status === "open");
         const exitTrade = this.exitPriceFromTrades(s, now);
         // N2 — the trade book's NET (ours + untracked, today) agreeing with the net position book
@@ -737,6 +755,8 @@ export class PositionSupervisor {
         }
         continue;
       }
+      // R1 final nit — one of OUR orders, untagged only because the book does not echo tags.
+      if (this.trackedOrderIds().has(o.orderId)) continue;
       // Not ours: a manual order. Alert once per order, never touch it.
       this.alertOnce(`manual_order:${o.orderId}`, "P2", "manual_order", { orderId: o.orderId, symbol: o.symbol, side: o.side, qty: o.qty });
     }
@@ -822,6 +842,8 @@ export class PositionSupervisor {
       const excess = g.qty - explained;
       if (excess <= 0) continue;
       const orphan: OrphanPosition = { ...g, qty: excess };
+      // R1 final (G1b) — our own just-closed row first: never leave it to the alert-only policy.
+      if (this.canAct(s) && (await this.reopenJustClosed(s, g, excess))) continue;
       this.report.orphanPositions += 1;
       this.alertOnce(`orphan_position:${g.symbol}:${g.side}:${this.today()}`, "P1", "orphan_position", { ...orphan });
       const action = this.orphanPolicy(orphan);
@@ -842,6 +864,36 @@ export class PositionSupervisor {
       const cfg = symbolsRepo.get(this.db, g.symbol);
       await this.mgr.protectOrphan(orphan, ltp, { slPct: cfg?.slPct ?? 1, targetPct: cfg?.targetPct ?? 2 });
     }
+  }
+
+  /**
+   * R1 final (G1b) — a row WE closed 'manual' (flat at the broker) within the last 30 min whose
+   * held qty the broker now shows again (same symbol / side / product / lane, exactly that qty,
+   * exactly one such row) and no untracked execution in the symbol today (so it is not the
+   * trader's own re-buy): re-open it and re-arm through the guard. P1 row_reopened_held.
+   */
+  private async reopenJustClosed(s: Snapshot, g: OrphanPosition, excess: number): Promise<boolean> {
+    if (s.tradesReadable && this.untrackedTrades(s, g.symbol).length > 0) return false;
+    const since = new Date(s.at.getTime() - REOPEN_WINDOW_MS).toISOString();
+    const rows = this.db
+      .query<{ id: number }, [string, string, string, string, string]>(
+        `SELECT id FROM positions WHERE status = 'closed' AND exit_reason = 'manual' AND symbol = ? AND side = ? AND mode = ?
+            AND product = ? AND closed_at >= ? ORDER BY id`,
+      )
+      .all(g.symbol, g.side, s.lane, g.product, since)
+      .filter(({ id }) => {
+        const p = positionsRepo.getById(this.db, id)!;
+        return this.mgr.heldQty(p) === excess;
+      });
+    if (rows.length !== 1) return false;
+    const id = rows[0]!.id;
+    const r = await this.mgr.reopenHeld(id, s.book);
+    if (!r.reopened) return false;
+    this.touched.add(id);
+    auditRepo.append(this.db, "error", JSON.stringify({ positionId: id, symbol: g.symbol, qty: excess, rearmed: r.rearmed, held: r.held }), "P1", "alert:P1:row_reopened_held");
+    this.alert("P1", "row_reopened_held", { positionId: id, symbol: g.symbol, qty: excess, rearmed: r.rearmed, held: r.held, flattened: r.flattened });
+    this.traced(id, { kind: "row_reopened_held", qty: excess });
+    return true;
   }
 
   /** A flatten for this orphan was already sent today (its 'orphan' row exists). */

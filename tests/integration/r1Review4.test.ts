@@ -118,10 +118,14 @@ describe("N1(b) — never stranded without a stop", () => {
 });
 
 describe("N2 — flat at the broker with our legs working", () => {
-  it("T2 — no corroboration: the legs are cancelled after ~5 min (P1), then the row closes", async () => {
+  it("T2 — no corroboration (an ambiguous trade book): the legs are cancelled after ~5 min (P1), then the row closes", async () => {
+    // R1 final (G1): with the trade book showing only our BUY the flat book is CONTRADICTED and the
+    // legs stay (r1Review6 A2). Ambiguous here: the trader sold 4 — the trade net (6) neither
+    // accounts for our 10 nor agrees with the flat book.
     setup(true);
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     await broker.markFilled(entryOrderId, 2500);
+    broker.addExternalTrade({ orderId: "MAN-S4", symbol: "RELIANCE", side: "SELL", qty: 4, price: 2505 });
     broker.setNetPositions([]);
     await passes(40, true);
     expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");

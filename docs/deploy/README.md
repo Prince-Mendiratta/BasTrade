@@ -243,6 +243,24 @@ statement. A row whose flatten is in an earlier day's book is audited once
   (P1 `naked_deadline_flatten`).
 - **Flat but our legs still working:** corroborated by the trade book's net; otherwise after ~5 min
   the legs are cancelled (P1 `flat_uncorroborated_cancel`) and the next pass closes or re-arms.
+  That blind cancel applies ONLY when the trade book is unreadable or ambiguous (R1 final, G1).
+- **Position book contradicted (G1):** if the position book shows flat but today's readable trade
+  book still nets to the row's held qty (beyond our other rows), the position book is taken to be
+  wrong: the legs stay, the row stays open, and P1 `position_book_contradicted` re-pages every
+  `NAKED_MAX_MS` until the books agree. Check Angel's position book by hand when this fires.
+- **Re-open safety net (G1b):** a row the supervisor closed `manual` within the last 30 min whose
+  exact held qty the broker shows again (same symbol / side / product, one such row, and no
+  untracked trade by the trader in that symbol today) is re-opened, the close's day-state money
+  math is reversed, and its protection is re-armed through the guard (P1 `row_reopened_held`). A
+  `halted` flag the close may have set is NOT undone automatically.
+- **Naked deadline and hidden stops:** an unknown stop is marked absent at the deadline only if a
+  fresh read on every step of the protective schedule shows no order of its shape; otherwise it
+  stays unknown, the guard refuses the flatten, and the hold re-pages.
+- **Known no-echo limitation (A3):** without a verified ordertag echo, if the trader has placed a
+  stop IDENTICAL to ours (same symbol, side, qty, trigger), our unknown stop cannot be told apart
+  from theirs: the row stays `pending` (held, re-paged) and nothing is cancelled. The live gate
+  (`ORDERTAG_ECHO_VERIFIED`) keeps the live lane closed in this mode, so this only matters if the
+  gate is overridden.
 - **Mixed account:** the hold applies only while the trader's own trades in the symbol net to
   non-zero.
 

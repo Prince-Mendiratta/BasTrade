@@ -1355,7 +1355,11 @@ export class OrderManager {
           auditRepo.append(this.db, "error", JSON.stringify({ positionId, ordertag: i.ordertag, orderId: m[0]!.orderId }), "P1", "alert:P1:naked_deadline_stop_adopted");
           return;
         }
-        if (m.length === 0) ordersRepo.markFailed(this.db, i.id, "absent by shape at the naked deadline", this.now(), "absent");
+        // R1 final nit — never "absent" on ONE snapshot: every read of the protective schedule must
+        // show no order of its shape (else it stays unknown and the guard keeps counting it).
+        if (this.resolver.shapeMatches(i, book).length === 0 && (await this.resolver.shapeAbsentOverSchedule(i))) {
+          ordersRepo.markFailed(this.db, i.id, "absent by shape at the naked deadline (full read schedule)", this.now(), "absent");
+        }
       }
       auditRepo.append(this.db, "error", JSON.stringify({ positionId, filled, status: pos.status }), "P1", "alert:P1:naked_deadline_flatten");
       if (pos.status === "open") {
@@ -1365,6 +1369,52 @@ export class OrderManager {
       const price = (await this.lookupEntryPrice(pos)) ?? 0;
       await this.flatten({ ...pos, qty: filled }, price, "naked_deadline");
     });
+  }
+
+  /**
+   * R1 final (G1b) — the supervisor closed `positionId` 'manual' (flat at the broker) but the
+   * broker shows its quantity held again: re-open the row (the close's day-state money math is
+   * reversed), keep any leg still working in `book`, and re-arm the rest through the guard.
+   */
+  async reopenHeld(positionId: number, book: readonly BrokerOrder[]): Promise<{ reopened: boolean; rearmed: number; held: string | null; flattened: boolean }> {
+    const res = { reopened: false, rearmed: 0, held: null as string | null, flattened: false };
+    const legs = await this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "closed") return null;
+      const pnl = this.db.query<{ p: number | null }, [number]>("SELECT pnl AS p FROM positions WHERE id = ?").get(positionId)?.p ?? null;
+      const cost = (pos.entryPrice ?? 0) * pos.qty;
+      const today = this.today();
+      const at = this.now();
+      let ok = false;
+      const working = (id: OrderId | null) => !!id && book.some((o) => o.orderId === id && o.status === "open");
+      this.db.transaction(() => {
+        ok = positionsRepo.reopen(this.db, positionId);
+        if (!ok) return;
+        for (const id of [pos.slOrderId, pos.targetOrderId]) {
+          if (!working(id)) continue;
+          const intent = ordersRepo.getByBrokerOrderId(this.db, id!);
+          if (intent) ordersRepo.revive(this.db, intent.id, at);
+        }
+        const day = dayStateRepo.ensureToday(this.db, today);
+        if (pos.mode === "paper") {
+          dayStateRepo.update(this.db, today, { paperDeployedCapital: day.paperDeployedCapital + cost, paperRealizedPnl: day.paperRealizedPnl - (pnl ?? 0) });
+        } else {
+          dayStateRepo.update(this.db, today, { deployedCapital: day.deployedCapital + cost, realizedPnl: day.realizedPnl - (pnl ?? 0) });
+        }
+      })();
+      if (!ok) return null;
+      mark("position.reopened", { positionId, pnlReversed: pnl });
+      return { stop: !working(pos.slOrderId), target: !working(pos.targetOrderId) };
+    });
+    if (!legs) return res;
+    res.reopened = true;
+    if (legs.stop || legs.target) {
+      const r = await this.rearm(positionId, legs, { book });
+      res.rearmed = r.rearmed;
+      res.held = r.held;
+      res.flattened = r.flattened;
+    }
+    return res;
   }
 
   /** Flatten a position nobody owns (orphan policy "flatten"): a tagged exit on an 'orphan' row. */

@@ -99,6 +99,9 @@ describe("C1 — no closing from a stale snapshot", () => {
   it("a flat broker closes a row only on the SECOND consecutive flat pass", async () => {
     await openPos();
     for (const o of working("stop").concat(working("target"))) broker.setOrderStatus(o.id, "CANCELLED");
+    // The trader squared it off by hand (R1 final G1: a trade book still showing only our BUY
+    // would contradict the flat book).
+    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2505 });
     broker.setNetPositions([]);
     later();
     await sup().runOnce();
@@ -124,6 +127,10 @@ describe("C1 — no closing from a stale snapshot", () => {
 
   it("flat + working legs and no untracked exit trade → not corroborated: NOT closed, P1", async () => {
     await openPos(); // stop + target still working at the broker
+    // (R1 final G1) the trade book unreadable: no corroboration either way.
+    broker.listTrades = async () => {
+      throw new Error("tradebook down");
+    };
     broker.setNetPositions([]);
     for (let i = 0; i < 3; i++) {
       later(15_000);

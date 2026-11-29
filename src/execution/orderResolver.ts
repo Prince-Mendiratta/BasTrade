@@ -295,6 +295,27 @@ export class UnknownOrderResolver {
     return { kind: "absent" };
   }
 
+  /**
+   * R1 final nit — fresh reads of the order book on the protective schedule: true only when EVERY
+   * read succeeded and showed neither the intent's tag nor an order of its shape.
+   */
+  async shapeAbsentOverSchedule(intent: OrderIntentRecord): Promise<boolean> {
+    const read = { timeoutMs: this.readTimeoutMs };
+    for (const delay of this.protectiveDelaysMs) {
+      await this.sleep(Math.max(delay, this.limiterWaitMs()));
+      let book: readonly BrokerOrder[];
+      try {
+        book = await this.broker.listOrders(intent.mode, read);
+      } catch {
+        return false;
+      } finally {
+        lastBookReadAt.set(this.broker, performance.now());
+      }
+      if (book.some((o) => o.ordertag === intent.ordertag) || this.shapeMatches(intent, book).length > 0) return false;
+    }
+    return true;
+  }
+
   /** N1(b) — untracked working / complete orders in `book` shaped exactly like `intent`. */
   shapeMatches(intent: OrderIntentRecord, book: readonly BrokerOrder[]): BrokerOrder[] {
     const tracked = this.trackedIds();

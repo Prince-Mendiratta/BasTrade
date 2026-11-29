@@ -767,6 +767,22 @@ export const positionsRepo = {
     ).run(reason, pnl, closedAt.toISOString(), flattenOrderId, id);
   },
 
+  /**
+   * R1 final (G1b) — undo a supervisor 'manual' close of a row the broker turned out to still hold:
+   * back to 'open' with the close fields and the supervisor's clocks cleared. Only a 'closed'
+   * 'manual' row; returns whether it changed.
+   */
+  reopen(db: Database, id: number): boolean {
+    const r = db
+      .query(
+        `UPDATE positions SET status = 'open', exit_reason = NULL, pnl = NULL, closed_at = NULL,
+                flat_seen_at = NULL, leg_missing_at = NULL, naked_since = NULL
+          WHERE id = ? AND status = 'closed' AND exit_reason = 'manual'`,
+      )
+      .run(id);
+    return r.changes > 0;
+  },
+
   /** Wave 2 R1b — a row for an orphan position being flattened (gives its order a tag). */
   insertOrphan(
     db: Database,
@@ -1634,6 +1650,11 @@ export const ordersRepo = {
   },
 
   /** R1 review 2 — the leg's quantity after a modify (what the broker now holds for it). */
+  /** R1 final (G1b) — a leg marked done at a close is in fact still working: back to 'placed'. */
+  revive(db: Database, id: number, at: Date): void {
+    db.query("UPDATE orders SET state = 'placed', updated_at = ? WHERE id = ? AND state = 'done'").run(at.toISOString(), id);
+  },
+
   setQty(db: Database, id: number, qty: number, at: Date): void {
     db.query("UPDATE orders SET qty = ?, updated_at = ? WHERE id = ?").run(qty, at.toISOString(), id);
   },
