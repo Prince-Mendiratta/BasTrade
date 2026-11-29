@@ -11,6 +11,8 @@
 // Decision: we took the LEAN path and do NOT use the SDK at runtime. See ARCHITECTURE
 // note in the task report. `smartapi-javascript` is removed from dependencies.
 
+import { isSessionAuthCode } from "./authErrors.ts";
+
 export interface SmartApiRestDeps {
   /** REST base, e.g. "https://apiconnect.angelone.in". Tests point this at a mock. */
   baseUrl: string;
@@ -42,6 +44,14 @@ export interface SmartApiRestDeps {
    * of this client (supervisor, resolver, poller). Default 1000.
    */
   readMinIntervalMs?: number;
+  /**
+   * Wave 2 R3a — called when an AUTHED call fails with a session error (AG8001 and relatives, see
+   * authErrors.ts), with the JWT that call carried. Resolves true once a fresh session exists (the
+   * SessionManager's single-flight re-mint). A retry-safe call (a read, or a cancel) is then re-sent
+   * ONCE with the new JWT; placeOrder / modifyOrder are never re-sent here (an auth-rejected order
+   * did not happen — the caller's R1 path handles it). A hook that throws counts as false.
+   */
+  onAuthError?: (info: { code: string; path: string; jwt: string }) => Promise<boolean>;
 }
 
 /** R1 review 2 (H3) — the read endpoints Angel rate-limits to about 1 request per second. */
@@ -97,6 +107,12 @@ const AMBIGUOUS_CODES: ReadonlySet<string> = new Set([
   "AB2001",
 ]);
 
+/** R3a — calls that must never be re-sent automatically after a re-mint (a cancel is idempotent). */
+const NEVER_RETRY_PATHS: ReadonlySet<string> = new Set([
+  "/rest/secure/angelbroking/order/v1/placeOrder",
+  "/rest/secure/angelbroking/order/v1/modifyOrder",
+]);
+
 export function isAmbiguousBrokerError(e: unknown): boolean {
   if (!(e instanceof BrokerError)) return false;
   return AMBIGUOUS_CODES.has(e.errorcode) || /^HTTP_5\d\d$/.test(e.errorcode);
@@ -126,16 +142,34 @@ export class SmartApiRest {
    */
   async post<T>(path: string, body: unknown, opts: { authed?: boolean; timeoutMs?: number } = {}): Promise<T> {
     const authed = opts.authed ?? true;
+    const jwt = authed ? this.deps.getJwt() : "";
+    try {
+      return await this.postOnce<T>(path, body, authed, jwt, opts.timeoutMs);
+    } catch (e) {
+      // R3a — a dead session: tell the SessionManager (single-flight re-mint), retry a safe call once.
+      if (!authed || !this.deps.onAuthError || !(e instanceof BrokerError) || !isSessionAuthCode(e.errorcode)) throw e;
+      let fresh = false;
+      try {
+        fresh = await this.deps.onAuthError({ code: e.errorcode, path, jwt });
+      } catch {
+        fresh = false;
+      }
+      if (!fresh || NEVER_RETRY_PATHS.has(path)) throw e;
+      return this.postOnce<T>(path, body, true, this.deps.getJwt(), opts.timeoutMs);
+    }
+  }
+
+  private async postOnce<T>(path: string, body: unknown, authed: boolean, jwt: string, timeoutMsOpt: number | undefined): Promise<T> {
     await this.rateLimit(path);
     // Wave 2 R1a — every call has a hard deadline covering the response headers AND the body.
     // One attempt only: nothing here ever re-sends a request.
-    const timeoutMs = opts.timeoutMs ?? this.timeoutMsFor(path);
+    const timeoutMs = timeoutMsOpt ?? this.timeoutMsFor(path);
     const signal = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.deps.baseUrl}${path}`, {
         method: "POST",
-        headers: this.headers(authed),
+        headers: this.headers(authed, jwt),
         body: JSON.stringify(body),
         signal,
       });
@@ -190,7 +224,7 @@ export class SmartApiRest {
       : (this.deps.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS);
   }
 
-  private headers(authed: boolean): Record<string, string> {
+  private headers(authed: boolean, jwt: string): Record<string, string> {
     const h: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
@@ -202,7 +236,7 @@ export class SmartApiRest {
       "X-MACAddress": this.deps.macAddress ?? "00:00:00:00:00:00",
     };
     if (authed) {
-      h["Authorization"] = `Bearer ${this.deps.getJwt()}`;
+      h["Authorization"] = `Bearer ${jwt}`;
     }
     return h;
   }
