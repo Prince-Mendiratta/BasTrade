@@ -94,6 +94,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "leg_missing_at", def: "TEXT" },
   // R1 re-verify — since when a held position has had no working stop.
   { table: "positions", column: "naked_since", def: "TEXT" },
+  // R1 last pass (G1b) — the deployed-capital delta a close applied (a re-open reverses it).
+  { table: "positions", column: "close_deployed_delta", def: "REAL" },
 ];
 
 /**

@@ -1383,8 +1383,12 @@ export class OrderManager {
     const legs = await this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
       if (!pos || pos.status !== "closed") return null;
-      const pnl = this.db.query<{ p: number | null }, [number]>("SELECT pnl AS p FROM positions WHERE id = ?").get(positionId)?.p ?? null;
-      const cost = (pos.entryPrice ?? 0) * pos.qty;
+      const row = this.db
+        .query<{ p: number | null; d: number | null }, [number]>("SELECT pnl AS p, close_deployed_delta AS d FROM positions WHERE id = ?")
+        .get(positionId);
+      const pnl = row?.p ?? null;
+      // Reverse exactly what the close subtracted (it clamps at 0); a legacy close: the cost.
+      const cost = row?.d ?? (pos.entryPrice ?? 0) * pos.qty;
       const today = this.today();
       const at = this.now();
       let ok = false;
@@ -1517,6 +1521,9 @@ export class OrderManager {
       positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
+      // G1b — remember what this close really subtracts (clamped at 0) for a possible re-open.
+      const deployedBefore = pos.mode === "paper" ? day.paperDeployedCapital : day.deployedCapital;
+      this.db.query("UPDATE positions SET close_deployed_delta = ? WHERE id = ?").run(deployedBefore - Math.max(0, deployedBefore - cost), pos.id);
       if (pos.mode === "paper") {
         const p = day.paperRealizedPnl + (pnl ?? 0);
         dayStateRepo.update(this.db, today, {
@@ -1614,7 +1621,12 @@ export class OrderManager {
     book?: readonly BrokerOrder[],
   ): Promise<FollowUpOutcome> {
     const role = roleForPurpose(spec.purpose);
-    const prior = ordersRepo.latestForRole(this.db, pos.id, role);
+    // R1 last pass — prefer the newest attempt that may still be WORKING (e.g. a resurrected late
+    // stop) over a newer one that definitely failed; else the newest attempt.
+    const all = ordersRepo.listForPosition(this.db, pos.id).filter((i) => i.role === role);
+    const prior =
+      [...all].reverse().find((i) => i.state === "intent" || i.state === "unknown" || i.state === "placed") ??
+      ordersRepo.latestForRole(this.db, pos.id, role);
     if (prior && (prior.state === "intent" || prior.state === "unknown" || prior.state === "placed")) {
       if (prior.state === "intent") {
         ordersRepo.markUnknown(this.db, prior.id, "in flight when the process stopped", this.now());

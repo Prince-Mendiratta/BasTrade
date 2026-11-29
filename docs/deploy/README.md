@@ -251,18 +251,27 @@ statement. A row whose flatten is in an earlier day's book is audited once
 - **Re-open safety net (G1b):** a row the supervisor closed `manual` within the last 30 min whose
   exact held qty the broker shows again (same symbol / side / product, one such row, and no
   untracked trade by the trader in that symbol today) is re-opened, the close's day-state money
-  math is reversed, and its protection is re-armed through the guard (P1 `row_reopened_held`). A
+  math is reversed (exactly what the close subtracted from deployed capital — it clamps at 0), and its protection is re-armed through the guard (P1 `row_reopened_held`). A
   `halted` flag the close may have set is NOT undone automatically.
-- **`getPosition` returning `data:null`** while the lane has open rows is treated as UNREADABLE
-  (P1 `positions_unreadable`; the pass changes nothing for those rows), never as flat. With no
-  open rows it still means an empty account.
+- **`getPosition` returning `data:null`** is treated as UNREADABLE (P1 `positions_unreadable`,
+  paged once per `NAKED_MAX_MS`; the pass changes nothing for open rows) only while an open row is
+  EXPECTED in today's day position book — any MIS / NRML row, or a CNC row opened or with an exit
+  executed today — and today's readable trade book has a trade in one of those symbols. Otherwise
+  null is an empty day book (an overnight CNC is then judged from holdings, as in v1).
+  **Canary note:** confirm what Angel's `getPosition` returns when there are no day positions
+  (expected: `data:null`).
 - **Never two stops (R1 final H):** a stop / target of ours that is working at the broker but is
   not its position's current leg — e.g. one judged absent because Angel's book lagged, which then
   turns up — is resurrected (its intent back to `placed`, P1 `order_resurrected`, so the guard
   counts it) and, if its slot would then exceed what the position holds, CANCELLED (P1
   `surplus_exit_cancelled`, or `stray_shape_cancelled` when matched by shape without a tag) —
-  even when it would reduce a held position. The current leg is always the one kept. Stop / target
-  intents judged absent stay on the shape watch list for the rest of the IST day.
+  even when it would reduce a held position. The current leg is always the one kept. Only legs
+  VISIBLE as working in the pass snapshot count against the slot (an attempt that never reached
+  Angel cannot push out the only real stop); a late leg that fits, on an open row with no visibly
+  working leg of its kind, is ADOPTED as that leg (P1 `late_leg_adopted`). Nothing is cancelled for
+  a pending row whose entry order is missing from the snapshot. Stop / target intents judged absent
+  stay on the shape watch list for the rest of the IST day, and an unknown, non-current stop /
+  target of an open row is settled on each pass.
 - **A failed flatten never closes a held row:** if the flatten of a pending (unprotected) row
   fails or its outcome is unknown, and the broker holds the quantity (or the position book cannot
   be read), the row stays `pending` with P1 `flatten_failed_hold`; the supervisor re-protects it

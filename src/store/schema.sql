@@ -101,7 +101,10 @@ CREATE TABLE IF NOT EXISTS positions (
   leg_missing_at     TEXT,
   -- R1 re-verify N1(b): since when the broker has held this position with NO working stop. Past
   -- NAKED_MAX_MS the supervisor flattens it (never naked beats a stranded position).
-  naked_since        TEXT
+  naked_since        TEXT,
+  -- R1 last pass (G1b): what closing this row actually subtracted from the day's deployed capital
+  -- (the close clamps at 0), so a re-open adds back exactly that.
+  close_deployed_delta REAL
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

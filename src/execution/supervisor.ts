@@ -48,6 +48,7 @@ import {
   type PositionMode,
   type PositionRecord,
 } from "../store/repositories.ts";
+import { BrokerError } from "../broker/smartApiRest.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getTracer, type TraceAttrs, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
@@ -223,12 +224,21 @@ export class PositionSupervisor {
       this.alert("P2", "tradebook_unreadable", { lane, message: errMsg(e) });
     }
     let net: BrokerPosition[] | null = null;
+    // G1 / R1 last pass — `data:null` is UNREADABLE only while an open row is EXPECTED in today's
+    // day position book (MIS / NRML, or a CNC opened or traded today). Angel very likely returns
+    // null for "no day positions": an overnight CNC alone is read from holdings, as in v1.
+    const expected = this.rowsInDayBook(lane, at);
     try {
-      // G1 — while the lane has open rows, `data:null` is unreadable (never "flat").
-      const hasOpen = !!this.db.query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? LIMIT 1").get(lane);
-      net = await this.broker.listOpenPositions(lane, hasOpen ? { nullIsUnreadable: true } : {});
+      net = await this.broker.listOpenPositions(lane, expected.length > 0 ? { nullIsUnreadable: true } : {});
     } catch (e) {
-      this.alert("P1", "positions_unreadable", { lane, message: errMsg(e) });
+      const isNull = e instanceof BrokerError && e.errorcode === "EMPTY_RESPONSE";
+      // … and an empty day book is also accepted when today's READABLE trade book has no trade in
+      // any of those rows' symbols (nothing could have opened a day position).
+      if (isNull && tradesReadable && !trades.some((t) => expected.includes(t.symbol))) net = [];
+      else {
+        const bucket = Math.floor(at.getTime() / this.nakedMaxMs);
+        this.alertOnce(`positions_unreadable:${lane}:${bucket}`, "P1", "positions_unreadable", { lane, message: errMsg(e) });
+      }
     }
     let holdings: BrokerPosition[] | null = null;
     try {
@@ -237,6 +247,27 @@ export class PositionSupervisor {
       this.alert("P2", "holdings_unreadable", { lane, message: errMsg(e) });
     }
     return { lane, at, book, byId, byTag, trades, tradesReadable, net, holdings };
+  }
+
+  /**
+   * Symbols of the lane's open rows that should appear in TODAY's day position book: every
+   * non-CNC row, and a CNC row opened today or with an exit leg that executed today.
+   */
+  private rowsInDayBook(lane: PositionMode, at: Date): string[] {
+    const today = istDate(at);
+    const out: string[] = [];
+    for (const r of this.db
+      .query<{ id: number; symbol: string; product: string; opened_at: string | null }, [string]>(
+        "SELECT id, symbol, product, opened_at FROM positions WHERE status = 'open' AND mode = ?",
+      )
+      .all(lane)) {
+      const tradedToday =
+        r.product !== "CNC" ||
+        (!!r.opened_at && istDate(new Date(r.opened_at)) === today) ||
+        ordersRepo.listForPosition(this.db, r.id).some((i) => i.role !== "E" && i.filledQty > 0 && istDate(new Date(i.updatedAt)) === today);
+      if (tradedToday) out.push(r.symbol);
+    }
+    return out;
   }
 
   // ── leftover entry intents (a crash between the intent commit and the REST response) ──
@@ -703,14 +734,29 @@ export class PositionSupervisor {
 
   // ── unknown excess flattens (R1 final L4) ─────────────────────────────────────
 
-  /** An X stuck `unknown` counts in FULL against the excess: settle it by tag / trade book / net. */
+  /**
+   * An X stuck `unknown` counts in FULL against the excess (and a non-current unknown S/T of an open
+   * row against its slot): settle it by tag / trade book / net. One that is proven absent stays on
+   * the day's watch list, so a late arrival is still matched (lateLeg).
+   */
   private async unknownExcess(s: Snapshot): Promise<void> {
     const cutoff = s.at.getTime() - this.graceMs;
     for (const i of ordersRepo.listByState(this.db, ["unknown"])) {
-      if (i.role !== "X" || i.mode !== s.lane || Date.parse(i.updatedAt) > cutoff) continue;
+      if (i.mode !== s.lane || Date.parse(i.updatedAt) > cutoff) continue;
+      // X always; also an unknown stop / target of an OPEN row that is not its current leg (e.g. a
+      // re-place that never reached Angel after a late leg was adopted): it would count forever.
+      if (i.role !== "X") {
+        if ((i.role !== "S" && i.role !== "T") || i.positionId === null) continue;
+        const pos = positionsRepo.getById(this.db, i.positionId);
+        if (!pos || pos.status !== "open" || (i.brokerOrderId !== null && [pos.slOrderId, pos.targetOrderId].includes(i.brokerOrderId))) continue;
+      }
       try {
         const kind = await this.mgr.resolveUnknownIntent(i.id, s.book);
         if (kind !== "unresolved") this.traced(i.positionId ?? 0, { kind: "excess_unknown_resolved", ordertag: i.ordertag, outcome: kind });
+        // Found working in THIS snapshot and not the current leg: the surplus rule right away.
+        const now = ordersRepo.getById(this.db, i.id);
+        const o = now?.brokerOrderId ? s.byId.get(now.brokerOrderId) : undefined;
+        if (now && o && o.status === "open" && (now.role === "S" || now.role === "T") && !this.isPointer(now, o)) await this.lateLeg(s, now, o, "shape");
       } catch (e) {
         this.alert("P1", "excess_unknown_resolve_failed", { ordertag: i.ordertag, message: errMsg(e) });
       }
@@ -772,8 +818,15 @@ export class PositionSupervisor {
         await this.lateLeg(s, stray, o, "shape");
         continue;
       }
-      // R1 final nit — one of OUR orders, untagged only because the book does not echo tags.
-      if (this.trackedOrderIds().has(o.orderId)) continue;
+      // R1 final nit — one of OUR orders, untagged only because the book does not echo tags. A
+      // stop / target that is not its position's current leg still gets the surplus rule.
+      if (this.trackedOrderIds().has(o.orderId)) {
+        const mine = ordersRepo.getByBrokerOrderId(this.db, o.orderId);
+        if (mine && (mine.role === "S" || mine.role === "T") && mine.positionId !== null && !this.isPointer(mine, o) && Date.parse(mine.updatedAt) <= cutoff) {
+          await this.lateLeg(s, mine, o, "shape");
+        }
+        continue;
+      }
       // Not ours: a manual order. Alert once per order, never touch it.
       this.alertOnce(`manual_order:${o.orderId}`, "P2", "manual_order", { orderId: o.orderId, symbol: o.symbol, side: o.side, qty: o.qty });
     }
@@ -833,7 +886,8 @@ export class PositionSupervisor {
    * arrival after "absent", a superseded attempt, an unowned shape match). Resurrect its intent
    * (failed / done / unknown → placed, P1) so the guard counts it; then, if the slot including it
    * exceeds what the position holds (0 for a closed row), CANCEL it — whether or not it would
-   * reduce a held position. Returns true when it was cancelled (or the cancel attempted).
+   * reduce a held position. A leg that fits is kept (and adopted as the pointer of an open row
+   * with no visibly working one). Always returns true: the order is handled here.
    */
   private async lateLeg(s: Snapshot, intent: OrderIntentRecord, o: BrokerOrder, via: "tag" | "shape"): Promise<boolean> {
     const pos = positionsRepo.getById(this.db, intent.positionId!);
@@ -847,11 +901,42 @@ export class PositionSupervisor {
     if (pos.status === "open") held = this.mgr.heldQty(pos);
     else if (pos.status === "pending") {
       const e = s.byId.get(this.entryOrderId(pos.id) ?? "");
-      held = e ? (e.status === "complete" ? (e.filledQty ?? pos.entryQty) : (e.filledQty ?? 0)) : 0;
+      // R1 last pass (LOW) — the entry missing from this snapshot (a book omission): we cannot know
+      // what is held, so do nothing to the leg this pass (it is counted again, never cancelled).
+      if (!e) return true;
+      held = e.status === "complete" ? (e.filledQty ?? pos.entryQty) : (e.filledQty ?? 0);
     }
-    const cap = this.mgr.exitCapacity(pos, intent.role, { held, exclude: intent.id });
+    // R1 last pass (MED) — count only the OTHER legs of this slot that are VISIBLE as working in the
+    // snapshot (an unknown one that never reached Angel must not push the only real stop out),
+    // plus the unfilled working flatten / square-off intents.
+    let slot = 0;
+    let flat = 0;
+    for (const i of ordersRepo.listForPosition(this.db, pos.id)) {
+      if (i.id === intent.id) continue;
+      if (i.role === intent.role && i.brokerOrderId) {
+        const b = s.byId.get(i.brokerOrderId);
+        if (b && b.status === "open" && b.orderId !== o.orderId) slot += b.qty - (b.filledQty ?? 0);
+      } else if ((i.role === "F" || i.role === "Q") && (i.state === "intent" || i.state === "unknown" || i.state === "placed")) {
+        flat += Math.max(0, i.qty - i.filledQty);
+      }
+    }
+    const cap = held - flat - slot;
     const left = o.qty - (o.filledQty ?? 0);
-    if (left <= cap) return false; // fits: kept (and now counted)
+    if (left <= cap) {
+      // Fits: kept (and counted). An OPEN row with no visibly working pointer for this role ADOPTS it.
+      if (pos.status === "open") {
+        const ptr = intent.role === "S" ? pos.slOrderId : pos.targetOrderId;
+        const ptrWorking = !!ptr && s.byId.get(ptr)?.status === "open";
+        if (!ptrWorking && ptr !== o.orderId) {
+          if (intent.role === "S") positionsRepo.setLegs(this.db, pos.id, { slOrderId: o.orderId, ...(o.triggerPrice !== undefined ? { slPrice: o.triggerPrice } : {}) });
+          else positionsRepo.setLegs(this.db, pos.id, { targetOrderId: o.orderId, ...(o.limitPrice !== undefined ? { targetPrice: o.limitPrice } : {}) });
+          this.touched.add(pos.id);
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, ordertag: intent.ordertag, orderId: o.orderId, replaced: ptr }), "P1", "alert:P1:late_leg_adopted");
+          this.alert("P1", "late_leg_adopted", { positionId: pos.id, ordertag: intent.ordertag, orderId: o.orderId, replaced: ptr });
+        }
+      }
+      return true;
+    }
     try {
       await this.broker.cancelOrder(o.orderId, { variety: intent.kind.startsWith("STOPLOSS") || o.triggerPrice !== undefined ? "STOPLOSS" : "NORMAL" });
       ordersRepo.markDone(this.db, intent.id, this.now(), `cancelled as surplus (${o.orderId})`);
