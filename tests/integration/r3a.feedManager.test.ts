@@ -250,3 +250,28 @@ describe("FeedManager — reconnects, auth, health", () => {
     expect(ltpMock.connections.length).toBe(1);
   });
 });
+
+describe("R3a review low — tickless reconnects back off", () => {
+  it("a book in a lull: forced no-tick reconnects space out exponentially (not every window); a tick resets it", async () => {
+    const m = make({ noTickReconnectMs: 40 });
+    await m.ensureLtp();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 700) {
+      m.watchdogTick();
+      await Bun.sleep(5);
+    }
+    // Without backoff ≈ 700/40 ≈ 17 reconnects; with doubling gaps (40, 80, 160, 320 …) at most ~4.
+    expect(m.health().noTickReconnects).toBeGreaterThanOrEqual(2);
+    expect(m.health().noTickReconnects).toBeLessThanOrEqual(5);
+    expect(reconnects.filter((s) => s === "ltp").length).toBeLessThanOrEqual(5);
+    // Ticks return → the backoff resets: the next lull reconnects after one window again.
+    await waitFor(() => m.health().ltp.state === "open", 2000);
+    ltpMock.emitLtp("2885", 250_000);
+    await waitFor(() => m.isLtpHealthy("RELIANCE", 1000));
+    m.watchdogTick();
+    const before = m.health().noTickReconnects;
+    await Bun.sleep(60);
+    m.watchdogTick();
+    expect(m.health().noTickReconnects).toBe(before + 1);
+  });
+});

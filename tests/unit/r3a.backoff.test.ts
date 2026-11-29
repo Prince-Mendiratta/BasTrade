@@ -38,15 +38,11 @@ describe("Backoff (jittered exponential, capped)", () => {
 });
 
 describe("session auth-error classification", () => {
-  it("AG8001 (Invalid Token — verified) is a session error; it is marked verified", () => {
-    expect(isSessionAuthError(new BrokerError("AG8001", "Invalid Token"))).toBe(true);
-    expect(SESSION_ERROR_CODES.AG8001!.verified).toBe(true);
-  });
-
-  it("the unverified relatives are classified too, and are marked unverified", () => {
-    for (const code of ["AG8002", "AG8003", "AB1010", "AB1011"]) {
+  it("all five session codes are classified, doc-verified (Angel's exceptions table), live capture pending", () => {
+    for (const code of ["AG8001", "AG8002", "AG8003", "AB1010", "AB1011"]) {
       expect(isSessionAuthError(new BrokerError(code, "x"))).toBe(true);
-      expect(SESSION_ERROR_CODES[code]!.verified).toBe(false);
+      expect(SESSION_ERROR_CODES[code]!.docVerified).toBe(true);
+      expect(SESSION_ERROR_CODES[code]!.liveCaptured).toBe(false);
     }
   });
 

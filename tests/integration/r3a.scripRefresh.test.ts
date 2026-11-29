@@ -221,3 +221,59 @@ describe("the boot loader writes atomically too", () => {
     expect(readdirSync(dir)).toEqual(["scripmaster.json"]);
   });
 });
+
+describe("R3a review low — stricter validation and no mid-market retries", () => {
+  it("fewer than 90% of the previous master's EQUITY rows → refused (old kept, P1)", async () => {
+    const big = Array.from({ length: 20 }, (_, i) => row(`S${i}`, String(1000 + i)));
+    const r = make();
+    r.noteMaster(big);
+    // 17 equity rows (85 %) plus padding non-equity rows so the TOTAL is not small.
+    body = () => Response.json([...big.slice(0, 17), ...Array.from({ length: 10 }, (_, i) => ({ token: String(9000 + i), symbol: `X${i}`, name: `X${i}`, exch_seg: "MCX", tick_size: "1" }))]);
+    expect(await r.refresh("manual")).toBe("failed");
+    expect(r.status().lastError).toMatch(/equity/);
+  });
+
+  it("an enabled / open-position symbol the CURRENT master resolves must still resolve → else refused + P1", async () => {
+    const r = make({ current: resolver, requiredSymbols: () => ["RELIANCE", "TCS", "TYPO"] });
+    body = () => Response.json([row("RELIANCE", "2885"), row("INFY", "1594"), row("WIPRO", "3787")]); // TCS vanished
+    expect(await r.refresh("manual")).toBe("failed");
+    expect(r.status().lastError).toMatch(/TCS/);
+    expect(r.status().lastError).not.toMatch(/TYPO/); // the old master never had it: not a regression
+    expect(resolver.resolve("TCS").symboltoken).toBe("11536");
+    expect(alerts.map((a) => a.kind)).toEqual(["scrip_master_refresh_failed"]);
+  });
+
+  it("the daily run (and its retries) happen only before 09:15 — never mid-market; the boot catch-up may run any time", async () => {
+    const t = at("07:00").getTime() / 1000;
+    utimesSync(cachePath, t, t); // today's early cache: no boot catch-up
+    body = () => new Response("down", { status: 503 });
+    const r = make({ retryEveryMs: 60_000 });
+    clock = at("08:30");
+    await r.tick();
+    expect(fetches).toBe(1);
+    clock = at("09:14");
+    await r.tick();
+    expect(fetches).toBe(2);
+    clock = at("09:20");
+    await r.tick();
+    clock = at("11:00");
+    await r.tick();
+    expect(fetches).toBe(2);
+    // A process that boots at 11:00 with YESTERDAY's cache still refreshes (boot catch-up).
+    const y = at("09:00", "2026-11-27").getTime() / 1000;
+    utimesSync(cachePath, y, y);
+    body = () => Response.json(NEW);
+    const r2 = make();
+    clock = at("11:00");
+    await r2.tick();
+    expect(fetches).toBe(3);
+  });
+
+  it("a first daily run that would start after 09:15 (cache from early today) is skipped", async () => {
+    const t = at("07:00").getTime() / 1000;
+    utimesSync(cachePath, t, t);
+    clock = at("10:00");
+    await make().tick();
+    expect(fetches).toBe(0);
+  });
+});
