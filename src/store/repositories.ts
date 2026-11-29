@@ -82,6 +82,7 @@ interface PositionRow {
   inst_expiry?: string | null;
   inst_lot_size?: number | null;
   inst_tick_size?: number | null;
+  entry_qty?: number | null;
 }
 
 interface DayStateRow {
@@ -374,6 +375,8 @@ export interface OrderTraceLink {
  * WITH its (mandatory) stop-loss and no target (review item C1) — sl* are therefore always set.
  */
 export interface PromoteToOpenInput {
+  /** Wave 2 R1b — the quantity actually filled (held); defaults to the row's qty. */
+  qty?: number;
   entryPrice: number;
   slPrice: number;
   targetPrice: number | null;
@@ -408,6 +411,15 @@ export interface PositionRecord {
    * the symbol exactly as v1 did.
    */
   instrument: ContractSnapshot | null;
+  /** Wave 2 R1b — the held protective prices (null until open). */
+  slPrice: number | null;
+  targetPrice: number | null;
+  /** Wave 2 R1b — what the entry order asked for (qty is what is held; they differ on a partial fill). */
+  entryQty: number;
+  traceId: string | null;
+  flattenOrderId: string | null;
+  closedAt: string | null;
+  openedAt: string | null;
 }
 
 const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
@@ -461,6 +473,13 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     strategyId: row.strategy_id,
     side: toSide(row.side),
     instrument: toSnapshot(row),
+    slPrice: row.sl_price,
+    targetPrice: row.target_price,
+    entryQty: row.entry_qty ?? row.qty,
+    traceId: row.trace_id ?? null,
+    flattenOrderId: row.flatten_order_id,
+    closedAt: row.closed_at,
+    openedAt: row.opened_at,
   };
 }
 
@@ -545,8 +564,8 @@ export const positionsRepo = {
     const i = p.instrument ?? null;
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
-                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -566,6 +585,7 @@ export const positionsRepo = {
       i?.expiry ?? null,
       i?.lotSize ?? null,
       i?.tickSize ?? null,
+      p.qty,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -579,10 +599,12 @@ export const positionsRepo = {
   promoteToOpen(db: Database, id: number, p: PromoteToOpenInput): void {
     db.query(
       `UPDATE positions
-         SET entry_price = ?, sl_price = ?, target_price = ?,
+         SET entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
+             entry_price = ?, sl_price = ?, target_price = ?,
              sl_order_id = ?, target_order_id = ?, opened_at = ?, status = 'open'
        WHERE id = ? AND status = 'pending'`,
     ).run(
+      p.qty ?? null,
       p.entryPrice,
       p.slPrice,
       p.targetPrice,
@@ -662,6 +684,17 @@ export const positionsRepo = {
           WHERE id = ? AND status = 'pending' AND entry_order_id IS NULL`,
       )
       .run(at.toISOString(), id);
+    return changes === 1;
+  },
+
+  /**
+   * Wave 2 R1b — a later partial fill grew an OPEN position: the new held quantity and the
+   * broker's cumulative average price. Only an open row, only upwards.
+   */
+  growFill(db: Database, id: number, qty: number, entryPrice: number): boolean {
+    const { changes } = db
+      .query("UPDATE positions SET qty = ?, entry_price = ? WHERE id = ? AND status = 'open' AND qty < ?")
+      .run(qty, entryPrice, id, qty);
     return changes === 1;
   },
 
@@ -795,13 +828,16 @@ export const positionsRepo = {
     entryPrice: number,
     closedAt: Date,
     flattenOrderId: string | null = null,
+    /** Wave 2 R1b — the quantity that actually filled and was flattened (default: the row's qty). */
+    qty: number | null = null,
   ): void {
     db.query(
       `UPDATE positions
          SET status = 'closed', exit_reason = 'protect_failed', entry_price = ?,
+             entry_qty = COALESCE(entry_qty, qty), qty = COALESCE(?, qty),
              opened_at = COALESCE(opened_at, ?), closed_at = ?, flatten_order_id = ?
        WHERE id = ? AND status = 'pending'`,
-    ).run(entryPrice, closedAt.toISOString(), closedAt.toISOString(), flattenOrderId, id);
+    ).run(entryPrice, qty, closedAt.toISOString(), closedAt.toISOString(), flattenOrderId, id);
   },
 
   /**
@@ -1510,6 +1546,16 @@ export const ordersRepo = {
     return r?.n === null || r?.n === undefined ? 0 : r.n + 1;
   },
 
+  /** Wave 2 R1b — the latest attempt of a position's leg (any state), or undefined. */
+  latestForRole(db: Database, positionId: number, role: OrderIntentRole): OrderIntentRecord | undefined {
+    const r = db
+      .query<OrderIntentRow, [number, string]>(
+        "SELECT * FROM orders WHERE position_id = ? AND role = ? ORDER BY attempt DESC, id DESC LIMIT 1",
+      )
+      .get(positionId, role);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
   /** Is the position's entry order still in flight / unresolved ('intent' or 'unknown')? */
   entryInFlight(db: Database, positionId: number): boolean {
     const r = db
@@ -1683,6 +1729,17 @@ export const paperOrdersRepo = {
    * unknown is silently a no-op. The PaperBroker's tick handler skips non-open rows, so a
    * cancelled order does not fill even if a later tick would have crossed it.
    */
+  /** Wave 2 R1b — modify a still-open paper order's qty / prices. True iff it was open. */
+  modifyOpen(db: Database, id: string, qty: number, triggerPrice: number | null, limitPrice: number | null): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE paper_orders SET qty = ?, trigger_price = COALESCE(?, trigger_price), limit_price = COALESCE(?, limit_price)
+          WHERE id = ? AND status = 'open'`,
+      )
+      .run(qty, triggerPrice, limitPrice, id);
+    return changes === 1;
+  },
+
   markCancelled(db: Database, id: string): void {
     db.query(
       "UPDATE paper_orders SET status = 'cancelled' WHERE id = ? AND status = 'open'",

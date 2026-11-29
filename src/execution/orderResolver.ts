@@ -32,6 +32,9 @@ export type Resolution =
       status: BrokerOrderStatus;
       triggerPrice?: number;
       limitPrice?: number;
+      /** R1b — the broker's average fill price and cumulative filled quantity, when known. */
+      avgPrice?: number;
+      filledQty?: number;
     }
   | { kind: "absent" }
   | { kind: "unresolved"; reason: "lookup_failed" | "evidence"; detail: string };
@@ -60,14 +63,18 @@ export class UnknownOrderResolver {
     this.delaysMs = deps.delaysMs ?? DEFAULT_LOOKUP_DELAYS_MS;
   }
 
-  async resolve(intent: OrderIntentRecord): Promise<Resolution> {
+  /**
+   * `opts.delaysMs` overrides the read schedule — e.g. a single read for an intent left over
+   * from before a restart (minutes old, so eventual consistency no longer matters).
+   */
+  async resolve(intent: OrderIntentRecord, opts: { delaysMs?: readonly number[] } = {}): Promise<Resolution> {
     const tag = intent.ordertag;
     const lane = intent.mode;
 
     // 1. The order book, by tag, several times.
     let failedReads = 0;
     let lastError = "";
-    for (const delay of this.delaysMs) {
+    for (const delay of opts.delaysMs ?? this.delaysMs) {
       await this.sleep(delay);
       let book: BrokerOrder[];
       try {
@@ -82,6 +89,8 @@ export class UnknownOrderResolver {
         const found: Resolution = { kind: "found", via: "orderbook", orderId: hit.orderId, status: hit.status };
         if (hit.triggerPrice !== undefined) found.triggerPrice = hit.triggerPrice;
         if (hit.limitPrice !== undefined) found.limitPrice = hit.limitPrice;
+        if (hit.avgPrice !== undefined) found.avgPrice = hit.avgPrice;
+        if (hit.filledQty !== undefined) found.filledQty = hit.filledQty;
         return found;
       }
     }
@@ -93,7 +102,11 @@ export class UnknownOrderResolver {
     if (this.broker.listTrades) {
       try {
         const hit = (await this.broker.listTrades(lane)).find((t) => t.ordertag === tag);
-        if (hit) return { kind: "found", via: "tradebook", orderId: hit.orderId, status: "complete" };
+        if (hit) {
+          const found: Resolution = { kind: "found", via: "tradebook", orderId: hit.orderId, status: "complete", filledQty: hit.qty };
+          if (hit.price !== undefined) found.avgPrice = hit.price;
+          return found;
+        }
       } catch (e) {
         return { kind: "unresolved", reason: "lookup_failed", detail: `trade book: ${errMsg(e)}` };
       }

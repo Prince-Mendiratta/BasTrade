@@ -198,6 +198,8 @@ export interface BrokerOrder {
   /** Wave 2 R1a — the trigger / limit the broker holds (lets an adopted order record its price). */
   triggerPrice?: number;
   limitPrice?: number;
+  /** Wave 2 R1b — cumulative executed quantity (filledshares), when reported. */
+  filledQty?: number;
 }
 
 /**
@@ -352,6 +354,13 @@ export interface Broker {
    * just that lane; concrete brokers ignore it.
    */
   listTrades?(mode?: "paper" | "live"): Promise<BrokerTrade[]>;
+
+  /**
+   * Wave 2 R1b (OPTIONAL) — modify a WORKING order in place to `spec` (the full new order: same
+   * kind/side, new qty and/or prices). Used to grow a stop/target as a partial entry fill grows,
+   * so the position is never covered by two stops at once. Rejects if the order is not working.
+   */
+  modifyOrder?(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

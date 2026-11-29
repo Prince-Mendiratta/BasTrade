@@ -86,7 +86,10 @@ CREATE TABLE IF NOT EXISTS positions (
   inst_tradingsymbol TEXT,                          -- e.g. 'RELIANCE-EQ', 'NIFTY29DEC26FUT'
   inst_expiry        TEXT,                          -- FUT only, YYYY-MM-DD
   inst_lot_size      INTEGER,                       -- units per lot (EQ: 1)
-  inst_tick_size     REAL                           -- RUPEES (the scrip master stores paise)
+  inst_tick_size     REAL,                          -- RUPEES (the scrip master stores paise)
+  -- Wave 2 R1b: the quantity the ENTRY ORDER asked for. `qty` is what is actually held once the
+  -- position opens (a partial fill opens with the filled part and grows). NULL on old rows = qty.
+  entry_qty          INTEGER
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

@@ -109,6 +109,14 @@ export class RoutingBroker implements Broker {
     return broker.placeOrder(spec);
   }
 
+  /** Wave 2 R1b — modify by the spec's lane (the position's mode), like placeOrder. */
+  modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
+    const lane = spec.mode ?? (orderId.startsWith(PAPER_ORDER_ID_PREFIX) ? "paper" : "live");
+    const b = this.laneBroker(lane);
+    if (!b.modifyOrder) return Promise.reject(new Error(`RoutingBroker: the ${lane} broker cannot modify orders`));
+    return b.modifyOrder(orderId, spec);
+  }
+
   placeMarketBuy(
     symbol: string,
     qty: number,

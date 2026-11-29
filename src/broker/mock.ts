@@ -58,7 +58,14 @@ export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED" | "REJECTED";
 interface TimeoutInjection {
   accepted: boolean;
   status?: OrderStatus;
+  fillPrice?: number;
   remaining: number;
+}
+
+/** Wave 2 R1b — fill an order and push its update BEFORE placeOrder returns (R02). */
+interface FillBeforeAck {
+  price: number;
+  echoTag: boolean;
 }
 
 /** Full internal order record, including mock-specific fields. */
@@ -103,6 +110,8 @@ export class MockBroker implements Broker {
   private failingBookReads = 0;
   private bookReads = 0;
   private netPositions: BrokerPosition[] | null = null;
+  private fillsBeforeAck = new Map<OrderPurpose, FillBeforeAck>();
+  private failNextModifyError: Error | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
 
@@ -120,7 +129,9 @@ export class MockBroker implements Broker {
       if (timeout.remaining <= 0) this.timeouts.delete(spec.purpose);
       if (timeout.accepted) {
         const { orderId } = await this.record(spec);
-        if (timeout.status !== undefined) this.findOrder(orderId).status = timeout.status;
+        const o = this.findOrder(orderId);
+        if (timeout.status !== undefined) o.status = timeout.status;
+        if (timeout.fillPrice !== undefined) o.fillPrice = timeout.fillPrice;
       }
       throw new BrokerError("TIMEOUT", `MockBroker: ${spec.purpose} placement timed out`);
     }
@@ -139,7 +150,38 @@ export class MockBroker implements Broker {
       this.failNextFlattenError = null;
       throw err;
     }
-    return this.record(spec);
+    const placed = await this.record(spec);
+    const early = this.fillsBeforeAck.get(spec.purpose);
+    if (early) {
+      // R1b — the exchange fills it and the push update arrives before the REST response.
+      this.fillsBeforeAck.delete(spec.purpose);
+      const o = this.findOrder(placed.orderId);
+      o.status = "FILLED";
+      o.fillPrice = early.price;
+      const u: OrderUpdate = { orderId: o.id, status: "FILLED", avgPrice: early.price };
+      if (early.echoTag && o.ordertag !== undefined) u.ordertag = o.ordertag;
+      await this.emitOrderUpdate(u);
+    }
+    return placed;
+  }
+
+  /** R1b — modify a working order in place (qty / prices), as Angel's modifyOrder does. */
+  async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
+    if (this.failNextModifyError) {
+      const err = this.failNextModifyError;
+      this.failNextModifyError = null;
+      throw err;
+    }
+    assertWellFormedSpec(spec);
+    const o = this.findOrder(orderId);
+    if (o.status !== "OPEN") throw new BrokerError("AB4009", `MockBroker: cannot modify ${orderId} (${o.status})`);
+    o.qty = spec.qty;
+    if (spec.triggerPrice !== undefined) o.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) o.limitPrice = spec.limitPrice;
+    const out: PlacedOrder = { orderId };
+    if (o.triggerPrice !== undefined) out.triggerPrice = o.triggerPrice;
+    if (o.limitPrice !== undefined) out.limitPrice = o.limitPrice;
+    return out;
   }
 
   /** Validate + store a spec as an order and return what the broker accepted. */
@@ -275,6 +317,7 @@ export class MockBroker implements Broker {
       if (o.ordertag !== undefined) out.ordertag = o.ordertag;
       if (o.triggerPrice !== undefined) out.triggerPrice = o.triggerPrice;
       if (o.limitPrice !== undefined) out.limitPrice = o.limitPrice;
+      out.filledQty = o.status === "FILLED" ? o.qty : 0;
       return out;
     });
   }
@@ -336,10 +379,28 @@ export class MockBroker implements Broker {
    * `accepted`, the order IS recorded first (the response was lost; `status` overrides its state,
    * e.g. REJECTED); without, it never reached the book.
    */
-  timeoutNextPlace(purpose: OrderPurpose, opts: { accepted: boolean; status?: OrderStatus; times?: number }): void {
+  timeoutNextPlace(
+    purpose: OrderPurpose,
+    opts: { accepted: boolean; status?: OrderStatus; times?: number; fillPrice?: number },
+  ): void {
     const inj: TimeoutInjection = { accepted: opts.accepted, remaining: opts.times ?? 1 };
     if (opts.status !== undefined) inj.status = opts.status;
+    if (opts.fillPrice !== undefined) inj.fillPrice = opts.fillPrice;
     this.timeouts.set(purpose, inj);
+  }
+
+  /**
+   * R1b — the next placement of `purpose` is filled at `price` and its FILLED update is pushed
+   * (awaiting the handlers) BEFORE placeOrder returns. `echoTag: false` strips the ordertag from
+   * the update (in case Angel's push feed does not carry it).
+   */
+  fillBeforeAck(purpose: OrderPurpose, price: number, opts: { echoTag?: boolean } = {}): void {
+    this.fillsBeforeAck.set(purpose, { price, echoTag: opts.echoTag ?? true });
+  }
+
+  /** R1b — make the next modifyOrder reject (one-shot). */
+  failNextModify(error: Error = new BrokerError("AB4009", "MockBroker: modify rejected")): void {
+    this.failNextModifyError = error;
   }
 
   /** The next `n` order-book reads return an empty book (eventual consistency). */

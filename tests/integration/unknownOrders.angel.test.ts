@@ -120,7 +120,9 @@ describe("AngelBroker: accepted order, response after the hard timeout", () => {
     const { entryOrderId, positionId } = await mgr.placeEntry(INTENT);
     expect(entryOrderId).toBe("A-1");
     expect(ordersRepo.listForPosition(db, positionId)[0]).toMatchObject({ state: "placed", resolvedVia: "tradebook" });
-    expect(placed).toHaveLength(1);
+    // One entry POST. R1b: a trade-book hit is an EXECUTED entry, so it is protected at once.
+    expect(placed.filter((p) => p.body.ordertype === "MARKET")).toHaveLength(1);
+    expect(placed.map((p) => p.body.ordertype)).toEqual(["MARKET", "STOPLOSS_MARKET", "LIMIT"]);
   });
 
   it("a timed-out stop is adopted with the broker's held trigger; exactly one stop", async () => {

@@ -48,6 +48,7 @@ const CANCEL_ORDER = "/rest/secure/angelbroking/order/v1/cancelOrder";
 const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
 const GET_ORDER_BOOK = "/rest/secure/angelbroking/order/v1/getOrderBook";
 const GET_TRADE_BOOK = "/rest/secure/angelbroking/order/v1/getTradeBook";
+const MODIFY_ORDER = "/rest/secure/angelbroking/order/v1/modifyOrder";
 
 /** SmartAPI producttype for each of our products. */
 export type SmartApiProductType = "INTRADAY" | "DELIVERY" | "CARRYFORWARD";
@@ -190,6 +191,27 @@ export class AngelBroker implements Broker {
    * Returns the broker-held (rounded) prices so the DB persists what Angel accepted.
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    const { payload, out } = this.buildPayload(spec);
+    // Wave 2 R1a — the client tag goes LAST, so a tagless (legacy/tool) spec stays byte-identical
+    // to the pinned v1 payloads.
+    if (spec.ordertag !== undefined) payload.ordertag = spec.ordertag;
+    out.orderId = await this.place(payload);
+    return out;
+  }
+
+  /**
+   * Wave 2 R1b — modifyOrder: the same payload as placeOrder (minus the tag) plus the order id.
+   * The variety must match the live order (STOPLOSS for a stop), which the spec's kind gives.
+   */
+  async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
+    const { payload, out } = this.buildPayload(spec);
+    await this.rest.post<PlaceOrderResponse>(MODIFY_ORDER, { ...payload, orderid: orderId });
+    out.orderId = orderId;
+    return out;
+  }
+
+  /** The SmartAPI order payload for a spec (see placeOrder) and the broker-held prices. */
+  private buildPayload(spec: OrderSpec): { payload: Record<string, string>; out: PlacedOrder } {
     assertWellFormedSpec(spec);
     const inst = this.instrumentFor(spec);
     const trigger = needsTrigger(spec)
@@ -213,14 +235,10 @@ export class AngelBroker implements Broker {
       symboltoken: inst.symboltoken,
       exchange: inst.exchange,
     };
-    // Wave 2 R1a — the client tag goes LAST, so a tagless (legacy/tool) spec stays byte-identical
-    // to the pinned v1 payloads.
-    if (spec.ordertag !== undefined) payload.ordertag = spec.ordertag;
-    const id = await this.place(payload);
-    const out: PlacedOrder = { orderId: id };
+    const out: PlacedOrder = { orderId: "" };
     if (trigger !== undefined) out.triggerPrice = trigger;
     if (limit !== undefined) out.limitPrice = limit;
-    return out;
+    return { payload, out };
   }
 
   /**
@@ -379,6 +397,8 @@ export class AngelBroker implements Broker {
       if (Number.isFinite(trig) && trig > 0) out.triggerPrice = trig;
       const px = r.price === undefined ? NaN : Number(r.price);
       if (Number.isFinite(px) && px > 0) out.limitPrice = px;
+      const filled = r.filledshares === undefined ? NaN : Number(r.filledshares);
+      if (Number.isFinite(filled) && filled >= 0) out.filledQty = filled;
       return out;
     });
   }

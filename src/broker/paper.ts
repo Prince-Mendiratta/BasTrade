@@ -67,6 +67,7 @@ import {
   type PaperOrderRecord,
 } from "../store/repositories.ts";
 import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
+import { BrokerError } from "./smartApiRest.ts";
 
 export interface PaperBrokerDeps {
   db: Database;
@@ -178,6 +179,18 @@ export class PaperBroker implements Broker {
     return { orderId: r.orderId, price: limitPrice };
   }
 
+  /** Wave 2 R1b — modify a working paper order in place (qty / prices). */
+  async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
+    assertWellFormedSpec(spec);
+    if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, spec.triggerPrice ?? null, spec.limitPrice ?? null)) {
+      throw new BrokerError("PAPER_NOT_WORKING", `PaperBroker: cannot modify ${orderId} (not open)`);
+    }
+    const out: PlacedOrder = { orderId };
+    if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
+    if (spec.limitPrice !== undefined) out.limitPrice = spec.limitPrice;
+    return out;
+  }
+
   async cancelOrder(orderId: OrderId): Promise<void> {
     // Idempotent: markCancelled is a no-op on a row already cancelled / complete / unknown.
     paperOrdersRepo.markCancelled(this.db, orderId);
@@ -233,6 +246,7 @@ export class PaperBroker implements Broker {
       if (o.ordertag !== null) out.ordertag = o.ordertag;
       if (o.triggerPrice !== null) out.triggerPrice = o.triggerPrice;
       if (o.limitPrice !== null) out.limitPrice = o.limitPrice;
+      out.filledQty = o.status === "complete" ? o.qty : 0;
       return out;
     });
   }

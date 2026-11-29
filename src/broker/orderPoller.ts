@@ -100,6 +100,9 @@ export class OrderPoller {
       }
       const update: OrderUpdate = { orderId: o.orderId, status: wireStatus };
       if (o.avgPrice !== undefined) update.avgPrice = o.avgPrice;
+      // R1b — carry the tag and the executed quantity (a cancel after a partial fill).
+      if (o.ordertag !== undefined) update.ordertag = o.ordertag;
+      if (o.filledQty !== undefined && o.filledQty > 0) update.filledQty = o.filledQty;
       await this.broker.emitOrderUpdate(update);
       this.emitted.set(o.orderId, o.status);
     }

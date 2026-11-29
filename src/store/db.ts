@@ -81,6 +81,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // Wave 2 R1a — the client ordertag on paper orders (the `orders` table itself is new, so
   // schema.sql's CREATE TABLE IF NOT EXISTS creates it whole on an old DB).
   { table: "paper_orders", column: "ordertag", def: "TEXT" },
+  // Wave 2 R1b — the entry order's requested quantity (qty = held quantity after partial fills).
+  { table: "positions", column: "entry_qty", def: "INTEGER" },
 ];
 
 /**
