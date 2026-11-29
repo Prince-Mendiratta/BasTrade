@@ -1,0 +1,672 @@
+{
+  "kind": "bastrade-live-canary",
+  "version": 1,
+  "mode": "nfo",
+  "dryRun": true,
+  "startedAt": "2026-11-30T05:00:00.000Z",
+  "finishedAt": "2026-11-30T05:00:00.000Z",
+  "ordertag": "BTCANARYF1130103000",
+  "orderId": "261130000000002",
+  "instrument": {
+    "exchange": "NFO",
+    "tradingsymbol": "NIFTY29DEC26FUT",
+    "symboltoken": "58875",
+    "tickSize": 0.1,
+    "lotSize": 65,
+    "expiry": "2026-12-29"
+  },
+  "quote": {
+    "ltp": 26100,
+    "lowerCircuit": 23490,
+    "upperCircuit": 28710,
+    "exchFeedTime": "30-Nov-2026 10:29:58",
+    "ageSec": 2
+  },
+  "prices": {
+    "place": 25708.5,
+    "modify": 25643.2
+  },
+  "steps": [
+    {
+      "path": "/rest/secure/angelbroking/market/v1/quote/",
+      "request": {
+        "mode": "FULL",
+        "exchangeTokens": {
+          "NFO": [
+            "58875"
+          ]
+        }
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "fetched": [
+            {
+              "exchange": "NFO",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
+              "tradingSymbol": "NIFTY29DEC26FUT",
+              "symbolToken": "58875",
+              "ltp": 26100,
+              "opnInterest": 15000000,
+              "lowerCircuit": 23490,
+              "upperCircuit": 28710
+            }
+          ],
+          "unfetched": []
+        }
+      },
+      "atUs": 1795958668664714,
+      "name": "quote"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668665210,
+      "name": "orderbook_preflight"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
+      "request": {
+        "variety": "NORMAL",
+        "tradingsymbol": "NIFTY29DEC26FUT",
+        "symboltoken": "58875",
+        "transactiontype": "BUY",
+        "exchange": "NFO",
+        "ordertype": "LIMIT",
+        "producttype": "INTRADAY",
+        "duration": "DAY",
+        "price": "25708.5",
+        "squareoff": "0",
+        "stoploss": "0",
+        "quantity": "65",
+        "ordertag": "BTCANARYF1130103000"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "script": "NIFTY29DEC26FUT",
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002"
+        }
+      },
+      "atUs": 1795958668666021,
+      "name": "place"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          },
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": 25708.5,
+            "quantity": "65",
+            "tradingsymbol": "NIFTY29DEC26FUT",
+            "symboltoken": "58875",
+            "exchange": "NFO",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYF1130103000",
+            "orderid": "261130000000002",
+            "uniqueorderid": "mock-uniq-261130000000002",
+            "orderstatus": "open",
+            "status": "open",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "65",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668767367,
+      "name": "orderbook_after_place"
+    },
+    {
+      "path": "/rest/secure/angelbroking/market/v1/quote/",
+      "request": {
+        "mode": "FULL",
+        "exchangeTokens": {
+          "NFO": [
+            "58875"
+          ]
+        }
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "fetched": [
+            {
+              "exchange": "NFO",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
+              "tradingSymbol": "NIFTY29DEC26FUT",
+              "symbolToken": "58875",
+              "ltp": 26100,
+              "opnInterest": 15000000,
+              "lowerCircuit": 23490,
+              "upperCircuit": 28710
+            }
+          ],
+          "unfetched": []
+        }
+      },
+      "atUs": 1795958668767712,
+      "name": "quote_before_modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/modifyOrder",
+      "request": {
+        "variety": "NORMAL",
+        "orderid": "261130000000002",
+        "ordertype": "LIMIT",
+        "producttype": "INTRADAY",
+        "duration": "DAY",
+        "price": "25643.2",
+        "quantity": "65",
+        "tradingsymbol": "NIFTY29DEC26FUT",
+        "symboltoken": "58875",
+        "exchange": "NFO"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002"
+        }
+      },
+      "atUs": 1795958668768078,
+      "name": "modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          },
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": 25643.2,
+            "quantity": "65",
+            "tradingsymbol": "NIFTY29DEC26FUT",
+            "symboltoken": "58875",
+            "exchange": "NFO",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYF1130103000",
+            "orderid": "261130000000002",
+            "uniqueorderid": "mock-uniq-261130000000002",
+            "orderstatus": "open",
+            "status": "open",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "65",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668869409,
+      "name": "orderbook_after_modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/cancelOrder",
+      "request": {
+        "variety": "NORMAL",
+        "orderid": "261130000000002"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002"
+        }
+      },
+      "atUs": 1795958668869903,
+      "name": "cancel"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          },
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "price": 25643.2,
+            "quantity": "65",
+            "tradingsymbol": "NIFTY29DEC26FUT",
+            "symboltoken": "58875",
+            "exchange": "NFO",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYF1130103000",
+            "orderid": "261130000000002",
+            "uniqueorderid": "mock-uniq-261130000000002",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "65",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668971153,
+      "name": "orderbook_final"
+    }
+  ],
+  "orderBookEntries": {
+    "afterPlace": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "INTRADAY",
+      "duration": "DAY",
+      "price": 25708.5,
+      "quantity": "65",
+      "tradingsymbol": "NIFTY29DEC26FUT",
+      "symboltoken": "58875",
+      "exchange": "NFO",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYF1130103000",
+      "orderid": "261130000000002",
+      "uniqueorderid": "mock-uniq-261130000000002",
+      "orderstatus": "open",
+      "status": "open",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "65",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    },
+    "afterModify": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "INTRADAY",
+      "duration": "DAY",
+      "price": 25643.2,
+      "quantity": "65",
+      "tradingsymbol": "NIFTY29DEC26FUT",
+      "symboltoken": "58875",
+      "exchange": "NFO",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYF1130103000",
+      "orderid": "261130000000002",
+      "uniqueorderid": "mock-uniq-261130000000002",
+      "orderstatus": "open",
+      "status": "open",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "65",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    },
+    "final": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "INTRADAY",
+      "duration": "DAY",
+      "price": 25643.2,
+      "quantity": "65",
+      "tradingsymbol": "NIFTY29DEC26FUT",
+      "symboltoken": "58875",
+      "exchange": "NFO",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYF1130103000",
+      "orderid": "261130000000002",
+      "uniqueorderid": "mock-uniq-261130000000002",
+      "orderstatus": "cancelled",
+      "status": "cancelled",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "65",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    }
+  },
+  "orderUpdates": [
+    {
+      "recv_ts_us": 1795958668665708,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB00",
+        "error-message": "",
+        "orderData": {}
+      }
+    },
+    {
+      "recv_ts_us": 1795958668665998,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB01",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "INTRADAY",
+          "duration": "DAY",
+          "price": 25708.5,
+          "quantity": "65",
+          "tradingsymbol": "NIFTY29DEC26FUT",
+          "symboltoken": "58875",
+          "exchange": "NFO",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYF1130103000",
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002",
+          "orderstatus": "open",
+          "status": "open",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "65",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    },
+    {
+      "recv_ts_us": 1795958668768052,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB04",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "INTRADAY",
+          "duration": "DAY",
+          "price": 25643.2,
+          "quantity": "65",
+          "tradingsymbol": "NIFTY29DEC26FUT",
+          "symboltoken": "58875",
+          "exchange": "NFO",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYF1130103000",
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002",
+          "orderstatus": "open",
+          "status": "open",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "65",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    },
+    {
+      "recv_ts_us": 1795958668869870,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB02",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "INTRADAY",
+          "duration": "DAY",
+          "price": 25643.2,
+          "quantity": "65",
+          "tradingsymbol": "NIFTY29DEC26FUT",
+          "symboltoken": "58875",
+          "exchange": "NFO",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYF1130103000",
+          "orderid": "261130000000002",
+          "uniqueorderid": "mock-uniq-261130000000002",
+          "orderstatus": "cancelled",
+          "status": "cancelled",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "65",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    }
+  ],
+  "observed": {
+    "placeResponseFields": [
+      "data.orderid",
+      "data.script",
+      "data.uniqueorderid",
+      "errorcode",
+      "message",
+      "status"
+    ],
+    "orderBookFields": [
+      "averageprice",
+      "duration",
+      "exchange",
+      "exchorderupdatetime",
+      "exchtime",
+      "filledshares",
+      "orderid",
+      "orderstatus",
+      "ordertag",
+      "ordertype",
+      "price",
+      "producttype",
+      "quantity",
+      "status",
+      "symboltoken",
+      "text",
+      "tradingsymbol",
+      "transactiontype",
+      "unfilledshares",
+      "uniqueorderid",
+      "updatetime",
+      "variety"
+    ],
+    "orderUpdateFields": [
+      "error-message",
+      "order-status",
+      "orderData.averageprice",
+      "orderData.duration",
+      "orderData.exchange",
+      "orderData.exchorderupdatetime",
+      "orderData.exchtime",
+      "orderData.filledshares",
+      "orderData.orderid",
+      "orderData.orderstatus",
+      "orderData.ordertag",
+      "orderData.ordertype",
+      "orderData.price",
+      "orderData.producttype",
+      "orderData.quantity",
+      "orderData.status",
+      "orderData.symboltoken",
+      "orderData.text",
+      "orderData.tradingsymbol",
+      "orderData.transactiontype",
+      "orderData.unfilledshares",
+      "orderData.uniqueorderid",
+      "orderData.updatetime",
+      "orderData.variety",
+      "status-code",
+      "user-id"
+    ],
+    "ordertagEchoed": {
+      "placeResponse": false,
+      "orderBook": true,
+      "orderUpdates": true
+    },
+    "mapOrderUpdateResults": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "outcome": {
+    "status": "ok",
+    "errors": [],
+    "warnings": [],
+    "openCanaryOrdersRemaining": 0
+  },
+  "fixturePath": "/tmp/tmp.ahwj3OzOED/2026-11-30/canary-nfo-103000.json",
+  "quoteBeforeModify": {
+    "ltp": 26100,
+    "lowerCircuit": 23490,
+    "upperCircuit": 28710,
+    "exchFeedTime": "30-Nov-2026 10:29:58",
+    "ageSec": 2
+  }
+}

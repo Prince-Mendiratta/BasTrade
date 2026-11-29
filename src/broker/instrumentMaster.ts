@@ -38,6 +38,12 @@ export interface LoadResolverDeps {
   exchanges?: readonly Exchange[];
   /** Injectable for tests (production uses global fetch). */
   fetchImpl?: typeof fetch;
+  /**
+   * T0b — optional: receives the full scrip-master rows (cached or fetched) before the equity
+   * resolver is built, so a caller can pick out other segments (e.g. NIFTY futures for the tick
+   * recorder) without parsing the 38 MB file a second time. Must not throw; keep only what you need.
+   */
+  onRows?: (rows: readonly ScripMasterRow[]) => void;
 }
 
 /**
@@ -56,6 +62,7 @@ export async function loadInstrumentResolver(
 
   const cached = readCache(cachePath, maxAgeMs);
   if (cached) {
+    deps.onRows?.(cached);
     return buildResolver(cached, exchanges);
   }
 
@@ -65,6 +72,7 @@ export async function loadInstrumentResolver(
   }
   const rows = (await res.json()) as ScripMasterRow[];
   writeCache(cachePath, rows);
+  deps.onRows?.(rows);
   return buildResolver(rows, exchanges);
 }
 

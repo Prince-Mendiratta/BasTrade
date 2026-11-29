@@ -1,0 +1,579 @@
+{
+  "kind": "bastrade-live-canary",
+  "version": 1,
+  "mode": "equity",
+  "dryRun": true,
+  "startedAt": "2026-11-30T05:00:00.000Z",
+  "finishedAt": "2026-11-30T05:00:00.000Z",
+  "ordertag": "BTCANARYE1130103000",
+  "orderId": "261130000000001",
+  "instrument": {
+    "exchange": "NSE",
+    "tradingsymbol": "SBIN-EQ",
+    "symboltoken": "3045",
+    "tickSize": 0.05
+  },
+  "quote": {
+    "ltp": 800,
+    "lowerCircuit": 640,
+    "upperCircuit": 960,
+    "exchFeedTime": "30-Nov-2026 10:29:58",
+    "ageSec": 2
+  },
+  "prices": {
+    "place": 720,
+    "modify": 712.8
+  },
+  "steps": [
+    {
+      "path": "/rest/secure/angelbroking/market/v1/quote/",
+      "request": {
+        "mode": "FULL",
+        "exchangeTokens": {
+          "NSE": [
+            "3045"
+          ]
+        }
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "fetched": [
+            {
+              "exchange": "NSE",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
+              "tradingSymbol": "SBIN-EQ",
+              "symbolToken": "3045",
+              "ltp": 800,
+              "open": 800,
+              "high": 800,
+              "low": 800,
+              "close": 800,
+              "lowerCircuit": 640,
+              "upperCircuit": 960
+            }
+          ],
+          "unfetched": []
+        }
+      },
+      "atUs": 1795958668248668,
+      "name": "quote"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": null
+      },
+      "atUs": 1795958668249877,
+      "name": "orderbook_preflight"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
+      "request": {
+        "variety": "NORMAL",
+        "tradingsymbol": "SBIN-EQ",
+        "symboltoken": "3045",
+        "transactiontype": "BUY",
+        "exchange": "NSE",
+        "ordertype": "LIMIT",
+        "producttype": "DELIVERY",
+        "duration": "DAY",
+        "price": "720",
+        "squareoff": "0",
+        "stoploss": "0",
+        "quantity": "1",
+        "ordertag": "BTCANARYE1130103000"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "script": "SBIN-EQ",
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001"
+        }
+      },
+      "atUs": 1795958668252008,
+      "name": "place"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 720,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "open",
+            "status": "open",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668353939,
+      "name": "orderbook_after_place"
+    },
+    {
+      "path": "/rest/secure/angelbroking/market/v1/quote/",
+      "request": {
+        "mode": "FULL",
+        "exchangeTokens": {
+          "NSE": [
+            "3045"
+          ]
+        }
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "fetched": [
+            {
+              "exchange": "NSE",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
+              "tradingSymbol": "SBIN-EQ",
+              "symbolToken": "3045",
+              "ltp": 800,
+              "open": 800,
+              "high": 800,
+              "low": 800,
+              "close": 800,
+              "lowerCircuit": 640,
+              "upperCircuit": 960
+            }
+          ],
+          "unfetched": []
+        }
+      },
+      "atUs": 1795958668354685,
+      "name": "quote_before_modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/modifyOrder",
+      "request": {
+        "variety": "NORMAL",
+        "orderid": "261130000000001",
+        "ordertype": "LIMIT",
+        "producttype": "DELIVERY",
+        "duration": "DAY",
+        "price": "712.8",
+        "quantity": "1",
+        "tradingsymbol": "SBIN-EQ",
+        "symboltoken": "3045",
+        "exchange": "NSE"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001"
+        }
+      },
+      "atUs": 1795958668355075,
+      "name": "modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "open",
+            "status": "open",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668456398,
+      "name": "orderbook_after_modify"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/cancelOrder",
+      "request": {
+        "variety": "NORMAL",
+        "orderid": "261130000000001"
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": {
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001"
+        }
+      },
+      "atUs": 1795958668456853,
+      "name": "cancel"
+    },
+    {
+      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "request": {},
+      "httpStatus": 200,
+      "response": {
+        "status": true,
+        "message": "SUCCESS",
+        "errorcode": "",
+        "data": [
+          {
+            "variety": "NORMAL",
+            "ordertype": "LIMIT",
+            "producttype": "DELIVERY",
+            "duration": "DAY",
+            "price": 712.8,
+            "quantity": "1",
+            "tradingsymbol": "SBIN-EQ",
+            "symboltoken": "3045",
+            "exchange": "NSE",
+            "transactiontype": "BUY",
+            "ordertag": "BTCANARYE1130103000",
+            "orderid": "261130000000001",
+            "uniqueorderid": "mock-uniq-261130000000001",
+            "orderstatus": "cancelled",
+            "status": "cancelled",
+            "text": "",
+            "filledshares": "0",
+            "unfilledshares": "1",
+            "averageprice": 0,
+            "updatetime": "29-Nov-2026 18:54:28",
+            "exchtime": "29-Nov-2026 18:54:28",
+            "exchorderupdatetime": "29-Nov-2026 18:54:28"
+          }
+        ]
+      },
+      "atUs": 1795958668559020,
+      "name": "orderbook_final"
+    }
+  ],
+  "orderBookEntries": {
+    "afterPlace": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "DELIVERY",
+      "duration": "DAY",
+      "price": 720,
+      "quantity": "1",
+      "tradingsymbol": "SBIN-EQ",
+      "symboltoken": "3045",
+      "exchange": "NSE",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYE1130103000",
+      "orderid": "261130000000001",
+      "uniqueorderid": "mock-uniq-261130000000001",
+      "orderstatus": "open",
+      "status": "open",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "1",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    },
+    "afterModify": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "DELIVERY",
+      "duration": "DAY",
+      "price": 712.8,
+      "quantity": "1",
+      "tradingsymbol": "SBIN-EQ",
+      "symboltoken": "3045",
+      "exchange": "NSE",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYE1130103000",
+      "orderid": "261130000000001",
+      "uniqueorderid": "mock-uniq-261130000000001",
+      "orderstatus": "open",
+      "status": "open",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "1",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    },
+    "final": {
+      "variety": "NORMAL",
+      "ordertype": "LIMIT",
+      "producttype": "DELIVERY",
+      "duration": "DAY",
+      "price": 712.8,
+      "quantity": "1",
+      "tradingsymbol": "SBIN-EQ",
+      "symboltoken": "3045",
+      "exchange": "NSE",
+      "transactiontype": "BUY",
+      "ordertag": "BTCANARYE1130103000",
+      "orderid": "261130000000001",
+      "uniqueorderid": "mock-uniq-261130000000001",
+      "orderstatus": "cancelled",
+      "status": "cancelled",
+      "text": "",
+      "filledshares": "0",
+      "unfilledshares": "1",
+      "averageprice": 0,
+      "updatetime": "29-Nov-2026 18:54:28",
+      "exchtime": "29-Nov-2026 18:54:28",
+      "exchorderupdatetime": "29-Nov-2026 18:54:28"
+    }
+  },
+  "orderUpdates": [
+    {
+      "recv_ts_us": 1795958668251417,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB00",
+        "error-message": "",
+        "orderData": {}
+      }
+    },
+    {
+      "recv_ts_us": 1795958668251959,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB01",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "DELIVERY",
+          "duration": "DAY",
+          "price": 720,
+          "quantity": "1",
+          "tradingsymbol": "SBIN-EQ",
+          "symboltoken": "3045",
+          "exchange": "NSE",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYE1130103000",
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001",
+          "orderstatus": "open",
+          "status": "open",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "1",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    },
+    {
+      "recv_ts_us": 1795958668355044,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB04",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "DELIVERY",
+          "duration": "DAY",
+          "price": 712.8,
+          "quantity": "1",
+          "tradingsymbol": "SBIN-EQ",
+          "symboltoken": "3045",
+          "exchange": "NSE",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYE1130103000",
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001",
+          "orderstatus": "open",
+          "status": "open",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "1",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    },
+    {
+      "recv_ts_us": 1795958668456799,
+      "message": {
+        "user-id": "***",
+        "status-code": "200",
+        "order-status": "AB02",
+        "error-message": "",
+        "orderData": {
+          "variety": "NORMAL",
+          "ordertype": "LIMIT",
+          "producttype": "DELIVERY",
+          "duration": "DAY",
+          "price": 712.8,
+          "quantity": "1",
+          "tradingsymbol": "SBIN-EQ",
+          "symboltoken": "3045",
+          "exchange": "NSE",
+          "transactiontype": "BUY",
+          "ordertag": "BTCANARYE1130103000",
+          "orderid": "261130000000001",
+          "uniqueorderid": "mock-uniq-261130000000001",
+          "orderstatus": "cancelled",
+          "status": "cancelled",
+          "text": "",
+          "filledshares": "0",
+          "unfilledshares": "1",
+          "averageprice": 0,
+          "updatetime": "29-Nov-2026 18:54:28",
+          "exchtime": "29-Nov-2026 18:54:28",
+          "exchorderupdatetime": "29-Nov-2026 18:54:28"
+        }
+      }
+    }
+  ],
+  "observed": {
+    "placeResponseFields": [
+      "data.orderid",
+      "data.script",
+      "data.uniqueorderid",
+      "errorcode",
+      "message",
+      "status"
+    ],
+    "orderBookFields": [
+      "averageprice",
+      "duration",
+      "exchange",
+      "exchorderupdatetime",
+      "exchtime",
+      "filledshares",
+      "orderid",
+      "orderstatus",
+      "ordertag",
+      "ordertype",
+      "price",
+      "producttype",
+      "quantity",
+      "status",
+      "symboltoken",
+      "text",
+      "tradingsymbol",
+      "transactiontype",
+      "unfilledshares",
+      "uniqueorderid",
+      "updatetime",
+      "variety"
+    ],
+    "orderUpdateFields": [
+      "error-message",
+      "order-status",
+      "orderData.averageprice",
+      "orderData.duration",
+      "orderData.exchange",
+      "orderData.exchorderupdatetime",
+      "orderData.exchtime",
+      "orderData.filledshares",
+      "orderData.orderid",
+      "orderData.orderstatus",
+      "orderData.ordertag",
+      "orderData.ordertype",
+      "orderData.price",
+      "orderData.producttype",
+      "orderData.quantity",
+      "orderData.status",
+      "orderData.symboltoken",
+      "orderData.text",
+      "orderData.tradingsymbol",
+      "orderData.transactiontype",
+      "orderData.unfilledshares",
+      "orderData.uniqueorderid",
+      "orderData.updatetime",
+      "orderData.variety",
+      "status-code",
+      "user-id"
+    ],
+    "ordertagEchoed": {
+      "placeResponse": false,
+      "orderBook": true,
+      "orderUpdates": true
+    },
+    "mapOrderUpdateResults": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "outcome": {
+    "status": "ok",
+    "errors": [],
+    "warnings": [],
+    "openCanaryOrdersRemaining": 0
+  },
+  "fixturePath": "/tmp/tmp.ahwj3OzOED/2026-11-30/canary-equity-103000.json",
+  "quoteBeforeModify": {
+    "ltp": 800,
+    "lowerCircuit": 640,
+    "upperCircuit": 960,
+    "exchFeedTime": "30-Nov-2026 10:29:58",
+    "ageSec": 2
+  }
+}
