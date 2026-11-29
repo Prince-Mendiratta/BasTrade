@@ -21,7 +21,9 @@
 //     lists the January 2027 index future expiring on Monday 25 Jan 2027 (06-futures.md §8),
 //     which is what a Tuesday 26 Jan holiday implies. The calendar is COMPLETE only through
 //     NSE_CALENDAR_COMPLETE_UNTIL; `coverageWarning` turns that into a P1 30 days ahead.
-// NSE_HOLIDAYS (env, comma-separated YYYY-MM-DD) merges ON TOP of the built-in list.
+// NSE_HOLIDAYS (env, comma-separated YYYY-MM-DD) merges ON TOP of the built-in list (an addition,
+// not a stopgap); env NSE_CALENDAR_COMPLETE_UNTIL then declares how far that merged list is
+// complete (e.g. 2027-12-31 once 2027's holidays are in NSE_HOLIDAYS), which stops the P1.
 //
 // ── Special sessions ─────────────────────────────────────────────────────────────────────────
 // Weekend live sessions are DATA, and are treated READ-ONLY by default (no entries, no
@@ -236,6 +238,11 @@ export class TradingCalendar {
     return daysLeft <= withinDays ? { completeUntil: this.completeUntil, daysLeft } : null;
   }
 
+  /** Every holiday this calendar knows, as a set (no copy). */
+  holidaySet(): ReadonlySet<string> {
+    return this.off;
+  }
+
   /** Every holiday this calendar knows (sorted). */
   holidays(): string[] {
     return [...this.off].sort();
@@ -272,7 +279,15 @@ let shared: TradingCalendar | null = null;
  * environment, lazily, so this module never imports config.ts).
  */
 export function nseCalendar(): TradingCalendar {
-  if (!shared) shared = new TradingCalendar({ extraHolidays: parseHolidayList(process.env.NSE_HOLIDAYS) });
+  if (!shared) {
+    // R3b review L2 — NSE_CALENDAR_COMPLETE_UNTIL declares the coverage NSE_HOLIDAYS added (a valid
+    // date later than the built-in one); anything else keeps the built-in date.
+    const declared = parseHolidayList(process.env.NSE_CALENDAR_COMPLETE_UNTIL)[0];
+    shared = new TradingCalendar({
+      extraHolidays: parseHolidayList(process.env.NSE_HOLIDAYS),
+      ...(declared !== undefined && declared > NSE_CALENDAR_COMPLETE_UNTIL ? { completeUntil: declared } : {}),
+    });
+  }
   return shared;
 }
 

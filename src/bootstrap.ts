@@ -36,6 +36,7 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
+import { getLogger } from "./observability/logger.ts";
 import { nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 
 export interface WireConfig {
@@ -165,6 +166,13 @@ export interface WiredApp {
    */
   squareOff: SquareOffWatchdog;
   squareOffOnce: () => Promise<SquareOffReport>;
+  /**
+   * R3b review H2 — ONE supervisor-loop tick: the supervisor pass, then the square-off — which runs
+   * EVEN WHEN the pass throws (an order-book outage, a session error), so neither lane misses its
+   * square-off. The pass's error is re-thrown afterwards (the loop logs it); a square-off error is
+   * logged + paged by the watchdog itself and never masks the pass's outcome.
+   */
+  supervisorTick: () => Promise<ReconcileOutcome>;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -426,6 +434,37 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
   });
 
+  // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
+  // rows live in our own paper_orders table and never need broker-side reconcile.
+  const reconcileOnce = async (): Promise<ReconcileOutcome> => {
+    const session = angelSessionRepo.get(db);
+    if (!session) return "skipped_no_session";
+    // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
+    // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
+    // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
+    if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
+    await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries (never throws)
+    // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
+    // the app's own order manager, so its repairs share the live handlers' per-position locks
+    // and route by each position's mode.
+    await reconcile({
+      broker,
+      db,
+      now,
+      tracer,
+      orderManager: app.orderManager,
+      supervisor: {
+        // R2 — the same echo flag the live-entry gate uses (an override in tests applies to both).
+        ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
+        nakedMaxMs: config.nakedMaxMs,
+        inTradingWindow,
+      },
+    });
+    // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
+    app.worker.notify();
+    return "ok";
+  };
+
   return {
     app,
     db,
@@ -435,38 +474,24 @@ export function wireApp(cfg: WireConfig): WiredApp {
     connectLtpFeed,
     startOrderUpdates,
     shutdownOrderUpdates,
-    // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position
-    // book). Paper rows live in our own paper_orders table and never need broker-side
-    // reconcile. (Batch I.4 also wires runEodSquareOff on the reconciler loop to flatten
-    // open paper MIS at trading_end — done in src/index.ts, not here.)
-    reconcileOnce: async (): Promise<ReconcileOutcome> => {
-      const session = angelSessionRepo.get(db);
-      if (!session) return "skipped_no_session";
-      // The row outlives its JWT (Angel sessions are daily). A row from an earlier IST day
-      // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
-      // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
-      if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
-      await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries (never throws)
-      // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
-      // the app's own order manager, so its repairs share the live handlers' per-position locks
-      // and route by each position's mode.
-      await reconcile({
-        broker,
-        db,
-        now,
-        tracer,
-        orderManager: app.orderManager,
-        supervisor: {
-          // R2 — the same echo flag the live-entry gate uses (an override in tests applies to both).
-          ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
-          nakedMaxMs: config.nakedMaxMs,
-          inTradingWindow,
-        },
-      });
-      // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
-      app.worker.notify();
-      return "ok";
+    supervisorTick: async (): Promise<ReconcileOutcome> => {
+      let failure: unknown = null;
+      let outcome: ReconcileOutcome = "ok";
+      try {
+        outcome = await reconcileOnce();
+      } catch (e) {
+        failure = e;
+      }
+      try {
+        await squareOff.tick();
+      } catch (e) {
+        if (e instanceof Error && e.name === "SimulatedCrash") throw e;
+        getLogger().error("squareoff_error", { message: e instanceof Error ? e.message : String(e) });
+      }
+      if (failure !== null) throw failure;
+      return outcome;
     },
+    reconcileOnce,
     tracer,
     ensureLiveEntriesReady,
     setReconnectHandler: (fn: () => void) => {

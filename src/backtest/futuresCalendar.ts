@@ -2,13 +2,14 @@
 //
 // Dates are IST calendar dates "YYYY-MM-DD" and are handled as UTC midnights, so the result never
 // depends on the host time zone. A trading day = a weekday not in the holiday list. Every helper
-// defaults to the built-in {@link NSE_TRADING_HOLIDAYS}; the CLI's --holidays replaces it. A day
+// defaults to live's merged NSE calendar ({@link nseHolidays}: the built-in list + NSE_HOLIDAYS, R3b
+// review L3); the CLI's --holidays replaces it. A day
 // that returns zero candles is also treated as a non-trading day by the replay.
 //
 // R3b — the LIVE resolver (src/broker/instruments.ts resolveFuture) now counts roll days with the
 // same NSE calendar (src/util/calendar.ts), so the backtest's roll day matches live.
 
-import { NSE_CALENDAR_COMPLETE_UNTIL, NSE_HOLIDAYS_BUILTIN } from "../util/calendar.ts";
+import { NSE_CALENDAR_COMPLETE_UNTIL, NSE_HOLIDAYS_BUILTIN, nseCalendar } from "../util/calendar.ts";
 
 /** Holidays as a list or a set of "YYYY-MM-DD". */
 export type Holidays = readonly string[] | ReadonlySet<string>;
@@ -26,6 +27,14 @@ export type Holidays = readonly string[] | ReadonlySet<string>;
  * (06-futures.md §8). Until the circular is out the report warns for windows in 2027.
  */
 export const NSE_TRADING_HOLIDAYS: readonly string[] = NSE_HOLIDAYS_BUILTIN;
+
+/**
+ * R3b review L3 — the DEFAULT holidays of every backtest helper: the SAME merged calendar live uses
+ * (the built-in list + NSE_HOLIDAYS), so the backtest's roll days match live resolveFuture's.
+ */
+export function nseHolidays(): ReadonlySet<string> {
+  return nseCalendar().holidaySet();
+}
 
 /** The first date the built-in list does NOT fully cover (the 2027 circular is not out yet). */
 export const NSE_HOLIDAYS_COMPLETE_UNTIL = NSE_CALENDAR_COMPLETE_UNTIL;
@@ -52,13 +61,13 @@ function has(holidays: Holidays, date: string): boolean {
 }
 
 /** Mon–Fri and not a listed holiday. */
-export function isTradingDay(date: string, holidays: Holidays = NSE_TRADING_HOLIDAYS): boolean {
+export function isTradingDay(date: string, holidays: Holidays = nseHolidays()): boolean {
   const dow = new Date(toUtc(date)).getUTCDay();
   return dow !== 0 && dow !== 6 && !has(holidays, date);
 }
 
 /** Every trading day in [from, to], ascending. */
-export function tradingDaysInRange(from: string, to: string, holidays: Holidays = NSE_TRADING_HOLIDAYS): string[] {
+export function tradingDaysInRange(from: string, to: string, holidays: Holidays = nseHolidays()): string[] {
   const out: string[] = [];
   for (let ms = toUtc(from); ms <= toUtc(to); ms += DAY_MS) {
     const d = fromUtc(ms);
@@ -72,7 +81,7 @@ export function tradingDaysInRange(from: string, to: string, holidays: Holidays 
  * This is the count the roll rule compares with `rollDays` (06 §10.4: "3 trading days before
  * expiry" for 29 Dec 2026 is 24 Dec, with 25 Dec a holiday).
  */
-export function tradingDaysToExpiry(date: string, expiry: string, holidays: Holidays = NSE_TRADING_HOLIDAYS): number {
+export function tradingDaysToExpiry(date: string, expiry: string, holidays: Holidays = nseHolidays()): number {
   if (date > expiry) return 0;
   return tradingDaysInRange(date, expiry, holidays).length;
 }
@@ -82,7 +91,7 @@ export function tradingDaysToExpiry(date: string, expiry: string, holidays: Holi
  * previous trading day if that Tuesday is a holiday (06 §4.2; Tuesday expiries since Sep 2025).
  * Rule-derived: the live scrip master is authoritative wherever it lists the contract.
  */
-export function monthlyExpiry(year: number, month: number, holidays: Holidays = NSE_TRADING_HOLIDAYS): string {
+export function monthlyExpiry(year: number, month: number, holidays: Holidays = nseHolidays()): string {
   // The last day of the month, then back to Tuesday (getUTCDay 2).
   let ms = Date.UTC(year, month, 0);
   while (new Date(ms).getUTCDay() !== 2) ms -= DAY_MS;

@@ -64,7 +64,7 @@ import type { Candle } from "../broker/candles.ts";
 import type { BacktestSignal } from "./replay.ts";
 import type { DayCandleFetch } from "./multiday.ts";
 import { resolveContract, type BacktestContract } from "./contractResolver.ts";
-import { NSE_TRADING_HOLIDAYS, tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
+import { nseHolidays, tradingDaysInRange, type Holidays } from "./futuresCalendar.ts";
 
 // ── Data sources ────────────────────────────────────────────────────────────────────────────
 
@@ -334,7 +334,7 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
   if (input.rollPolicy !== "close-at-cutoff") throw new Error(`unknown rollPolicy ${String(input.rollPolicy)}`);
 
   const s = input.settings;
-  const holidays = input.holidays ?? NSE_TRADING_HOLIDAYS;
+  const holidays = input.holidays ?? nseHolidays(); // R3b review L3 — live's merged calendar
   // R3b — MIS futures square off at futSquareOffTime, as live (absent = the pre-R3b tradingEnd).
   const tradingEndMin = hhmmToMinutes(s.futSquareOffTime ?? s.tradingEnd);
   const cutoffMin = hhmmToMinutes(input.rollCutoff ?? s.futExpiryCutoff ?? "15:00");

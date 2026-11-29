@@ -15,7 +15,8 @@ import { describeBasis } from "./futuresReplay.ts";
 import { FUTURES_COST_SCHEDULES } from "./costs.ts";
 import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
-import { NSE_HOLIDAYS_COMPLETE_UNTIL, NSE_TRADING_HOLIDAYS } from "./futuresCalendar.ts";
+import { NSE_HOLIDAYS_COMPLETE_UNTIL } from "./futuresCalendar.ts";
+import { nseCalendar } from "../util/calendar.ts";
 import { DEFAULT_FUT_SQUARE_OFF_TIME } from "../execution/eodTimes.ts";
 import type { BacktestContract } from "./contractResolver.ts";
 
@@ -211,6 +212,10 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     ...fut,
   };
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.futSquareOffTime!)) bad(`--square-off must be HH:MM (got "${settings.futSquareOffTime}")`);
+  // R3b review L5 — no futures entry the square-off would have to undo.
+  if (typeof settings.futLastEntry === "string" && settings.futLastEntry > settings.futSquareOffTime!) {
+    bad(`--last-entry (${settings.futLastEntry}) must not be after --square-off (${settings.futSquareOffTime})`);
+  }
 
   const rollDays = numArg(m, "roll-days", 3);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
@@ -243,7 +248,7 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     // Built-in NSE calendar unless --holidays replaces it (review N1).
     holidays: m.has("holidays")
       ? (m.get("holidays") ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "" && s !== "true")
-      : [...NSE_TRADING_HOLIDAYS],
+      : nseCalendar().holidays(), // R3b review L3 — the merged calendar live uses (built-in + NSE_HOLIDAYS)
     holidaysGiven: m.has("holidays"),
     syntheticLotSize: synthLot !== undefined ? numArg(m, "lot-size", NaN) : null,
     syntheticTick: synthTick !== undefined ? numArg(m, "tick", NaN) : null,

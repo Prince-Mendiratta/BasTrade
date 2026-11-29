@@ -225,10 +225,26 @@ export interface OrderManagerOptions {
    */
   unmatched?: { ttlMs?: number; max?: number };
   /**
+   * R3b review H1 — how long a cancel is confirmed against the order book (re-read delays, ms) and
+   * the sleep used (default: unknownLookup.sleep, else a real sleep). Default [250, 750].
+   */
+  cancelConfirm?: { delaysMs?: readonly number[]; sleep?: (ms: number) => Promise<void> };
+  /**
    * R1b — TEST-ONLY fault injection: called at named crash points; a hook that throws
    * SimulatedCrash aborts the flow there, as a SIGKILL would (drills K3–K12). Absent in production.
    */
   fault?: (point: string) => void;
+}
+
+/**
+ * R3b review L7 — a follow-up proven absent at the broker and NOT re-sent because the re-check
+ * found the position no longer held (e.g. the trader closed it by hand). Not a reason to re-arm.
+ */
+export class ResendRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResendRefusedError";
+  }
 }
 
 /** R1b — thrown by a test fault hook to simulate the process dying at a named point. */
@@ -240,6 +256,8 @@ export class SimulatedCrash extends Error {
 }
 
 const DEFAULT_UNMATCHED_TTL_MS = 60_000;
+/** R3b review H1 — re-reads of the order book after an acknowledged cancel. */
+const DEFAULT_CANCEL_CONFIRM_DELAYS_MS: readonly number[] = [250, 750];
 const DEFAULT_UNMATCHED_MAX = 256;
 
 /** Where an order update belongs (see route). */
@@ -507,7 +525,7 @@ export class OrderManager {
       if (!canReplace) return { kind: "failed", error: new Error(`${tag} proven absent at the broker`) };
       canReplace = false;
       if (beforeReplace && !(await beforeReplace())) {
-        return { kind: "failed", error: new Error(`${tag} proven absent; not re-sent (re-check refused)`) };
+        return { kind: "failed", error: new ResendRefusedError(`${tag} proven absent; not re-sent (re-check refused)`) };
       }
       out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag }, opts);
     }
@@ -1653,6 +1671,12 @@ export class OrderManager {
       // through the guard (an unknown exit still counts there, so a stop is refused while the exit
       // may be in flight — the position then has "an exit in flight" instead). The next round
       // repeats cancel → exit.
+      if (out.kind === "failed" && out.error instanceof ResendRefusedError) {
+        // Not held any more (proven absent + the re-check found nothing of this product held): no
+        // stop against a flat position. The supervisor settles the row from the broker.
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, qty: held }), "P1", "alert:P1:squareoff_not_held");
+        return { kind: "failed", message: errMsg(out.error) };
+      }
       await this.rearmAfterFailedRound(positionId);
       if (out.kind === "unresolved") return { kind: "unresolved", reason: `${out.reason}: ${errMsg(out.error)}` };
       auditRepo.append(this.db, "error", JSON.stringify({ positionId, qty: held, message: errMsg(out.error) }), null, "squareoff_failed");
@@ -1720,9 +1744,43 @@ export class OrderManager {
     });
   }
 
-  /** R3b — is this row being squared off (the supervisor must not re-arm or deadline-flatten it)? */
+  /** R3b — is this row being squared off (eod_state 'squaring')? */
   isSquaringOff(positionId: number): boolean {
     return positionsRepo.getEod(this.db, positionId).state === "squaring";
+  }
+
+  /**
+   * R3b review M1 — does the square-off OWN this row's protection right now? Only while it is
+   * 'squaring' AND something protects it: an exit in flight (a role-Q intent that is not finished)
+   * or a stop pointer. Squaring with neither is NAKED: the supervisor must treat it like any other
+   * held row (re-arm, naked deadline).
+   */
+  squareOffOwnsProtection(positionId: number): boolean {
+    if (!this.isSquaringOff(positionId)) return false;
+    const pos = positionsRepo.getById(this.db, positionId);
+    return !!pos?.slOrderId || this.squareOffInFlight(positionId);
+  }
+
+  /** A role-Q exit of this row that may still execute (intent / unknown / placed, not fully filled). */
+  private squareOffInFlight(positionId: number): boolean {
+    return ordersRepo
+      .listForPosition(this.db, positionId)
+      .some((i) => i.role === "Q" && (i.state === "intent" || i.state === "unknown" || i.state === "placed") && i.filledQty < i.qty);
+  }
+
+  /**
+   * R3b review M2 — after the square-off gives up (Angel's cut-off passed mid-square-off): a held
+   * row with no stop and no exit in flight gets its stop re-armed NOW, through the guard — Angel's
+   * RMS must not be the only backstop. Returns whether a stop was placed.
+   */
+  async ensureStopAfterSquareOff(positionId: number): Promise<boolean> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open" || pos.slOrderId || this.heldQty(pos) <= 0 || this.squareOffInFlight(positionId)) return false;
+      const r = await this.rearmUnlocked(pos, { stop: true, target: false });
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, rearmed: r.rearmed, held: r.held }), "P1", r.rearmed > 0 ? "alert:P1:squareoff_missed_stop_rearmed" : "alert:P1:squareoff_missed_stop_not_rearmed");
+      return r.rearmed > 0;
+    });
   }
 
   /**
@@ -1952,7 +2010,10 @@ export class OrderManager {
         p.instrument && pos.instrument
           ? p.instrument.exchange === pos.instrument.exchange && p.instrument.token === pos.instrument.token
           : p.symbol === pos.symbol;
-      const held = net.filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side).reduce((n, p) => n + p.qty, 0);
+      // R3b review L7 — the row's PRODUCT only: the trader's own CNC shares are not our MIS position.
+      const held = net
+        .filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side && p.product === pos.product)
+        .reduce((n, p) => n + p.qty, 0);
       holds = held >= this.heldQty(pos);
     } catch {
       holds = false; // cannot prove it is still held → do not send a second exit
@@ -2165,8 +2226,14 @@ export class OrderManager {
   }
 
   /**
-   * R1 review 2 (H1) — cancel `orderId` and report whether it is PROVEN no longer working: the
-   * cancel was acknowledged, or a book read shows it cancelled / rejected / complete.
+   * R1 review 2 (H1) — cancel `orderId` and report whether it is PROVEN no longer working.
+   *
+   * R3b review H1 — PROVEN means the order book SHOWS it terminal (cancelled / rejected /
+   * complete). An acknowledged cancel is NOT proof: Angel's ack only means the request was
+   * accepted — the order can sit in "cancel pending" (normalised to "open") and still fill. After
+   * an ack (or an unreadable book) the book is re-read with a short backoff (`cancelConfirm`; the
+   * REST client's read limiter paces the reads). Still working → unproven: the caller keeps the leg
+   * (the guard keeps counting it, it keeps protecting). The final executed qty is returned either way.
    */
   private async cancelProven(
     orderId: OrderId,
@@ -2192,7 +2259,17 @@ export class OrderManager {
       }
       o = await this.readOrder(lane, orderId);
     }
-    const out: { proven: boolean; filledQty?: number; avgPrice?: number } = { proven: acked || (!!o && o.status !== "open") };
+    if (acked || o === undefined) {
+      const sleep = this.opts.cancelConfirm?.sleep ?? this.opts.unknownLookup?.sleep ?? ((ms: number) => Bun.sleep(ms));
+      for (const d of this.opts.cancelConfirm?.delaysMs ?? DEFAULT_CANCEL_CONFIRM_DELAYS_MS) {
+        if (o !== undefined && o.status !== "open") break;
+        await sleep(d);
+        o = await this.readOrder(lane, orderId);
+      }
+    }
+    const proven = o !== undefined && o.status !== "open";
+    if (acked && !proven) mark("oco.cancel.pending", { orderId, status: o?.status ?? "unreadable" });
+    const out: { proven: boolean; filledQty?: number; avgPrice?: number } = { proven };
     if (o?.filledQty !== undefined) out.filledQty = o.filledQty;
     if (o?.avgPrice !== undefined) out.avgPrice = o.avgPrice;
     return out;

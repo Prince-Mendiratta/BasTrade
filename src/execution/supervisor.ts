@@ -465,7 +465,9 @@ export class PositionSupervisor {
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
           // R3b — being squared off (its legs cancelled on purpose, its exit working or about to be
           // sent): the watchdog owns it. No re-arm, no naked deadline — it pages its own P1s.
-          if (this.mgr.isSquaringOff(id)) continue;
+          // R3b review M1 — only while it is protected (a stop, or an exit in flight); a squaring
+          // row with neither is naked and is handled below like any other held row.
+          if (this.mgr.squareOffOwnsProtection(id)) continue;
           if (!this.canAct(s)) {
             // H3 — read-only outside the trading window; a naked hold still re-pages.
             const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");
@@ -544,7 +546,8 @@ export class PositionSupervisor {
         const exitTrade = this.exitPriceFromTrades(s, now);
         // N2 — the trade book's NET (ours + untracked, today) agreeing with the net position book
         // also proves the flat.
-        const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol, pos.product) === this.positionNet(s, pos.symbol, pos.product);
+        // R3b review L4 — a trade of UNKNOWN product never proves our exit (strict here).
+        const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol, pos.product, true) === this.positionNet(s, pos.symbol, pos.product);
         if (legsWorking && exitTrade === null && !netAgrees) {
           if (s.at.getTime() - Date.parse(firstSeen) >= this.flatMaxMs && this.canAct(s)) {
             // Still uncorroborated after ~5 min: cancel our legs anyway (a SELL stop on a flat
@@ -558,12 +561,21 @@ export class PositionSupervisor {
           continue;
         }
         const exitPrice = exitTrade ?? this.untrackedExitVwap(s, now);
-        const reason = afterClose(pos) ? "eod" : "manual";
+        // R3b review L1 — an MIS row opened on an EARLIER IST day and flat now was squared off by
+        // Angel's RMS while we were down: 'eod' (its price is in yesterday's trade book — P1).
+        const overnight = pos.product === "MIS" && !!pos.openedAt && istDate(new Date(pos.openedAt)) < this.today();
+        const reason = afterClose(pos) || overnight ? "eod" : "manual";
         // Outside the trading window nothing is sent: a row whose legs are all gone may still be
         // closed (a book entry only); one with working legs waits for the window.
         if (!this.canAct(s) && legsWorking) continue;
         if (await this.mgr.bookExternalExit(id, { price: exitPrice, reason, cancelLegs: this.canAct(s) })) {
           this.report.closed += 1;
+          if (overnight) {
+            this.alertOnce(`mis_overnight_eod:${id}`, "P1", "mis_overnight_eod_unpriced", {
+              positionId: id, symbol: pos.symbol, openedAt: pos.openedAt, exitPrice,
+              check: "Angel squared this MIS position off on an earlier day (we were down): check its price in that day's contract note",
+            });
+          }
           this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
             auditRepo.append(
               this.db,
@@ -609,8 +621,8 @@ export class PositionSupervisor {
   }
 
   /** N2 — the signed net of ALL of today's executions in `symbol` (ours + untracked; + product, R3b). */
-  private tradeNet(s: Snapshot, symbol: string, product?: Product): number {
-    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product)).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
+  private tradeNet(s: Snapshot, symbol: string, product?: Product, strict = false): number {
+    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product, strict)).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
   }
 
   /** N2 — the signed net the position book shows for `symbol` today (longs − shorts; + product, R3b). */
@@ -623,7 +635,7 @@ export class PositionSupervisor {
   /** The VWAP of today's untracked exit-side executions (any qty), for the P&L of a manual exit. */
   private untrackedExitVwap(s: Snapshot, pos: PositionRecord): number | null {
     const side = exitOrderSide(pos.side);
-    const c = this.untrackedTrades(s, pos.symbol, pos.product).filter((t) => t.side === side && t.price !== undefined);
+    const c = this.untrackedTrades(s, pos.symbol, pos.product, true).filter((t) => t.side === side && t.price !== undefined);
     const q = c.reduce((n, t) => n + t.qty, 0);
     return q > 0 ? c.reduce((v, t) => v + t.qty * t.price!, 0) / q : null;
   }
@@ -660,9 +672,9 @@ export class PositionSupervisor {
    * M2 — today's executions in `symbol` that are not ours (no tracked id, no tag of ours). R3b —
    * with `product`, only that product's (a trade of unknown product still counts: conservative).
    */
-  private untrackedTrades(s: Snapshot, symbol: string, product?: Product): BrokerTrade[] {
+  private untrackedTrades(s: Snapshot, symbol: string, product?: Product, strict = false): BrokerTrade[] {
     const tracked = this.trackedOrderIds();
-    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product) && !tracked.has(t.orderId) && !isOurTag(t.ordertag));
+    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product, strict) && !tracked.has(t.orderId) && !isOurTag(t.ordertag));
   }
 
   /** The VWAP of untracked exit-side trades that add up to the position's quantity, else null. */
@@ -670,7 +682,7 @@ export class PositionSupervisor {
     const side = exitOrderSide(pos.side);
     const tracked = this.trackedOrderIds();
     const cands = s.trades.filter(
-      (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product) && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
+      (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product, true) && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
     );
     const qty = cands.reduce((n, t) => n + t.qty, 0);
     if (qty !== this.mgr.heldQty(pos) || qty === 0) return null;
@@ -710,7 +722,7 @@ export class PositionSupervisor {
         const f = ordersRepo.latestForRole(this.db, id, "F");
         const tagged = f ? s.trades.filter((t) => t.ordertag === f.ordertag && t.price !== undefined) : [];
         const manual = s.trades.filter(
-          (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product) && t.side === exitSide && t.qty === this.mgr.heldQty(pos) && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
+          (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product, true) && t.side === exitSide && t.qty === this.mgr.heldQty(pos) && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
         );
         const legacy = s.book.find(
           (o) => o.side === exitSide && !tracked.has(o.orderId) && o.symbol === pos.symbol && o.qty === this.mgr.heldQty(pos) && o.status === "complete" && !!o.avgPrice,
@@ -1262,9 +1274,16 @@ function heldQty(s: Snapshot, symbol: string, side: PositionSide, pos: PositionR
   return net + held - sold;
 }
 
-/** R3b — a trade of product `t` may belong to a row of product `want` (unknown on either side: yes). */
-function sameProduct(t: Product | undefined, want: Product | undefined): boolean {
-  return t === undefined || want === undefined || t === want;
+/**
+ * R3b — a trade of product `t` may belong to a row of product `want`. Lenient (default): an
+ * unknown trade product matches — right for BLOCKING (N3) and for holding on a contradiction (G1).
+ * Strict (R3b review L4): an unknown trade product does NOT match — for CORROBORATING a flat and
+ * for PRICING an exit, where an unknown trade must never count as ours.
+ */
+function sameProduct(t: Product | undefined, want: Product | undefined, strict = false): boolean {
+  if (want === undefined) return true;
+  if (t === undefined) return !strict;
+  return t === want;
 }
 
 function isOurTag(tag: string | undefined): boolean {

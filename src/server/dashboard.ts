@@ -30,6 +30,7 @@ import {
   angelSessionRepo,
 } from "../store/repositories.ts";
 import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST } from "../execution/eodTimes.ts";
+import { MARKET_OPEN } from "../util/calendar.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -150,6 +151,8 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
     if (v === undefined) continue;
     if (typeof v !== "string" || !HHMM_RE.test(v)) return { error: `${key} must be HH:MM (24h)` };
     if (before !== null && v >= before) return { error: `${key} must be before ${why} (got ${v})` };
+    // R3b review L5 — a square-off inside the trading day (on/after the 09:15 open).
+    if (before !== null && v < MARKET_OPEN) return { error: `${key} must be on/after ${MARKET_OPEN} (got ${v})` };
     partial[key] = v;
   }
   if (raw.webhookSecret !== undefined) {
@@ -403,8 +406,9 @@ export async function handleDashboardApi(
       // R3b — no entry after the square-off: lastEntryTime ≤ squareOffTime, merged with the stored values.
       const lastEntry = parsed.partial.lastEntryTime ?? current.lastEntryTime;
       const squareOff = parsed.partial.squareOffTime ?? current.squareOffTime;
-      if (lastEntry !== undefined && squareOff !== undefined && lastEntry > squareOff) {
-        return Response.json({ ok: false, error: `lastEntryTime (${lastEntry}) must not be after squareOffTime (${squareOff})` }, { status: 400 });
+      // R3b review L5 — strictly BEFORE: an entry at the square-off minute would be squared off at once.
+      if (lastEntry !== undefined && squareOff !== undefined && lastEntry >= squareOff) {
+        return Response.json({ ok: false, error: `lastEntryTime (${lastEntry}) must be before squareOffTime (${squareOff})` }, { status: 400 });
       }
       if (parsed.partial.globalPaperMode !== undefined && parsed.partial.globalPaperMode !== current.globalPaperMode) {
         const activeLive =

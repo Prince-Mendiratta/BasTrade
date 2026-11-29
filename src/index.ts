@@ -93,13 +93,8 @@ const reconcilerLoop = new ReconcilerLoop({
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
     // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
     // pages P1 squareoff_no_session instead of placing orders).
-    const outcome = await wired.reconcileOnce();
-    try {
-      await wired.squareOffOnce();
-    } catch (e) {
-      log.error("squareoff_error", { message: safeMsg(e) });
-    }
-    return outcome;
+    // R3b review H2 — supervisorTick runs the square-off even when the supervisor pass throws.
+    return wired.supervisorTick();
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
   ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),

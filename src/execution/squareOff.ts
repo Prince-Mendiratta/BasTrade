@@ -16,9 +16,10 @@
 //                                                       exit-capacity guard; its fill books 'eod'
 //     no MIS row left open ...................................................... eod_run 'done'
 //
-// Idempotent across restarts: eod_run (per IST date, lane, segment) is the run-once record —
-// 'done' is never re-run — and a row's square-off orders are intents in `orders`, settled before
-// anything new is sent, so a restart never sells twice. Retries are bounded (maxAttempts rounds per
+// Idempotent across restarts: eod_run (per IST date, lane, segment) is the run-once record — a
+// 'done' day does nothing more UNLESS an MIS row appears open again (a late entry fill), which is
+// squared off too — and a row's square-off orders are intents in `orders`, settled before anything
+// new is sent, so a restart never sells twice. Retries are bounded (maxAttempts rounds per
 // row, one per tick); a failed round pages P1, and the last one re-arms the stop (P1 gave_up).
 // CNC and NRML are never squared off. On a futures contract's expiry day an NRML position in it
 // is not flattened (rollover is F8's, the trader's choice) but pages P1 at the square-off time.
@@ -144,7 +145,12 @@ export class SquareOffWatchdog {
         // Angel's RMS owns these now: no order of ours (it would race the RMS / hit SmartAPI's
         // 15:15–15:20 block). The supervisor books what the RMS did.
         report.missed += past.length;
-        for (const c of past) if (positionsRepo.getEod(this.db, c.pos.id).state === "squaring") positionsRepo.setEodState(this.db, c.pos.id, "gave_up");
+        for (const c of past) {
+          if (positionsRepo.getEod(this.db, c.pos.id).state === "squaring") positionsRepo.setEodState(this.db, c.pos.id, "gave_up");
+          // R3b review M2 — a held row with no stop and no exit in flight gets its stop back NOW
+          // (through the guard): Angel's RMS must not be the only backstop.
+          if (c.pos.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
+        }
         eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
         this.alertOnce(`squareoff_missed:${lane}:${segment}:${date}`, "P1", "squareoff_missed", {
           lane, segment, date, deadline: past[0]!.deadline, positions: past.map((c) => ({ positionId: c.pos.id, symbol: c.pos.symbol, side: c.pos.side })),
@@ -244,7 +250,13 @@ export class SquareOffWatchdog {
   /** P1 once a day while the published holiday calendar runs out within 30 days. */
   private coverage(date: string): void {
     const w = this.cal.coverageWarning(date);
-    if (w) this.alertOnce(`calendar_coverage_low:${date}`, "P1", "calendar_coverage_low", { ...w, today: date, fix: "set NSE_HOLIDAYS from NSE's next-year circular" });
+    if (w) {
+      this.alertOnce(`calendar_coverage_low:${date}`, "P1", "calendar_coverage_low", {
+        ...w,
+        today: date,
+        fix: `add the next year's holidays from NSE's circular to NSE_HOLIDAYS (comma-separated YYYY-MM-DD), then declare the coverage with NSE_CALENDAR_COMPLETE_UNTIL=<last covered date, e.g. ${Number(w.completeUntil.slice(0, 4)) + 1}-12-31>, and restart`,
+      });
+    }
   }
 
   private alert(level: SupervisorAlert["level"], code: string, payload: Record<string, unknown>): void {
