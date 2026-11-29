@@ -93,6 +93,59 @@ export function recorderConfigFromEnv(env: Record<string, string | undefined>): 
   };
 }
 
+/** Wave 2 R3a — session, feed and scrip-master settings. */
+export interface R3aConfig {
+  /** AUTO_MINT_SESSION — PRINCE'S DECISION, default OFF. Mandatory once any symbol carries overnight. */
+  autoMintSession: boolean;
+  /** AUTO_MINT_AT — IST "HH:MM" of the morning auto-mint (default 08:45). */
+  autoMintAt: string;
+  /** AUTO_REMINT_SESSION — re-mint once on a session error (needs a session minted today). Default ON. */
+  autoRemintSession: boolean;
+  remintCooldownMs: number;
+  remintMaxPerDay: number;
+  /** NO_SESSION_ALERT_AT — P1 no_session at this IST time on a trading day without a session. */
+  noSessionAlertAt: string;
+  scripRefreshEnabled: boolean;
+  /** SCRIP_REFRESH_AT — IST "HH:MM" of the daily scrip-master refresh (default 08:30). */
+  scripRefreshAt: string;
+  feedNoTickReconnectMs: number;
+  feedStaleAlertMs: number;
+  orderUpdatesDownAlertMs: number;
+  /** LIVE_REQUIRES_FEEDS — a live entry needs a fresh tick + the order-update stream. Default ON. */
+  liveRequiresFeeds: boolean;
+  liveFreshTickMs: number;
+  /** HOLD_LIVE_ON_MISSING_LTP — hold (not skip) a live alert with no fresh LTP. Default ON. */
+  holdLiveOnMissingLtp: boolean;
+}
+
+function hhmmFromEnv(raw: string | undefined, fallback: string): string {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((raw ?? "").trim());
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return fallback;
+  return `${m[1]!.padStart(2, "0")}:${m[2]}`;
+}
+const on = (raw: string | undefined): boolean => raw === "1" || raw?.toLowerCase() === "true";
+const notOff = (raw: string | undefined): boolean => !(raw === "0" || raw?.toLowerCase() === "false");
+
+/** Parse the R3a settings from an env map (pure; tested). */
+export function r3aConfigFromEnv(env: Record<string, string | undefined>): R3aConfig {
+  return {
+    autoMintSession: on(env.AUTO_MINT_SESSION),
+    autoMintAt: hhmmFromEnv(env.AUTO_MINT_AT, "08:45"),
+    autoRemintSession: notOff(env.AUTO_REMINT_SESSION),
+    remintCooldownMs: numberFromEnv(env.SESSION_REMINT_COOLDOWN_MS, 60_000, 0),
+    remintMaxPerDay: numberFromEnv(env.SESSION_REMINT_MAX_PER_DAY, 3, 0),
+    noSessionAlertAt: hhmmFromEnv(env.NO_SESSION_ALERT_AT, "09:10"),
+    scripRefreshEnabled: notOff(env.SCRIP_REFRESH_ENABLED),
+    scripRefreshAt: hhmmFromEnv(env.SCRIP_REFRESH_AT, "08:30"),
+    feedNoTickReconnectMs: numberFromEnv(env.FEED_NO_TICK_RECONNECT_MS, 15_000, 1_000),
+    feedStaleAlertMs: numberFromEnv(env.FEED_STALE_ALERT_MS, 30_000, 1_000),
+    orderUpdatesDownAlertMs: numberFromEnv(env.ORDER_UPDATES_DOWN_ALERT_MS, 60_000, 1_000),
+    liveRequiresFeeds: notOff(env.LIVE_REQUIRES_FEEDS),
+    liveFreshTickMs: numberFromEnv(env.LIVE_FRESH_TICK_MS, 10_000, 1_000),
+    holdLiveOnMissingLtp: notOff(env.HOLD_LIVE_ON_MISSING_LTP),
+  };
+}
+
 export const config = {
   /** v2 Wave 2 T0 — deployment identity on /health (default "prod"; see instanceFromEnv). */
   instance: instanceFromEnv(process.env.BASTRADE_INSTANCE),
@@ -182,4 +235,6 @@ export const config = {
   bootNotReadyMs: numberFromEnv(process.env.BOOT_NOT_READY_MS, 60_000, 5_000),
   // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
   recorder: recorderConfigFromEnv(process.env),
+  // ── Wave 2 R3a — session, feeds, scrip master ─────────────────────────────────────
+  r3a: r3aConfigFromEnv(process.env),
 } as const;
