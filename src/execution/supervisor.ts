@@ -1296,14 +1296,6 @@ function vwap(trades: readonly BrokerTrade[]): number {
 }
 
 
-/** R1 review (part 1, H3) — Mon–Fri 09:15–15:30 IST, weekdays only (prefer makeTradingWindow). */
-export function defaultTradingWindow(now: Date): boolean {
-  const ist = new Date(now.getTime() + IST_OFFSET_MS);
-  const day = ist.getUTCDay();
-  const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return day >= 1 && day <= 5 && m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
-}
-
 /**
  * R3b — the trading window from THE NSE calendar (src/util/calendar.ts: the built-in NSE list +
  * NSE_HOLIDAYS), plus any `extraHolidays`. On a holiday (and on a read-only special session) the

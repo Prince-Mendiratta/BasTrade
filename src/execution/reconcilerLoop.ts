@@ -14,6 +14,7 @@
 // Exceptions from reconcileOnce never crash the loop; they go to onError and the next
 // tick still runs.
 
+import { istDate, istMinutes, nseCalendar } from "../util/calendar.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
 
@@ -55,14 +56,15 @@ export interface ReconcilerLoopDeps {
  * triggers are coalesced — only ONE reconcile ever runs at a time.
  */
 /**
- * Wave 2 R1b — the supervisor cadence: every 15 s in NSE market hours (09:00–15:35 IST, Mon–Fri),
- * every 5 min otherwise.
+ * Wave 2 R1b — the supervisor cadence: every 15 s in NSE market hours (09:00–15:35 IST on an NSE
+ * trading day — the shared calendar, R3b), every 5 min otherwise (weekends AND holidays).
  */
-export function supervisorInterval(now: Date): number {
-  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
-  const day = ist.getUTCDay();
-  const hhmm = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  const market = day >= 1 && day <= 5 && hhmm >= 9 * 60 && hhmm <= 15 * 60 + 35;
+export function supervisorInterval(
+  now: Date,
+  isTradingDay: (istDate: string) => boolean = (d) => nseCalendar().isTradingDay(d),
+): number {
+  const hhmm = istMinutes(now);
+  const market = isTradingDay(istDate(now)) && hhmm >= 9 * 60 && hhmm <= 15 * 60 + 35;
   return market ? 15_000 : 5 * 60_000;
 }
 
