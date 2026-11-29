@@ -52,8 +52,9 @@ export type Resolution =
  *   evidence        the net position moved the way this order would have moved it
  *   echo_unverified not found, but nothing proved the book echoes ordertag (R1a review H1)
  *   mismatch        an order carries the tag but is not this order (side / qty / instrument)
+ *   capacity        (placement) the exit-capacity guard refused: another exit may still be working
  */
-export type UnresolvedReason = "lookup_failed" | "evidence" | "echo_unverified" | "mismatch";
+export type UnresolvedReason = "lookup_failed" | "evidence" | "echo_unverified" | "mismatch" | "capacity";
 
 /** R1a review M6 — the resolver's own read timeout (shorter than the client default). */
 export const DEFAULT_RESOLVER_READ_TIMEOUT_MS = 2000;
@@ -154,7 +155,10 @@ export class UnknownOrderResolver {
       }
       const hit = book.find((o) => o.ordertag === tag);
       if (hit) {
-        const mismatch = this.mismatch(intent, hit.symbol, hit.side, hit.qty, hit.instrument);
+        // R1 review (part 1, H2) — an order placed BEFORE this intent existed cannot be it (a tag
+        // re-used after a same-day DB restore). 2 s of slack for second-resolution broker clocks.
+        const early = hit.placedAtMs !== undefined && hit.placedAtMs < Date.parse(intent.createdAt) - 2000;
+        const mismatch = early ? `placed ${new Date(hit.placedAtMs!).toISOString()} before the intent` : this.mismatch(intent, hit.symbol, hit.side, hit.qty, hit.instrument);
         if (mismatch) return this.mismatched(intent, hit.orderId, mismatch);
         const found: Resolution = { kind: "found", via: "orderbook", orderId: hit.orderId, status: hit.status };
         if (hit.triggerPrice !== undefined) found.triggerPrice = hit.triggerPrice;
@@ -321,13 +325,14 @@ export class UnknownOrderResolver {
   /** Open quantity our books hold on the intent's symbol + side + lane, excluding its own position. */
   private openQtyExcluding(intent: OrderIntentRecord): number {
     const row = this.db
-      .query<{ n: number | null }, [string, string, string, number]>(
+      .query<{ n: number | null }, [string, string, string, number, string | null, string | null]>(
         `SELECT SUM(p.qty - COALESCE((SELECT SUM(COALESCE(o.filled_qty, 0)) FROM orders o
                   WHERE o.position_id = p.id AND o.role IN ('S','T','F','Q')), 0)) AS n
            FROM positions p
-          WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?`,
+          WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?
+            AND (? IS NULL OR p.inst_token IS NULL OR p.inst_token = ?)`,
       )
-      .get(intent.symbol, intent.positionSide, intent.mode, intent.positionId ?? -1);
+      .get(intent.symbol, intent.positionSide, intent.mode, intent.positionId ?? -1, intent.instToken, intent.instToken);
     return row?.n ?? 0;
   }
 }

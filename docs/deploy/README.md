@@ -206,3 +206,24 @@ statement. A row whose flatten is in an earlier day's book is audited once
   supervisor holds (P1 `mixed_account_hold`) rather than placing legs against the trader's shares.
 - **Canary note (unverified):** whether `getHolding` quantity is already reduced by today's
   DELIVERY sale. The supervisor assumes it is NOT (holdings − today's sale = held).
+
+### Exit-capacity guard and the R1 review round 3 rules
+
+- **One central guard** (`OrderManager.exitCapacity`): no stop / target / flatten / square-off /
+  re-arm / re-place / re-send may exceed `held − Σ unfilled working exit qty` of its OCO slot
+  (held = filled entry − every exit fill, superseded legs included; unknown intents count as
+  working). One stop + one target may coexist; a flatten next to a working stop may not. A refusal
+  is a P1 `exit_capacity_refused` and the caller HOLDS (never a blind flatten).
+- **One missed read is never proof:** a stop missing from one order-book snapshot is re-armed only
+  if it is missing again on the next pass (or its id shows a terminal status; legs from an earlier
+  day are known expired).
+- **No order placement outside 09:15–15:30 IST** (Mon–Fri; inject a holiday calendar via
+  `inTradingWindow`). A failed flatten never closes a row the broker still holds.
+- **Same-day DB restore:** live entries wait (503 `tag_sequence_unverified`) until today's order
+  and trade books were read and the positions sequence moved past every ordertag seen.
+- **Partly filled entry + failed stop:** the entry is cancelled first and the final filled qty is
+  flattened; any fill that still arrives later is flattened too (role X), P1.
+- **Canary notes (unverified on Angel):** (1) `modifyOrder` quantity is the order's TOTAL quantity
+  (filled + remaining) — we send `leg.filled + held`; (2) the order book's time fields (we do not
+  yet parse a placement time from Angel's book; the "placed before the intent" check is active
+  only where the broker reports one); (3) whether `getHolding` is reduced by today's sale.

@@ -125,7 +125,7 @@ describe("P1-H1 — a single read is never proof", () => {
       return orig(m, o);
     };
     await sup().runOnce();
-    await sup().runOnce();
+    await sup().runOnce().catch(() => {}); // the next pass cannot even read the book
     expect(broker.getOrders().filter((o) => o.purpose === "flatten")).toHaveLength(0);
     expect(pos().status).toBe("open");
   });
@@ -164,7 +164,7 @@ describe("P1-H2 — ordertags after a same-day DB restore", () => {
     broker.addExternalOrder({ id: "old-1", symbol: "RELIANCE", side: "BUY", qty: 10, kind: "MARKET", ordertag: "B261130E0000010" });
     broker.timeoutNextPlace("entry", { accepted: false });
     await mgr.placeEntry(INTENT).catch(() => {});
-    expect(pos().entryOrderId ?? null).toBeNull();
+    expect(db.query<{ e: string | null }, []>("SELECT entry_order_id AS e FROM positions").get()!.e).toBeNull();
     expect(audits("alert:P1:ordertag_mismatch").length).toBeGreaterThan(0);
   });
 });

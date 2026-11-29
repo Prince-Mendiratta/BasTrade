@@ -95,15 +95,20 @@ CREATE TABLE IF NOT EXISTS positions (
   settle_state       TEXT,
   -- R1 review 2 (C1): when the supervisor first saw the broker FLAT on this open row. A row is
   -- closed as an external exit only on a SECOND consecutive flat pass (and corroborated).
-  flat_seen_at       TEXT
+  flat_seen_at       TEXT,
+  -- R1 review (part 1, H1): when a leg was first seen missing from the book (re-armed only on a
+  -- second consecutive miss, or a terminal status).
+  leg_missing_at     TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
 -- hypothetical duplicate into a loud failure and make the hot-path lookups index-backed
 -- (getByEntryOrderId / getOpenByProtectiveOrderId) instead of full scans.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL;
+-- R1 review: NOT unique — a duplicate id must never make recording an acknowledged order throw
+-- (the leg would be live and untracked). Duplicates are P1-audited where ids are recorded.
+CREATE INDEX IF NOT EXISTS idx_positions_entry_order_id_lookup  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_positions_sl_order_id_lookup     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_positions_target_order_id_lookup ON positions(target_order_id) WHERE target_order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS day_state (
   date              TEXT PRIMARY KEY,               -- YYYY-MM-DD

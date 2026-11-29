@@ -162,12 +162,15 @@ export interface AngelBrokerDeps {
    * variety=NORMAL. The Database is the single source of truth — no in-memory map.
    */
   db: Database;
+  /** R1 review — POST timeout for protective / exit orders (default 8000 ms). */
+  protectiveTimeoutMs?: number;
 }
 
 export class AngelBroker implements Broker {
   private readonly rest: SmartApiRest;
   private readonly resolver: InstrumentResolver;
   private readonly db: Database;
+  private readonly protectiveTimeoutMs: number;
   private ltpSource: LtpSource;
   /** Order-update subscribers. The live WSOrderUpdates feed (Task 1.12) drives emitOrderUpdate. */
   private orderUpdateHandlers: OrderUpdateHandler[] = [];
@@ -177,6 +180,7 @@ export class AngelBroker implements Broker {
     this.resolver = deps.resolver;
     this.ltpSource = deps.ltpSource;
     this.db = deps.db;
+    this.protectiveTimeoutMs = deps.protectiveTimeoutMs ?? 8000;
   }
 
   /**
@@ -207,8 +211,17 @@ export class AngelBroker implements Broker {
     // Wave 2 R1a — the client tag goes LAST, so a tagless (legacy/tool) spec stays byte-identical
     // to the pinned v1 payloads.
     if (spec.ordertag !== undefined) payload.ordertag = spec.ordertag;
-    out.orderId = await this.place(payload);
+    out.orderId = await this.place(payload, this.placeTimeoutMs(spec.purpose));
     return out;
+  }
+
+  /**
+   * R1 review decision — the POST timeout per order purpose: an ENTRY keeps the short 3 s (an
+   * ambiguous entry is never re-sent, so waiting longer buys nothing); a protective / exit order
+   * waits up to 8 s, so a slow-but-successful placement is not turned into an "unknown".
+   */
+  placeTimeoutMs(purpose: OrderSpec["purpose"]): number {
+    return purpose === "entry" ? this.rest.timeoutMsFor(PLACE_ORDER) : this.protectiveTimeoutMs;
   }
 
   /**
@@ -458,7 +471,8 @@ export class AngelBroker implements Broker {
     return rows.map((r) => {
       const status = normaliseOrderStatus(r.orderstatus);
       const side: "BUY" | "SELL" = r.transactiontype === "SELL" ? "SELL" : "BUY";
-      const symbol = r.symbolname ?? r.tradingsymbol;
+      // R1 review nit — the bare symbol, like the trade book (the book may omit symbolname).
+      const symbol = r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, "");
       const out: BrokerOrder = {
         orderId: r.orderid,
         symbol,
@@ -526,8 +540,8 @@ export class AngelBroker implements Broker {
   }
 
   /** POST placeOrder and return the broker order id (research §2). */
-  private async place(payload: Record<string, string>): Promise<OrderId> {
-    const data = await this.rest.post<PlaceOrderResponse | null>(PLACE_ORDER, payload);
+  private async place(payload: Record<string, string>, timeoutMs?: number): Promise<OrderId> {
+    const data = await this.rest.post<PlaceOrderResponse | null>(PLACE_ORDER, payload, timeoutMs !== undefined ? { timeoutMs } : {});
     // R1a review H2 — `status:true` with no data / no order id: the order may well be in the
     // book, we just cannot tell which one. Ambiguous (resolved by ordertag), never a TypeError,
     // and an empty string is never handed back as an order id.

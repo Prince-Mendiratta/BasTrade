@@ -113,7 +113,8 @@ describe("openDb — additive column migration on an existing on-disk DB", () =>
       .query<{ name: string }, []>("PRAGMA index_list(positions)")
       .all()
       .map((r) => r.name);
-    expect(indexes).toContain("idx_positions_entry_order_id");
+    // R1 review: plain lookup indexes (a duplicate id must never make an ack throw).
+    expect(indexes).toContain("idx_positions_entry_order_id_lookup");
 
     // 3. The real regression: insertOpen (the live order path) must now succeed.
     const id = positionsRepo.insertOpen(db, {
@@ -137,19 +138,22 @@ describe("positions order-id uniqueness (M5)", () => {
   let db: Database | undefined;
   afterEach(() => db?.close());
 
-  it("a duplicate entry_order_id is rejected loudly by the unique index", () => {
+  it("R1 review: a duplicate entry_order_id is NOT a throw (an ack must never fail to record); it is index-backed", () => {
     db = openDb(":memory:");
     db.query(
       "INSERT INTO positions (symbol, qty, product, entry_order_id, status) VALUES ('RELIANCE', 10, 'MIS', 'broker-1', 'pending')",
     ).run();
-    // Same entry_order_id again → unique-index violation (a hypothetical dupe becomes a loud failure).
+    // Was a UNIQUE index (a loud failure) — but a throw AFTER the broker acknowledged an order left
+    // the leg live and untracked. Duplicates are now P1-audited where ids are recorded.
     expect(() =>
       db!
         .query(
           "INSERT INTO positions (symbol, qty, product, entry_order_id, status) VALUES ('RELIANCE', 10, 'MIS', 'broker-1', 'pending')",
         )
         .run(),
-    ).toThrow();
+    ).not.toThrow();
+    const plan = db.query<{ detail: string }, []>("EXPLAIN QUERY PLAN SELECT * FROM positions WHERE entry_order_id = 'broker-1'").all();
+    expect(plan.some((r) => r.detail.includes("idx_positions_entry_order_id_lookup"))).toBe(true);
   });
 
   it("multiple NULL order ids are allowed (partial index): closed rows without ids coexist", () => {

@@ -17,7 +17,11 @@
 
 import type { OrderPurpose } from "../broker/types.ts";
 
-export type OrderRole = "E" | "S" | "T" | "F" | "Q";
+/**
+ * E entry · S stop · T target · F flatten · Q square-off · X excess flatten (R1 review: exits a
+ * quantity that is NOT part of the position — a partial entry fill that could not be protected).
+ */
+export type OrderRole = "E" | "S" | "T" | "F" | "Q" | "X";
 
 export const ORDERTAG_PREFIX = "B";
 export const ORDERTAG_LENGTH = 15;
@@ -26,7 +30,7 @@ const SEQ_CHARS = 6;
 const SEQ_MAX = 36 ** SEQ_CHARS - 1;
 const ATTEMPT_MAX = 35;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const TAG_RE = /^B(\d{6})([ESTFQ])([0-9A-Z]{6})([0-9A-Z])$/;
+const TAG_RE = /^B(\d{6})([ESTFQX])([0-9A-Z]{6})([0-9A-Z])$/;
 
 /** The IST calendar date of `at` as YYMMDD. */
 export function istYYMMDD(at: Date): string {

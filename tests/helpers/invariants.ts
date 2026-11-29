@@ -124,13 +124,18 @@ export function checkMockExitQty(db: Database, broker: import("../../src/broker/
   const rows = db.query<{ id: number; qty: number; status: string }, []>("SELECT id, qty, status FROM positions WHERE status IN ('open','pending')").all();
   for (const p of rows) {
     const exited = ordersRepo.listForPosition(db, p.id).reduce((n, i) => n + (i.role === "E" ? 0 : i.filledQty), 0);
-    const held = (p.status === "open" ? p.qty : 0) - exited;
+    // A pending row holds what its entry already filled (e.g. a stop held while unresolved).
+    const entryId = db.query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?").get(p.id)?.e;
+    const entryFilled = entryId && broker.getOrders().some((o) => o.id === entryId) ? broker.filledOf(entryId) : 0;
+    const held = (p.status === "open" ? p.qty : entryFilled) - exited;
     const slot = { S: 0, T: 0, F: 0 };
     for (const o of broker.getOrders()) {
       if (o.status !== "OPEN" || o.purpose === "entry" || !o.ordertag) continue;
       const t = parseOrdertag(o.ordertag);
       if (!t || t.seq !== p.id || t.role === "E" || t.role === "X") continue;
-      const left = o.qty - broker.filledOf(o.id);
+      // Executed part: what the broker reports, or what our books recorded from the updates.
+      const recorded = ordersRepo.getByOrdertag(db, o.ordertag)?.filledQty ?? 0;
+      const left = o.qty - Math.max(broker.filledOf(o.id), recorded);
       if (t.role === "S") slot.S += left;
       else if (t.role === "T") slot.T += left;
       else slot.F += left;

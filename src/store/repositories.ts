@@ -737,6 +737,14 @@ export const positionsRepo = {
     db.query("UPDATE positions SET flat_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
   },
 
+  setLegMissing(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET leg_missing_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  getLegMissing(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT leg_missing_at AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
   getFlatSeen(db: Database, id: number): string | null {
     return db.query<{ f: string | null }, [number]>("SELECT flat_seen_at AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
   },
@@ -1385,8 +1393,9 @@ export const auditRepo = {
 // ── orders (Wave 2 R1a — write-ahead order intents) ──────────────────────────
 
 /** E entry · S stop · T target · F flatten · Q square-off (mirrors src/execution/ordertag.ts). */
-export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q";
-export type OrderIntentState = "intent" | "placed" | "failed" | "unknown";
+export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X";
+/** `done` (R1 review) — the order is no longer working at the broker (filled / cancelled). */
+export type OrderIntentState = "intent" | "placed" | "failed" | "unknown" | "done";
 /** How an `unknown` intent was settled. */
 export type OrderResolvedVia = "orderbook" | "tradebook" | "absent";
 
@@ -1533,6 +1542,13 @@ export const ordersRepo = {
    * tag); `via` records how an unknown was resolved.
    */
   markPlaced(db: Database, id: number, brokerOrderId: string, at: Date, via: OrderResolvedVia | null = null): void {
+    // R1 review nit — a broker id another intent already holds is loud, never a throw.
+    const other = db
+      .query<{ id: number }, [string, number]>("SELECT id FROM orders WHERE broker_order_id = ? AND id != ? LIMIT 1")
+      .get(brokerOrderId, id);
+    if (other) {
+      auditRepo.append(db, "error", JSON.stringify({ intentId: id, otherIntentId: other.id, brokerOrderId }), "P1", "alert:P1:duplicate_broker_order_id");
+    }
     db.query(
       `UPDATE orders SET state = 'placed', broker_order_id = ?, resolved_via = COALESCE(?, resolved_via), updated_at = ?
         WHERE id = ? AND state IN ('intent', 'unknown')`,
@@ -1579,6 +1595,7 @@ export const ordersRepo = {
     return (
       db
         .query<{ n: number | null }, [number]>(
+          // X (excess flatten) is not part of the position's quantity.
           "SELECT SUM(COALESCE(filled_qty, 0)) AS n FROM orders WHERE position_id = ? AND role IN ('S','T','F','Q')",
         )
         .get(positionId)?.n ?? 0
@@ -1593,6 +1610,20 @@ export const ordersRepo = {
       )
       .all(positionId)
       .map((r) => ({ intentId: r.id, brokerOrderId: r.b, qty: r.q, avgPrice: r.a }));
+  },
+
+  /** R1 review — the order is no longer working at the broker (filled / cancelled / rejected). */
+  markDone(db: Database, id: number, at: Date, note: string): void {
+    db.query(
+      "UPDATE orders SET state = 'done', error = COALESCE(error, ?), updated_at = ? WHERE id = ? AND state IN ('placed', 'unknown', 'intent')",
+    ).run(note, at.toISOString(), id);
+  },
+
+  /** R1 review — a position closed: its placed exit legs are no longer ours to work (unknowns stay watched). */
+  markExitsDone(db: Database, positionId: number, at: Date): void {
+    db.query(
+      "UPDATE orders SET state = 'done', updated_at = ? WHERE position_id = ? AND role IN ('S','T') AND state = 'placed'",
+    ).run(at.toISOString(), positionId);
   },
 
   /** R1 review 2 — the leg's quantity after a modify (what the broker now holds for it). */

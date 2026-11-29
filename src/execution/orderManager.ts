@@ -90,6 +90,16 @@ type SendOutcome =
   | { kind: "failed"; error: unknown }
   | { kind: "unknown"; error: unknown };
 
+/** Options of one follow-up placement. */
+interface SendOpts {
+  /** Override the role derived from the spec's purpose (X: an excess flatten). */
+  role?: OrderRole;
+  /** The held quantity to guard against when the DB does not have it yet (a pending row's fill). */
+  held?: number;
+  /** Only for X (outside the position's quantity). */
+  skipGuard?: boolean;
+}
+
 /** R1a — a follow-up's final outcome, after any lookup / single re-place. */
 type FollowUpOutcome =
   /** `executed` — the order was found already COMPLETE (an executed stop / target), at that price. */
@@ -189,7 +199,14 @@ const DEFAULT_UNMATCHED_TTL_MS = 60_000;
 const DEFAULT_UNMATCHED_MAX = 256;
 
 /** Where an order update belongs (see route). */
-type UpdateTarget = { kind: "entry"; positionId: number } | { kind: "protective"; positionId: number } | { kind: "ignore" };
+type UpdateTarget =
+  | { kind: "entry"; positionId: number }
+  | { kind: "protective"; positionId: number }
+  /** R1 review — a fill of one of the position's OTHER exit orders (a superseded leg, a flatten). */
+  | { kind: "exitfill"; positionId: number; intentId: number }
+  /** R1 review (F3) — an entry fill that arrives after its row was flattened and closed. */
+  | { kind: "lateentry"; positionId: number }
+  | { kind: "ignore" };
 
 /**
  * R1a — thrown by placeEntry when the entry's outcome stayed unknown after the lookup. The
@@ -207,7 +224,7 @@ export class OrderOutcomeUnknownError extends Error {
 }
 
 /** Role char → the word used in audit reasons. */
-const ROLE_NAME: Record<OrderRole, string> = { E: "entry", S: "stop", T: "target", F: "flatten", Q: "squareoff" };
+const ROLE_NAME: Record<OrderRole, string> = { E: "entry", S: "stop", T: "target", F: "flatten", Q: "squareoff", X: "excess" };
 
 export class OrderManager {
   private readonly resolver: UnknownOrderResolver;
@@ -363,6 +380,7 @@ export class OrderManager {
         auditRepo.append(this.db, "order", JSON.stringify({ ...ctx, orderId: r.orderId, via: r.via }), "ADOPT", `${name}_unknown_found`);
       } else {
         ordersRepo.markFailed(this.db, intentId, `found ${r.status} at the broker`, at, r.via, r.orderId);
+        if (intent.state === "placed") ordersRepo.markDone(this.db, intentId, at, `found ${r.status}`);
         auditRepo.append(this.db, "error", JSON.stringify({ ...ctx, orderId: r.orderId, status: r.status }), null, `${name}_unknown_found_${r.status}`);
       }
       mark("order.resolved", { ordertag: intent.ordertag, role: intent.role, outcome: "found", via: r.via, orderId: r.orderId, status: r.status });
@@ -393,10 +411,13 @@ export class OrderManager {
     extra: Record<string, unknown> = {},
     /** Called right before a re-send; false → do not re-send (e.g. the quantity is already gone). */
     beforeReplace?: () => Promise<boolean>,
+    opts: SendOpts = {},
   ): Promise<FollowUpOutcome> {
-    let out = await this.sendFollowUp(positionId, spec, sentStage, extra);
+    let out = await this.sendFollowUp(positionId, spec, sentStage, extra, opts);
     let canReplace = replaceOnce;
-    while (out.kind === "unknown") {
+    while (out.kind === "unknown" || out.kind === "refused") {
+      // GUARD — refused: another exit may still be working; never "failed" (that would flatten).
+      if (out.kind === "refused") return { kind: "unresolved", reason: "capacity", error: out.error };
       const tag = out.ordertag;
       const r = await this.resolveIntent(out.intentId);
       if (r.kind === "found") return foundOutcome(r, out.intentId, tag, spec.purpose);
@@ -408,7 +429,7 @@ export class OrderManager {
       if (beforeReplace && !(await beforeReplace())) {
         return { kind: "failed", error: new Error(`${tag} proven absent; not re-sent (re-check refused)`) };
       }
-      out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag });
+      out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag }, opts);
     }
     return out;
   }
@@ -491,8 +512,25 @@ export class OrderManager {
     spec: OrderSpec,
     sentStage: string,
     extra: Record<string, unknown> = {},
-  ): Promise<SendOutcome & { ordertag: string; intentId: number }> {
-    const role = roleForPurpose(spec.purpose);
+    opts: SendOpts = {},
+  ): Promise<(SendOutcome | { kind: "refused"; error: Error }) & { ordertag: string; intentId: number }> {
+    const role = opts.role ?? roleForPurpose(spec.purpose);
+    // R1 review (GUARD) — no exit-side order may exceed what the position can still close.
+    if (!opts.skipGuard && role !== "E" && role !== "X") {
+      const pos = positionsRepo.getById(this.db, positionId);
+      const cap = pos ? this.exitCapacity(pos, role, opts.held !== undefined ? { held: opts.held } : {}) : 0;
+      if (spec.qty > cap) {
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ positionId, role, qty: spec.qty, capacity: cap, held: opts.held ?? (pos ? this.heldQty(pos) : null) }),
+          "P1",
+          "alert:P1:exit_capacity_refused",
+        );
+        mark("exit.capacity.refused", { positionId, role, qty: spec.qty, capacity: cap });
+        return { kind: "refused", error: new Error(`exit capacity: ${role} ${spec.qty} > ${cap}`), ordertag: "", intentId: -1 };
+      }
+    }
     const { intentId, ordertag } = this.writeIntent(positionId, role, spec);
     mark("order.intent", { ordertag, role, attempt: parseAttempt(ordertag), positionId, mode: spec.mode ?? null });
     this.fault(`before_send.${role}`);
@@ -571,9 +609,10 @@ export class OrderManager {
   private route(update: OrderUpdate): UpdateTarget | null {
     const byEntry = positionsRepo.getByEntryOrderId(this.db, update.orderId);
     if (byEntry) {
-      return byEntry.status === "pending" || byEntry.status === "open"
-        ? { kind: "entry", positionId: byEntry.id }
-        : { kind: "ignore" };
+      if (byEntry.status === "pending" || byEntry.status === "open") return { kind: "entry", positionId: byEntry.id };
+      // F3 — the rest of an entry that was flattened: never ignored.
+      if (byEntry.status === "closed" && isFillBearing(update)) return { kind: "lateentry", positionId: byEntry.id };
+      return { kind: "ignore" };
     }
     const byProtective = positionsRepo.getOpenByProtectiveOrderId(this.db, update.orderId);
     if (byProtective) return { kind: "protective", positionId: byProtective.id };
@@ -594,7 +633,11 @@ export class OrderManager {
       return pos.status === "pending" || pos.status === "open" ? { kind: "entry", positionId: pos.id } : { kind: "ignore" };
     }
     // A protective leg's update before its position was promoted (or a stale leg): wait / ignore.
-    if (pos.status === "pending") return null;
+    if (pos.status === "pending" && (intent.role === "S" || intent.role === "T")) return null;
+    // R1 review (F2) — a superseded leg / a flatten of a live position executed: its fill counts.
+    if ((pos.status === "open" || pos.status === "pending") && isFillBearing(update)) {
+      return { kind: "exitfill", positionId: pos.id, intentId: intent.id };
+    }
     return { kind: "ignore" };
   }
 
@@ -607,6 +650,14 @@ export class OrderManager {
 
   private async applyTo(target: UpdateTarget, update: OrderUpdate): Promise<void> {
     if (target.kind === "ignore") return;
+    if (target.kind === "exitfill") {
+      await this.withLock(target.positionId, () => this.otherExitFill(target.positionId, target.intentId, update));
+      return;
+    }
+    if (target.kind === "lateentry") {
+      await this.withLock(target.positionId, () => this.lateEntryFill(target.positionId, update));
+      return;
+    }
     if (target.kind === "entry") {
       if (update.status === "REJECTED") return;
       await this.withLock(target.positionId, () =>
@@ -662,18 +713,108 @@ export class OrderManager {
     const filled = status === "FILLED" ? (filledQty ?? pos.entryQty) : (filledQty ?? 0);
     if (!(filled > 0)) return;
     if (pos.status === "pending") {
-      if (avgPrice === undefined || !Number.isFinite(avgPrice) || avgPrice <= 0) {
+      let price = avgPrice !== undefined && Number.isFinite(avgPrice) && avgPrice > 0 ? avgPrice : undefined;
+      // R1 review (F4) — an update without a usable price: look it up (book, then trade book)
+      // before concluding the fill cannot be protected.
+      if (price === undefined) price = await this.lookupEntryPrice(pos);
+      if (price === undefined) {
         // I4: a filled entry we cannot price → cannot protect. Flatten it and shout, rather
         // than silently leaving a naked, unpriced position on the books.
         await this.flattenUnpriceableEntry({ ...pos, qty: filled });
         return;
       }
-      await this.onEntryFilled(pos, avgPrice, filled);
+      await this.onEntryFilled(pos, price, filled);
       return;
     }
     if (pos.status === "open" && filled > pos.qty) {
       await this.growPosition(pos, avgPrice ?? pos.entryPrice ?? 0, filled);
     }
+  }
+
+  /** R1 review (F4) — the entry's average price from the order book, else the trade book. */
+  private async lookupEntryPrice(pos: PositionRecord): Promise<number | undefined> {
+    const id = this.entryOrderIdOf(pos.id);
+    if (!id) return undefined;
+    try {
+      const o = (await this.broker.listOrders(pos.mode, { timeoutMs: 2000 })).find((x) => x.orderId === id);
+      if (o?.avgPrice !== undefined && o.avgPrice > 0) return o.avgPrice;
+    } catch {
+      /* try the trade book */
+    }
+    try {
+      const t = (await this.broker.listTrades?.(pos.mode, { timeoutMs: 2000 })) ?? [];
+      const mine = t.filter((x) => x.orderId === id && x.price !== undefined && x.price > 0);
+      if (mine.length > 0) return mine.reduce((v, x) => v + x.qty * x.price!, 0) / mine.reduce((n, x) => n + x.qty, 0);
+    } catch {
+      /* no price */
+    }
+    return undefined;
+  }
+
+  /**
+   * R1 review (F2) — a fill of one of the position's exit orders that is NOT a current leg (a
+   * superseded stop/target, a flatten): record it on its intent (held shrinks), mark it done when
+   * terminal, and fit the current legs to what is still held. Call under the position lock.
+   */
+  private async otherExitFill(positionId: number, intentId: number, update: OrderUpdate): Promise<void> {
+    const intent = ordersRepo.getById(this.db, intentId);
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!intent || !pos) return;
+    const filled = update.status === "FILLED" ? (update.filledQty ?? intent.qty) : (update.filledQty ?? 0);
+    if (filled > intent.filledQty) ordersRepo.recordLegFill(this.db, intent.id, filled, update.avgPrice ?? null, this.now());
+    if (update.status !== "OPEN") ordersRepo.markDone(this.db, intent.id, this.now(), `exit order ${update.status.toLowerCase()}`);
+    if (intent.role === "X") return; // an excess flatten is outside the position's quantity
+    auditRepo.append(this.db, "error", JSON.stringify({ positionId, intentId, role: intent.role, filled }), "P1", "alert:P1:superseded_exit_filled");
+    if (pos.status === "open") await this.resizeLegsToHeld(positionsRepo.getById(this.db, positionId)!, null);
+  }
+
+  /**
+   * R1 review (F3) — more of an entry filled AFTER its row was flattened and closed (the cancel
+   * lost the race): flatten that extra too, tagged (role X), and shout. Never ignored.
+   */
+  private async lateEntryFill(positionId: number, update: OrderUpdate): Promise<void> {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "closed") return;
+    const entry = ordersRepo.latestForRole(this.db, positionId, "E");
+    const cumulative = update.status === "FILLED" ? (update.filledQty ?? pos.entryQty) : (update.filledQty ?? 0);
+    const flattened = pos.qty + ordersRepo.listForPosition(this.db, positionId).filter((i) => i.role === "X").reduce((n, i) => n + i.qty, 0);
+    const extra = cumulative - flattened;
+    if (extra <= 0) return;
+    const spec = withInstrument(
+      this.policy.flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
+      pos.instrument,
+    );
+    const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why: "late_entry_fill" }, undefined, { role: "X", skipGuard: true });
+    if (out.kind === "placed") ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ positionId, entryIntent: entry?.ordertag ?? null, cumulative, flattened, extra, placed: out.kind === "placed" }),
+      "P1",
+      "alert:P1:late_entry_fill_flattened",
+    );
+  }
+
+  /**
+   * R1 review (GUARD) — how much an exit-side order of `role` may still add for `pos`:
+   *   held − Σ unfilled flatten/square-off − (the role's own OCO slot: Σ unfilled stops for S,
+   *   Σ unfilled targets for T, the larger of the two for a flatten).
+   * Working = intent / unknown / placed (unknown counts — conservative). One stop and one target
+   * may coexist (an OCO pair); a flatten next to a working stop may not.
+   */
+  exitCapacity(pos: PositionRecord, role: OrderRole, opts: { held?: number; exclude?: number } = {}): number {
+    const held = opts.held ?? this.heldQty(pos);
+    let S = 0, T = 0, F = 0;
+    for (const i of ordersRepo.listForPosition(this.db, pos.id)) {
+      if (i.id === opts.exclude) continue;
+      if (i.state !== "intent" && i.state !== "unknown" && i.state !== "placed") continue;
+      const left = Math.max(0, i.qty - i.filledQty);
+      if (i.role === "S") S += left;
+      else if (i.role === "T") T += left;
+      else if (i.role === "F" || i.role === "Q") F += left;
+    }
+    const slot = role === "S" ? S : role === "T" ? T : Math.max(S, T);
+    return held - F - slot;
   }
 
   /**
@@ -1096,11 +1237,14 @@ export class OrderManager {
    * DB legs (read under the lock — never a stale snapshot's list), close the row, release its
    * capital and book the P&L (the remainder at `price` plus any executed partial exits).
    */
-  async bookExternalExit(positionId: number, exit: { price: number | null; reason: "manual" | "eod" }): Promise<boolean> {
+  async bookExternalExit(
+    positionId: number,
+    exit: { price: number | null; reason: "manual" | "eod"; cancelLegs?: boolean },
+  ): Promise<boolean> {
     return this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
       if (!pos || pos.status !== "open") return false;
-      for (const id of [pos.slOrderId, pos.targetOrderId]) {
+      for (const id of exit.cancelLegs === false ? [] : [pos.slOrderId, pos.targetOrderId]) {
         if (!id) continue;
         try {
           await this.broker.cancelOrder(id, { variety: id === pos.slOrderId ? "STOPLOSS" : "NORMAL" });
@@ -1181,10 +1325,13 @@ export class OrderManager {
     await this.sweepUnknownLegs(pos, ["S", "T"], null);
     for (const [id, variety] of [[pos.targetOrderId, "NORMAL"], [pos.slOrderId, "STOPLOSS"]] as const) {
       if (!id) continue;
-      try {
-        await this.broker.cancelOrder(id, { variety });
-      } catch (e) {
-        mark("oco.cancel.error", { orderId: id, message: errMsg(e) });
+      const gone = await this.cancelProven(id, variety, pos.mode);
+      const intent = ordersRepo.getByBrokerOrderId(this.db, id);
+      if (intent) {
+        if (gone.filledQty !== undefined && gone.filledQty > intent.filledQty) {
+          ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice ?? null, this.now());
+        }
+        if (gone.proven) ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled before a flatten");
       }
     }
     // R1 review 2 (C2) — exit only what is still HELD (partial exits already sold the rest).
@@ -1204,6 +1351,12 @@ export class OrderManager {
         if (e instanceof SimulatedCrash) throw e;
         auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, why }), null, `flatten_sell_failed: ${errMsg(e)}`);
       }
+      if (flattenOrderId === null) {
+        // R1 review (part 1, H3) — NEVER close a row the broker still holds because its flatten
+        // failed: keep it open (the supervisor keeps trying to protect it) and shout.
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, held, why }), "P1", "alert:P1:flatten_failed_held");
+        return;
+      }
     }
     // P&L settles later from the flatten's fill (remainder) plus the executed partial exits.
     this.closeOpenRow(pos, "protect_failed", held > 0 ? null : this.exitPnl(pos, null), flattenOrderId);
@@ -1217,6 +1370,7 @@ export class OrderManager {
     const closedAt = this.now();
     this.db.transaction(() => {
       positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
+      ordersRepo.markExitsDone(this.db, pos.id, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       if (pos.mode === "paper") {
         const p = day.paperRealizedPnl + (pnl ?? 0);
@@ -1244,14 +1398,16 @@ export class OrderManager {
    * its orphan pass cancels it as soon as the book shows it).
    */
   private async sweepUnknownLegs(pos: PositionRecord, roles: readonly OrderRole[], except: OrderId | null): Promise<void> {
-    for (const role of roles) {
-      const intent = ordersRepo.latestForRole(this.db, pos.id, role);
-      if (!intent || intent.state !== "unknown") continue;
-      const r = await this.resolveIntent(intent.id, { delaysMs: [0] });
+    const unknowns = ordersRepo.listForPosition(this.db, pos.id).filter((i) => roles.includes(i.role) && i.state === "unknown");
+    for (const intent of unknowns) {
+      const role = intent.role;
+      // R1 review (F6) — the full read schedule before concluding anything about a possibly-live leg.
+      const r = await this.resolveIntent(intent.id);
       if (r.kind === "found" && r.orderId !== except) {
         if (r.status === "open") {
           try {
             await this.broker.cancelOrder(r.orderId, { variety: intent.kind.startsWith("STOPLOSS") ? "STOPLOSS" : "NORMAL" });
+            ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled as a stray");
             auditRepo.append(this.db, "order", JSON.stringify({ positionId: pos.id, ordertag: intent.ordertag, orderId: r.orderId }), "CANCEL", "stray_order_cancelled");
             mark("stray.cancelled", { ordertag: intent.ordertag, orderId: r.orderId });
           } catch (e) {
@@ -1279,9 +1435,12 @@ export class OrderManager {
     let holds = false;
     try {
       const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000 });
-      const held = net
-        .filter((p) => p.symbol === pos.symbol && !p.holdingSale && (p.side ?? "LONG") === pos.side)
-        .reduce((n, p) => n + p.qty, 0);
+      // R1 review (part 1, M4) — the same contract: by token when both sides carry one.
+      const same = (p: { symbol: string; instrument?: { exchange: string; token: string } }) =>
+        p.instrument && pos.instrument
+          ? p.instrument.exchange === pos.instrument.exchange && p.instrument.token === pos.instrument.token
+          : p.symbol === pos.symbol;
+      const held = net.filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side).reduce((n, p) => n + p.qty, 0);
       holds = held >= this.heldQty(pos);
     } catch {
       holds = false; // cannot prove it is still held → do not send a second exit
@@ -1315,20 +1474,40 @@ export class OrderManager {
       if (prior.state === "intent") {
         ordersRepo.markUnknown(this.db, prior.id, "in flight when the process stopped", this.now());
       }
-      // The intent predates a restart: one read is enough (eventual consistency is long over).
-      // R1 review 2 (H3) — the supervisor's pass snapshot is reused when given (no extra read).
-      const r = await this.resolveIntent(prior.id, book ? { book } : { delaysMs: [0] });
-      if (r.kind === "found") {
+      // R1 review (part 1, H1) — a placed prior with a KNOWN broker id is judged by that id: the
+      // pass snapshot shows it working → adopt; terminal → a fresh attempt. Missing from one read
+      // is never proof: the full read schedule runs before "absent" may allow a fresh attempt.
+      let r: Resolution | null = null;
+      if (book && prior.brokerOrderId) {
+        const o = book.find((x) => x.orderId === prior.brokerOrderId);
+        if (o && o.status !== "open" && o.status !== "complete") {
+          ordersRepo.markDone(this.db, prior.id, this.now(), `found ${o.status}`);
+        } else if (o) {
+          const found: Resolution = { kind: "found", via: "orderbook", orderId: o.orderId, status: o.status };
+          if (o.triggerPrice !== undefined) found.triggerPrice = o.triggerPrice;
+          if (o.limitPrice !== undefined) found.limitPrice = o.limitPrice;
+          if (o.avgPrice !== undefined) found.avgPrice = o.avgPrice;
+          if (o.filledQty !== undefined) found.filledQty = o.filledQty;
+          r = found;
+        } else {
+          r = await this.resolveIntent(prior.id); // the full schedule
+        }
+      } else {
+        r = await this.resolveIntent(prior.id, book ? { book } : {});
+      }
+      if (r?.kind === "found") {
         if (r.status === "open" || r.status === "complete") {
           mark("order.adopted", { ordertag: prior.ordertag, orderId: r.orderId, via: r.via, role, status: r.status });
           return foundOutcome(r, prior.id, prior.ordertag, spec.purpose);
         }
-        // rejected / cancelled → a fresh attempt below
-      } else if (r.kind === "unresolved") {
+        ordersRepo.markDone(this.db, prior.id, this.now(), `found ${r.status}`); // → a fresh attempt
+      } else if (r?.kind === "unresolved") {
         return { kind: "unresolved", reason: r.reason, error: new Error(`${prior.ordertag} outcome unknown: ${r.detail}`) };
+      } else if (r?.kind === "absent" && prior.state === "placed") {
+        ordersRepo.markDone(this.db, prior.id, this.now(), "absent after the full read schedule");
       }
     }
-    return this.placeFollowUp(pos.id, spec, sentStage, true);
+    return this.placeFollowUp(pos.id, spec, sentStage, true, {}, undefined, { held: this.heldQty(pos) });
   }
 
   /**
@@ -1340,80 +1519,126 @@ export class OrderManager {
   private async partialExit(positionId: number, orderId: OrderId, filled: number, avgPrice: number | null): Promise<void> {
     const pos = positionsRepo.getById(this.db, positionId);
     if (!pos || pos.status !== "open") return;
-    const isStop = orderId === pos.slOrderId;
-    if (!isStop && orderId !== pos.targetOrderId) return;
     const leg = ordersRepo.getByBrokerOrderId(this.db, orderId);
-    if (!leg || filled <= leg.filledQty) return; // a duplicate / stale partial
+    if (!leg || leg.positionId !== pos.id || filled <= leg.filledQty) return; // duplicate / stale / not ours
     ordersRepo.recordLegFill(this.db, leg.id, filled, avgPrice, this.now());
-    const siblingId = isStop ? pos.targetOrderId : pos.slOrderId;
-    const remaining = this.heldQty(pos); // R1 review 2 (C2): after this fill
-    mark("partial.exit", { positionId, orderId, filled, remaining });
-    if (remaining <= 0 || !siblingId) return; // fully executed: the FILLED update closes it
-    const sibling = ordersRepo.getByBrokerOrderId(this.db, siblingId);
-    const siblingDone = sibling?.filledQty ?? 0;
-    const level = isStop ? pos.targetPrice : pos.slPrice;
-    if (level === null) return;
-    const spec = this.legSpec(pos, isStop ? "target" : "stop", remaining + siblingDone, level);
-    try {
-      if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
-      await this.broker.modifyOrder(siblingId, spec);
-      if (sibling) ordersRepo.setQty(this.db, sibling.id, remaining + siblingDone, this.now());
-      return;
-    } catch (e) {
-      if (e instanceof SimulatedCrash) throw e;
-      mark("partial.exit.modify_error", { positionId, siblingId, message: errMsg(e) });
-      if (isAmbiguousBrokerError(e)) {
-        // R1 review 2 (H1) — the modify may have landed: keep the old leg, let the supervisor fit it.
-        auditRepo.append(this.db, "error", JSON.stringify({ positionId, siblingId, remaining, message: errMsg(e) }), "P1", "alert:P1:partial_exit_modify_unknown");
-        return;
+    mark("partial.exit", { positionId, orderId, filled, held: this.heldQty(pos) });
+    await this.resizeLegsToHeld(positionsRepo.getById(this.db, pos.id)!, orderId);
+  }
+
+  /**
+   * R1 review (F1/F2/F5) — make every CURRENT leg of `pos` close at most what is still held.
+   * A modify sets the leg's TOTAL quantity, so the wanted total is `leg.filled + held` (F5; Angel's
+   * modify-quantity semantics are a canary item). The executed leg `except` is left alone.
+   *   modify ok                        → the intent follows (qty)
+   *   modify TIMEOUT (ambiguous)       → re-read the order: already at the wanted qty → done;
+   *                                      else keep the old leg, P1 (the supervisor fits it)
+   *   modify rejected                  → cancel; replace ONLY once the cancel is proven (acked, or
+   *                                      a by-id read shows it terminal), recording the old leg's
+   *                                      FINAL fill first and sizing the new leg from held (F2);
+   *                                      unproven → keep the old leg, P1 — never two working legs
+   */
+  private async resizeLegsToHeld(pos: PositionRecord, except: OrderId | null): Promise<void> {
+    for (const kind of ["stop", "target"] as const) {
+      const current = positionsRepo.getById(this.db, pos.id)!;
+      if (current.status !== "open") return;
+      const legId = kind === "stop" ? current.slOrderId : current.targetOrderId;
+      const level = kind === "stop" ? current.slPrice : current.targetPrice;
+      // Every leg is fitted, the one that just executed too: another leg's fill (recorded while
+      // resizing, F2) can leave it oversized. Its wanted total includes its own fills.
+      void except;
+      if (!legId || level === null) continue;
+      const intent = ordersRepo.getByBrokerOrderId(this.db, legId);
+      const held = this.heldQty(current);
+      if (held <= 0) return; // fully executed: the FILLED update closes the row
+      const legFilled = intent?.filledQty ?? 0;
+      const want = legFilled + held;
+      if (intent && intent.qty <= want) continue; // already within what is held
+      const spec = this.legSpec(current, kind, want, level);
+      try {
+        if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
+        await this.broker.modifyOrder(legId, spec);
+        if (intent) ordersRepo.setQty(this.db, intent.id, want, this.now());
+        continue;
+      } catch (e) {
+        if (e instanceof SimulatedCrash) throw e;
+        mark("partial.exit.modify_error", { positionId: pos.id, legId, message: errMsg(e) });
+        if (isAmbiguousBrokerError(e)) {
+          const now = await this.readOrder(current.mode, legId);
+          if (now && now.qty === want) {
+            if (intent) ordersRepo.setQty(this.db, intent.id, want, this.now());
+            continue; // F1: the modify had landed
+          }
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, legId, want, message: errMsg(e) }), "P1", "alert:P1:partial_exit_modify_unknown");
+          continue;
+        }
       }
-    }
-    // A definite modify rejection: replace the sibling — but only once it is PROVEN gone.
-    const gone = await this.cancelProven(siblingId, isStop ? "NORMAL" : "STOPLOSS", pos.mode);
-    if (!gone) {
-      auditRepo.append(
-        this.db,
-        "error",
-        JSON.stringify({ positionId, siblingId, remaining }),
-        "P1",
-        isStop ? "alert:P1:partial_exit_target_oversized" : "alert:P1:partial_exit_stop_oversized",
-      );
-      return; // never two working stops: the supervisor fits the old one
-    }
-    positionsRepo.clearLeg(this.db, pos.id, isStop ? "target" : "stop");
-    const fresh = this.legSpec(pos, isStop ? "target" : "stop", remaining, level);
-    const out = await this.placeFollowUp(pos.id, fresh, isStop ? "protect.target.sent" : "protect.sl.sent", true);
-    if (out.kind === "placed") {
-      const intentId = out.intentId;
-      const newId = out.placed.orderId;
-      const legs = isStop
-        ? { targetOrderId: newId, targetPrice: heldTargetPrice(out.placed, level) }
-        : { slOrderId: newId, slPrice: heldStopPrice(out.placed, level) };
-      this.db.transaction(() => {
-        ordersRepo.markPlaced(this.db, intentId, newId, this.now());
-        positionsRepo.setLegs(this.db, pos.id, legs);
-      })();
-      auditRepo.append(
-        this.db,
-        "error",
-        JSON.stringify({ positionId, old: siblingId, new: newId, remaining }),
-        "P1",
-        isStop ? "alert:P1:partial_exit_target_replaced" : "alert:P1:partial_exit_stop_replaced",
-      );
+      // A definite rejection: replace the leg — but only once it is PROVEN gone.
+      const gone = await this.cancelProven(legId, kind === "stop" ? "STOPLOSS" : "NORMAL", current.mode);
+      if (!gone.proven) {
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ positionId: pos.id, legId, want }),
+          "P1",
+          kind === "stop" ? "alert:P1:partial_exit_stop_oversized" : "alert:P1:partial_exit_target_oversized",
+        );
+        continue; // never two working legs: the supervisor fits the old one
+      }
+      if (intent) {
+        if (gone.filledQty !== undefined && gone.filledQty > intent.filledQty) {
+          ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice ?? null, this.now()); // F2
+        }
+        ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled for a resize");
+      }
+      positionsRepo.clearLeg(this.db, pos.id, kind);
+      const after = positionsRepo.getById(this.db, pos.id)!;
+      const remaining = this.heldQty(after);
+      if (remaining <= 0) return;
+      const fresh = this.legSpec(after, kind, remaining, level);
+      const out = await this.placeFollowUp(pos.id, fresh, kind === "target" ? "protect.target.sent" : "protect.sl.sent", true);
+      if (out.kind === "placed") {
+        const intentId = out.intentId;
+        const newId = out.placed.orderId;
+        const legs = kind === "target"
+          ? { targetOrderId: newId, targetPrice: heldTargetPrice(out.placed, level) }
+          : { slOrderId: newId, slPrice: heldStopPrice(out.placed, level) };
+        this.db.transaction(() => {
+          ordersRepo.markPlaced(this.db, intentId, newId, this.now());
+          positionsRepo.setLegs(this.db, pos.id, legs);
+        })();
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ positionId: pos.id, old: legId, new: newId, remaining }),
+          "P1",
+          kind === "target" ? "alert:P1:partial_exit_target_replaced" : "alert:P1:partial_exit_stop_replaced",
+        );
+        continue;
+      }
+      if (kind === "target") {
+        // The target could not be re-placed: the remaining quantity is still covered by the stop.
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_target_missing");
+        continue;
+      }
+      if (out.kind === "unresolved") {
+        // H3 — the re-placed stop may be live: hold (the exit sweep / supervisor resolves it).
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_stop_unresolved");
+        continue;
+      }
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_unprotected");
+      await this.flattenOpenPosition(positionsRepo.getById(this.db, pos.id)!, "partial_exit_stop_replace_failed");
       return;
     }
-    if (isStop) {
-      // The target could not be re-placed: the remaining quantity is still covered by the stop.
-      auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_target_missing");
-      return;
+  }
+
+  /** One order from the lane's book (a ~2 s read), or undefined. */
+  private async readOrder(lane: PositionMode, orderId: OrderId): Promise<BrokerOrder | undefined> {
+    try {
+      return (await this.broker.listOrders(lane, { timeoutMs: 2000 })).find((x) => x.orderId === orderId);
+    } catch {
+      return undefined;
     }
-    if (out.kind === "unresolved") {
-      // H3 — the re-placed stop may be live: hold (the exit sweep / supervisor resolves it).
-      auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_stop_unresolved");
-      return;
-    }
-    auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_unprotected");
-    await this.flattenOpenPosition(positionsRepo.getById(this.db, pos.id)!, "partial_exit_stop_replace_failed");
   }
 
   /** A stop / target spec for `pos` at `level` and `qty` (the position's lane and contract). */
@@ -1426,19 +1651,34 @@ export class OrderManager {
    * R1 review 2 (H1) — cancel `orderId` and report whether it is PROVEN no longer working: the
    * cancel was acknowledged, or a book read shows it cancelled / rejected / complete.
    */
-  private async cancelProven(orderId: OrderId, variety: "NORMAL" | "STOPLOSS", lane: PositionMode): Promise<boolean> {
+  private async cancelProven(
+    orderId: OrderId,
+    variety: "NORMAL" | "STOPLOSS",
+    lane: PositionMode,
+  ): Promise<{ proven: boolean; filledQty?: number; avgPrice?: number }> {
+    let acked = false;
     try {
       await this.broker.cancelOrder(orderId, { variety });
-      return true;
+      acked = true;
     } catch (e) {
       mark("oco.cancel.error", { orderId, message: errMsg(e) });
     }
-    try {
-      const o = (await this.broker.listOrders(lane, { timeoutMs: 2000 })).find((x) => x.orderId === orderId);
-      return !!o && o.status !== "open";
-    } catch {
-      return false;
+    // Read it back either way: the final fill of the old leg matters (F2).
+    let o = await this.readOrder(lane, orderId);
+    if (!acked && o?.status === "open") {
+      // Still working after a failed cancel: one more try (a transient reject / reset).
+      try {
+        await this.broker.cancelOrder(orderId, { variety });
+        acked = true;
+      } catch (e) {
+        mark("oco.cancel.error", { orderId, message: errMsg(e), retry: true });
+      }
+      o = await this.readOrder(lane, orderId);
     }
+    const out: { proven: boolean; filledQty?: number; avgPrice?: number } = { proven: acked || (!!o && o.status !== "open") };
+    if (o?.filledQty !== undefined) out.filledQty = o.filledQty;
+    if (o?.avgPrice !== undefined) out.avgPrice = o.avgPrice;
+    return out;
   }
 
   /**
@@ -1457,6 +1697,14 @@ export class OrderManager {
     };
     try {
       if (pos.slPrice === null) throw new Error("open position without a stop price");
+      // GUARD — a GROWING modify must fit what will be held after this fill.
+      const si0 = pos.slOrderId ? ordersRepo.getByBrokerOrderId(this.db, pos.slOrderId) : undefined;
+      const heldAfter = filled - ordersRepo.exitedQty(this.db, pos.id);
+      const cap = this.exitCapacity(pos, "S", { held: heldAfter, ...(si0 ? { exclude: si0.id } : {}) });
+      if (filled - (si0?.filledQty ?? 0) > cap) {
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, filled, capacity: cap }), "P1", "alert:P1:exit_capacity_refused");
+        throw new Error(`exit capacity: stop growth to ${filled} > ${cap}`);
+      }
       await modify(pos.slOrderId, withInstrument(this.policy.stop({ ...leg, level: pos.slPrice }), pos.instrument));
       const si = pos.slOrderId ? ordersRepo.getByBrokerOrderId(this.db, pos.slOrderId) : undefined;
       if (si) ordersRepo.setQty(this.db, si.id, filled, this.now()); // R1 review 2: intent follows the modify
@@ -1475,7 +1723,8 @@ export class OrderManager {
           this.policy.flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, refPrice: avgPrice }),
           pos.instrument,
         );
-        const out = await this.placeFollowUp(pos.id, flat, "flatten.sent", false, { why: "partial_fill_growth_unprotected" });
+        // Role X: the extra is NOT part of the position's quantity (held math / guard exclude it).
+        const out = await this.placeFollowUp(pos.id, flat, "flatten.sent", false, { why: "partial_fill_growth_unprotected" }, undefined, { role: "X", skipGuard: true });
         if (out.kind === "placed") ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
         else throw out.error;
       } catch (e2) {
@@ -1577,6 +1826,7 @@ export class OrderManager {
     const mode = pos.mode;
     this.db.transaction(() => {
       positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
+      ordersRepo.markExitsDone(this.db, positionId, closedAt); // the legs are no longer working
       const day = dayStateRepo.ensureToday(this.db, today);
       // J.2 — branch on the position's mode so paper and live each maintain their own halt
       // + deployed-capital ledger. maxDailyLoss is a single threshold but is evaluated
@@ -1628,10 +1878,21 @@ export class OrderManager {
    * reconciler is the backstop) and shout extra-loudly — the worst outcome is a flat-but-
    * recorded position, never a silently-naked one.
    */
-  private async flatten(pos: PositionRecord, fillPrice: number, why: string): Promise<void> {
+  private async flatten(original: PositionRecord, fillPrice: number, why: string): Promise<void> {
+    // R1 review (F3) — a PARTLY filled entry is cancelled first, and the FINAL filled quantity is
+    // flattened. If the cancel loses the race, later entry fills are flattened as they arrive
+    // (lateEntryFill) — never ignored.
+    let pos = original;
+    const entryId = this.entryOrderIdOf(pos.id);
+    if (entryId && pos.qty < pos.entryQty) {
+      const gone = await this.cancelProven(entryId, "NORMAL", pos.mode);
+      if (gone.filledQty !== undefined && gone.filledQty > pos.qty) pos = { ...pos, qty: gone.filledQty };
+      mark("entry.cancelled_for_flatten", { positionId: pos.id, proven: gone.proven, filled: pos.qty });
+    }
     const closedAt = this.now();
     let flattenOrderId: OrderId | null = null;
     let flattenIntentId: number | null = null;
+    let refused = false;
     try {
       const flattenSpec = withInstrument(
         this.policy.flatten({
@@ -1646,7 +1907,9 @@ export class OrderManager {
       );
       // Adopted if found by tag. R1a review M1: proven absent while the broker still holds the
       // position → re-sent ONCE (attempt bumped), after re-checking the net position.
-      const out = await this.placeFollowUp(pos.id, flattenSpec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
+      const flatPos = pos;
+      const out = await this.placeFollowUp(pos.id, flattenSpec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(flatPos), { held: pos.qty });
+      if (out.kind === "unresolved" && out.reason === "capacity") refused = true;
       if (out.kind !== "placed") throw out.error;
       flattenOrderId = out.placed.orderId;
       flattenIntentId = out.intentId;
@@ -1661,6 +1924,12 @@ export class OrderManager {
         `flatten_sell_failed: ${errMsg(e)}`,
       );
     }
+    if (refused) {
+      // GUARD — another exit (an unresolved stop) may still be working: a flatten next to it could
+      // open a reverse position. Hold the row (pending, P1) for the supervisor.
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, qty: pos.qty, why }), "P1", "alert:P1:flatten_refused_hold");
+      return;
+    }
     if (flattenOrderId !== null) mark("flatten.ack", { orderId: flattenOrderId, positionSide: pos.side });
     // Record the position closed (protect_failed) regardless of the SELL outcome so it never
     // lingers as an unprotected `pending`/`open` row. Only touches a still-`pending` row.
@@ -1670,6 +1939,7 @@ export class OrderManager {
         ordersRepo.markPlaced(this.db, flattenIntentId, flattenOrderId, closedAt);
       }
       positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt, flattenOrderId, pos.qty);
+      ordersRepo.markExitsDone(this.db, pos.id, closedAt);
     })();
     auditRepo.append(
       this.db,
@@ -1698,7 +1968,13 @@ export class OrderManager {
     auditRepo.append(
       this.db,
       "error",
-      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: "filled entry with no price in the update, the order book or the trade book" }),
+      JSON.stringify({
+        positionId: pos.id,
+        symbol: pos.symbol,
+        qty: pos.qty,
+        reason: "filled entry with no usable price",
+        checked: ["the order update (avgPrice missing or 0)", "the order book (averageprice)", "the trade book (fillprice)"],
+      }),
       "P1",
       "alert:P1:entry_unpriced_flattened",
     );

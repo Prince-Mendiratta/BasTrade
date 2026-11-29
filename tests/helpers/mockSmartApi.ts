@@ -49,6 +49,9 @@ export class MockSmartApi {
   private seq = 0;
   private placeFault: { kind: "slow" | "drop"; delayMs: number } | null = null;
   private placedHook: ((o: MockOrder) => Promise<void>) | null = null;
+  private cancelFailures = 0;
+  private rejectPlace: ((body: Record<string, unknown>) => boolean) | null = null;
+  private cancelHook: ((o: MockOrder) => void) | null = null;
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -71,6 +74,21 @@ export class MockSmartApi {
       orderid: o.orderid, ordertag: o.ordertag, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
       transactiontype: o.transactiontype, producttype: o.producttype, fillsize: q, fillprice: price,
     });
+  }
+
+  /** The next `n` cancelOrder calls fail (a transient reject / reset). */
+  failNextCancels(n: number): void {
+    this.cancelFailures = n;
+  }
+
+  /** Reject (status:false) every placeOrder whose body matches `fn` (null clears). */
+  rejectPlaces(fn: ((body: Record<string, unknown>) => boolean) | null): void {
+    this.rejectPlace = fn;
+  }
+
+  /** Called on a cancel, BEFORE it is applied (e.g. to let the order part-fill first: a race). */
+  onCancel(cb: ((o: MockOrder) => void) | null): void {
+    this.cancelHook = cb;
   }
 
   faultNextPlace(kind: "slow" | "drop", delayMs = 500): void {
@@ -123,7 +141,12 @@ export class MockSmartApi {
         return ok({ orderid: o.orderid });
       }
       case "cancelOrder": {
+        if (this.cancelFailures > 0) {
+          this.cancelFailures -= 1;
+          return Response.json({ status: false, message: "cancel failed", errorcode: "AB4010", data: null });
+        }
         const o = this.orders.find((x) => x.orderid === String(body.orderid));
+        if (o && this.cancelHook) this.cancelHook(o);
         if (!o || o.status !== "open") return Response.json({ status: false, message: "not open", errorcode: "AB4009", data: null });
         o.status = "cancelled";
         return ok({ orderid: o.orderid });
@@ -155,6 +178,9 @@ export class MockSmartApi {
   }
 
   private async place(body: Record<string, unknown>): Promise<Response> {
+    if (this.rejectPlace && this.rejectPlace(body)) {
+      return Response.json({ status: false, message: "RMS: rejected", errorcode: "AB4008", data: null });
+    }
     const o: MockOrder = {
       orderid: `A${String(++this.seq).padStart(6, "0")}`,
       ordertag: typeof body.ordertag === "string" ? body.ordertag : undefined,

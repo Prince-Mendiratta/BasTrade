@@ -91,6 +91,11 @@ export interface SupervisorDeps {
   inFlightGraceMs?: number;
   /** R1a review H1 — defaults to config ORDERTAG_ECHO_VERIFIED. */
   ordertagEchoVerified?: boolean;
+  /**
+   * R1 review (part 1, H3) — may the supervisor PLACE / modify / cancel orders now? Outside the
+   * window a pass is read-only. Default: Mon–Fri 09:15–15:30 IST (inject a holiday-aware one).
+   */
+  inTradingWindow?: (now: Date) => boolean;
   tracer?: TraceRecorder;
 }
 
@@ -140,6 +145,7 @@ export class PositionSupervisor {
   private readonly graceMs: number;
   private readonly tracer: TraceRecorder;
   private readonly echoVerified: boolean;
+  private readonly windowFn: (now: Date) => boolean;
   private report!: SupervisorReport;
   /** Rows a rule acted on in THIS pass: later rules must not judge them from the (older) snapshot. */
   private touched = new Set<number>();
@@ -155,6 +161,12 @@ export class PositionSupervisor {
     this.graceMs = deps.inFlightGraceMs ?? DEFAULT_GRACE_MS;
     this.tracer = deps.tracer ?? getTracer();
     this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
+    this.windowFn = deps.inTradingWindow ?? defaultTradingWindow;
+  }
+
+  /** Placement allowed in this pass? */
+  private canAct(s: Snapshot): boolean {
+    return this.windowFn(s.at);
   }
 
   /** One convergence pass over every supervised lane. Throws only if the order book is unreadable. */
@@ -233,7 +245,7 @@ export class PositionSupervisor {
           this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
           // Its state is IN this snapshot (we just found it there): protect an executed entry now.
           const filled = inBook ? (inBook.status === "complete" ? (inBook.filledQty ?? intent.qty) : (inBook.filledQty ?? 0)) : (inTrades?.qty ?? 0);
-          if (filled > 0) {
+          if (filled > 0 && this.canAct(s)) {
             const status = inBook ? (inBook.status === "complete" ? "FILLED" : inBook.status === "open" ? "OPEN" : "CANCELLED") : "FILLED";
             await this.mgr.processEntryFill(id, inBook?.avgPrice ?? inTrades?.price, filled, status);
             if (positionsRepo.getById(this.db, id)!.status === "open") this.report.promoted += 1;
@@ -279,6 +291,7 @@ export class PositionSupervisor {
         const o = s.byId.get(entryId);
         const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
         if (o && filled > 0) {
+          if (!this.canAct(s)) continue; // H3 — read-only outside the trading window
           // R01 — filled while nobody was listening: the same idempotent fill handler.
           const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
           this.touched.add(id);
@@ -365,14 +378,26 @@ export class PositionSupervisor {
         if (attributable >= expected) {
           // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
+          if (!this.canAct(s)) continue; // H3 — read-only outside the trading window
           if (this.untrackedTrades(s, pos.symbol).length > 0) {
             // M2 — the trader also trades this symbol today: never place legs against their shares.
             this.alertOnce(`mixed_account_hold:${id}:${this.today()}`, "P1", "mixed_account_hold", { positionId: id, symbol: pos.symbol });
             continue;
           }
           await this.mgr.fitLegs(id, s.book);
-          const needStop = !sl || sl.status !== "open";
-          const needTarget = !tg || tg.status !== "open";
+          // R1 review (part 1, H1) — a leg is re-armed on a TERMINAL status, a missing pointer, or
+          // when it is missing from the book on TWO consecutive passes — never on one missed read.
+          const terminal = (o: BrokerOrder | undefined) => !!o && o.status !== "open";
+          const missing = (ptr: string | null, o: BrokerOrder | undefined) => !!ptr && !o;
+          const anyMissing = missing(pos.slOrderId, sl) || missing(pos.targetOrderId, tg);
+          const firstMissing = positionsRepo.getLegMissing(this.db, id);
+          // A leg placed on an EARLIER IST day was a DAY order: absent from today's book = expired.
+          const expired = this.legFromEarlierDay(pos);
+          const confirmed = anyMissing && (expired || (!!firstMissing && Date.parse(firstMissing) < s.at.getTime()));
+          if (anyMissing && !firstMissing) positionsRepo.setLegMissing(this.db, id, s.at);
+          if (!anyMissing && firstMissing) positionsRepo.setLegMissing(this.db, id, null);
+          const needStop = !pos.slOrderId || terminal(sl) || (missing(pos.slOrderId, sl) && confirmed);
+          const needTarget = !pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed);
           if (needStop || needTarget) {
             const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book });
             this.report.rearmed += r.rearmed;
@@ -404,7 +429,10 @@ export class PositionSupervisor {
           continue;
         }
         const reason = afterClose ? "eod" : "manual";
-        if (await this.mgr.bookExternalExit(id, { price: exitTrade, reason })) {
+        // Outside the trading window nothing is sent: a row whose legs are all gone may still be
+        // closed (a book entry only); one with working legs waits for the window.
+        if (!this.canAct(s) && legsWorking) continue;
+        if (await this.mgr.bookExternalExit(id, { price: exitTrade, reason, cancelLegs: this.canAct(s) })) {
           this.report.closed += 1;
           this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
             auditRepo.append(
@@ -420,6 +448,15 @@ export class PositionSupervisor {
         this.rowError(id, e);
       }
     }
+  }
+
+  /** Were the position's current legs placed on an earlier IST day (DAY orders, now expired)? */
+  private legFromEarlierDay(pos: PositionRecord): boolean {
+    const today = istDate(this.now());
+    const ids = [pos.slOrderId, pos.targetOrderId].filter((x): x is string => !!x);
+    const intents = ids.map((id) => ordersRepo.getByBrokerOrderId(this.db, id)).filter((i) => !!i);
+    if (intents.length > 0) return intents.every((i) => `20${i!.ordertag.slice(1, 3)}-${i!.ordertag.slice(3, 5)}-${i!.ordertag.slice(5, 7)}` < today);
+    return !!pos.openedAt && istDate(new Date(pos.openedAt)) < today; // legacy row without intents
   }
 
   /** C1 — was this row opened or any of its legs changed at/after (snapshot − grace)? */
@@ -538,6 +575,7 @@ export class PositionSupervisor {
   // ── orphan orders ───────────────────────────────────────────────────────────────
 
   private async orphanOrders(s: Snapshot): Promise<void> {
+    if (!this.canAct(s)) return; // H3 — no cancels outside the trading window
     const cutoff = s.at.getTime() - this.graceMs;
     for (const o of s.book) {
       if (o.status !== "open") continue;
@@ -576,9 +614,50 @@ export class PositionSupervisor {
         }
         continue;
       }
+      // R1 review (part 1, M1) — a watch-listed (unknown) leg of ours, untagged in the book
+      // (the book does not echo tags): matched by SHAPE only — then cancelled, loudly.
+      const stray = this.watchListMatch(s, o);
+      if (stray) {
+        try {
+          await this.broker.cancelOrder(o.orderId, { variety: stray.kind.startsWith("STOPLOSS") ? "STOPLOSS" : "NORMAL" });
+          ordersRepo.markDone(this.db, stray.id, this.now(), `cancelled by shape match (${o.orderId})`);
+          this.report.orphanOrdersCancelled += 1;
+          auditRepo.append(this.db, "order", JSON.stringify({ orderId: o.orderId, ordertag: stray.ordertag }), "CANCEL", "stray_shape_cancelled");
+          this.alert("P1", "stray_shape_cancelled", { orderId: o.orderId, ordertag: stray.ordertag, symbol: o.symbol });
+        } catch (e) {
+          this.alert("P1", "orphan_order_cancel_failed", { orderId: o.orderId, message: errMsg(e) });
+        }
+        continue;
+      }
       // Not ours: a manual order. Alert once per order, never touch it.
       this.alertOnce(`manual_order:${o.orderId}`, "P2", "manual_order", { orderId: o.orderId, symbol: o.symbol, side: o.side, qty: o.qty });
     }
+  }
+
+  /**
+   * M1 — the unknown (watch-listed) stop/target intent an untagged working order IS, by shape:
+   * same symbol/token, side, unfilled qty, kind (stop ↔ trigger, target ↔ limit, within one tick),
+   * placed after the intent, not referenced by any row, and no longer owned by its position
+   * (closed, or the intent superseded). Null when nothing — or more than one — fits.
+   */
+  private watchListMatch(s: Snapshot, o: BrokerOrder): OrderIntentRecord | null {
+    if (this.trackedOrderIds().has(o.orderId)) return null;
+    const cands = ordersRepo.listByState(this.db, ["unknown"]).filter((i) => {
+      if (i.mode !== s.lane || (i.role !== "S" && i.role !== "T") || i.positionId === null) return false;
+      const pos = positionsRepo.getById(this.db, i.positionId);
+      if (!pos) return false;
+      const owned = (pos.status === "open" || pos.status === "pending") && [pos.slOrderId, pos.targetOrderId].includes(i.brokerOrderId);
+      if (owned) return false;
+      const sameInstrument = o.instrument && i.instToken ? o.instrument.token === i.instToken : o.symbol.replace(/-EQ$/, "") === i.symbol;
+      if (!sameInstrument || o.side !== i.side || o.qty - (o.filledQty ?? 0) !== i.qty - i.filledQty) return false;
+      const tick = pos.instrument?.tickSize ?? 0.05;
+      if (i.role === "S") {
+        if (o.triggerPrice === undefined || i.triggerPrice === null || Math.abs(o.triggerPrice - i.triggerPrice) > tick + 1e-9) return false;
+      } else if (o.limitPrice === undefined || i.limitPrice === null || Math.abs(o.limitPrice - i.limitPrice) > tick + 1e-9) return false;
+      if (o.placedAtMs !== undefined && o.placedAtMs < Date.parse(i.createdAt) - 2000) return false;
+      return true;
+    });
+    return cands.length === 1 ? cands[0]! : null;
   }
 
   /** H2 — would `o` reduce a net position the broker currently holds in its symbol? */
@@ -802,6 +881,37 @@ function vwap(trades: readonly BrokerTrade[]): number {
 
 function istDate(d: Date): string {
   return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** R1 review (part 1, H3) — Mon–Fri 09:15–15:30 IST (no holiday calendar: inject one). */
+export function defaultTradingWindow(now: Date): boolean {
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  const day = ist.getUTCDay();
+  const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return day >= 1 && day <= 5 && m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
+}
+
+/**
+ * R1 review (part 1, H2) — after a same-day DB restore `sqlite_sequence` is restored too, so new
+ * positions would re-use ids (and ordertags) the broker already saw today. Read today's order
+ * book and trade book for OUR tags and move the positions sequence past the highest id seen.
+ * Must run before any alert is accepted. Returns the highest seq seen (0 if none).
+ */
+export async function bumpTagSequence(db: Database, broker: Broker, now: () => Date, lane: PositionMode = "live"): Promise<number> {
+  const today = new Date(now().getTime() + IST_OFFSET_MS).toISOString().slice(2, 10).replace(/-/g, "");
+  let max = 0;
+  const seen = (tag: string | undefined) => {
+    const t = tag ? parseOrdertag(tag) : null;
+    if (t && t.yymmdd === today && t.seq > max) max = t.seq;
+  };
+  for (const o of await broker.listOrders(lane)) seen(o.ordertag);
+  for (const t of (await broker.listTrades?.(lane)) ?? []) seen(t.ordertag);
+  if (max > 0) {
+    const cur = db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'positions'").get();
+    if (!cur) db.query("INSERT INTO sqlite_sequence (name, seq) VALUES ('positions', ?)").run(max);
+    else if (cur.seq < max) db.query("UPDATE sqlite_sequence SET seq = ? WHERE name = 'positions'").run(max);
+  }
+  return max;
 }
 
 /** Current wall-clock time in IST as "HH:MM" — IST is UTC+5:30, no DST. */

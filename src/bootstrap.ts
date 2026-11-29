@@ -24,6 +24,7 @@ import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
 import { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
 import { reconcile } from "./execution/reconciler.ts";
+import { bumpTagSequence } from "./execution/supervisor.ts";
 import type { ReconcileOutcome } from "./execution/reconcilerLoop.ts";
 import type { InstrumentResolver } from "./broker/instruments.ts";
 import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
@@ -203,6 +204,18 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // supervisor loop's kick().
   let reconnectHandler: () => void = () => {};
 
+  // R1 review (part 1, H2) — LIVE entries wait until the positions sequence is known to be past
+  // every ordertag the broker saw today (a same-day DB restore would re-use tags). One read of the
+  // order book + trade book, needing today's session; retried until it succeeds.
+  let tagSequenceVerified = false;
+  async function ensureLiveEntriesReady(): Promise<boolean> {
+    if (tagSequenceVerified) return true;
+    if (!angelSessionRepo.get(db)) return false; // no session → no live orders possible yet
+    await bumpTagSequence(db, broker, now, "live"); // throws (→ not ready) if the book is unreadable
+    tagSequenceVerified = true;
+    return true;
+  }
+
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
     if (!session) {
@@ -288,6 +301,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     tracer,
     // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.
     instruments: cfg.resolver,
+    ensureLiveEntriesReady,
     // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
@@ -319,6 +333,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
       // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
       if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
+      await ensureLiveEntriesReady(); // boot / each pass until done: unblocks live entries
       // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
       // the app's own order manager, so its repairs share the live handlers' per-position locks
       // and route by each position's mode.

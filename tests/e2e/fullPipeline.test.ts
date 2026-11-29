@@ -82,8 +82,9 @@ beforeAll(() => {
         });
       }
 
-      // /getPosition / /getOrderBook — empty for the happy-path e2e.
-      if (url.pathname.endsWith("/getPosition") || url.pathname.endsWith("/getOrderBook")) {
+      // /getPosition / /getOrderBook / /getTradeBook — empty for the happy-path e2e. (R1 review:
+      // live entries wait until the order + trade books were read for today's ordertags.)
+      if (url.pathname.endsWith("/getPosition") || url.pathname.endsWith("/getOrderBook") || url.pathname.endsWith("/getTradeBook")) {
         return Response.json({ status: true, message: "SUCCESS", errorcode: "", data: [] });
       }
 

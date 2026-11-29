@@ -98,6 +98,9 @@ beforeEach(() => {
   api.orders.length = 0;
   api.trades.length = 0;
   api.onPlaced(null);
+  api.rejectPlaces(null);
+  api.onCancel(null);
+  api.failNextCancels(0);
   dir = mkdtempSync(join(tmpdir(), "bastrade-drill-"));
   dbPath = join(dir, "bastrade.db");
   clock = T0;
@@ -350,6 +353,49 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     expect(positionsRepo.getById(c.db, 1)!.status).toBe("open");
     expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
     expect(workingOf("LIMIT")).toHaveLength(1);
+    invariants(c);
+    c.kill();
+  });
+
+  it("cancel-race drill — the target part-fills (3/10); shrinking the stop fails, its cancel fails once and the stop part-fills during the retry → recorded, a correctly sized stop, I7", async () => {
+    const c = new Core();
+    await protectedPosition(c);
+    const tg = workingOf("LIMIT")[0]!;
+    const st = workingOf("STOPLOSS_MARKET")[0]!;
+    // The modify of the stop is rejected (the mock's modifyOrder rejects a wrong variety? no: force it).
+    const realModify = c.angel.modifyOrder.bind(c.angel);
+    c.angel.modifyOrder = async () => {
+      throw new (await import("../../src/broker/smartApiRest.ts")).BrokerError("AB4011", "modify rejected");
+    };
+    api.failNextCancels(1);
+    api.onCancel((o) => {
+      if (o.orderid === st.orderid) api.fill(st.orderid, 2475, 2); // the stop part-fills during the race
+    });
+    api.fill(tg.orderid, 2550, 3);
+    await c.push(api.get(tg.orderid));
+    c.angel.modifyOrder = realModify;
+    api.onCancel(null);
+    const held = 10 - 3 - 2;
+    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity - o.filled)).toEqual([held]);
+    invariants(c);
+    c.kill();
+  });
+
+  it("partial-entry drill — 4/10 fill, the stop is rejected → the entry is cancelled and 4 flattened; the rest fills anyway → flattened too", async () => {
+    const c = new Core();
+    const { entryOrderId, positionId } = await c.mgr.placeEntry(INTENT);
+    api.rejectPlaces((b) => b.ordertype === "STOPLOSS_MARKET");
+    api.failNextCancels(2); // the entry cancel (and its retry) lose the race
+    api.fill(entryOrderId, 2500, 4);
+    await c.push(api.get(entryOrderId));
+    api.rejectPlaces(null);
+    expect(positionsRepo.getById(c.db, positionId)!.status).toBe("closed");
+    api.fill(entryOrderId, 2500); // the remaining 6 fill after the flatten
+    await c.push(api.get(entryOrderId));
+    const flattens = of("MARKET", "SELL").map((o) => o.quantity).sort((a, b) => a - b);
+    expect(flattens).toEqual([4, 6]);
+    for (const f of of("MARKET", "SELL").filter((o) => o.status === "open")) api.fill(f.orderid, 2499); // the market exits execute
+    expect([...api.net().values()].reduce((n, x) => n + x.qty, 0)).toBe(0); // flat
     invariants(c);
     c.kill();
   });

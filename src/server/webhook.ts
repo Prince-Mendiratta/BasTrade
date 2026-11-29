@@ -106,6 +106,12 @@ export interface AppDeps {
    * every follow-up order is then placed by that contract's key. Omitted → legacy symbol path.
    */
   instruments?: InstrumentResolver;
+  /**
+   * R1 review (part 1, H2) — resolves true once the ordertag sequence is known to be past every tag
+   * the broker saw today (a same-day DB restore would otherwise re-use tags). LIVE entries are
+   * refused (503) until it does. Omitted → no gate (tests, paper-only).
+   */
+  ensureLiveEntriesReady?: () => Promise<boolean>;
 }
 
 export interface App {
@@ -488,6 +494,20 @@ export function createApp(deps: AppDeps): App {
     // policy) and record a `pending` position. The fill (and the
     // protective OCO placement that depends on its price) arrives later via the broker's
     // order-update stream → orderManager.handleOrderUpdate. We do NOT fake the fill here.
+    if (deps.ensureLiveEntriesReady && (decision.order.mode ?? "live") === "live") {
+      let ready = false;
+      try {
+        ready = await deps.ensureLiveEntriesReady();
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        trace.setOutcome("ERROR", "tag_sequence_unverified");
+        auditRepo.append(db, "error", auditPayload, "REJECT", "tag_sequence_unverified", elapsed());
+        log.error("webhook_place_refused", { symbol: signal.symbol, reason: "tag_sequence_unverified" });
+        return Response.json({ ok: false, error: "tag_sequence_unverified" }, { status: 503 });
+      }
+    }
     let entryOrderId: string;
     try {
       ({ entryOrderId } = await orderManager.placeEntry(decision.order));

@@ -51,7 +51,7 @@ describe("parseOrdertag", () => {
   });
 
   it("returns null for anything that is not one of our tags (manual orders)", () => {
-    for (const t of ["", "B261129X00000C1", "A261129E00000C0", "B261129E00000C", "b261129e00000c0", "MANUAL-1", "B261129E00000C00"]) {
+    for (const t of ["", "B261129Z00000C1", "A261129E00000C0", "B261129E00000C", "b261129e00000c0", "MANUAL-1", "B261129E00000C00"]) {
       expect(parseOrdertag(t)).toBeNull();
     }
   });

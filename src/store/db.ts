@@ -90,6 +90,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "orders", column: "avg_price", def: "REAL" },
   // R1 review 2 — the supervisor's first flat sighting of an open row.
   { table: "positions", column: "flat_seen_at", def: "TEXT" },
+  // R1 review (part 1, H1) — when the supervisor first saw a leg MISSING from the order book.
+  { table: "positions", column: "leg_missing_at", def: "TEXT" },
 ];
 
 /**
@@ -100,9 +102,14 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
  * CREATE ... IF NOT EXISTS makes this idempotent.
  */
 const INDEX_MIGRATIONS: string[] = [
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_entry_order_id  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_sl_order_id     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
-  "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_target_order_id ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
+  // R1 review — the order-id indexes are plain lookups now (a duplicate must never make an ack
+  // throw); the old UNIQUE ones are dropped on existing DBs.
+  "DROP INDEX IF EXISTS idx_positions_entry_order_id",
+  "DROP INDEX IF EXISTS idx_positions_sl_order_id",
+  "DROP INDEX IF EXISTS idx_positions_target_order_id",
+  "CREATE INDEX IF NOT EXISTS idx_positions_entry_order_id_lookup  ON positions(entry_order_id)  WHERE entry_order_id  IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS idx_positions_sl_order_id_lookup     ON positions(sl_order_id)     WHERE sl_order_id     IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS idx_positions_target_order_id_lookup ON positions(target_order_id) WHERE target_order_id IS NOT NULL",
   // v2 Batch A — trace lookups (trace view joins its position + audit rows by trace id).
   "CREATE INDEX IF NOT EXISTS idx_positions_trace_id ON positions(trace_id) WHERE trace_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS idx_audit_log_trace_id ON audit_log(trace_id) WHERE trace_id IS NOT NULL",

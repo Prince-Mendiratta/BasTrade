@@ -224,13 +224,13 @@ describe("C2 — partial exits reduce the held quantity", () => {
 });
 
 describe("H1 — never two working stops", () => {
-  it("modify fails AND the cancel fails → the old stop is kept (P1), no second stop", async () => {
+  it("modify fails AND the cancel keeps failing → the old stop is kept (P1), no second stop", async () => {
     const { tg } = await openPos();
     broker.failNextModify(new Error("AB4009 rejected"));
     const realCancel = broker.cancelOrder.bind(broker);
     let n = 0;
     broker.cancelOrder = async (id, o) => {
-      if (n++ === 0) throw new Error("NETWORK");
+      if (n++ < 2) throw new Error("NETWORK"); // the cancel and its one retry
       return realCancel(id, o);
     };
     await broker.emitOrderUpdate({ orderId: tg, status: "OPEN", filledQty: 4, avgPrice: 2550 });
@@ -252,7 +252,7 @@ describe("H1 — never two working stops", () => {
     const realCancel = broker.cancelOrder.bind(broker);
     let n = 0;
     broker.cancelOrder = async (id, o) => {
-      if (n++ === 0) throw new Error("NETWORK");
+      if (n++ < 2) throw new Error("NETWORK"); // the cancel and its one retry
       return realCancel(id, o);
     };
     await broker.emitOrderUpdate({ orderId: tg, status: "OPEN", filledQty: 4, avgPrice: 2550 });
