@@ -303,3 +303,21 @@ describe("candle sources — live, recorded, then spot + basis (APPROXIMATE)", (
     expect(r.trades[0]).toMatchObject({ contract: "NIFTY24NOV26FUT", entrySource: "spot_basis", exitSource: "spot_basis" });
   });
 });
+
+describe("a carried position whose contract expires while its data is missing", () => {
+  it("is closed at the last known close (expiry_close), never carried past expiry", async () => {
+    const store = candleStore({ "NIFTY29DEC26FUT|2026-12-28": flatDay("2026-12-28", 25_700) }); // none on the 29th
+    const r = await replayFutures(
+      baseInput({
+        from: "2026-12-28",
+        to: "2026-12-31",
+        rollDays: 0,
+        signals: [sig(at("2026-12-28", "10:00"), 25_700)],
+        symbols: { "NIFTY1!": { config: futCfg({ product: "NRML" }), signalChart: "contract" } },
+        getContractCandles: store.get,
+      }),
+    );
+    expect(trades(r)[0]).toMatchObject({ exitReason: "expiry_close", exitPrice: 25_700, exitTime: at("2026-12-28", "15:15") });
+    expect(r.days.find((d) => d.date === "2026-12-29")!.dataGaps).toEqual([expect.objectContaining({ contract: "NIFTY29DEC26FUT" })]);
+  });
+});
