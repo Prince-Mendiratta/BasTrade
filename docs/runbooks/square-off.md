@@ -46,13 +46,21 @@ keeping the stop working while selling risks a double sell, which opens a short)
   unknown is resolved by tag first; if that cannot be proven either way it stays counted by the
   guard and pages `squareoff_unresolved` (nothing new is sent).
 
+### Working entries at the square-off
+
+A MIS entry still working at the square-off time is **cancelled** (never taken into Angel's
+cut-off). Nothing filled → the row closes `unfilled`; part-filled → that quantity is squared off in
+the same run. An open row's still-working entry remainder is cancelled before its exit.
+
 ### Failures
 
 - A cancel that cannot be proven → P1 `squareoff_cancel_unproven`, nothing sent this tick (the
   guard would refuse anyway); the stop keeps protecting the position.
-- A refused / failed exit → P1 `squareoff_failed`; retried on the next tick. After **3** rounds the
-  stop (and target) are **re-armed** and P1 `squareoff_gave_up` fires; Angel's 15:10 RMS is then
-  the backstop. `eod_run='failed'`.
+- A refused / failed / unknown exit → P1 `squareoff_failed` (or `squareoff_unresolved`), and the
+  **stop is re-armed in the same tick** through the guard (P1 `squareoff_stop_rearmed`): between
+  rounds a held MIS position always has a working stop or an exit in flight. The next round repeats
+  cancel → exit. After **3** rounds P1 `squareoff_gave_up` fires and the protection stays; Angel's
+  15:10 RMS is then the backstop. `eod_run='failed'`.
 - An exit still working after 60 s → `squareoff_stuck` (P1 live, P2 paper).
 - No Angel session today → P1 `squareoff_no_session` (no live order can be placed).
 
@@ -68,6 +76,20 @@ orders, booking some as stop-losses — R25) is no longer wired.
 MIS futures square off at `futSquareOffTime`. An **NRML** position in a contract expiring today is
 **not** flattened (rollover is F8, the trader's choice) but pages P1 `expiry_contract_open` from
 the futures square-off time.
+
+### Open question: does Angel cancel our legs before its RMS square-off?
+
+Unverified (audit R07; on the list for Angel). **Until we know, the supervisor's flat path is the
+safety net:** after Angel's RMS squares a position off, the supervisor sees it flat (two consecutive
+passes, corroborated by the trade book), cancels any of our stop / target legs still working, and
+books the row `eod` at the RMS price — so a leftover leg cannot open a reverse position for long.
+
+### Backtests
+
+The equity and futures backtests square off when live would: `--square-off` (equity default 15:00,
+futures 15:10) and `--last-entry` (equity, 14:55); every report states the time used. **The June
+2026 equity results squared off at 15:15** — pass `--square-off 15:15 --last-entry 15:15` to
+reproduce them.
 
 ## The NSE calendar (`src/util/calendar.ts`)
 

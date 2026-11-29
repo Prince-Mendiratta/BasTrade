@@ -141,9 +141,9 @@ Fetched 29 Nov 2026 with the crawl4ai fetch core:
 
 ## Deferred
 
-1. A MIS **entry still working** at the square-off is not cancelled (rare: entries stop at 14:55). If it fills before the cut-off the next tick squares it off; after it, Angel's RMS does.
-2. **Naked windows between failed rounds:** after a failed exit the legs stay cancelled until the next tick (~15 s, P1 each time); the stop is re-armed only at give-up (the tick after the 3rd failure).
-3. **Backtest parity:** the equity and futures replays still square off at `tradingEnd`. Switching to `squareOffTime` changes trader-facing results — needs the trader's / Prince's call (and the results doc must state it).
+1. ~~Working MIS entry not cancelled~~ — **FIXED in the fix round:** see "Fix round" below.
+2. ~~Naked windows between failed rounds~~ — **FIXED in the fix round.**
+3. ~~Backtest parity~~ — **FIXED in the fix round.**
 4. `PaperBroker.runEodSquareOff` is **unwired but kept** for its 8 legacy tests (it force-fills protective orders — R25). Delete with those tests in a cleanup.
 5. The `web/` (TanStack) dashboard does not expose the three new times — Batch D. The core API validates them.
 6. `src/server/reports.ts` date filters are still UTC (presentation over UTC timestamps; left alone).
@@ -154,8 +154,24 @@ Fetched 29 Nov 2026 with the crawl4ai fetch core:
 
 1. **The three times** — trader sign-off (14:55 / 15:00 / 15:10 proposed).
 2. **Angel's post-7-Dec MIS / F&O auto square-off times** are unpublished; re-verify before 7 Dec and adjust `ANGEL_EQ_MIS_SQUAREOFF` / the futures deadline in `src/execution/eodTimes.ts`.
-3. **Does Angel cancel our working SL/target before its RMS square-off?** (audit R07). If not, the 15:12 drill's assumption (legs cancelled) is optimistic; the supervisor's flat path cancels them anyway, but a leg could trigger in between.
+3. **Does Angel cancel our working SL/target before its RMS square-off?** (audit R07). If not, the 15:12 drill's assumption (legs cancelled) is optimistic; the supervisor's flat path cancels them anyway, but a leg could trigger in between. **Until this is known, the supervisor's flat path is the safety net:** it sees the position flat after the RMS, cancels any of our legs still working and books the row `eod` (two consecutive flat sightings, corroborated by the trade book).
 4. **Ordertag echo:** while unverified, a square-off whose send outcome is unknown stays unresolved (P1 `squareoff_unresolved`, nothing new sent) until the cut-off — safe, but it means Angel's RMS (₹20) does the exit.
 5. **Order-type policy:** the square-off uses the policy's `flatten` (MARKET today). If the LIMIT swap lands, a non-filling exit raises `squareoff_stuck` after 60 s but is not repriced — the repricing watchdog is still to come.
 6. **2027 holidays:** set `NSE_HOLIDAYS` as soon as NSE's 2027 circular is out (P1 from 1 Dec).
 
+
+## Fix round (lead's request, 29 Nov 2026)
+
+Deferred items 1–3 were folded in, test first.
+
+| Item | Change | Tests (all pass) |
+|---|---|---|
+| 1. Working MIS entry at the square-off | The watchdog now also takes PENDING MIS rows: `OrderManager.squareOffPending` cancels the entry (proven, under the lock). Nothing filled → row closed `unfilled` (reservation released). Part-filled → the fill is processed (row opens, protected) and the filled qty is squared off **in the same run**. An OPEN row whose entry remainder is still working has it cancelled before the exit (any extra fill grows the row first). Unproven cancel → P1 `squareoff_entry_cancel_unproven`; an entry with no broker id yet → P1 `squareoff_entry_unresolved` (R1 resolves it). | "a MIS entry still working at 15:00 … closed unfilled"; "a part-filled working entry (fill never pushed) … squared off in the same run"; "an OPEN row whose entry remainder is still working …" |
+| 2. No naked window between rounds | After ANY failed or unknown exit round the stop is re-armed **in the same tick**, through the guard (P1 `squareoff_stop_rearmed` / `squareoff_stop_not_rearmed`). An unknown exit still counts in the guard, so a stop is refused while it may be in flight — the position then has an exit in flight instead. Invariant: **between rounds a held MIS position has a working stop or an exit in flight.** | "3 failing rounds: after EVERY round the held position has a working stop again …" (asserts the invariant + `checkInvariants` I1/I5/I7 after each round, exactly one working stop, 4 stops placed over 3 rounds, then give-up) |
+| 3. Backtest parity | Equity replay squares off at `settings.squareOffTime` (absent = `tradingEnd`), futures replay at `futSquareOffTime`. Equity CLI: `--square-off` (default **15:00**) and `--last-entry` (default **14:55**), validated, with a warning at/after 15:10 (`src/backtest/eodFlags.ts`); futures CLI: `--square-off` (default **15:10**). The equity report states the times in its caveat ("EOD square-off at HH:MM IST; last entry HH:MM IST") and its JSON (`squareOffTime`, `lastEntryTime`); the futures "Exact test setup" Holding row states the square-off time. The pinned equity golden run passes `squareOffTime: "15:15"` explicitly — its bytes are unchanged. | `tests/unit/backtest.squareOff.test.ts` (9 tests: equity 15:00 vs 15:15 vs absent, last-entry skip, CLI defaults/validation/warning, report states the time, futures 15:10, futures CLI + setup row, EQ-only lastEntryTime); `backtest.eq.golden.test.ts` unchanged and passing |
+
+Also: **`lastEntryTime` is now the EQUITY cut-off only**; futures entries keep their own `futLastEntry` (as the task asked for separate futures times). Pinned by a test.
+
+**The earlier June 2026 equity results (`docs/trader-update-2026-06-15.md`, KALYANKJIL 30 days) squared off at 15:15 (3:15 PM).** New runs default to the live 15:00 / 14:55; pass `--square-off 15:15` (and `--last-entry 15:15`) to reproduce the June numbers.
+
+Test-file note: the futures decide assertion in `backtest.squareOff.test.ts` needed a fresh margin timestamp (the fixture's margin was 6 h old at 14:58 → `margin_unavailable`); corrected in the implementation commit.
