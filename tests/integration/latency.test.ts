@@ -21,6 +21,7 @@ import {
   symbolsRepo,
 } from "../../src/store/repositories.ts";
 import { SESSION_COOKIE } from "../../src/server/auth.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const SESSION_SECRET = "test-session-secret";
@@ -66,12 +67,12 @@ describe("webhook latency (H.3)", () => {
     broker = new MockBroker();
     seed(db);
     for (let i = 0; i < 200; i += 1) broker.setLtp(`SYM${i}`, 100);
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
   });
   afterEach(() => db.close());
 

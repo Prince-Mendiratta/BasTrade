@@ -13,6 +13,7 @@ import { createApp } from "../../src/server/webhook.ts";
 import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { generateSession } from "../../src/broker/session.ts";
 import { angelSessionRepo, dayStateRepo } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const TODAY = "2026-05-23";
@@ -137,7 +138,7 @@ describe("POST /api/session + session gate", () => {
     broker.setLtp("RELIANCE", 2500);
     captured.length = 0;
     loginResponder = () => loginSuccess;
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => new Date("2026-05-23T04:30:00.000Z"),
@@ -145,7 +146,7 @@ describe("POST /api/session + session gate", () => {
       totpProvider: () => "987654",
       sessionCredentials: { clientCode: "C123", mpin: "1234" },
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
     const login = await fetch(
       new Request("http://localhost/api/login", {
         method: "POST",

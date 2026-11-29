@@ -34,6 +34,7 @@ import {
   type EmulatorDeps,
   type EmulatorOptions,
 } from "../../scripts/tv-emulate.ts";
+import { settle } from "../helpers/settle.ts";
 
 const SECRET = "emu-secret-Zq81";
 const PASSWORD = "emu-dash-pw";
@@ -101,8 +102,8 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-let appInstance: { fetch: (req: Request) => Promise<Response> } | undefined;
-function app(): { fetch: (req: Request) => Promise<Response> } {
+let appInstance: ReturnType<typeof createApp> | undefined;
+function app(): ReturnType<typeof createApp> {
   if (!appInstance) throw new Error("app not built");
   return appInstance;
 }
@@ -188,7 +189,9 @@ describe("--one", () => {
     expect(s.status).toBe(200);
     expect(s.latencyMs).toBeGreaterThanOrEqual(0);
     expect(s.latencyMs).toBeLessThan(3000);
-    expect((s.json as Record<string, unknown>).decision).toBe("PLACE");
+    // R2 — 200 means "accepted into the inbox"; the worker decides (and places) right after.
+    expect(s.json as Record<string, unknown>).toMatchObject({ ok: true, accepted: true });
+    await settle(appInstance!);
     expect(s.traceId).toMatch(/^[0-9A-Za-z]{10,}$/);
 
     expect(received.length).toBe(1);
@@ -209,6 +212,7 @@ describe("--one", () => {
   it("SELL opens a short", async () => {
     const report = await runEmulator(opts({ action: "SELL" }), deps());
     expect(report.ok).toBe(true);
+    await settle(appInstance!);
     expect(broker.getOrders()[0]?.side).toBe("SELL");
   });
 
@@ -254,7 +258,7 @@ describe("--one", () => {
     writeFileSync(f, `${SECRET}\n`);
     const report = await runEmulator(opts({ secretFile: f }), deps({ env: {} }));
     expect(report.ok).toBe(true);
-    expect((report.sends[0]!.json as Record<string, unknown>).decision).toBe("PLACE");
+    expect((report.sends[0]!.json as Record<string, unknown>).accepted).toBe(true);
     noSecretPrinted();
   });
 });
@@ -270,10 +274,11 @@ describe("other modes", () => {
     noSecretPrinted();
   });
 
-  it("--bad-secret: 200 SKIP bad_secret, no order, the real secret never sent", async () => {
+  it("--bad-secret: 401 unauthorized (R2: checked before anything is stored), no order, the real secret never sent", async () => {
     const report = await runEmulator(opts({ mode: "bad-secret" }), deps());
     expect(report.ok).toBe(true);
-    expect(report.sends[0]!.json).toMatchObject({ decision: "SKIP", reason: "bad_secret" });
+    expect(report.sends[0]!.status).toBe(401);
+    expect(report.sends[0]!.json).toEqual({ ok: false, error: "unauthorized" });
     expect(received[0]!.body).not.toContain(SECRET);
     expect(broker.getOrders()).toEqual([]);
   });
@@ -370,7 +375,7 @@ describe("--csv", () => {
   it("re-fires the entries in order, spaced by bar time ÷ speed", async () => {
     const waits: number[] = [];
     const report = await runEmulator(
-      { ...opts({}), mode: "csv", csv: csvFile(), speed: 60 },
+      { ...opts({ follow: true }), mode: "csv", csv: csvFile(), speed: 60 },
       deps({ sleep: async (ms: number) => void waits.push(ms) }),
     );
     expect(report.ok).toBe(true);
@@ -380,8 +385,9 @@ describe("--csv", () => {
     // 30 min apart at 60× → ~30 s of waiting in total.
     expect(waits.reduce((a, b) => a + b, 0)).toBeCloseTo(30_000, -2);
     // First alert PLACEs; the SELL is skipped position_exists (one position per symbol).
-    expect(report.sends[0]!.json).toMatchObject({ decision: "PLACE" });
-    expect(report.sends[1]!.json).toMatchObject({ decision: "SKIP", reason: "position_exists" });
+    // R2 — the decisions come from the trace (--follow); the bodies only say "accepted".
+    expect(report.sends[0]!.outcome).toMatchObject({ decision: "PLACE", state: "done" });
+    expect(report.sends[1]!.outcome).toMatchObject({ decision: "SKIP", reason: "position_exists" });
     // M3 — an end-of-run summary.
     expect(report.summary).toEqual({ placed: 1, skipped: { position_exists: 1 }, errors: 0 });
     expect(report.warnings).toEqual([]);
@@ -393,7 +399,7 @@ describe("--csv", () => {
 
   it("M3: a replay that is ALL skips does not look like a clean success", async () => {
     const report = await runEmulator(
-      { ...opts({ symbol: "NOTCONFIGURED" }), mode: "csv", csv: csvFile(), speed: Number.POSITIVE_INFINITY },
+      { ...opts({ symbol: "NOTCONFIGURED", follow: true }), mode: "csv", csv: csvFile(), speed: Number.POSITIVE_INFINITY },
       deps(),
     );
     expect(report.sends.length).toBe(2);

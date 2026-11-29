@@ -22,6 +22,7 @@ import {
   dayStateRepo,
   angelSessionRepo,
 } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 // 04:30 UTC = 10:00 IST — inside trading hours; same calendar day as the lockout dates.
@@ -65,7 +66,7 @@ describe("POST /webhook — idempotency + real engine inputs", () => {
     seed(db);
     broker.setLtp("RELIANCE", 2500);
     broker.setLtp("TCS", 3500);
-    fetch = createApp({ broker, db, now: () => NOW }).fetch;
+    fetch = settledFetch(createApp({ broker, db, now: () => NOW }), db);
   });
 
   afterEach(() => db.close());

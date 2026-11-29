@@ -19,6 +19,7 @@ import { dayStateRepo, angelSessionRepo, symbolsRepo } from "../../src/store/rep
 import { TraceRecorder, nowUs } from "../../src/observability/trace.ts";
 import { stageStats } from "../../src/server/traces.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 const PASSWORD = "pw";
@@ -73,13 +74,13 @@ describe("trace read API", () => {
     tracer = new TraceRecorder({ db, flushIntervalMs: 0 });
     prevLogger = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => NOW,
       auth: { password: PASSWORD, sessionSecret: "sess" },
       tracer,
-    }).fetch;
+    }), db);
   });
   afterEach(() => {
     setLogger(prevLogger);
@@ -249,7 +250,8 @@ describe("trace read API", () => {
     expect(def.traces.stages["decide.end"]!.count).toBe(1);
     const inc = (await (await get("/api/metrics?include=rejected")).json()) as M;
     expect(inc.traces.stages["webhook.total"]!.count).toBe(3);
-    expect(inc.traces.stages["decide.end"]!.count).toBe(2);
+    // R2 — a wrong secret is refused at intake, before anything is stored or decided.
+    expect(inc.traces.stages["decide.end"]!.count).toBe(1);
   });
 
   it("stageStats has a hard row cap: newest rows win and the result is flagged truncated", () => {

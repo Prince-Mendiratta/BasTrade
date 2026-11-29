@@ -1,13 +1,14 @@
 // v2 Batch A — tracing overhead budget on the webhook path.
 //
 // Budget (plan): well under 100 µs per alert. We measure two ways:
-//   (1) MICRO — exactly the tracing work one PLACE alert does on the request path (mint a
-//       ULID trace, enter the async context, 13 marks + 3 measures with the same attrs shapes,
-//       the outcome note), against a REAL db-backed recorder. Timed in batches of 100 alerts;
+//   (1) MICRO — exactly the tracing work one PLACE alert does (Wave 2 R2: the request path mints
+//       the ULID trace and marks up to the inbox commit; the worker resumes the trace for the
+//       decision and the entry — 15 marks + 3 measures in all, same attrs shapes), against a REAL
+//       db-backed recorder. Timed in batches of 100 alerts;
 //       the median batch average is the per-alert cost. Flushes happen between batches and
 //       are NOT timed — they run off the request path in production. Asserted < 100 µs.
-//   (2) A/B — the real webhook handler, PLACE alerts, with a db-backed recorder vs. a
-//       discarding one. Noisy by nature (it includes sqlite + JSON work), so the assertion is a
+//   (2) A/B — the real webhook handler (request → 200 "accepted"), PLACE alerts, with a db-backed
+//       recorder vs. a discarding one; the worker finishes each alert between (untimed) requests. Noisy by nature (it includes sqlite + JSON work), so the assertion is a
 //       generous 200 µs ceiling on the median difference; the number is printed for the report.
 
 import { describe, it, expect } from "bun:test";
@@ -25,27 +26,36 @@ function median(xs: number[]): number {
   return s[Math.floor(s.length / 2)]!;
 }
 
-/** The request-path tracing work of one PLACE alert (mirrors src/server/webhook.ts). */
+/**
+ * The tracing work of one PLACE alert (mirrors src/server/webhook.ts + src/execution/alertWorker.ts).
+ * Wave 2 R2: the request path ends at the inbox commit; the worker resumes the same trace id.
+ */
 function tracedAlert(rec: TraceRecorder, i: number): void {
   const trace = rec.newTrace();
   trace.mark("webhook.received");
   runWithTrace(trace, () => {
     trace.mark("webhook.parsed", { symbol: "SYM", action: "BUY", barTime: `b${i}`, strategyId: null, firedAt: "2026-05-23T04:30:00Z" });
     trace.measure("tv.delivery", 1_000_000);
-    trace.mark("audit.written");
-    trace.mark("idempotency.claimed", { duplicate: false });
-    trace.mark("session.gate", { ok: true });
-    trace.mark("engine.inputs", { mode: "live", ltp: 100, ltpAgeUs: 1234 });
-    trace.measure("ltp.tick_age", 1234, { symbol: "SYM" });
-    trace.mark("decide.start");
-    trace.mark("decide.end", { decision: "PLACE", reason: null });
-    trace.mark("broker.sent", { leg: "entry", symbol: "SYM", qty: 1, product: "MIS" });
-    trace.mark("broker.ack", { leg: "entry", orderId: "mock-1" });
-    trace.mark("position.pending", { positionId: i });
-    trace.setOutcome("PLACE", null);
+    trace.mark("secret.checked", { ok: true });
+    trace.mark("inbox.committed", { id: i, duplicate: false });
+    trace.setOutcome("ACCEPTED", null);
   });
-  trace.mark("webhook.response", { status: 200, decision: "PLACE", reason: null });
+  trace.mark("webhook.response", { status: 200, decision: "ACCEPTED", reason: null });
   trace.measure("webhook.total", trace.elapsedUs());
+  // The worker (off the request path): resume + the decision + the entry.
+  const w = rec.resume(trace.id);
+  runWithTrace(w, () => {
+    w.mark("inbox.picked", { id: i, ageMs: 1, attempts: 0, held: null });
+    w.mark("session.gate", { ok: true });
+    w.mark("engine.inputs", { mode: "live", ltp: 100, ltpAgeUs: 1234, deployed: 0 });
+    w.measure("ltp.tick_age", 1234, { symbol: "SYM" });
+    w.mark("decide.start");
+    w.mark("decide.end", { decision: "PLACE", reason: null });
+    w.mark("broker.sent", { leg: "entry", symbol: "SYM", qty: 1, product: "MIS" });
+    w.mark("broker.ack", { leg: "entry", orderId: "mock-1" });
+    w.mark("position.pending", { positionId: i });
+    w.mark("inbox.done", { id: i, state: "done", decision: "PLACE", entryOrderId: "mock-1" });
+  });
 }
 
 function seed(db: Database, n: number): void {
@@ -71,7 +81,7 @@ function seed(db: Database, n: number): void {
 }
 
 describe("tracing overhead", () => {
-  it("(1) micro: request-path tracing per alert, median < 100 µs", () => {
+  it("(1) micro: tracing per alert (request path + worker), median < 100 µs", () => {
     const db = openDb(":memory:");
     const rec = new TraceRecorder({ db, flushIntervalMs: 0, batchSize: 1_000_000, maxBuffer: 1_000_000 });
     for (let i = 0; i < 2_000; i += 1) tracedAlert(rec, i); // warm-up (JIT)
@@ -84,7 +94,7 @@ describe("tracing overhead", () => {
       rec.flush(); // off the request path in production — not timed
     }
     const med = median(perAlertUs);
-    console.log(`[trace-overhead] micro median per alert: ${med.toFixed(2)} µs (16 events)`);
+    console.log(`[trace-overhead] micro median per alert: ${med.toFixed(2)} µs (18 events)`);
     expect(rec.stats().dropped).toBe(0);
     expect(med).toBeLessThan(100);
     db.close();
@@ -114,6 +124,9 @@ describe("tracing overhead", () => {
       const res = await app.fetch(req);
       const us = (performance.now() - t0) * 1000;
       if (res.status !== 200) throw new Error(`status ${res.status}`);
+      // R2 — the decision + entry run in the worker after the 200: let it finish, NOT timed (it is
+      // off the request path), so every alert is still traced end to end before the next one.
+      await app.worker.idle();
       return us;
     }
     const dbA = openDb(":memory:");

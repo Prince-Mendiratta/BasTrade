@@ -19,6 +19,7 @@ import {
   lockoutRepo,
   angelSessionRepo,
 } from "../../src/store/repositories.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
 // Dashboard auth (Task 1.9): /api/capital is now gated, so the test logs in first and
@@ -61,12 +62,12 @@ describe("POST /api/capital + day rollover", () => {
     seed(db);
     broker.setLtp("RELIANCE", 2500);
     clock = DAY1;
-    fetch = createApp({
+    fetch = settledFetch(createApp({
       broker,
       db,
       now: () => clock,
       auth: { password: PASSWORD, sessionSecret: SESSION_SECRET },
-    }).fetch;
+    }), db);
     // Log in once; the issued cookie authorises the gated /api/capital route below.
     const login = await fetch(
       new Request("http://localhost/api/login", {

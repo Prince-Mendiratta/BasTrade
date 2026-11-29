@@ -37,6 +37,7 @@ import {
   loadTemplate,
   renderTvTemplate,
 } from "../../scripts/tv-emulate.ts";
+import { settledFetch } from "../helpers/settle.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SECRET = "contract-secret";
@@ -205,7 +206,7 @@ describe("through createApp", () => {
     broker.setLtp("SBIN", 99.05);
     prevLogger = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    fetch = createApp({ broker, db, now: () => NOW, auth: { password: "pw", sessionSecret: "s" } }).fetch;
+    fetch = settledFetch(createApp({ broker, db, now: () => NOW, auth: { password: "pw", sessionSecret: "s" } }), db);
   });
   afterEach(() => {
     setLogger(prevLogger);
