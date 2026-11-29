@@ -82,14 +82,9 @@ describe("ScripMasterRefresher — schedule", () => {
     clock = at("12:00");
     await r.tick();
     expect(fetches).toBe(1);
-    clock = at("08:45", "2026-12-05"); // Saturday
-    const sat = statSync(cachePath).mtimeMs / 1000;
-    utimesSync(cachePath, sat, sat);
-    await r.tick(); // the boot catch-up rule: the cache (Mon) is from an earlier day → refreshed
-    const before = fetches;
-    clock = at("09:00", "2026-12-05");
+    clock = at("08:45", "2026-12-05"); // Saturday: no daily run (the boot catch-up is the first tick only)
     await r.tick();
-    expect(fetches).toBe(before);
+    expect(fetches).toBe(1);
   });
 
   it("a cache downloaded today AFTER 08:30 (a 09:00 restart) counts as today's run", async () => {
@@ -173,7 +168,7 @@ describe("ScripMasterRefresher — failure keeps the old master (never empty), w
     const r = make({ retryEveryMs: 60_000 });
     clock = at("08:30");
     await r.tick();
-    clock = at("08:30:30".slice(0, 5)); // same minute: inside the retry cadence
+    clock = new Date(at("08:30").getTime() + 30_000); // inside the retry cadence
     await r.tick();
     expect(fetches).toBe(1);
     clock = new Date(at("08:30").getTime() + 61_000);
