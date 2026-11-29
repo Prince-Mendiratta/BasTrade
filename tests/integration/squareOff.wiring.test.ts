@@ -98,4 +98,27 @@ describe("square-off wiring", () => {
     expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:squareoff_book_unreadable")).toBe(true);
     w.tracer.stop();
   });
+
+  it("merge: the live square-off shares the worker's session picture — a DEAD session today (no re-mint coming) is not ready (P1 squareoff_no_session, no live order)", async () => {
+    const at = Date.parse("2026-11-30T15:00:00.000+05:30");
+    const w = wireApp({
+      dbPath: ":memory:",
+      auth: { password: "pw", sessionSecret: "s".repeat(32) },
+      angel: { apiKey: "k", clientCode: "c", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: "http://127.0.0.1:9", wsUrl: "ws://127.0.0.1:9" },
+      resolver: RESOLVER,
+      now: () => new Date(at),
+      inbox: { autoStart: false },
+      session: { remint: { enabled: false } },
+    });
+    const db = w.db;
+    angelSessionRepo.set(db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at - 3600_000).toISOString() });
+    await w.sessionManager.reportAuthError({ code: "AG8001", path: "/x", jwt: "j" }); // the token died; no re-mint will come
+    expect(w.sessionManager.unusableReason()).toBe("session_dead");
+    const base = { symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS" as const, openedAt: new Date(at - 3 * 3600_000) };
+    const live = positionsRepo.insertOpen(db, { ...base, entryOrderId: "L1", slOrderId: "L2", targetOrderId: "L3", mode: "live" });
+    await w.squareOffOnce();
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:squareoff_no_session")).toBe(true);
+    expect(positionsRepo.getById(db, Number(live))!.slOrderId).toBe("L2"); // nothing cancelled blind
+    w.tracer.stop();
+  });
 });
