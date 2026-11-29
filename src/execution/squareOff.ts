@@ -33,7 +33,7 @@ import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { SMARTAPI_ENTRY_BLOCK_FROM, squareOffWindow, type EodSegment } from "./eodTimes.ts";
+import { inSmartApiEntryBlock, squareOffWindow, type EodSegment } from "./eodTimes.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
@@ -218,7 +218,7 @@ export class SquareOffWatchdog {
       const fresh = positionsRepo.getById(this.db, c.pos.id);
       // N2 — a future at/after 15:15 is inside SmartAPI's order-entry block: any stop we send is
       // rejected (and would cascade into a flatten + P1 noise). Angel's 15:20 F&O RMS owns it.
-      if (segment === "FUT" && istHHMM(this.now()) >= SMARTAPI_ENTRY_BLOCK_FROM) continue;
+      if (segment === "FUT" && inSmartApiEntryBlock(this.now())) continue;
       if (fresh?.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
     }
     eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
