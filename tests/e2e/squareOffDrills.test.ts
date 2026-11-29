@@ -65,7 +65,12 @@ class Core {
   constructor(
     faultAt: string | null = null,
     /** R3a+R3b merge drills — the M1 session-wait hook and a custom live-readiness check. */
-    opts: { awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>; liveReady?: () => boolean | Promise<boolean> } = {},
+    opts: {
+      awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>;
+      liveReady?: (maxWaitMs?: number) => boolean | Promise<boolean>;
+      /** N1 — SQUAREOFF_DEADLINE_MARGIN_S as ms (default 60 s). */
+      deadlineMarginMs?: number;
+    } = {},
   ) {
     this.db = openDb(dbPath);
     this.angel = new AngelBroker({
@@ -94,6 +99,7 @@ class Core {
       calendar: CAL,
       lanes: ["live"],
       liveReady: opts.liveReady ?? (() => true),
+      ...(opts.deadlineMarginMs !== undefined ? { deadlineMarginMs: opts.deadlineMarginMs } : {}),
       alert: (a) => this.alerts.push(a),
     });
   }
@@ -926,12 +932,12 @@ describe("merge drills — the re-check is tri-state; the deadline is re-checked
   it("L-1: liveReady takes us past Angel's 15:10 deadline → the MISSED branch (no exit of ours, the stop kept), P1 squareoff_missed", async () => {
     const c = new Core(null, {
       liveReady: async () => {
-        clock = ist("15:10") + 2_000; // a re-mint wait that ran past the deadline
+        clock = ist("15:09") + 20_000; // a re-mint wait that ran into the last minute before the deadline
         return true;
       },
     });
     const id = await protectedPosition(c);
-    clock = ist("15:09") + 55_000;
+    clock = ist("15:08");
     await c.watchdog.tick();
     expect(squareOffs()).toHaveLength(0);
     expect(stopsWorking()).toHaveLength(1);
@@ -948,10 +954,10 @@ describe("merge drills — the re-check is tri-state; the deadline is re-checked
     const realPlace = c.angel.placeOrder.bind(c.angel);
     (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
       const r = await realPlace(spec);
-      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") clock = ist("15:10") + 1_000; // slow cancels / confirms
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") clock = ist("15:09") + 10_000; // slow cancels / confirms
       return r;
     };
-    clock = ist("15:09") + 50_000;
+    clock = ist("15:08");
     await c.watchdog.tick();
     expect(squareOffs().map((o) => o.symbolname)).toEqual(["RELIANCE"]);
     expect(positionsRepo.getById(c.db, b)!.slOrderId).not.toBeNull();
@@ -961,9 +967,10 @@ describe("merge drills — the re-check is tri-state; the deadline is re-checked
     c.kill();
   });
 
-  it("L-1: the M1 re-place wait is capped so it cannot cross the deadline", async () => {
+  it("L-1 / N1: the M1 re-place wait is capped at the deadline minus 30 s", async () => {
     const waits: number[] = [];
     const c = new Core(null, {
+      deadlineMarginMs: 10_000, // a small margin, so a round may start 25 s before the deadline
       awaitSessionUsable: async (ms) => {
         waits.push(ms);
         return false;
@@ -975,11 +982,92 @@ describe("merge drills — the re-check is tri-state; the deadline is re-checked
       if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("AG8001", "Invalid Token");
       return realPlace(spec);
     };
-    clock = ist("15:09") + 55_000; // 5 s before 15:10
+    clock = ist("15:09") + 25_000; // 35 s before 15:10 → at most 5 s of waiting (to 15:09:30)
     await c.watchdog.tick();
     expect(waits.length).toBe(1);
     expect(waits[0]!).toBeLessThanOrEqual(5_000);
     expect(stopsWorking()).toHaveLength(1); // the failed round re-armed the stop
     c.kill();
+  });
+
+  it("N1: no new round within SQUAREOFF_DEADLINE_MARGIN_S (60 s) of the deadline — 15:09:01 → missed (stop kept); 15:09:00 still squares off", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    clock = ist("15:09") + 1_000;
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    expect(stopsWorking()).toHaveLength(1);
+    expect(c.codes()).toContain("P1:squareoff_missed");
+    expect(row(c.db, id).status).toBe("open");
+    c.kill();
+  });
+
+  it("N1: exactly 60 s before the deadline a round still starts (seconds, not whole minutes)", async () => {
+    const c = new Core();
+    await protectedPosition(c);
+    clock = ist("15:09");
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(1);
+    c.kill();
+  });
+
+  it("N1: liveReady is told how long it may wait — up to the deadline minus 30 s", async () => {
+    const asked: (number | undefined)[] = [];
+    const c = new Core(null, {
+      liveReady: (maxWaitMs) => {
+        asked.push(maxWaitMs);
+        return true;
+      },
+    });
+    await protectedPosition(c);
+    clock = ist("15:05");
+    await c.watchdog.tick();
+    expect(asked).toEqual([270_000]); // 15:05:00 → 15:09:30
+    c.kill();
+  });
+});
+
+describe("N2 — never an order into SmartAPI's 15:15–15:20 block (futures)", () => {
+  function futRow(db: Database): number {
+    return Number(
+      db.query(
+        `INSERT INTO positions (symbol, qty, entry_price, sl_price, target_price, product, status, opened_at, mode, side, sl_pct, target_pct,
+           inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty)
+         VALUES ('NIFTY29DEC26FUT', 65, 25000, 24750, 25500, 'MIS', 'open', ?, 'live', 'LONG', 1, 2, 'FUT', 'NIFTY', 'NFO', '58875', 'NIFTY29DEC26FUT', '2026-12-29', 65, 0.1, 65)`,
+      ).run(new Date(ist("10:00")).toISOString()).lastInsertRowid,
+    );
+  }
+  function setup() {
+    const db = openDb(":memory:");
+    settingsRepo.ensureDefault(db);
+    const broker = new MockBroker();
+    broker.setLtp("NIFTY29DEC26FUT", 25000);
+    const mgr = new OrderManager(broker, db, () => new Date(clock));
+    broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
+    const alerts: SupervisorAlert[] = [];
+    const w = new SquareOffWatchdog({ db, orderManager: mgr, now: () => new Date(clock), calendar: CAL, lanes: ["live"], liveReady: () => true, alert: (a) => alerts.push(a) });
+    return { db, broker, w, alerts };
+  }
+
+  it("a FUT row missed at/after 15:15 gets NO stop order (it would be rejected): left to Angel's 15:20 RMS, ONE P1 squareoff_missed", async () => {
+    const { db, broker, w, alerts } = setup();
+    const id = futRow(db); // open, no stop (e.g. the round cancelled it)
+    clock = ist("15:16");
+    await w.tick();
+    await w.tick();
+    expect(broker.getOrders()).toHaveLength(0);
+    expect(alerts.filter((a) => a.code === "squareoff_missed")).toHaveLength(1);
+    expect(alerts.filter((a) => a.level === "P1").map((a) => a.code)).toEqual(["squareoff_missed"]);
+    expect(row(db, id).status).toBe("open");
+    db.close();
+  });
+
+  it("control: a FUT row missed BEFORE 15:15 (inside the margin) still gets its stop back", async () => {
+    const { db, broker, w } = setup();
+    futRow(db);
+    clock = ist("15:14") + 30_000;
+    await w.tick();
+    expect(broker.getOrders().filter((o) => o.type === "STOP_LOSS")).toHaveLength(1);
+    db.close();
   });
 });

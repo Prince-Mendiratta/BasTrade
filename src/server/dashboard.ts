@@ -16,6 +16,7 @@
 //
 // Kept thin: the createApp router delegates here so webhook.ts stays focused on the hot path.
 
+import { config } from "../config.ts";
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import type { Product, SymbolConfig, Settings } from "../engine/types.ts";
@@ -407,9 +408,10 @@ export async function handleDashboardApi(
       // last entry strictly before the square-off, square-offs on/after 09:15, and futLastEntry ≤
       // futSquareOffTime once futLastEntry is a stored setting (F4).
       const merged = { ...current, ...parsed.partial } as typeof current & { futLastEntry?: string };
-      const orderError = validateEodOrder({
-        lastEntryTime: lastEntry, squareOffTime: squareOff, futLastEntry: merged.futLastEntry, futSquareOffTime: merged.futSquareOffTime,
-      });
+      const orderError = validateEodOrder(
+        { lastEntryTime: lastEntry, squareOffTime: squareOff, futLastEntry: merged.futLastEntry, futSquareOffTime: merged.futSquareOffTime },
+        config.squareOffDeadlineMarginS,
+      );
       if (orderError) return Response.json({ ok: false, error: orderError }, { status: 400 });
       if (parsed.partial.globalPaperMode !== undefined && parsed.partial.globalPaperMode !== current.globalPaperMode) {
         const activeLive =

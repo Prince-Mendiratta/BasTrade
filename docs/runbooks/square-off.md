@@ -46,6 +46,21 @@ keeping the stop working while selling risks a double sell, which opens a short)
   P1 `squareoff_missed`, `eod_run='missed'`. A held row with no stop and no exit in flight gets its
   **stop re-armed** right away (`squareoff_missed_stop_rearmed`) so Angel's RMS is not the only
   backstop. The supervisor books what Angel's RMS did as `eod`, at the trade-book price.
+- **The safety margin (`SQUAREOFF_DEADLINE_MARGIN_S`, default 60 s):** no live round STARTS later
+  than this before the deadline (to the second — 15:09:00 still squares off, 15:09:01 does not), and
+  is re-checked after the session wait and before each position. A round started at 15:09:5x could
+  land its exit at 15:10 (or a future's inside SmartAPI's 15:15–15:20 block). Those rows take the
+  missed branch above. Every wait inside a round (the session readiness, the token re-place) stops
+  30 s before the deadline.
+- **The configurable times are capped accordingly:** `squareOffTime` ≤ 15:08 and `futSquareOffTime`
+  ≤ 15:13 at the default margin (the deadline minus `SQUAREOFF_DEADLINE_MARGIN_S`, rounded down to a
+  whole minute — `latestSquareOffTime` in `src/execution/eodTimes.ts`, the one validator the
+  dashboard API and the futures CLI share). A later value is refused, because it would always be
+  "missed".
+- **Futures at or after 15:15:** inside SmartAPI's order-entry block no stop is re-armed (it would be
+  rejected, then cascade into a flatten and P1 noise): the row is left to Angel's 15:20 F&O RMS, with
+  the single P1 `squareoff_missed`. The supervisor's own re-arm obeys the same block for futures
+  (15:15–15:20): no stop order, one P1 `fut_entry_block_hold`, re-armed by the first pass after 15:20.
 - **Down across the close (overnight):** a LIVE MIS row still open in the DB next morning was
   squared off by Angel's RMS while we were down. The supervisor sees it flat, cancels any leg still
   working and books it **`eod`** with P&L **null** (Angel's trade book only covers today) and P1

@@ -241,6 +241,12 @@ export const config = {
   bootNotReadyMs: numberFromEnv(process.env.BOOT_NOT_READY_MS, 60_000, 5_000),
   // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
   recorder: recorderConfigFromEnv(process.env),
+  /**
+   * R3 deadline nit N1 — SQUAREOFF_DEADLINE_MARGIN_S: no live square-off round starts later than this
+   * many seconds before the segment's deadline (Angel's 15:10 EQ / SmartAPI's 15:15 FUT); such rows
+   * keep their stop and are left to Angel's RMS (P1 squareoff_missed). Default 60.
+   */
+  squareOffDeadlineMarginS: numberFromEnv(process.env.SQUAREOFF_DEADLINE_MARGIN_S, 60, 0),
   // ── Wave 2 R3a — session, feeds, scrip master ─────────────────────────────────────
   r3a: r3aConfigFromEnv(process.env),
 } as const;

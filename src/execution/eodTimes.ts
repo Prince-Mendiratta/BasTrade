@@ -37,6 +37,35 @@ export function nfoCloseTime(date: string): string {
   return date < NFO_CLOSE_CHANGE_DATE ? NFO_CLOSE_UNTIL_2026_12_06 : NFO_CLOSE;
 }
 
+/** R3 deadline nit N1 — the default SQUAREOFF_DEADLINE_MARGIN_S (no live round starts later before a deadline). */
+export const DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S = 60;
+
+/**
+ * The latest square-off time a trader may configure for `segment`: its deadline minus the margin,
+ * rounded DOWN to a whole minute and strictly before that instant (a round started exactly at
+ * deadline − margin is allowed, but a tick rarely lands on :00). Default margin → 15:08 (EQ) and
+ * 15:13 (FUT). THE one cap — the dashboard API, the futures CLI and the docs all use it.
+ */
+export function latestSquareOffTime(segment: EodSegment, marginS: number = DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S): string {
+  const deadline = segment === "EQ" ? ANGEL_EQ_MIS_SQUAREOFF : FUT_SQUAREOFF_LATEST;
+  const [h, m] = deadline.split(":").map(Number) as [number, number];
+  const limitS = (h * 60 + m) * 60 - Math.max(0, marginS) - 1;
+  const min = Math.floor(limitS / 60);
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+}
+
+/** SmartAPI's order-entry block end (Angel's F&O intraday auto square-off). */
+const SMARTAPI_ENTRY_BLOCK_UNTIL = "15:20";
+
+/**
+ * True inside SmartAPI's order-entry block, [15:15, 15:20) IST: no order of ours can be placed then.
+ * Used by the square-off's missed branch (N2) and the supervisor's re-arm for FUTURES rows.
+ */
+export function inSmartApiEntryBlock(now: Date): boolean {
+  const hhmm = new Date(now.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(11, 16);
+  return hhmm >= SMARTAPI_ENTRY_BLOCK_FROM && hhmm < SMARTAPI_ENTRY_BLOCK_UNTIL;
+}
+
 /** Proposed defaults (the trader decides). */
 export const DEFAULT_LAST_ENTRY_TIME = "14:55";
 export const DEFAULT_SQUARE_OFF_TIME = "15:00";
@@ -83,15 +112,23 @@ function clampBefore(t: string, limit: string): string {
  * Each pair is checked only when both are known (futLastEntry is not a stored setting yet — F4 —
  * so in the API it is checked as soon as it is). Returns an error message, or null when fine.
  */
-export function validateEodOrder(s: {
-  lastEntryTime?: string | undefined;
-  squareOffTime?: string | undefined;
-  futLastEntry?: string | undefined;
-  futSquareOffTime?: string | undefined;
-}): string | null {
+export function validateEodOrder(
+  s: {
+    lastEntryTime?: string | undefined;
+    squareOffTime?: string | undefined;
+    futLastEntry?: string | undefined;
+    futSquareOffTime?: string | undefined;
+  },
+  /** SQUAREOFF_DEADLINE_MARGIN_S — the square-off times are capped at latestSquareOffTime(segment, it). */
+  marginS: number = DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S,
+): string | null {
   for (const k of ["squareOffTime", "futSquareOffTime"] as const) {
     const v = s[k];
     if (v !== undefined && v < MARKET_OPEN_HHMM) return `${k} must be on/after ${MARKET_OPEN_HHMM} (got ${v})`;
+    const latest = latestSquareOffTime(k === "squareOffTime" ? "EQ" : "FUT", marginS);
+    if (v !== undefined && v > latest) {
+      return `${k} must be on/before ${latest} (the ${k === "squareOffTime" ? "15:10" : "15:15"} deadline minus the ${marginS} s square-off margin; got ${v})`;
+    }
   }
   if (s.lastEntryTime !== undefined && s.squareOffTime !== undefined && s.lastEntryTime >= s.squareOffTime) {
     return `lastEntryTime (${s.lastEntryTime}) must be before squareOffTime (${s.squareOffTime})`;

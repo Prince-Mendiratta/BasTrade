@@ -549,11 +549,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // The R3b/R3a merge — the SAME session picture as the worker: usable today. While a re-mint is in
     // flight / owed (it WILL be retried) wait for it briefly rather than page squareoff_no_session; a
     // dead session (no re-mint coming) or none at all is not ready.
-    liveReady: async () => {
+    liveReady: async (maxWaitMs?: number) => {
       if (sessionManager.isUsable()) return true;
-      if (sessionManager.unusableReason() === "session_reminting") return sessionManager.waitUsable(10_000);
+      // N1 — never wait past the deadline guard the watchdog passes in.
+      const wait = Math.min(10_000, maxWaitMs ?? 10_000);
+      if (sessionManager.unusableReason() === "session_reminting" && wait > 0) return sessionManager.waitUsable(wait);
       return false;
     },
+    deadlineMarginMs: config.squareOffDeadlineMarginS * 1000,
   });
 
   // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper

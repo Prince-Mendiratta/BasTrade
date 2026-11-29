@@ -33,7 +33,7 @@ import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { squareOffWindow, type EodSegment } from "./eodTimes.ts";
+import { inSmartApiEntryBlock, squareOffWindow, type EodSegment } from "./eodTimes.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
@@ -50,7 +50,13 @@ export interface SquareOffDeps {
   /** Lanes to square off. Default both. */
   lanes?: readonly PositionMode[];
   /** LIVE orders need today's Angel session; false → no order this tick (P1 once a day). */
-  liveReady?: () => boolean | Promise<boolean>;
+  liveReady?: (maxWaitMs?: number) => boolean | Promise<boolean>;
+  /**
+   * N1 — SQUAREOFF_DEADLINE_MARGIN_S as ms (default 60 s): no new live round starts LATER than this
+   * before the segment's deadline (a round started at 15:09:5x can land its exit at 15:10, or a
+   * future's inside SmartAPI's 15:15 block). Those rows take the missed branch (the stop kept).
+   */
+  deadlineMarginMs?: number;
   /** Alert sink (R4 wires Telegram). Default: an `alert:<level>:<code>` audit row + a log line. */
   alert?: (a: SupervisorAlert) => void;
   /** Rounds per position per day before giving up (re-arming the stop). Default 3. */
@@ -80,7 +86,8 @@ export class SquareOffWatchdog {
   private readonly now: () => Date;
   private readonly cal: TradingCalendar;
   private readonly lanes: readonly PositionMode[];
-  private readonly liveReady: () => boolean | Promise<boolean>;
+  private readonly liveReady: (maxWaitMs?: number) => boolean | Promise<boolean>;
+  private readonly marginMs: number;
   private readonly alertSink: (a: SupervisorAlert) => void;
   private readonly maxAttempts: number;
 
@@ -91,6 +98,7 @@ export class SquareOffWatchdog {
     this.cal = deps.calendar ?? nseCalendar();
     this.lanes = deps.lanes ?? ["live", "paper"];
     this.liveReady = deps.liveReady ?? (() => true);
+    this.marginMs = Math.max(0, deps.deadlineMarginMs ?? DEFAULT_DEADLINE_MARGIN_MS);
     this.alertSink = deps.alert ?? defaultAlert(deps.db);
     this.maxAttempts = deps.maxAttempts ?? DEFAULT_SQUAREOFF_ATTEMPTS;
   }
@@ -140,18 +148,21 @@ export class SquareOffWatchdog {
     if (run && (run.state === "missed" || run.state === "failed") && !cands.some((c) => c.late)) return; // decided for today
 
     if (lane === "live") {
-      const past = cands.filter((c) => hhmm >= c.deadline);
+      // N1 — seconds, with the safety margin: too late to START a round → the missed branch.
+      const past = cands.filter((c) => this.tooLate(date, c, at));
       if (past.length > 0) {
         await this.missed(lane, segment, date, at, past, report);
         return;
       }
-      if (!(await this.liveReady())) {
+      // N1 — the readiness wait may not run past (the earliest) deadline minus 30 s.
+      const waitUntil = Math.min(...cands.map((c) => deadlineEpoch(date, c.deadline) - WAIT_GUARD_MS));
+      if (!(await this.liveReady(Math.max(0, waitUntil - this.now().getTime())))) {
         this.alertOnce(`squareoff_no_session:${date}`, "P1", "squareoff_no_session", { lane, segment, date, positions: cands.map((c) => c.pos.id) });
         return;
       }
       // R3a+R3b merge L-1 — liveReady may have waited (a re-mint): re-read the clock. Past the
       // deadline now → the missed branch for everything (our orders would hit SmartAPI's block).
-      const late = cands.filter((c) => istHHMM(this.now()) >= c.deadline);
+      const late = cands.filter((c) => this.tooLate(date, c, this.now()));
       if (late.length > 0) {
         await this.missed(lane, segment, date, this.now(), late, report);
         return;
@@ -164,7 +175,7 @@ export class SquareOffWatchdog {
     for (const c of cands) {
       // L-1 — each round (cancels, confirms, a token re-place) takes time: re-check the deadline
       // before EVERY position. Past it, the rest take the missed branch (the stop kept / re-armed).
-      if (lane === "live" && istHHMM(this.now()) >= c.deadline) {
+      if (lane === "live" && this.tooLate(date, c, this.now())) {
         missedNow.push(c);
         continue;
       }
@@ -179,7 +190,8 @@ export class SquareOffWatchdog {
       }
       const out = await this.mgr.squareOffPosition(c.pos.id, {
         maxAttempts: this.maxAttempts,
-        ...(lane === "live" ? { deadlineAt: deadlineEpoch(date, c.deadline) } : {}),
+        // N1 — the M1 token re-place wait stops 30 s before the deadline.
+        ...(lane === "live" ? { deadlineAt: deadlineEpoch(date, c.deadline) - WAIT_GUARD_MS } : {}),
       });
       this.record(c, out, report, date);
       if (out.kind === "gave_up" || (out.kind === "skipped" && out.why === "gave_up")) gaveUp += 1;
@@ -204,12 +216,20 @@ export class SquareOffWatchdog {
       // R3b review M2 — a held row with no stop and no exit in flight gets its stop back NOW
       // (through the guard): Angel's RMS must not be the only backstop.
       const fresh = positionsRepo.getById(this.db, c.pos.id);
+      // N2 — a future at/after 15:15 is inside SmartAPI's order-entry block: any stop we send is
+      // rejected (and would cascade into a flatten + P1 noise). Angel's 15:20 F&O RMS owns it.
+      if (segment === "FUT" && inSmartApiEntryBlock(this.now())) continue;
       if (fresh?.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
     }
     eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
     this.alertOnce(`squareoff_missed:${lane}:${segment}:${date}`, "P1", "squareoff_missed", {
       lane, segment, date, deadline: past[0]!.deadline, positions: past.map((c) => ({ positionId: c.pos.id, symbol: c.pos.symbol, side: c.pos.side })),
     });
+  }
+
+  /** N1 — `now` is later than the candidate's deadline minus the margin (to the second). */
+  private tooLate(date: string, c: Candidate, now: Date): boolean {
+    return now.getTime() > deadlineEpoch(date, c.deadline) - this.marginMs;
   }
 
   private record(c: Candidate, out: SquareOffOutcome, report: SquareOffReport, date: string): void {
@@ -319,6 +339,10 @@ function defaultAlert(db: Database): (a: SupervisorAlert) => void {
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/** N1 — default SQUAREOFF_DEADLINE_MARGIN_S (as ms), and the guard every wait keeps before a deadline. */
+export const DEFAULT_DEADLINE_MARGIN_MS = 60_000;
+const WAIT_GUARD_MS = 30_000;
 
 /** An IST "HH:MM" on IST `date` → epoch ms (L-1: the deadline as an instant). */
 function deadlineEpoch(date: string, hhmm: string): number {
