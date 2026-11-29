@@ -36,6 +36,8 @@ export class MockAngelWs {
   pings = 0;
   answerPings = true;
   rejectHandshakes = false;
+  /** R3a — when set, a handshake whose headers it refuses is answered 401 (a dead token). */
+  authorize: ((headers: Record<string, string>) => boolean) | null = null;
   handshakes = 0;
   private sockets = new Set<ServerWebSocket<Conn>>();
   private server: ReturnType<typeof Bun.serve> | null = null;
@@ -49,6 +51,7 @@ export class MockAngelWs {
         if (this.rejectHandshakes) return new Response("Invalid Token", { status: 401 });
         const headers: Record<string, string> = {};
         req.headers.forEach((v, k) => (headers[k] = v));
+        if (this.authorize && !this.authorize(headers)) return new Response("Invalid Token", { status: 401 });
         if (server.upgrade(req, { data: { headers } })) return undefined;
         return new Response("upgrade required", { status: 400 });
       },

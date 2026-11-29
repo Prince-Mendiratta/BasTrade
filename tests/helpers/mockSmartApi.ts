@@ -8,6 +8,11 @@
 //                                     "drop" (accept, then break the response body → NETWORK)
 //   onPlaced(cb)                    — called after an order is accepted, BEFORE the response is
 //                                     sent (to push a fill ahead of the REST response, K7)
+// R3a session controls (all off by default, so the R1/R2 drills are unchanged):
+//   loginByPassword                 — mints "mock-jwt-<n>" / "mock-feed-<n>" (logins counts them)
+//   checkAuth = true                — an authed call whose Bearer is not the CURRENT jwt → AG8001
+//   expireSession()                 — the current jwt stops being accepted (a mid-day expiry)
+//   failNextLogins(n)               — the next n logins fail (bad TOTP)
 
 export interface MockOrder {
   orderid: string;
@@ -52,6 +57,12 @@ export class MockSmartApi {
   private cancelFailures = 0;
   private rejectPlace: ((body: Record<string, unknown>) => boolean) | null = null;
   private cancelHook: ((o: MockOrder) => void) | null = null;
+  // R3a — session controls.
+  logins = 0;
+  checkAuth = false;
+  currentJwt: string | null = null;
+  readonly authRejects: string[] = [];
+  private loginFailures = 0;
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -89,6 +100,15 @@ export class MockSmartApi {
   /** Called on a cancel, BEFORE it is applied (e.g. to let the order part-fill first: a race). */
   onCancel(cb: ((o: MockOrder) => void) | null): void {
     this.cancelHook = cb;
+  }
+
+  /** R3a — the current session's jwt is no longer accepted (until the next login). */
+  expireSession(): void {
+    this.currentJwt = "__expired__";
+  }
+
+  failNextLogins(n: number): void {
+    this.loginFailures = n;
   }
 
   faultNextPlace(kind: "slow" | "drop", delayMs = 500): void {
@@ -129,6 +149,19 @@ export class MockSmartApi {
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     this.hits.push({ path, body });
     const name = path.slice(path.lastIndexOf("/") + 1);
+    if (name === "loginByPassword") {
+      if (this.loginFailures > 0) {
+        this.loginFailures -= 1;
+        return Response.json({ status: false, message: "Invalid totp", errorcode: "AB1050", data: null });
+      }
+      this.logins += 1;
+      this.currentJwt = `mock-jwt-${this.logins}`;
+      return ok({ jwtToken: this.currentJwt, refreshToken: "r", feedToken: `mock-feed-${this.logins}` });
+    }
+    if (this.checkAuth && req.headers.get("authorization") !== `Bearer ${this.currentJwt}`) {
+      this.authRejects.push(path);
+      return Response.json({ status: false, message: "Invalid Token", errorcode: "AG8001", data: null });
+    }
     switch (name) {
       case "placeOrder":
         return this.place(body);
