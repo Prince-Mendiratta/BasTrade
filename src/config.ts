@@ -11,7 +11,21 @@ export function numberFromEnv(raw: string | undefined, fallback: number, min: nu
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
+/** Which BasTrade deployment this is; reported on /health so tools can refuse production. */
+export type Instance = "prod" | "dev" | "test";
+
+/**
+ * Parse BASTRADE_INSTANCE. FAIL-SAFE: unset, blank or unknown → "prod", so a deployment that
+ * forgot to set it is always treated as production by test tooling (scripts/tv-emulate.ts).
+ */
+export function instanceFromEnv(raw: string | undefined): Instance {
+  const v = (raw ?? "").trim().toLowerCase();
+  return v === "dev" || v === "test" ? v : "prod";
+}
+
 export const config = {
+  /** v2 Wave 2 T0 — deployment identity on /health (default "prod"; see instanceFromEnv). */
+  instance: instanceFromEnv(process.env.BASTRADE_INSTANCE),
   port: Number(process.env.PORT ?? 8080),
   // Bind address. Loopback by default: Caddy is the only public entry point (TLS, routing).
   host: process.env.BIND_HOST ?? "127.0.0.1",
