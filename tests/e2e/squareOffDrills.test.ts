@@ -30,7 +30,7 @@ import { dayStateRepo, eodRunRepo, lockoutRepo, ordersRepo, positionsRepo, setti
 import type { OrderUpdate, TickHandler } from "../../src/broker/types.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
-import { checkInvariants } from "../helpers/invariants.ts";
+import { checkInvariants, checkMockExitQty } from "../helpers/invariants.ts";
 
 const TODAY = "2026-11-30";
 /** IST HH:MM on Mon 30 Nov 2026 → epoch ms. */
@@ -416,6 +416,7 @@ describe("futures square-off (expiry day) — MockBroker", () => {
     const q = broker.getOrders().filter((o) => o.ordertag && parseOrdertag(o.ordertag)?.role === "Q");
     expect(q).toHaveLength(1);
     expect(q[0]).toMatchObject({ symbol: "NIFTY29DEC26FUT", qty: 65, side: "SELL" });
+    expect(checkMockExitQty(db, broker)).toEqual([]); // I7 — the square-off cannot oversell
     expect(alerts.map((a) => a.code)).toContain("expiry_contract_open");
     expect(alerts.find((a) => a.code === "expiry_contract_open")!.payload.positionId).toBe(nrml);
     await broker.markFilled(q[0]!.id, 25010);
