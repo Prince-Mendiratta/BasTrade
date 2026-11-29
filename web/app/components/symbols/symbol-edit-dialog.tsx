@@ -1,4 +1,6 @@
-// Edit-a-symbol dialog (Batch 5): change qty / SL% / target% / band%.
+// Edit-a-symbol dialog (Batch 5): change product / qty / SL% / target% / band%.
+// v2 (L1): the product can be changed, but CNC is disabled while Short is on
+// (shorts are intraday / MIS only) and the reason is shown next to it.
 //
 // The core's upsert is a FULL SymbolConfig (POST /api/symbols), so the form
 // pre-fills from the symbol's current config and submits the whole config with
@@ -29,10 +31,12 @@ import {
 } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Badge } from "@/components/ui/badge";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { CoreSymbol } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
 interface FormState {
+  product: "MIS" | "CNC";
   qty: string;
   slPct: string;
   targetPct: string;
@@ -40,8 +44,12 @@ interface FormState {
   bandUpperPct: string;
 }
 
+/** Why CNC is off-limits while Short is on (also the trader wording for the core's 400). */
+export const CNC_NEEDS_SHORT_OFF = "Turn Short off first — shorts are intraday (MIS) only.";
+
 function toForm(s: CoreSymbol): FormState {
   return {
+    product: s.product,
     qty: String(s.qty),
     slPct: String(s.slPct),
     targetPct: String(s.targetPct),
@@ -50,7 +58,7 @@ function toForm(s: CoreSymbol): FormState {
   };
 }
 
-type Errors = Partial<Record<keyof FormState, string>>;
+type Errors = Partial<Record<Exclude<keyof FormState, "product">, string>>;
 
 function validate(form: FormState): Errors {
   const errors: Errors = {};
@@ -91,7 +99,7 @@ export function SymbolEditDialog({
     }
   }, [open, symbol]);
 
-  function set<K extends keyof FormState>(key: K, value: string) {
+  function set<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((f) => ({ ...f, [key]: value }));
   }
 
@@ -103,7 +111,7 @@ export function SymbolEditDialog({
     onSubmit({
       symbol: symbol.symbol,
       enabled: symbol.enabled,
-      product: symbol.product,
+      product: form.product,
       qty: Number(form.qty),
       slPct: Number(form.slPct),
       targetPct: Number(form.targetPct),
@@ -123,12 +131,37 @@ export function SymbolEditDialog({
             </Badge>
           </DialogTitle>
           <DialogDescription>
-            Update the per-symbol trading parameters. Symbol and product are fixed.
+            Update the per-symbol trading parameters. The symbol name is fixed.
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} noValidate>
           <FieldGroup>
+            <Field>
+              <FieldLabel id="edit-product-label">Product</FieldLabel>
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                value={form.product}
+                onValueChange={(v) => {
+                  if (v === "MIS" || v === "CNC") set("product", v);
+                }}
+                aria-labelledby="edit-product-label"
+              >
+                <ToggleGroupItem value="MIS">MIS (intraday)</ToggleGroupItem>
+                <ToggleGroupItem
+                  value="CNC"
+                  disabled={symbol.allowShort}
+                  aria-describedby={symbol.allowShort ? "edit-product-why" : undefined}
+                >
+                  CNC (delivery)
+                </ToggleGroupItem>
+              </ToggleGroup>
+              {symbol.allowShort ? (
+                <FieldDescription id="edit-product-why">{CNC_NEEDS_SHORT_OFF}</FieldDescription>
+              ) : null}
+            </Field>
+
             <Field data-invalid={errors.qty ? true : undefined}>
               <FieldLabel htmlFor="edit-qty">Quantity (shares)</FieldLabel>
               <Input

@@ -4,6 +4,12 @@
 // They run ONLY on the app's server (createServerFn): the browser invokes them as
 // RPC, so the core's password + session cookie never reach the client bundle.
 //
+// SECURITY: a server function is a directly callable RPC endpoint — the _authed
+// route guard only protects navigation. EVERY handler here (reads included) runs
+// `await requireOperatorSession()` as its FIRST statement. The only server fn
+// callable without a session is fetchSession (lib/auth/guard.ts), which reports
+// whether one exists. server-tests/server-fn-auth.test.ts enforces this.
+//
 // The shaping/validation logic lives in core-data.ts (unit-tested against a
 // mocked core-client); these wrappers are intentionally thin so there is nothing
 // here that needs the TanStack Start runtime to be exercised in a unit test.
@@ -20,39 +26,54 @@ import {
   fetchSystemReport,
   fetchStrategyReport,
   fetchReportCsv,
+  fetchRecentTraces,
+  fetchTrace,
+  fetchLatencyMetrics,
+  fetchCoreHealth,
+  parseTraceId,
+  parseLatencyWindow,
   type CoreStatus,
   type CoreSymbol,
   type CorePositions,
   type CoreLogEntry,
   type CoreSettings,
   type CoreSystemReport,
-  type CoreStrategyRow,
+  type CoreStrategyReport,
+  type CoreRecentTrace,
+  type CoreTraceTimeline,
+  type CoreLatencyMetrics,
+  type CoreHealth,
   type ReportFilters,
 } from "./core-data";
 import {
   setSymbolEnabled,
   saveSymbolConfig,
   setSymbolMode,
+  setSymbolSides,
   updateSettings,
   setKillSwitch,
   confirmCapital,
   generateSession,
   type SymbolConfigInput,
+  type SymbolSidesInput,
   type SettingsPatchInput,
   type CapitalConfirmInput,
 } from "./core-mutations";
 
-export const getStatus = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreStatus> => fetchStatus(getCoreClient()),
-);
+export const getStatus = createServerFn({ method: "GET" }).handler(async (): Promise<CoreStatus> => {
+  await requireOperatorSession();
+  return fetchStatus(getCoreClient());
+});
 
-export const getSymbols = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreSymbol[]> => fetchSymbols(getCoreClient()),
-);
+export const getSymbols = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSymbol[]> => {
+  await requireOperatorSession();
+  return fetchSymbols(getCoreClient());
+});
 
-export const getPositions = createServerFn({ method: "GET" }).handler(
-  (): Promise<CorePositions> => fetchPositions(getCoreClient()),
-);
+export const getPositions = createServerFn({ method: "GET" }).handler(async (): Promise<CorePositions> => {
+  await requireOperatorSession();
+  return fetchPositions(getCoreClient());
+});
 
 /**
  * Activity log. Accepts a validated `{ limit }` so the limit the query key is built
@@ -68,11 +89,15 @@ export const getLog = createServerFn({ method: "GET" })
     const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 100;
     return { limit: Math.min(500, Math.max(1, n)) };
   })
-  .handler(({ data }): Promise<CoreLogEntry[]> => fetchLog(getCoreClient(), data.limit));
+  .handler(async ({ data }): Promise<CoreLogEntry[]> => {
+    await requireOperatorSession();
+    return fetchLog(getCoreClient(), data.limit);
+  });
 
-export const getSettings = createServerFn({ method: "GET" }).handler(
-  (): Promise<CoreSettings> => fetchSettings(getCoreClient()),
-);
+export const getSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSettings> => {
+  await requireOperatorSession();
+  return fetchSettings(getCoreClient());
+});
 
 // ── reports ──────────────────────────────────────────────────────────────────
 // Validate the inbound filter object so the only thing that reaches the core
@@ -90,21 +115,29 @@ function asReportFilters(input: unknown): ReportFilters {
   const to = str(o.to);
   const symbol = str(o.symbol);
   const strategyId = str(o.strategyId);
+  const side = o.side === "LONG" || o.side === "SHORT" ? o.side : undefined;
   if (from) filters.from = from;
   if (to) filters.to = to;
   if (mode) filters.mode = mode;
   if (symbol) filters.symbol = symbol;
   if (strategyId) filters.strategyId = strategyId;
+  if (side) filters.side = side;
   return filters;
 }
 
 export const getSystemReport = createServerFn({ method: "GET" })
   .validator(asReportFilters)
-  .handler(({ data }): Promise<CoreSystemReport> => fetchSystemReport(getCoreClient(), data));
+  .handler(async ({ data }): Promise<CoreSystemReport> => {
+    await requireOperatorSession();
+    return fetchSystemReport(getCoreClient(), data);
+  });
 
 export const getStrategyReport = createServerFn({ method: "GET" })
   .validator(asReportFilters)
-  .handler(({ data }): Promise<CoreStrategyRow[]> => fetchStrategyReport(getCoreClient(), data));
+  .handler(async ({ data }): Promise<CoreStrategyReport> => {
+    await requireOperatorSession();
+    return fetchStrategyReport(getCoreClient(), data);
+  });
 
 /** Stream the core's CSV export for a report kind. Returns the raw CSV text. */
 export const getReportCsv = createServerFn({ method: "GET" })
@@ -113,7 +146,51 @@ export const getReportCsv = createServerFn({ method: "GET" })
     const kind = o.kind === "strategy" ? "strategy" : "system";
     return { kind, filters: asReportFilters(o.filters) };
   })
-  .handler(({ data }): Promise<string> => fetchReportCsv(getCoreClient(), data.kind, data.filters));
+  .handler(async ({ data }): Promise<string> => {
+    await requireOperatorSession();
+    return fetchReportCsv(getCoreClient(), data.kind, data.filters);
+  });
+
+// ── traces + latency (v2 Batch D) ───────────────────────────────────────────────
+// Trace attrs carry order ids and prices, so these reads verify the operator's
+// session like the mutations do (the route guard only protects navigation).
+
+/** Recent alert traces (newest first), clamped to 1..200. */
+export const getRecentTraces = createServerFn({ method: "GET" })
+  .validator((input: unknown): { limit: number } => {
+    const raw =
+      input && typeof input === "object" && "limit" in input
+        ? (input as { limit: unknown }).limit
+        : undefined;
+    const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 50;
+    return { limit: Math.min(200, Math.max(1, n)) };
+  })
+  .handler(async ({ data }): Promise<CoreRecentTrace[]> => {
+    await requireOperatorSession();
+    return fetchRecentTraces(getCoreClient(), data.limit);
+  });
+
+/** One alert's timeline. The id is checked against the core's own charset first. */
+export const getTrace = createServerFn({ method: "GET" })
+  .validator((input: unknown): { id: string } => ({ id: parseTraceId(input) }))
+  .handler(async ({ data }): Promise<CoreTraceTimeline> => {
+    await requireOperatorSession();
+    return fetchTrace(getCoreClient(), data.id);
+  });
+
+/** Per-stage percentiles + clock health for one of the offered windows. */
+export const getLatencyMetrics = createServerFn({ method: "GET" })
+  .validator((input: unknown): { windowSec: number } => ({ windowSec: parseLatencyWindow(input) }))
+  .handler(async ({ data }): Promise<CoreLatencyMetrics> => {
+    await requireOperatorSession();
+    return fetchLatencyMetrics(getCoreClient(), data.windowSec);
+  });
+
+/** The core's /health (deployment instance). */
+export const getCoreHealth = createServerFn({ method: "GET" }).handler(async (): Promise<CoreHealth> => {
+  await requireOperatorSession();
+  return fetchCoreHealth(getCoreClient());
+});
 
 // ── mutations (Batch 5) ────────────────────────────────────────────────────────
 //
@@ -173,6 +250,27 @@ export const saveSymbol = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireOperatorSession();
     return saveSymbolConfig(getCoreClient(), data);
+  });
+
+/** Turn long and/or short entries on or off for a symbol (v2 Batch D). */
+export const changeSymbolSides = createServerFn({ method: "POST" })
+  .validator((input: unknown): { symbol: string; sides: SymbolSidesInput } => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    if (typeof o.symbol !== "string" || o.symbol.length === 0) throw new Error("symbol required");
+    const sides: SymbolSidesInput = {};
+    for (const key of ["allowLong", "allowShort"] as const) {
+      if (o[key] === undefined) continue;
+      if (typeof o[key] !== "boolean") throw new Error(`${key} must be a boolean`);
+      sides[key] = o[key] as boolean;
+    }
+    if (sides.allowLong === undefined && sides.allowShort === undefined) {
+      throw new Error("allowLong and/or allowShort required");
+    }
+    return { symbol: o.symbol, sides };
+  })
+  .handler(async ({ data }) => {
+    await requireOperatorSession();
+    return setSymbolSides(getCoreClient(), data.symbol, data.sides);
   });
 
 /** Flip a symbol's lane (Promote to Live / Switch to Paper). */

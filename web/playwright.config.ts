@@ -1,9 +1,9 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig, devices } from "@playwright/test";
-import { E2E_ENV } from "./e2e/test-env";
+import { APP_PORT, APP_URL, CORE_URL, E2E_ENV, MOCK_CORE_ENV } from "./e2e/test-env";
 
-const PORT = 3000;
-const BASE_URL = `http://127.0.0.1:${PORT}`;
+// Own ports (never the live dashboard's :3000) and a MOCK core — see e2e/test-env.ts.
+const BASE_URL = APP_URL;
 
 /** Where the authenticated browser state (cookies) is cached between projects. */
 const STORAGE_STATE = fileURLToPath(new URL("./test-results/.auth/operator.json", import.meta.url));
@@ -41,15 +41,28 @@ export default defineConfig({
       dependencies: ["setup"],
     },
   ],
-  webServer: {
-    command: "bun run dev",
-    url: BASE_URL,
-    reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: E2E_ENV,
-  },
+  // Never reuse an existing server: a stray process on the port must fail the run,
+  // not silently become the system under test.
+  webServer: [
+    {
+      command: "node e2e/mock-core.mjs",
+      url: `${CORE_URL}/health`,
+      reuseExistingServer: false,
+      timeout: 30_000,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: MOCK_CORE_ENV,
+    },
+    {
+      command: `npx vite dev --host 127.0.0.1 --port ${APP_PORT} --strictPort`,
+      url: BASE_URL,
+      reuseExistingServer: false,
+      timeout: 120_000,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: E2E_ENV,
+    },
+  ],
 });
 
 export { STORAGE_STATE };

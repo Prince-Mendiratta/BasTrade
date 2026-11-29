@@ -16,6 +16,7 @@ import {
   toggleSymbolEnabled,
   saveSymbol,
   changeSymbolMode,
+  changeSymbolSides,
   saveSettings,
   toggleKillSwitch,
   postCapital,
@@ -55,6 +56,18 @@ export function useChangeSymbolMode() {
   return useMutation({
     mutationFn: (vars: { symbol: string; mode: "paper" | "live" }) =>
       changeSymbolMode({ data: vars }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["symbols"] });
+    },
+  });
+}
+
+/** Turn long and/or short entries on or off for a symbol (v2). */
+export function useChangeSymbolSides() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { symbol: string; allowLong?: boolean; allowShort?: boolean }) =>
+      changeSymbolSides({ data: vars }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["symbols"] });
     },

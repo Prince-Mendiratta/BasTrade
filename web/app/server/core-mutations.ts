@@ -68,6 +68,29 @@ export async function setSymbolMode(
   return client.post(`/api/symbols/${encodeURIComponent(symbol)}/mode`, { mode });
 }
 
+/** The per-side switches — either or both. */
+export interface SymbolSidesInput {
+  allowLong?: boolean;
+  allowShort?: boolean;
+}
+
+/**
+ * Turn BUY→long / SELL→short on or off for a symbol — POST /api/symbols/:symbol/sides.
+ * Only the switches given are sent (the core keeps the other one). The core 400s
+ * when short is turned on for a CNC symbol (shorts are intraday only); that error
+ * propagates as a CoreClientError for the UI to show.
+ */
+export async function setSymbolSides(
+  client: CoreClient,
+  symbol: string,
+  sides: SymbolSidesInput,
+): Promise<{ ok: boolean; symbol: string; allowLong: boolean; allowShort: boolean }> {
+  const body: SymbolSidesInput = {};
+  if (sides.allowLong !== undefined) body.allowLong = sides.allowLong;
+  if (sides.allowShort !== undefined) body.allowShort = sides.allowShort;
+  return client.post(`/api/symbols/${encodeURIComponent(symbol)}/sides`, body);
+}
+
 // ── settings ──────────────────────────────────────────────────────────────────
 
 /**
