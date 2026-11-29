@@ -70,7 +70,13 @@ for any of these:
 - the VM's local services: :8080, :80 and :443 on any local address, and :3000 and :8787 on any
   host.
 
-Tests run their own servers on OS-picked loopback ports, which stay allowed.
+Tests run their own servers on OS-picked loopback ports, which stay allowed. The guard also covers
+`fetch.preconnect`, `node:http`/`node:https` `request`/`get` and `Bun.connect`. What remains uncovered
+is listed in the header of `tests/setup/networkGuard.ts`.
+
+**Always run `bun test` from the repo root.** Bun reads `bunfig.toml` from the current directory
+only. `tests/` and each test directory have their own `bunfig.toml` preloading the guard as a
+backstop, and a test fails if one is missing. Run from anywhere else, no guard is installed.
 
 ### TradingView alerts and the emulator
 
