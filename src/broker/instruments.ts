@@ -20,6 +20,7 @@
 //     filtered out of every index here.
 
 import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey } from "../engine/types.ts";
+import { nseCalendar } from "../util/calendar.ts";
 
 export type { ContractKind, ContractSnapshot, InstrumentKey } from "../engine/types.ts";
 
@@ -49,7 +50,7 @@ export interface Contract extends Instrument {
 }
 
 export interface ResolveFutureOptions {
-  /** ISO date → is the exchange open that day. Default: Monday–Friday (no holiday calendar). */
+  /** ISO date → is the exchange open that day. Default: the NSE calendar (src/util/calendar.ts). */
   isTradingDay?: (isoDate: string) => boolean;
 }
 
@@ -150,10 +151,9 @@ function parseExpiry(raw: string | undefined): string | undefined {
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Default trading-day rule: Monday–Friday. A real NSE holiday calendar can be injected. */
-function isWeekday(isoDate: string): boolean {
-  const day = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
-  return day !== 0 && day !== 6;
+/** R3b — default trading-day rule: the NSE calendar (holidays + NSE_HOLIDAYS), not weekdays only. */
+function isNseTradingDay(isoDate: string): boolean {
+  return nseCalendar().isTradingDay(isoDate);
 }
 
 /** Trading days d with from ≤ d ≤ to (ISO dates, UTC-calendar arithmetic). */
@@ -253,7 +253,7 @@ export function buildResolver(
       const near = live[0];
       if (!near) throw new Error(`InstrumentResolver: no unexpired future for "${underlying}" on ${onDate}`);
       if (rollDays === 0) return near;
-      const left = tradingDaysInclusive(onDate, near.expiry!, opts.isTradingDay ?? isWeekday);
+      const left = tradingDaysInclusive(onDate, near.expiry!, opts.isTradingDay ?? isNseTradingDay);
       if (left > rollDays) return near;
       const next = live[1];
       if (!next) {

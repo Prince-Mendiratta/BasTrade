@@ -55,6 +55,7 @@ import { runWithTrace } from "../observability/traceContext.ts";
 import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
+import { istDate, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -1207,8 +1208,9 @@ export class PositionSupervisor {
     else audit();
   }
 
+  /** R24 — the IST trading date (never the UTC one: 00:00–05:30 IST is already today). */
   private today(): string {
-    return this.now().toISOString().slice(0, 10);
+    return istDate(this.now());
   }
 }
 
@@ -1237,11 +1239,8 @@ function vwap(trades: readonly BrokerTrade[]): number {
   return trades.reduce((v, t) => v + t.qty * (t.price ?? 0), 0) / q;
 }
 
-function istDate(d: Date): string {
-  return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
-}
 
-/** R1 review (part 1, H3) — Mon–Fri 09:15–15:30 IST (no holiday calendar: inject one). */
+/** R1 review (part 1, H3) — Mon–Fri 09:15–15:30 IST, weekdays only (prefer makeTradingWindow). */
 export function defaultTradingWindow(now: Date): boolean {
   const ist = new Date(now.getTime() + IST_OFFSET_MS);
   const day = ist.getUTCDay();
@@ -1250,12 +1249,13 @@ export function defaultTradingWindow(now: Date): boolean {
 }
 
 /**
- * R1 re-verify addendum — the trading window minus NSE holidays (IST `YYYY-MM-DD`, e.g. from
- * NSE_HOLIDAYS). On a holiday the supervisor is read-only. The full exchange calendar is R3.
+ * R3b — the trading window from THE NSE calendar (src/util/calendar.ts: the built-in NSE list +
+ * NSE_HOLIDAYS), plus any `extraHolidays`. On a holiday (and on a read-only special session) the
+ * supervisor is read-only.
  */
-export function makeTradingWindow(holidays: readonly string[]): (now: Date) => boolean {
-  const off = new Set(holidays);
-  return (now) => defaultTradingWindow(now) && !off.has(new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10));
+export function makeTradingWindow(extraHolidays: readonly string[] = [], calendar: TradingCalendar = nseCalendar()): (now: Date) => boolean {
+  const off = new Set(extraHolidays);
+  return (now) => calendar.inMarketHours(now) && !off.has(istDate(now));
 }
 
 /**

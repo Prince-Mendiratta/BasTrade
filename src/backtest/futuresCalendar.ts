@@ -5,9 +5,10 @@
 // defaults to the built-in {@link NSE_TRADING_HOLIDAYS}; the CLI's --holidays replaces it. A day
 // that returns zero candles is also treated as a non-trading day by the replay.
 //
-// NOTE: the LIVE resolver (src/broker/instruments.ts resolveFuture) still counts weekdays only, until
-// R3 brings the live NSE calendar, so around a holiday the backtest's roll day can differ from live
-// by a day. The futures report says so.
+// R3b — the LIVE resolver (src/broker/instruments.ts resolveFuture) now counts roll days with the
+// same NSE calendar (src/util/calendar.ts), so the backtest's roll day matches live.
+
+import { NSE_CALENDAR_COMPLETE_UNTIL, NSE_HOLIDAYS_BUILTIN } from "../util/calendar.ts";
 
 /** Holidays as a list or a set of "YYYY-MM-DD". */
 export type Holidays = readonly string[] | ReadonlySet<string>;
@@ -15,37 +16,19 @@ export type Holidays = readonly string[] | ReadonlySet<string>;
 /**
  * NSE trading holidays (weekdays only) for the Equity and Equity Derivatives (F&O) segment.
  *
- * 2026 — NSE circular "Trading holidays for the calendar year 2026" (F&O segment, FAOP71777,
- * 12 Dec 2025). The NSE site timed out when fetched on 29 Nov 2026, so the 15 dates were taken
- * from two independent reproductions of it that agree date for date (tickertape.in "NSE holidays
- * 2026", updated 30 Dec 2025; upstox.com "NSE holidays", "verified by the NSE circular").
- * Weekend holidays (15 Feb, 21 Mar, 15 Aug, 8 Nov — Muhurat trading) need no entry.
+ * R3b — this is now THE shared NSE calendar's built-in list (src/util/calendar.ts), verified
+ * against NSE's PRIMARY sources on 29 Nov 2026: circular NSE/FAOP/71777 (12 Dec 2025, 15 dates)
+ * plus NSE's holiday master, which adds 15 Jan 2026 (Municipal Corporation Election -
+ * Maharashtra, declared after the circular; F5's third-party list missed it).
  *
  * 2027 — NSE had NOT published the 2027 list as of 29 Nov 2026. Only 26 Jan (Republic Day) is
- * included, evidenced by the live scrip master's Monday 25 Jan 2027 expiry (06-futures.md §8).
- * Add the rest when the circular is out; until then the report warns for windows in 2027.
+ * included (provisional), evidenced by the live scrip master's Monday 25 Jan 2027 expiry
+ * (06-futures.md §8). Until the circular is out the report warns for windows in 2027.
  */
-export const NSE_TRADING_HOLIDAYS: readonly string[] = [
-  "2026-01-26", // Republic Day
-  "2026-03-03", // Holi
-  "2026-03-26", // Shri Ram Navami
-  "2026-03-31", // Shri Mahavir Jayanti
-  "2026-04-03", // Good Friday
-  "2026-04-14", // Dr. Baba Saheb Ambedkar Jayanti
-  "2026-05-01", // Maharashtra Day
-  "2026-05-28", // Bakri Id
-  "2026-06-26", // Muharram
-  "2026-09-14", // Ganesh Chaturthi
-  "2026-10-02", // Mahatma Gandhi Jayanti
-  "2026-10-20", // Dussehra
-  "2026-11-10", // Diwali-Balipratipada
-  "2026-11-24", // Prakash Gurpurb Sri Guru Nanak Dev
-  "2026-12-25", // Christmas
-  "2027-01-26", // Republic Day (2027 list not yet published; see above)
-];
+export const NSE_TRADING_HOLIDAYS: readonly string[] = NSE_HOLIDAYS_BUILTIN;
 
 /** The first date the built-in list does NOT fully cover (the 2027 circular is not out yet). */
-export const NSE_HOLIDAYS_COMPLETE_UNTIL = "2026-12-31";
+export const NSE_HOLIDAYS_COMPLETE_UNTIL = NSE_CALENDAR_COMPLETE_UNTIL;
 
 const DAY_MS = 86_400_000;
 
