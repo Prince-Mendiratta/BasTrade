@@ -232,7 +232,7 @@ export class WSOrderUpdates {
     this.clearStaleTimer();
     this.stopPing();
     this.detach();
-    if (this.deps.canConnect && !this.deps.canConnect()) {
+    if (!this.mayConnect()) {
       this.waitForSession();
       return;
     }
@@ -359,7 +359,7 @@ export class WSOrderUpdates {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.stopped) return;
-      if (this.deps.canConnect && !this.deps.canConnect()) {
+      if (!this.mayConnect()) {
         this.waitForSession();
         return;
       }
@@ -368,9 +368,19 @@ export class WSOrderUpdates {
     (this.reconnectTimer as { unref?: () => void }).unref?.();
   }
 
+  /** canConnect(), fail-closed: a hook that throws (e.g. the DB closed during shutdown) means "no". */
+  private mayConnect(): boolean {
+    if (!this.deps.canConnect) return true;
+    try {
+      return this.deps.canConnect();
+    } catch {
+      return false;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    if (this.deps.canConnect && !this.deps.canConnect()) {
+    if (!this.mayConnect()) {
       this.waitForSession();
       return;
     }

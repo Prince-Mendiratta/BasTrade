@@ -222,3 +222,21 @@ describe("LtpFeed — tick ages", () => {
     expect(f.health().lastTickAt).toBe(f.lastTickAt("RELIANCE")!);
   });
 });
+
+describe("LtpFeed — canConnect fails closed", () => {
+  it("a canConnect hook that throws (the DB closed during shutdown) means no reconnect, never an unhandled error", async () => {
+    let broken = false;
+    const f = make({
+      canConnect: () => {
+        if (broken) throw new Error("Cannot use a closed database");
+        return true;
+      },
+    });
+    await f.connect();
+    broken = true;
+    mock.dropAll();
+    await Bun.sleep(100);
+    expect(mock.handshakes).toBe(1);
+    expect(f.health().state).toBe("waiting_session");
+  });
+});
