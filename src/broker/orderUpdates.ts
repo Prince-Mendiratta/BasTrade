@@ -36,6 +36,7 @@
 import WebSocket from "ws";
 import type { OrderUpdate, OrderUpdateStatus, OrderId } from "./types.ts";
 import { nowUs } from "../observability/trace.ts";
+import { Backoff } from "../util/backoff.ts";
 
 const DEFAULT_URL = "wss://tns.angelone.in/smart-order-update";
 const DEFAULT_RECONNECT_MS = 1_000;
@@ -59,11 +60,26 @@ export interface WSOrderUpdatesDeps {
   feedToken: string;
   /** WS endpoint. Defaults to SmartAPI's smart-order-update URL; env-overridable. */
   url?: string;
-  /** Initial reconnect delay (ms). Doubles on each failure, capped at maxReconnectDelayMs. */
+  /** Initial reconnect delay (ms). Grows exponentially (with jitter), capped at maxReconnectDelayMs. */
   reconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
+  /** R3a — jitter source (tests pin it). */
+  random?: () => number;
   /** No-message inactivity window before forcing a reconnect (ms). */
   staleTimeoutMs?: number;
+  /**
+   * R3a — client keepalive cadence (ms, default 10 s): a text "ping" (UNVERIFIED that Angel's
+   * order-update socket answers "pong" — the SDKs do this on the market-data socket) plus a protocol
+   * ping, whose pong every RFC 6455 server must send. Any inbound frame resets the stale window, so
+   * a quiet feed no longer churns the connection every 30 s (audit R18).
+   */
+  pingIntervalMs?: number;
+  /** R3a — consecutive rejected handshakes before onAuthSuspect. Default 2. */
+  authSuspectAfter?: number;
+  /** R3a — the handshake keeps being rejected (likely a dead token). Once per episode. */
+  onAuthSuspect?: (why: string) => void;
+  /** R3a — false → do not dial (no session valid today). */
+  canConnect?: () => boolean;
   /** Test hook: called whenever a connection/error/state event happens. */
   onEvent?: (event: WSOrderUpdatesEvent) => void;
   /** Wave 2 R1b — called on every successful RE-connect (updates may have been missed). */
@@ -77,6 +93,23 @@ export type WSOrderUpdatesEvent =
   | { type: "close" }
   | { type: "stale" };
 
+export interface WSOrderUpdatesHealth {
+  state: "idle" | "connecting" | "open" | "backoff" | "waiting_session" | "stopped";
+  reconnects: number;
+  reconnectAttempts: number;
+  delays: number[];
+  authSuspect: boolean;
+  staleReconnects: number;
+  /** Last inbound order-update message (ms epoch; keepalive answers excluded), or null. */
+  lastMessageAt: number | null;
+  /** Last inbound frame of any kind (ms epoch), or null. */
+  lastInboundAt: number | null;
+  lastError: string | null;
+}
+
+const HANDSHAKE_REJECTED_RE = /Expected 101 status code|Unexpected server response: \d+/i;
+const DEFAULT_PING_INTERVAL_MS = 10_000;
+
 /**
  * Push client for SmartAPI's order-update feed. Drives broker.emitOrderUpdate so the
  * existing order-manager seam runs unchanged. Lifecycle: start() → background loop runs
@@ -84,38 +117,57 @@ export type WSOrderUpdatesEvent =
  */
 export class WSOrderUpdates {
   private readonly url: string;
-  private readonly reconnectDelayMs: number;
-  private readonly maxReconnectDelayMs: number;
   private readonly staleTimeoutMs: number;
+  private readonly pingIntervalMs: number;
+  private readonly authSuspectAfter: number;
   private readonly onEvent: (e: WSOrderUpdatesEvent) => void;
   private readonly debug: boolean;
+  private readonly backoff: Backoff;
   /** Terminal-state map for the one-way guard (mirrors OrderPoller.emitted). */
   private readonly terminal = new Set<OrderId>();
   /** R1b — (orderId|status|filledQty) keys already delivered successfully (partials included). */
   private readonly delivered = new Set<string>();
+  private auth: { jwtToken: string; feedToken: string };
 
   private ws: WebSocket | null = null;
   private stopped = false;
+  private started = false;
   private openedOnce = false;
-  private backoff: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
   /** Resolves on the FIRST open. Subsequent reconnects do not block start(). */
   private firstOpen: { resolve: () => void; reject: (e: unknown) => void } | null = null;
+  private state: WSOrderUpdatesHealth["state"] = "idle";
+  private reconnects = 0;
+  private reconnectAttempts = 0;
+  private readonly delays: number[] = [];
+  private rejections = 0;
+  private authSuspect = false;
+  private staleReconnects = 0;
+  private lastMessageAt: number | null = null;
+  private lastInboundAt: number | null = null;
+  private lastError: string | null = null;
 
   constructor(private readonly deps: WSOrderUpdatesDeps) {
     this.url = deps.url ?? DEFAULT_URL;
-    this.reconnectDelayMs = deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS;
-    this.maxReconnectDelayMs = deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS;
     this.staleTimeoutMs = deps.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
+    this.pingIntervalMs = Math.max(5, deps.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    this.authSuspectAfter = Math.max(1, deps.authSuspectAfter ?? 2);
     this.onEvent = deps.onEvent ?? (() => {});
-    this.backoff = this.reconnectDelayMs;
+    this.backoff = new Backoff({
+      baseMs: deps.reconnectDelayMs ?? DEFAULT_RECONNECT_MS,
+      capMs: deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS,
+      ...(deps.random ? { random: deps.random } : {}),
+    });
+    this.auth = { jwtToken: deps.jwtToken, feedToken: deps.feedToken };
     this.debug = process.env.ANGEL_ORDER_UPDATE_DEBUG === "1";
   }
 
   /** Open the connection and resolve once the first handshake completes. */
   start(): Promise<void> {
     this.stopped = false;
+    this.started = true;
     return new Promise<void>((resolve, reject) => {
       this.firstOpen = { resolve, reject };
       this.open();
@@ -125,42 +177,101 @@ export class WSOrderUpdates {
   /** Halt the client (no reconnect, no further emits). */
   stop(): void {
     this.stopped = true;
+    this.state = "stopped";
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.clearStaleTimer();
-    if (this.ws) {
-      this.ws.removeAllListeners();
-      try {
-        this.ws.terminate();
-      } catch {
-        /* already closed */
-      }
-      this.ws = null;
-    }
+    this.stopPing();
+    this.detach();
     this.firstOpen = null;
+  }
+
+  /**
+   * R3a — hot-swap the session tokens: same tokens on a live socket → no-op; otherwise reconnect at
+   * once. The re-open fires onReconnect, so the supervisor catches up on anything missed meanwhile.
+   */
+  updateAuth(auth: { jwtToken: string; feedToken: string }): void {
+    const same = auth.jwtToken === this.auth.jwtToken && auth.feedToken === this.auth.feedToken;
+    if (same && this.state !== "waiting_session" && !this.authSuspect) return;
+    this.auth = { jwtToken: auth.jwtToken, feedToken: auth.feedToken };
+    this.rejections = 0;
+    this.authSuspect = false;
+    if (!this.started || this.stopped) return;
+    this.backoff.reset();
+    this.reconnectNow();
+  }
+
+  /** R3a — the client's health picture (for /api/metrics and readiness). */
+  health(): WSOrderUpdatesHealth {
+    return {
+      state: this.state,
+      reconnects: this.reconnects,
+      reconnectAttempts: this.reconnectAttempts,
+      delays: [...this.delays],
+      authSuspect: this.authSuspect,
+      staleReconnects: this.staleReconnects,
+      lastMessageAt: this.lastMessageAt,
+      lastInboundAt: this.lastInboundAt,
+      lastError: this.lastError,
+    };
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
 
+  private reconnectNow(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearStaleTimer();
+    this.stopPing();
+    this.detach();
+    if (this.deps.canConnect && !this.deps.canConnect()) {
+      this.waitForSession();
+      return;
+    }
+    this.open();
+  }
+
+  private detach(): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws) return;
+    ws.removeAllListeners();
+    ws.on("error", () => {}); // a late error on a detached socket must not be unhandled
+    try {
+      ws.terminate();
+    } catch {
+      /* already closed */
+    }
+  }
+
   private open(): void {
     if (this.stopped) return;
+    this.state = "connecting";
     const ws = new WebSocket(this.url, {
       headers: {
-        Authorization: `Bearer ${this.deps.jwtToken}`,
+        Authorization: `Bearer ${this.auth.jwtToken}`,
         "x-client-code": this.deps.clientCode,
         "x-api-key": this.deps.apiKey,
-        "x-feed-token": this.deps.feedToken,
+        "x-feed-token": this.auth.feedToken,
       },
     });
     this.ws = ws;
 
     ws.on("open", () => {
+      if (this.ws !== ws) return;
       // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
-      this.backoff = this.reconnectDelayMs;
+      this.backoff.reset();
+      this.state = "open";
+      this.rejections = 0;
+      this.authSuspect = false;
+      this.lastInboundAt = Date.now();
       this.onEvent({ type: "open" });
       if (this.openedOnce) {
+        this.reconnects += 1;
         try {
           this.deps.onReconnect?.();
         } catch {
@@ -169,6 +280,7 @@ export class WSOrderUpdates {
       }
       this.openedOnce = true;
       this.resetStaleTimer();
+      this.startPing();
       if (this.firstOpen) {
         this.firstOpen.resolve();
         this.firstOpen = null;
@@ -176,9 +288,13 @@ export class WSOrderUpdates {
     });
 
     ws.on("message", (data: WebSocket.RawData) => {
+      if (this.ws !== ws) return;
       const rxUs = nowUs(); // v2 Batch A — socket receipt time, before any parsing
       const raw = data.toString("utf8");
+      this.lastInboundAt = Date.now();
       this.resetStaleTimer();
+      if (raw === "pong") return; // R3a — the keepalive answer: liveness only
+      this.lastMessageAt = this.lastInboundAt;
       this.onEvent({ type: "message", raw });
       if (this.debug) {
         process.stderr.write(`[orderUpdates] raw: ${raw}\n`);
@@ -186,7 +302,30 @@ export class WSOrderUpdates {
       void this.ingest(raw, rxUs);
     });
 
+    ws.on("pong", () => {
+      if (this.ws !== ws) return;
+      this.lastInboundAt = Date.now();
+      this.resetStaleTimer();
+    });
+
     ws.on("error", (err) => {
+      if (this.ws !== ws) return;
+      const msg = (err as { message?: unknown } | null)?.message;
+      const text = typeof msg === "string" && msg !== "" ? msg : String(err);
+      this.lastError = text;
+      if (HANDSHAKE_REJECTED_RE.test(text)) {
+        this.rejections += 1;
+        if (this.rejections >= this.authSuspectAfter && !this.authSuspect) {
+          this.authSuspect = true;
+          try {
+            this.deps.onAuthSuspect?.(text);
+          } catch {
+            /* a hook must not break the feed */
+          }
+        }
+      } else {
+        this.rejections = 0;
+      }
       this.onEvent({ type: "error", error: err });
       // Surface the FIRST handshake failure to start()'s caller; later errors trigger reconnect
       // via the close handler. We resolve on close in any case so start() never hangs.
@@ -197,18 +336,41 @@ export class WSOrderUpdates {
     });
 
     ws.on("close", () => {
+      if (this.ws !== ws) return; // a replaced socket (hot-swap / stale reconnect)
       this.clearStaleTimer();
+      this.stopPing();
       this.ws = null;
       this.onEvent({ type: "close" });
       if (!this.stopped) this.scheduleReconnect();
     });
   }
 
+  private waitForSession(): void {
+    this.state = "waiting_session";
+    if (this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      if (this.deps.canConnect && !this.deps.canConnect()) {
+        this.waitForSession();
+        return;
+      }
+      this.open();
+    }, this.deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS);
+    (this.reconnectTimer as { unref?: () => void }).unref?.();
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    const delay = this.backoff;
-    // Exponential, capped.
-    this.backoff = Math.min(this.backoff * 2, this.maxReconnectDelayMs);
+    if (this.deps.canConnect && !this.deps.canConnect()) {
+      this.waitForSession();
+      return;
+    }
+    const delay = this.backoff.next();
+    this.reconnectAttempts += 1;
+    this.delays.push(delay);
+    if (this.delays.length > 20) this.delays.shift();
+    this.state = "backoff";
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.stopped) return;
@@ -216,19 +378,37 @@ export class WSOrderUpdates {
     }, delay);
   }
 
+  private startPing(): void {
+    this.stopPing();
+    this.pingTimer = setInterval(() => {
+      const ws = this.ws;
+      if (!ws || ws.readyState !== ws.OPEN) return;
+      try {
+        ws.send("ping");
+        ws.ping();
+      } catch {
+        /* the close handler reconnects */
+      }
+    }, this.pingIntervalMs);
+    (this.pingTimer as { unref?: () => void }).unref?.();
+  }
+
+  private stopPing(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
   private resetStaleTimer(): void {
     this.clearStaleTimer();
     this.staleTimer = setTimeout(() => {
       this.onEvent({ type: "stale" });
-      // Force a reconnect: close the socket and let the close handler schedule the retry.
-      if (this.ws) {
-        try {
-          this.ws.terminate();
-        } catch {
-          /* already closed */
-        }
-      }
+      this.staleReconnects += 1;
+      // Force a reconnect: drop the socket and dial again (the open fires onReconnect → catch-up).
+      this.reconnectNow();
     }, this.staleTimeoutMs);
+    (this.staleTimer as { unref?: () => void }).unref?.();
   }
 
   private clearStaleTimer(): void {
