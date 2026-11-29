@@ -1587,6 +1587,23 @@ export const inboxRepo = {
     return changes === 1;
   },
 
+  /**
+   * R3a review — the entry of a 'processing' row was rejected at the gateway for its token (it never
+   * reached the exchange): put the row back to 'received', held 'session_reminting', ONCE
+   * (auth_requeued 0 → 1). received_at is untouched, so staleness still counts from the original
+   * receipt. Returns false if the row is not processing or was already re-queued.
+   */
+  requeueAfterAuth(db: Database, id: number, at: Date): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE alert_inbox SET state = 'received', decision = NULL, reason = NULL, position_id = NULL, entry_order_id = NULL,
+                mode = NULL, held_reason = 'session_reminting', auth_requeued = 1, updated_at = ?
+          WHERE id = ? AND state = 'processing' AND auth_requeued = 0`,
+      )
+      .run(at.toISOString(), id);
+    return changes === 1;
+  },
+
   /** A `received` row that must wait (e.g. live entries not ready yet): note why; stays received. */
   hold(db: Database, id: number, reason: string, at: Date): void {
     db.query(

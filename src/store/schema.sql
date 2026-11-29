@@ -180,7 +180,9 @@ CREATE TABLE IF NOT EXISTS alert_inbox (
   entry_order_id TEXT,
   held_reason    TEXT,                              -- why a 'received' row is waiting (e.g. not ready)
   attempts       INTEGER NOT NULL DEFAULT 0,
-  updated_at     TEXT    NOT NULL
+  updated_at     TEXT    NOT NULL,
+  -- R3a review: 1 once the entry was rejected at the gateway for its token and the row re-queued.
+  auth_requeued  INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_inbox_idem ON alert_inbox(idem_key);
 CREATE INDEX IF NOT EXISTS idx_alert_inbox_open ON alert_inbox(state, id) WHERE state IN ('received', 'processing');

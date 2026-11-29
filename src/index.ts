@@ -83,7 +83,13 @@ const wired = wireApp({
   ...(rawRecorder ? { rawRecorder } : {}),
   // R2 — the worker starts after recovery (listen-first); cold-LTP alerts wait for the feed.
   // R3a — a LIVE alert with no fresh LTP (a feed reconnecting / a re-mint) is held, not skipped.
-  inbox: { autoStart: false, ltpWarmupMs: config.ltpWarmupMs, holdLiveOnMissingLtp: config.r3a.holdLiveOnMissingLtp },
+  inbox: {
+    autoStart: false,
+    ltpWarmupMs: config.ltpWarmupMs,
+    holdLiveOnMissingLtp: config.r3a.holdLiveOnMissingLtp,
+    // R3a review — an entry rejected at the gateway for its token is re-decided once after the re-mint.
+    authRequeueEntry: config.r3a.authRequeueEntry,
+  },
   // ── R3a — session + feeds ──
   isTradingDay,
   session: {

@@ -100,6 +100,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // inbox row that opened the position.
   { table: "positions", column: "capital_charge", def: "REAL" },
   { table: "positions", column: "inbox_id", def: "INTEGER" },
+  // R3a review — the once-only auth re-queue of an entry (alert_inbox).
+  { table: "alert_inbox", column: "auth_requeued", def: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**

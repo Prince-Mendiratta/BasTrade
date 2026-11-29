@@ -131,6 +131,8 @@ export interface AppDeps {
     ltpWarmupMs?: number;
     /** R3a — hold a LIVE alert with no fresh LTP instead of skipping it (see AlertWorkerDeps). */
     holdLiveOnMissingLtp?: boolean;
+    /** R3a review — re-queue an entry rejected at the gateway for its token, once (see AlertWorkerDeps). */
+    authRequeueEntry?: boolean;
     /** Body-size cap (default config.webhookMaxBodyBytes = 16 KB). */
     maxBodyBytes?: number;
   };
@@ -318,6 +320,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
     ...(deps.inbox?.holdLiveOnMissingLtp ? { holdLiveOnMissingLtp: true } : {}),
+    ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();

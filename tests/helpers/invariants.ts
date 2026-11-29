@@ -4,7 +4,9 @@
 //   I1  every broker net position has exactly one DB `open` row with a WORKING stop (or flat)
 //   I2  every working broker order with our tag maps to a DB intent that is a live leg
 //   I3  (Wave 2 R2) every inbox row is terminal, or 'received' within the staleness window, or
-//       'processing' on an entry R1 has not resolved yet; ≤ 1 position per alert (checkInbox)
+//       'processing' on an entry R1 has not resolved yet; ≤ 1 position per alert (checkInbox).
+//       R3a review: 'failed' positions (never at the broker) are not counted, except that an alert
+//       may have at most 1 + auth_requeued of them.
 //   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
 //   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
 //   I6  every stop-loss exit has its lockout row
@@ -186,11 +188,18 @@ export function checkMockExitQty(db: Database, broker: import("../../src/broker/
  */
 export function checkInbox(db: Database, now: Date, maxAlertAgeS: number): string[] {
   const v: string[] = [];
-  type R = { id: number; state: string; decision: string | null; received_at: string; position_id: number | null; entry_order_id: string | null };
-  for (const r of db.query<R, []>("SELECT id, state, decision, received_at, position_id, entry_order_id FROM alert_inbox").all()) {
-    const positions = db
-      .query<{ id: number; status: string; entry_order_id: string | null }, [number]>("SELECT id, status, entry_order_id FROM positions WHERE inbox_id = ?")
+  type R = { id: number; state: string; decision: string | null; received_at: string; position_id: number | null; entry_order_id: string | null; auth_requeued: number };
+  for (const r of db.query<R, []>("SELECT id, state, decision, received_at, position_id, entry_order_id, auth_requeued FROM alert_inbox").all()) {
+    const all = db
+      .query<{ id: number; status: string; entry_order_id: string | null }, [number]>("SELECT id, status, entry_order_id FROM positions WHERE inbox_id = ? ORDER BY id")
       .all(r.id);
+    // R3a review — a 'failed' position never reached the broker (its entry was refused / proven
+    // absent). An alert re-queued after a gateway token rejection (auth_requeued) legitimately has ONE
+    // such failed attempt before its real one; anything more is a violation.
+    const failed = all.filter((p) => p.status === "failed");
+    const positions = all.filter((p) => p.status !== "failed");
+    if (failed.length > 1 + r.auth_requeued) v.push(`I5: alert ${r.id} has ${failed.length} failed attempts (re-queued ${r.auth_requeued})`);
+    if (failed.length > 0 && r.auth_requeued === 1 && failed[0]!.entry_order_id !== null) v.push(`I5: alert ${r.id} re-queued after an entry that reached the broker`);
     if (positions.length > 1) v.push(`I5: alert ${r.id} opened ${positions.length} positions`);
     if (r.state === "received") {
       const age = (now.getTime() - Date.parse(r.received_at)) / 1000;

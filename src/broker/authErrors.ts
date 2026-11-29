@@ -33,6 +33,17 @@ export function isSessionAuthError(e: unknown): boolean {
   return typeof code === "string" && isSessionAuthCode(code);
 }
 
+/**
+ * R3a review — the gateway refused the request for its TOKEN (HTTP 401, AG8001/AG8002/AG8003): it
+ * definitely never reached the order system, so an ENTRY may be re-decided once after the re-mint.
+ * AB1010 / AB1011 (session-side, after the gateway) are excluded on purpose.
+ */
+export function isGatewayTokenRejection(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  const code = (e as { errorcode?: unknown }).errorcode;
+  return code === "HTTP_401" || code === "AG8001" || code === "AG8002" || code === "AG8003";
+}
+
 export function isSessionAuthCode(code: string): boolean {
   return code === "HTTP_401" || Object.prototype.hasOwnProperty.call(SESSION_ERROR_CODES, code);
 }

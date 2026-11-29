@@ -496,4 +496,36 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       }
     });
   }
+
+  it("RQ — AG8001 on the ENTRY → one re-mint → the alert is re-queued once → placed ONCE (I1–I7, I5)", async () => {
+    const stopTicks = ticking(["RELIANCE"]);
+    try {
+      core = new Core({ inbox: { holdRetryMs: 20, maxAlertAgeS: MAX_AGE_S, holdLiveOnMissingLtp: true, authRequeueEntry: true } });
+      const c = core;
+      await c.loginDashboard();
+      await c.generateSession();
+      await c.confirmCapital();
+      await waitFor(() => ltp.open === 1 && ord.open === 1 && c.wired.feedManager.isLtpHealthy("RELIANCE", 5_000), 3000);
+      api.expireSession(); // nothing has noticed yet: the session still looks usable
+      expect((await c.post("RELIANCE", "rq")).status).toBe(200);
+      await waitFor(() => entriesAt().length === 1, 5000, "the re-queued entry placed");
+      const entry = entriesAt()[0]!;
+      api.fill(entry.orderid, 2500);
+      await waitFor(() => ord.open === 1 && c.wired.feedManager.orderStreamReady(), 3000);
+      pushOrder(api.get(entry.orderid));
+      await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 5000, "protected");
+      await c.idle();
+      expect(api.logins).toBe(2);
+      expect(api.authRejects.filter((p) => p.endsWith("/placeOrder")).length).toBe(1);
+      expect(entriesAt().length).toBe(1); // exactly one entry order at the broker for the alert
+      const rows = inboxRepo.recent(c.db, 5);
+      expect(rows.length).toBe(1);
+      expect([rows[0]!.state, rows[0]!.decision]).toEqual(["done", "PLACE"]);
+      expect(p1s(c.db)).not.toContain("alert:P1:entry_failed");
+      expect(auditRepo.getAll(c.db).some((r) => r.reason === "alert:P2:entry_auth_requeued")).toBe(true);
+      invariants(c);
+    } finally {
+      stopTicks();
+    }
+  });
 });

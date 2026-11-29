@@ -48,6 +48,7 @@ import {
   type InboxRecord,
   type PositionMode,
 } from "../store/repositories.ts";
+import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
@@ -107,6 +108,12 @@ export interface AlertWorkerDeps {
    * outside_price_band. Paper is unaffected. Production on; default off.
    */
   holdLiveOnMissingLtp?: boolean;
+  /**
+   * R3a review — AUTH_REQUEUE_ENTRY: an entry rejected at the gateway for its token (definitive, see
+   * isGatewayTokenRejection) re-queues its inbox row ONCE instead of failing it. Default off here;
+   * production on.
+   */
+  authRequeueEntry?: boolean;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
 }
@@ -684,6 +691,25 @@ export class AlertWorker {
         // text stays in OUR audit log only; it is never returned to a caller.
         const pos = positionsRepo.getById(db, r.positionId);
         const entryOrderId = db.query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?").get(r.positionId)?.e ?? null;
+        // R3a review — a gateway token rejection: the entry never reached the exchange. Re-queue the
+        // SAME row once (the worker re-decides it from scratch after the re-mint), in one transaction.
+        if (pos?.status === "failed" && this.deps.authRequeueEntry && isGatewayTokenRejection(e)) {
+          const requeued = db.transaction(() => {
+            if (!inboxRepo.requeueAfterAuth(db, row.id, now())) return false;
+            const payload = JSON.stringify({ inboxId: row.id, symbol: row.symbol, positionId: r.positionId, ordertag: r.ordertag, code: (e as { errorcode?: string }).errorcode });
+            auditRepo.append(db, "decision", payload, "HOLD", "entry_auth_requeued", sinceReceiptMs());
+            auditRepo.append(db, "error", payload, "P2", "alert:P2:entry_auth_requeued");
+            return true;
+          })();
+          if (requeued) {
+            trace.mark("inbox.auth_requeued", { id: row.id, ordertag: r.ordertag });
+            log.warn("webhook_entry_auth_requeued", { symbol: row.symbol, message });
+            this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+            this.scheduleRetry();
+            metrics.incError();
+            return;
+          }
+        }
         if (pos?.status === "failed") {
           db.transaction(() => {
             inboxRepo.finish(db, row.id, { state: "failed", decision: "PLACE", reason: "place_failed", at: now() });
