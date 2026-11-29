@@ -97,6 +97,9 @@ const INDEX_MIGRATIONS: string[] = [
   // v2 Batch A — trace lookups (trace view joins its position + audit rows by trace id).
   "CREATE INDEX IF NOT EXISTS idx_positions_trace_id ON positions(trace_id) WHERE trace_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS idx_audit_log_trace_id ON audit_log(trace_id) WHERE trace_id IS NOT NULL",
+  // Wave 2 R1a — the flatten_order_id fallback in traceLinkForOrderId (and the reconciler's
+  // settlement) is index-backed like the other order-id lookups.
+  "CREATE INDEX IF NOT EXISTS idx_positions_flatten_order_id ON positions(flatten_order_id) WHERE flatten_order_id IS NOT NULL",
   // Wave 2 R1a — paper order lookup by client tag (after the column is ensured on old DBs).
   "CREATE INDEX IF NOT EXISTS idx_paper_orders_ordertag ON paper_orders(ordertag) WHERE ordertag IS NOT NULL",
 ];

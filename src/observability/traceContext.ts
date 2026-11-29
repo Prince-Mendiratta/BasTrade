@@ -28,10 +28,15 @@ export function currentTraceId(): string | null {
 /**
  * Mark a stage on the active trace; a silent no-op outside one. Never throws: tracing must
  * not be able to change the outcome of the code it observes (e.g. trip a flatten path).
+ *
+ * `attrs` may be a THUNK: it is then built inside this try (and only when a trace is active),
+ * so an attribute builder that throws can never escape into the caller's control flow.
  */
-export function mark(stage: string, attrs?: TraceAttrs): void {
+export function mark(stage: string, attrs?: TraceAttrs | (() => TraceAttrs)): void {
   try {
-    als.getStore()?.mark(stage, attrs);
+    const t = als.getStore();
+    if (!t) return;
+    t.mark(stage, typeof attrs === "function" ? attrs() : attrs);
   } catch {
     /* observability failure — swallowed by design */
   }

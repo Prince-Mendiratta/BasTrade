@@ -68,7 +68,7 @@ import {
   auditRepo,
   ordersRepo,
 } from "../store/repositories.ts";
-import { getTracer, nowUs, type TraceRecorder } from "../observability/trace.ts";
+import { getTracer, nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
 
 /**
@@ -222,7 +222,7 @@ export class OrderManager {
       return { positionId: id, ...this.writeIntent(id, "E", spec, 0) };
     })();
     mark("order.intent", { ordertag, role: "E", attempt: 0, positionId, mode: spec.mode ?? null });
-    mark("broker.sent", specAttrs(spec));
+    mark("broker.sent", () => specAttrs(spec)); // lazy: built inside mark()'s try
 
     const out = await this.dispatch(intentId, spec);
     if (out.kind === "placed") {
@@ -410,7 +410,7 @@ export class OrderManager {
     const role = roleForPurpose(spec.purpose);
     const { intentId, ordertag } = this.writeIntent(positionId, role, spec);
     mark("order.intent", { ordertag, role, attempt: parseAttempt(ordertag), positionId, mode: spec.mode ?? null });
-    mark(sentStage, { ...specAttrs(spec), ...extra });
+    mark(sentStage, () => ({ ...specAttrs(spec), ...extra })); // lazy: a throw cannot skip the order
     return { ...(await this.dispatch(intentId, spec)), ordertag, intentId };
   }
 
@@ -424,24 +424,37 @@ export class OrderManager {
     // v2 Batch A — resume the alert's trace via the position this order belongs to (any
     // status, any leg), mark the update (at socket-receipt time when known), then run the
     // existing handling inside that trace so marks, audit rows and logs all carry its id.
-    const link = positionsRepo.traceLinkForOrderId(this.db, update.orderId);
-    if (!link?.traceId) return this.applyOrderUpdate(update);
-    const trace = this.tracer.resume(link.traceId);
-    const rxUs = update.receivedAtUs ?? nowUs();
-    trace.markAt("order.update", rxUs, {
-      orderId: update.orderId,
-      status: update.status,
-      leg: link.leg,
-      positionSide: link.side,
-      positionId: link.positionId,
-      ...(update.exitReason !== undefined ? { exitReason: update.exitReason } : {}),
-      ...(update.avgPrice !== undefined ? { avgPrice: update.avgPrice } : {}),
-      ...(update.exchangeTimeMs !== undefined ? { exchangeTimeMs: update.exchangeTimeMs } : {}),
-    });
-    if (update.exchangeTimeMs !== undefined) {
-      trace.measure("order.exchange_lag", rxUs - update.exchangeTimeMs * 1000, { leg: link.leg });
+    //
+    // R1a hardening — the prelude is observability only. If any of it throws (the link lookup
+    // hits SQLITE_BUSY, the recorder is broken, …) the fill is STILL handled, just untraced:
+    // dropping it would leave a filled position without its stop.
+    let trace: Trace | null = null;
+    try {
+      const link = positionsRepo.traceLinkForOrderId(this.db, update.orderId);
+      if (link?.traceId) {
+        const t = this.tracer.resume(link.traceId);
+        trace = t;
+        const rxUs = update.receivedAtUs ?? nowUs();
+        t.markAt("order.update", rxUs, {
+          orderId: update.orderId,
+          status: update.status,
+          leg: link.leg,
+          positionSide: link.side,
+          positionId: link.positionId,
+          ...(update.exitReason !== undefined ? { exitReason: update.exitReason } : {}),
+          ...(update.avgPrice !== undefined ? { avgPrice: update.avgPrice } : {}),
+          ...(update.exchangeTimeMs !== undefined ? { exchangeTimeMs: update.exchangeTimeMs } : {}),
+        });
+        if (update.exchangeTimeMs !== undefined) {
+          t.measure("order.exchange_lag", rxUs - update.exchangeTimeMs * 1000, { leg: link.leg });
+        }
+      }
+    } catch {
+      /* tracing failure — handled below without (or with the partially set up) trace */
     }
-    return runWithTrace(trace, () => this.applyOrderUpdate(update));
+    if (!trace) return this.applyOrderUpdate(update);
+    const t = trace;
+    return runWithTrace(t, () => this.applyOrderUpdate(update));
   }
 
   private async applyOrderUpdate(update: OrderUpdate): Promise<void> {

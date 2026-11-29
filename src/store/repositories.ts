@@ -608,8 +608,9 @@ export const positionsRepo = {
       side: string;
     };
     const cols = "id, trace_id, entry_order_id, sl_order_id, target_order_id, side";
-    // Index-backed (the three order-id unique indexes). flatten_order_id has no index, so it
-    // is a separate fallback query — OR-ing it in would turn every lookup into a table scan.
+    // Index-backed (the three order-id unique indexes). flatten_order_id is a separate fallback
+    // query on its own partial index (idx_positions_flatten_order_id, R1a) — it is rare, and
+    // keeping it out of the OR keeps the hot lookup on the unique indexes.
     const row =
       db
         .query<Row, [string, string, string]>(
