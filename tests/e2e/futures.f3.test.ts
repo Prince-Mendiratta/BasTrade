@@ -24,7 +24,7 @@ import { reconcile } from "../../src/execution/reconciler.ts";
 import { SquareOffWatchdog } from "../../src/execution/squareOff.ts";
 import type { SupervisorAlert } from "../../src/execution/supervisor.ts";
 import { TradingCalendar } from "../../src/util/calendar.ts";
-import { dayStateRepo, lockoutRepo, paperOrdersRepo, positionsRepo } from "../../src/store/repositories.ts";
+import { dayStateRepo, lockoutRepo, paperOrdersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import type { TickHandler, TickSource } from "../../src/broker/types.ts";
 import { MockSmartApi } from "../helpers/mockSmartApi.ts";
@@ -79,6 +79,7 @@ beforeEach(() => {
   api.hits.length = 0;
   clock = ist("10:00");
   db = openDb(":memory:");
+  settingsRepo.ensureDefault(db); // as wireApp does (futSquareOffTime defaults to 15:10)
   ticks = new Ticks();
   alerts = [];
   const resolver = nfoResolver();
@@ -162,10 +163,10 @@ describe("F3 e2e — PAPER lane", () => {
     const open = row(positionId);
     expect(open).toMatchObject({ status: "open", entryPrice: 25_702.1, qty: 130, slPrice: 25_445.1, targetPrice: 26_216.1 });
     expect(open.instrument).toMatchObject({ exchange: "NFO", token: "58875", lotSize: 65 });
-    const legs = paperOrdersRepo.listOpen(db);
+    const legs = paperOrdersRepo.listOpen(db).sort((a, b) => a.type.localeCompare(b.type)); // same placed_at: sort
     expect(legs.map((o) => [o.type, o.side, o.symboltoken, o.qty, o.triggerPrice, o.limitPrice])).toEqual([
-      ["STOPLOSS_LIMIT", "SELL", "58875", 130, 25_445.1, 25_317.8],
       ["LIMIT", "SELL", "58875", 130, null, 26_216.1],
+      ["STOPLOSS_LIMIT", "SELL", "58875", 130, 25_445.1, 25_317.8],
     ]);
 
     await ticks.emit(K, 26_230);
@@ -300,7 +301,7 @@ describe("F3 e2e — LIVE lane against the mock SmartAPI", () => {
     const q = api.working();
     expect(q).toHaveLength(1);
     expect(q[0]).toMatchObject({ ordertype: "LIMIT", transactiontype: "SELL", symboltoken: "58875", exchange: "NFO", quantity: 65, price: 25_708.5 }); // 25,760 × 0.998 = 25,708.48 → up
-    expect(inv()).toEqual([]);
+    // (Mid-square-off the stop is cancelled by design and Q is working: I1/I2 are checked after its fill.)
     api.fill(q[0]!.orderid, 25_758);
     await pushLive(q[0]!.orderid);
     const r = row(positionId);
