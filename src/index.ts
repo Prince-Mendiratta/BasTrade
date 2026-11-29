@@ -14,15 +14,19 @@
 //      'received' rows (subject to MAX_ALERT_AGE_S).
 //   5. SIGTERM / SIGINT → the bounded drain (worker, background, feeds, server, flush, checkpoint).
 //
-// What does NOT happen at boot: minting an Angel session. It needs the operator's morning
-// POST /api/session (TOTP). Without a session the supervisor and the live lane stay idle.
+// Wave 2 R3a — the SessionManager owns the Angel session: a row from an earlier IST day is not a
+// session (no dead token is sent, no socket is dialed with it). With AUTO_MINT_SESSION=1 (Prince's
+// decision, default OFF) it logs in at AUTO_MINT_AT (08:45 IST) on trading days and catches up after a
+// late boot; otherwise the operator's morning POST /api/session does it. A session error mid-day
+// re-mints once (single-flight, cooldown, daily cap, P1s) and the FeedManager hot-swaps both sockets.
+// Capital is NEVER confirmed automatically. The scrip master refreshes daily at SCRIP_REFRESH_AT.
 
 import { config } from "./config.ts";
 import { assertAuthConfigured } from "./server/auth.ts";
-import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
+import { wireApp, feedSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
-import { angelSessionRepo, auditRepo } from "./store/repositories.ts";
+import { angelSessionRepo, auditRepo, symbolsRepo } from "./store/repositories.ts";
 import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
@@ -32,6 +36,7 @@ import { startObservabilityMaintenance } from "./observability/maintenance.ts";
 import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContracts.ts";
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
+import { ScripMasterRefresher, countEquity } from "./broker/scripMasterRefresh.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -41,6 +46,10 @@ const resolver = new DeferredResolver();
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];
+/** R3a — the boot master's row count (the refresh's plausibility baseline). */
+let bootScripRows = 0;
+let bootEquityRows = 0;
+let scripRefresher: ScripMasterRefresher | null = null;
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
 const rawRecorder = createRawRecorder(
@@ -72,7 +81,28 @@ const wired = wireApp({
   },
   ...(rawRecorder ? { rawRecorder } : {}),
   // R2 — the worker starts after recovery (listen-first); cold-LTP alerts wait for the feed.
-  inbox: { autoStart: false, ltpWarmupMs: config.ltpWarmupMs },
+  // R3a — a LIVE alert with no fresh LTP (a feed reconnecting / a re-mint) is held, not skipped.
+  inbox: {
+    autoStart: false,
+    ltpWarmupMs: config.ltpWarmupMs,
+    holdLiveOnMissingLtp: config.r3a.holdLiveOnMissingLtp,
+    // R3a review — an entry rejected at the gateway for its token is re-decided once after the re-mint.
+    authRequeueEntry: config.r3a.authRequeueEntry,
+  },
+  // ── R3a — session + feeds (the trading-day predicate is bootstrap's: wired.isTradingDay) ──
+  session: {
+    autoMint: { enabled: config.r3a.autoMintSession, atIst: config.r3a.autoMintAt },
+    remint: { enabled: config.r3a.autoRemintSession, cooldownMs: config.r3a.remintCooldownMs, maxPerDay: config.r3a.remintMaxPerDay },
+    noSessionAlertAt: config.r3a.noSessionAlertAt,
+    maxAttemptsPerDay: config.r3a.mintMaxAttemptsPerDay,
+  },
+  feeds: {
+    liveReadiness: config.r3a.liveRequiresFeeds,
+    liveFreshTickMs: config.r3a.liveFreshTickMs,
+    noTickReconnectMs: config.r3a.feedNoTickReconnectMs,
+    staleAlertMs: config.r3a.feedStaleAlertMs,
+    orderDownAlertMs: config.r3a.orderUpdatesDownAlertMs,
+  },
 });
 
 /** Strip any current jwt/feedToken from a log string before printing (defence in depth). */
@@ -86,14 +116,15 @@ let recorders: ReturnType<typeof startRecorders> = null;
 let obsMaintenance: ReturnType<typeof startObservabilityMaintenance> | null = null;
 let poller: OrderPoller | null = null;
 // Periodic supervisor — long-tail safety net for silent drifts (broker-side cancels, RMS
-// square-off, missed push messages); each tick also drives PaperBroker.runEodSquareOff.
+// square-off, missed push messages); each tick also drives the R3b end-of-day square-off watchdog
+// (live + paper; its first run at boot is the catch-up).
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
-    // paper EOD square-off below (which needs no Angel session) still runs pre-login.
-    const outcome = await wired.reconcileOnce();
-    await wired.paper.runEodSquareOff(new Date());
-    return outcome;
+    // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
+    // pages P1 squareoff_no_session instead of placing orders).
+    // R3b review H2 — supervisorTick runs the square-off even when the supervisor pass throws.
+    return wired.supervisorTick();
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
   ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
@@ -118,6 +149,8 @@ const drain = makeShutdown({
     reconcilerLoop.stop();
     poller?.stop();
     obsMaintenance?.stop();
+    wired.sessionManager.stop();
+    scripRefresher?.stop();
   },
   backgroundIdle: async () => {
     await reconcilerLoop.idle();
@@ -126,6 +159,7 @@ const drain = makeShutdown({
   stopFeeds: () => {
     wired.shutdownOrderUpdates();
     wired.shutdownLtpFeeds();
+    wired.feedManager.stop();
   },
   stopServer: async () => {
     if (server) await server.stop(false);
@@ -170,17 +204,46 @@ await listenFirstBoot({
             url: config.angel.instrumentMasterUrl,
             cachePath: config.angel.instrumentMasterCachePath,
             onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
-            ...(config.recorder.enabled
-              ? {
-                  onRows: (rows) => {
-                    futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
-                  },
-                }
-              : {}),
+            onRows: (rows) => {
+              bootScripRows = rows.length;
+              bootEquityRows = countEquity(rows, ["NSE"]);
+              if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
+            },
           }),
         );
       },
       optional: [
+        {
+          // R3a — the daily scrip-master refresh (SCRIP_REFRESH_AT, default 08:30 IST) + a boot catch-up
+          // when the cache is from an earlier day. Validated download, atomic write, one-reference swap;
+          // a failure keeps the master in use (P1 scrip_master_refresh_failed). Never empties it.
+          name: "scripRefresh",
+          run: () => {
+            if (!config.r3a.scripRefreshEnabled) return;
+            scripRefresher = new ScripMasterRefresher({
+              url: config.angel.instrumentMasterUrl,
+              cachePath: config.angel.instrumentMasterCachePath,
+              refreshAt: config.r3a.scripRefreshAt,
+              isTradingDay: wired.isTradingDay,
+              // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.
+              current: resolver,
+              requiredSymbols: () => [
+                ...symbolsRepo.listEnabled(wired.db).map((s) => s.symbol),
+                ...wired.db
+                  .query<{ symbol: string }, []>("SELECT DISTINCT symbol FROM positions WHERE status IN ('open', 'pending') AND COALESCE(inst_kind, 'EQ') = 'EQ'")
+                  .all()
+                  .map((r) => r.symbol),
+              ],
+              alert: (kind, payload) => p1(kind, payload),
+              apply: (r, rows) => {
+                resolver.set(r);
+                if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
+              },
+            });
+            scripRefresher.noteCounts(bootScripRows, bootEquityRows);
+            scripRefresher.start(60_000);
+          },
+        },
         {
           // T0b — the tick recorder opens its OWN market-data socket (never the trading feed's), only
           // on weekdays inside RECORDER_WINDOW_IST and only once today's session exists.
@@ -217,10 +280,20 @@ await listenFirstBoot({
       //    up now (until the morning login no session exists → LTP stays cold → never naked).
       feeds: [
         {
+          // R3a — the session scheduler (auto-mint when enabled, owed re-mints, the 09:10 P1) and the
+          // feed watchdog / live re-subscribe. A mint brings both sockets up through the FeedManager.
+          name: "sessionManager",
+          run: () => {
+            wired.sessionManager.start(15_000);
+            wired.feedManager.start();
+          },
+        },
+        {
           name: "ltpFeed",
           run: () => {
-            if (!angelSessionRepo.get(wired.db)) return;
-            const subs = enabledSubscriptions(wired.db, resolver);
+            // R3a — only TODAY's session: an earlier day's row carries dead tokens (audit R09-B).
+            if (!wired.sessionManager.isValidToday()) return;
+            const subs = feedSubscriptions(wired.db, resolver);
             if (subs.length > 0) {
               wired.connectLtpFeed(subs).catch((e) => log.warn("boot_ltp_feed_failed", { message: safeMsg(e) }));
             }
@@ -229,7 +302,7 @@ await listenFirstBoot({
         {
           name: "orderUpdates",
           run: () => {
-            if (config.useOrderPoller || !angelSessionRepo.get(wired.db)) return;
+            if (config.useOrderPoller || !wired.sessionManager.isValidToday()) return;
             wired.startOrderUpdates().catch((e) => log.warn("boot_order_updates_failed", { message: safeMsg(e) }));
           },
         },

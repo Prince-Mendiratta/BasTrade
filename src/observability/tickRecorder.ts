@@ -25,6 +25,7 @@
 //    "exch_ts_ms":1764475200000,"seq":123,"ltq":65,"atp":26100.5,"vol":4242,"oi":15000000}
 // ltq/atp/vol need Quote or SnapQuote mode; oi needs SnapQuote.
 
+import { istDate, nseCalendar } from "../util/calendar.ts";
 import WebSocket from "ws";
 import { instrumentKey, parseMarketTick, type MarketTick } from "../broker/wsTick.ts";
 import type { AngelSession } from "../store/repositories.ts";
@@ -56,11 +57,14 @@ export function parseRecordingWindow(s: string): RecordingWindow {
   return { start: a, end: b };
 }
 
-/** True on an IST weekday with start <= HH:MM < end. */
-export function isInRecordingWindow(now: Date, w: RecordingWindow): boolean {
+/** True on an NSE trading day (the shared calendar: weekends + holidays closed) with start <= HH:MM < end. */
+export function isInRecordingWindow(
+  now: Date,
+  w: RecordingWindow,
+  isTradingDay: (istDate: string) => boolean = (d) => nseCalendar().isTradingDay(d),
+): boolean {
+  if (!isTradingDay(istDate(now))) return false;
   const ist = new Date(now.getTime() + IST_OFFSET_MS);
-  const dow = ist.getUTCDay();
-  if (dow === 0 || dow === 6) return false;
   const hhmm = ist.toISOString().slice(11, 16);
   return hhmm >= w.start && hhmm < w.end;
 }

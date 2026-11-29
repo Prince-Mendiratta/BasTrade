@@ -25,6 +25,12 @@ import { redactTokens } from "../util/redact.ts";
 
 export interface SessionDeps {
   db: Database;
+  /**
+   * Wave 2 R3a — when present, the login goes through the SessionManager (single-flight with any
+   * automatic re-mint, persisted + stamped there, and hot-swapped into the feeds). Absent → the v1
+   * direct login + persist below.
+   */
+  mint?: () => Promise<AngelSession>;
   rest: SmartApiRest;
   /** Returns the current 6-digit TOTP. Production wires this to totp(config secret). */
   totpProvider: () => string;
@@ -56,13 +62,15 @@ export async function handleSession(deps: SessionDeps): Promise<Response> {
   const { db, rest, totpProvider, credentials } = deps;
   let session: AngelSession;
   try {
-    session = await generateSession(rest, credentials.clientCode, credentials.mpin, totpProvider());
+    session = deps.mint
+      ? await deps.mint()
+      : await generateSession(rest, credentials.clientCode, credentials.mpin, totpProvider());
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     auditRepo.append(db, "error", null, null, `session_failed: ${message}`);
     return Response.json({ ok: false, error: message }, { status: 502 });
   }
-  angelSessionRepo.set(db, session);
+  if (!deps.mint) angelSessionRepo.set(db, session);
   auditRepo.append(db, "order", null, "SESSION", null);
 
   // G.1 — auto-connect the LTP feed (best-effort, non-blocking).

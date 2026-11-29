@@ -25,6 +25,7 @@ import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
 import { RejectTally } from "./rejectTally.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo } from "../store/repositories.ts";
+import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
 import { handleReportsApi } from "./reports.ts";
@@ -51,6 +52,8 @@ export type { LiveReadiness };
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 
 export interface AppDeps {
+  /** R3b — the NSE calendar's trading-day test for the alert worker (absent = no calendar gate). */
+  isTradingDay?: (istDate: string) => boolean;
   broker: Broker;
   db: Database;
   /**
@@ -66,6 +69,10 @@ export interface AppDeps {
   sessionRest?: SmartApiRest;
   totpProvider?: () => string;
   sessionCredentials?: { clientCode: string; mpin: string };
+  /** R3a review M1 — wait (bounded) for a usable session: protective legs rejected by a dead token re-place once. */
+  awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>;
+  /** Wave 2 R3a — the SessionManager's mint (POST /api/session goes through it when present). */
+  sessionMint?: () => Promise<AngelSession>;
   /**
    * Dashboard auth (Task 1.9). The password the operator logs in with + the HMAC key that
    * signs the session cookie. Defaults to config (env) so production wires it automatically;
@@ -102,7 +109,7 @@ export interface AppDeps {
    * the broker saw today (a same-day DB restore would otherwise re-use tags). LIVE entries are
    * refused (503) until it does. Omitted → no gate (tests, paper-only).
    */
-  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  ensureLiveEntriesReady?: (symbol?: string) => Promise<LiveReadiness>;
   /**
    * R1 re-verify N1(a) — `required` (LIVE_REQUIRES_ORDERTAG_ECHO, production default on) and
    * `verified` (ORDERTAG_ECHO_VERIFIED): while required and not verified, LIVE entries are skipped
@@ -124,6 +131,10 @@ export interface AppDeps {
     maxAlertAgeS?: number;
     holdRetryMs?: number;
     ltpWarmupMs?: number;
+    /** R3a — hold a LIVE alert with no fresh LTP instead of skipping it (see AlertWorkerDeps). */
+    holdLiveOnMissingLtp?: boolean;
+    /** R3a review — re-queue an entry rejected at the gateway for its token, once (see AlertWorkerDeps). */
+    authRequeueEntry?: boolean;
     /** Body-size cap (default config.webhookMaxBodyBytes = 16 KB). */
     maxBodyBytes?: number;
   };
@@ -292,6 +303,7 @@ export function createApp(deps: AppDeps): App {
   const orderManager = new OrderManager(broker, db, now, undefined, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
+    ...(deps.awaitSessionUsable ? { awaitSessionUsable: deps.awaitSessionUsable } : {}),
   });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
@@ -309,7 +321,10 @@ export function createApp(deps: AppDeps): App {
     maxAlertAgeS: deps.inbox?.maxAlertAgeS ?? config.maxAlertAgeS,
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
+    ...(deps.inbox?.holdLiveOnMissingLtp ? { holdLiveOnMissingLtp: true } : {}),
+    ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
+    ...(deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);
@@ -547,6 +562,7 @@ export function createApp(deps: AppDeps): App {
           rest: deps.sessionRest,
           totpProvider: deps.totpProvider,
           credentials: deps.sessionCredentials,
+          ...(deps.sessionMint ? { mint: deps.sessionMint } : {}),
           connectLtpFeed: deps.connectLtpFeed,
           enabledSubscriptions: deps.enabledSubscriptions,
           startOrderUpdates: deps.startOrderUpdates,

@@ -72,9 +72,10 @@ describe("F1 — spot + basis days: one price series for fill, exits and band", 
 });
 
 describe("N1 — built-in NSE holiday calendar", () => {
-  it("2026 has the 15 weekday holidays of NSE's 2026 circular", () => {
+  it("2026 has the 15 weekday holidays of NSE's 2026 circular + 15 Jan (declared later; R3b, NSE holiday master)", () => {
     const y2026 = NSE_TRADING_HOLIDAYS.filter((d) => d.startsWith("2026-"));
-    expect(y2026).toHaveLength(15);
+    expect(y2026).toHaveLength(16);
+    expect(y2026).toContain("2026-01-15"); // Municipal Corporation Election - Maharashtra
     expect(y2026).toContain("2026-11-24"); // Guru Nanak Jayanti
     expect(y2026).toContain("2026-12-25");
   });

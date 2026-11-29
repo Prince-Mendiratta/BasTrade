@@ -150,3 +150,10 @@ describe("fieldPaths", () => {
     expect(fieldPaths(null)).toEqual([]);
   });
 });
+
+describe("isCanaryWindow — the NSE calendar (R3a/R3b cleanup)", () => {
+  it("closed on a weekday NSE holiday (Christmas 2026, a Friday)", () => {
+    expect(isCanaryWindow(new Date("2026-12-25T11:00:00+05:30"))).toBe(false);
+    expect(isCanaryWindow(new Date("2026-12-24T11:00:00+05:30"))).toBe(true);
+  });
+});

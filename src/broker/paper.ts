@@ -33,7 +33,12 @@
 // tick rounding is a live-exchange constraint applied by AngelBroker.
 //
 // ── EOD square-off ──────────────────────────────────────────────────────────────────────
-// runEodSquareOff(now) is called by the reconciler loop (Task I.4 wiring); when the wall
+// Wave 2 R3b — NO LONGER WIRED. Paper MIS is squared off by the same watchdog as live
+// (src/execution/squareOff.ts) at settings.squareOffTime: its protective orders are CANCELLED and a
+// tagged MARKET exit fills on the next tick, booked 'eod' (R25: the old force-fill below could
+// book a paper stop-loss, with a lockout). runEodSquareOff is kept only for its legacy unit tests.
+//
+// (Legacy) runEodSquareOff(now) was called by the reconciler loop (Task I.4 wiring); when the wall
 // clock is at or past settings.trading_end, every still-open paper MIS order is force-filled
 // at the current LTP (no slippage applied — EOD is at LTP for parity with Angel's MIS auto-
 // square-off). The fill emits OrderUpdate FILLED tagged exitReason='eod', so OrderManager
@@ -258,7 +263,7 @@ export class PaperBroker implements Broker {
       .listAll(this.db)
       .filter((o) => o.status === "complete")
       .map((o) => {
-        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty, product: o.product as Product };
         if (o.fillPrice !== null) t.price = o.fillPrice;
         if (o.ordertag !== null) t.ordertag = o.ordertag;
         return t;
@@ -368,6 +373,7 @@ export class PaperBroker implements Broker {
    * the position via the protective-fill handler as an EOD exit (no lockout). For a SHORT the
    * force-filled orders are its protective BUYs: the end-of-day buy-back.
    */
+  /** @deprecated R3b — unwired; the SquareOffWatchdog squares paper MIS off (see the header). */
   async runEodSquareOff(now: Date): Promise<void> {
     if (!this.isAtOrPastEod(now)) return;
     const open = paperOrdersRepo.listOpen(this.db);

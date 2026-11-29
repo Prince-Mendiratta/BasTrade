@@ -8,6 +8,11 @@
 //                                     "drop" (accept, then break the response body → NETWORK)
 //   onPlaced(cb)                    — called after an order is accepted, BEFORE the response is
 //                                     sent (to push a fill ahead of the REST response, K7)
+// R3a session controls (all off by default, so the R1/R2 drills are unchanged):
+//   loginByPassword                 — mints "mock-jwt-<n>" / "mock-feed-<n>" (logins counts them)
+//   checkAuth = true                — an authed call whose Bearer is not the CURRENT jwt → AG8001
+//   expireSession()                 — the current jwt stops being accepted (a mid-day expiry)
+//   failNextLogins(n, kind)         — the next n logins fail (transient AB1004, or bad credentials)
 
 export interface MockOrder {
   orderid: string;
@@ -52,6 +57,18 @@ export class MockSmartApi {
   private cancelFailures = 0;
   private rejectPlace: ((body: Record<string, unknown>) => boolean) | null = null;
   private cancelHook: ((o: MockOrder) => void) | null = null;
+  // R3a — session controls.
+  logins = 0;
+  checkAuth = false;
+  currentJwt: string | null = null;
+  readonly authRejects: string[] = [];
+  private loginFailures = 0;
+  private loginFailureKind: "transient" | "credentials" = "transient";
+  /** R3b review H1 — cancels Angel only ACKNOWLEDGES: the order stays working ("cancel pending"). */
+  private cancelPendingFor: ((o: MockOrder) => boolean) | null = null;
+  readonly pendingCancels = new Set<string>();
+  /** R3b nit N2 — an order-book outage: getOrderBook answers HTTP 503 while true. */
+  bookDown = false;
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -86,9 +103,38 @@ export class MockSmartApi {
     this.rejectPlace = fn;
   }
 
+  /**
+   * R3b review H1 — from now on a cancel of an order matching `fn` is ACKNOWLEDGED (status:true)
+   * but NOT applied: the book shows it "cancel pending" (still working — it can still fill) until
+   * applyPendingCancels(). null clears the mode.
+   */
+  cancelPending(fn: ((o: MockOrder) => boolean) | null): void {
+    this.cancelPendingFor = fn;
+  }
+
+  /** The exchange finally processes the acknowledged cancels (an order that filled meanwhile stays filled). */
+  applyPendingCancels(): void {
+    for (const id of this.pendingCancels) {
+      const o = this.get(id);
+      if (o.status === "open") o.status = "cancelled";
+    }
+    this.pendingCancels.clear();
+  }
+
   /** Called on a cancel, BEFORE it is applied (e.g. to let the order part-fill first: a race). */
   onCancel(cb: ((o: MockOrder) => void) | null): void {
     this.cancelHook = cb;
+  }
+
+  /** R3a — the current session's jwt is no longer accepted (until the next login). */
+  expireSession(): void {
+    this.currentJwt = "__expired__";
+  }
+
+  /** The next n logins fail: "transient" (AB1004, retryable) or "credentials" (an invalid TOTP). */
+  failNextLogins(n: number, kind: "transient" | "credentials" = "transient"): void {
+    this.loginFailures = n;
+    this.loginFailureKind = kind;
   }
 
   faultNextPlace(kind: "slow" | "drop", delayMs = 500): void {
@@ -129,6 +175,21 @@ export class MockSmartApi {
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     this.hits.push({ path, body });
     const name = path.slice(path.lastIndexOf("/") + 1);
+    if (name === "loginByPassword") {
+      if (this.loginFailures > 0) {
+        this.loginFailures -= 1;
+        return this.loginFailureKind === "credentials"
+          ? Response.json({ status: false, message: "Invalid totp", errorcode: "AB1050", data: null })
+          : Response.json({ status: false, message: "Something Went Wrong, Please Try After Sometime", errorcode: "AB1004", data: null });
+      }
+      this.logins += 1;
+      this.currentJwt = `mock-jwt-${this.logins}`;
+      return ok({ jwtToken: this.currentJwt, refreshToken: "r", feedToken: `mock-feed-${this.logins}` });
+    }
+    if (this.checkAuth && req.headers.get("authorization") !== `Bearer ${this.currentJwt}`) {
+      this.authRejects.push(path);
+      return Response.json({ status: false, message: "Invalid Token", errorcode: "AG8001", data: null });
+    }
     switch (name) {
       case "placeOrder":
         return this.place(body);
@@ -148,13 +209,20 @@ export class MockSmartApi {
         const o = this.orders.find((x) => x.orderid === String(body.orderid));
         if (o && this.cancelHook) this.cancelHook(o);
         if (!o || o.status !== "open") return Response.json({ status: false, message: "not open", errorcode: "AB4009", data: null });
+        if (this.cancelPendingFor && this.cancelPendingFor(o)) {
+          this.pendingCancels.add(o.orderid); // ack only: the exchange has not cancelled it yet
+          return ok({ orderid: o.orderid });
+        }
         o.status = "cancelled";
         return ok({ orderid: o.orderid });
       }
       case "getOrderBook":
+        if (this.bookDown) return new Response("order book unavailable", { status: 503 });
         return ok(
           this.orders.map((o) => ({
-            orderid: o.orderid, ordertag: o.ordertag, orderstatus: o.status, status: o.status,
+            orderid: o.orderid, ordertag: o.ordertag,
+            orderstatus: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
+            status: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
             transactiontype: o.transactiontype, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
             symboltoken: o.symboltoken, exchange: o.exchange, quantity: String(o.quantity),
             filledshares: String(o.filled), averageprice: o.avg, triggerprice: o.triggerprice, price: o.price,

@@ -55,6 +55,8 @@ import { runWithTrace } from "../observability/traceContext.ts";
 import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
+import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
+import { squareOffWindow } from "./eodTimes.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -310,8 +312,8 @@ export class PositionSupervisor {
           continue;
         }
         const pos = positionsRepo.getById(this.db, id)!;
-        const held = heldQty(s, pos.symbol, pos.side, null);
-        const explained = this.openQty(s.lane, pos.symbol, pos.side, id);
+        const held = heldQty(s, pos.symbol, pos.side, null, pos.product);
+        const explained = this.openQty(s.lane, pos.symbol, pos.side, id, pos.product);
         if (held > explained) {
           this.alert("P1", "entry_unknown_evidence", { positionId: id, ordertag: intent.ordertag, held, explained });
           continue;
@@ -344,7 +346,7 @@ export class PositionSupervisor {
         if (o && filled > 0) {
           if (!this.canAct(s)) {
             // H3 — read-only outside the trading window; a held, unprotected fill still re-pages.
-            if (s.net !== null && heldQty(s, pos.symbol, pos.side, null) - this.openQty(s.lane, pos.symbol, pos.side, id) >= filled) {
+            if (s.net !== null && heldQty(s, pos.symbol, pos.side, null, pos.product) - this.openQty(s.lane, pos.symbol, pos.side, id, pos.product) >= filled) {
               await this.nakedDeadline(id, s, false, filled);
             }
             continue;
@@ -359,7 +361,7 @@ export class PositionSupervisor {
             this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
           } else if (positionsRepo.getById(this.db, id)!.status === "pending" && s.net !== null) {
             // Filled, the broker holds it, and still no stop (held / unresolvable): the deadline.
-            const held = heldQty(s, pos.symbol, pos.side, null) - this.openQty(s.lane, pos.symbol, pos.side, id);
+            const held = heldQty(s, pos.symbol, pos.side, null, pos.product) - this.openQty(s.lane, pos.symbol, pos.side, id, pos.product);
             if (held >= filled) await this.nakedDeadline(id, s, false, filled);
           }
           continue;
@@ -367,7 +369,7 @@ export class PositionSupervisor {
         if (o && o.status === "open") continue; // still working: the fill may yet arrive
         // Cancelled/rejected with nothing filled → unfilled. Vanished → manual (as before), unless
         // the broker shows quantity nobody explains (then it is not ours to close).
-        if (!o && s.net !== null && heldQty(s, pos.symbol, pos.side, null) > this.openQty(s.lane, pos.symbol, pos.side, id)) {
+        if (!o && s.net !== null && heldQty(s, pos.symbol, pos.side, null, pos.product) > this.openQty(s.lane, pos.symbol, pos.side, id, pos.product)) {
           this.alert("P1", "pending_entry_missing_but_held", { positionId: id, entryOrderId: entryId });
           continue;
         }
@@ -395,7 +397,11 @@ export class PositionSupervisor {
 
   private async openRows(s: Snapshot): Promise<void> {
     const settings = settingsRepo.get(this.db);
-    const afterClose = istHHMM(this.now()) >= settings.tradingEnd;
+    const hhmm = istHHMM(this.now());
+    // R3b — a flat MIS row after OUR square-off time (or tradingEnd, if earlier) was squared off
+    // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd).
+    const afterClose = (p: PositionRecord): boolean =>
+      hhmm >= (p.product === "MIS" ? minHHMM(squareOffWindow(p.instrument?.kind === "FUT" ? "FUT" : "EQ", settings).at, settings.tradingEnd) : settings.tradingEnd);
     const ids = this.db
       .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
       .all(s.lane)
@@ -422,6 +428,23 @@ export class PositionSupervisor {
         }
         if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
 
+        // R3b — our end-of-day square-off executed while nobody listened: record it (books 'eod').
+        for (const q of ordersRepo.listForPosition(this.db, id)) {
+          if (q.role !== "Q" || !q.brokerOrderId) continue;
+          const o = s.byId.get(q.brokerOrderId);
+          if (!o) continue;
+          const filled = o.status === "complete" ? (o.filledQty ?? q.qty) : (o.filledQty ?? 0);
+          if (filled > q.filledQty || (o.status !== "open" && q.state === "placed")) {
+            await this.mgr.recordSquareOffFill(id, q.id, filled, o.avgPrice ?? null, o.status !== "open");
+            this.touched.add(id);
+          }
+        }
+        if (positionsRepo.getById(this.db, id)!.status !== "open") {
+          this.report.booked += 1;
+          this.traced(id, { kind: "missed_squareoff_booked" });
+          continue;
+        }
+
         if (s.net === null) {
           this.alertOnce(`positions_unreadable_skip:${s.lane}:${this.today()}`, "P1", "positions_unreadable_skip", { lane: s.lane });
           continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
@@ -435,11 +458,16 @@ export class PositionSupervisor {
         const now = positionsRepo.getById(this.db, id)!;
         const expected = this.mgr.heldQty(now); // C2 — from the DB leg fills
         const brokerHeld = heldQty(s, pos.symbol, pos.side, pos);
-        const attributable = brokerHeld - this.openQty(s.lane, pos.symbol, pos.side, id);
+        const attributable = brokerHeld - this.openQty(s.lane, pos.symbol, pos.side, id, pos.product);
 
         if (attributable >= expected) {
           // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
+          // R3b — being squared off (its legs cancelled on purpose, its exit working or about to be
+          // sent): the watchdog owns it. No re-arm, no naked deadline — it pages its own P1s.
+          // R3b review M1 — only while it is protected (a stop, or an exit in flight); a squaring
+          // row with neither is naked and is handled below like any other held row.
+          if (this.mgr.squareOffOwnsProtection(id, s.byId)) continue;
           if (!this.canAct(s)) {
             // H3 — read-only outside the trading window; a naked hold still re-pages.
             const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");
@@ -448,7 +476,7 @@ export class PositionSupervisor {
           }
           // M2 / N3 — the trader has manual EXPOSURE in this symbol today (untracked trades netting
           // to non-zero): never place legs against their shares. A round trip (net 0) is no reason.
-          const manualNet = this.untrackedNet(s, pos.symbol);
+          const manualNet = this.untrackedNet(s, pos.symbol, pos.product);
           if (manualNet !== 0) {
             this.alertOnce(`mixed_account_hold:${id}:${this.today()}`, "P1", "mixed_account_hold", { positionId: id, symbol: pos.symbol, manualNet });
             continue;
@@ -504,12 +532,12 @@ export class PositionSupervisor {
         // NAKED_MAX_MS. (The blind ~5-min cancel below is only for an unreadable / ambiguous book.)
         if (s.tradesReadable && expected > 0) {
           const sign = pos.side === "SHORT" ? -1 : 1;
-          const tradeHeld = sign * this.tradeNet(s, pos.symbol) - this.openQty(s.lane, pos.symbol, pos.side, id);
+          const tradeHeld = sign * this.tradeNet(s, pos.symbol, pos.product) - this.openQty(s.lane, pos.symbol, pos.side, id, pos.product);
           if (tradeHeld >= expected) {
             const forMs = s.at.getTime() - Date.parse(firstSeen);
             const bucket = Math.floor(forMs / this.nakedMaxMs);
             this.alertOnce(`position_book_contradicted:${id}:${firstSeen}:${bucket}`, "P1", "position_book_contradicted", {
-              positionId: id, symbol: pos.symbol, expected, tradeHeld, positionNet: this.positionNet(s, pos.symbol), forMs,
+              positionId: id, symbol: pos.symbol, expected, tradeHeld, positionNet: this.positionNet(s, pos.symbol, pos.product), forMs,
             });
             continue;
           }
@@ -518,7 +546,8 @@ export class PositionSupervisor {
         const exitTrade = this.exitPriceFromTrades(s, now);
         // N2 — the trade book's NET (ours + untracked, today) agreeing with the net position book
         // also proves the flat.
-        const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol) === this.positionNet(s, pos.symbol);
+        // R3b review L4 — a trade of UNKNOWN product never proves our exit (strict here).
+        const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol, pos.product, true) === this.positionNet(s, pos.symbol, pos.product);
         if (legsWorking && exitTrade === null && !netAgrees) {
           if (s.at.getTime() - Date.parse(firstSeen) >= this.flatMaxMs && this.canAct(s)) {
             // Still uncorroborated after ~5 min: cancel our legs anyway (a SELL stop on a flat
@@ -532,12 +561,21 @@ export class PositionSupervisor {
           continue;
         }
         const exitPrice = exitTrade ?? this.untrackedExitVwap(s, now);
-        const reason = afterClose ? "eod" : "manual";
+        // R3b review L1 — an MIS row opened on an EARLIER IST day and flat now was squared off by
+        // Angel's RMS while we were down: 'eod' (its price is in yesterday's trade book — P1).
+        const overnight = pos.product === "MIS" && !!pos.openedAt && istDate(new Date(pos.openedAt)) < this.today();
+        const reason = afterClose(pos) || overnight ? "eod" : "manual";
         // Outside the trading window nothing is sent: a row whose legs are all gone may still be
         // closed (a book entry only); one with working legs waits for the window.
         if (!this.canAct(s) && legsWorking) continue;
         if (await this.mgr.bookExternalExit(id, { price: exitPrice, reason, cancelLegs: this.canAct(s) })) {
           this.report.closed += 1;
+          if (overnight) {
+            this.alertOnce(`mis_overnight_eod:${id}`, "P1", "mis_overnight_eod_unpriced", {
+              positionId: id, symbol: pos.symbol, openedAt: pos.openedAt, exitPrice,
+              check: "Angel squared this MIS position off on an earlier day (we were down): check its price in that day's contract note",
+            });
+          }
           this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
             auditRepo.append(
               this.db,
@@ -577,27 +615,27 @@ export class PositionSupervisor {
     return touched.some((t) => Date.parse(t) > cutoff);
   }
 
-  /** N3 — the signed net (BUY − SELL) of today's untracked executions in `symbol`. */
-  private untrackedNet(s: Snapshot, symbol: string): number {
-    return this.untrackedTrades(s, symbol).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
+  /** N3 — the signed net (BUY − SELL) of today's untracked executions in `symbol` (+ product, R3b). */
+  private untrackedNet(s: Snapshot, symbol: string, product?: Product): number {
+    return this.untrackedTrades(s, symbol, product).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
   }
 
-  /** N2 — the signed net of ALL of today's executions in `symbol` (ours + untracked). */
-  private tradeNet(s: Snapshot, symbol: string): number {
-    return s.trades.filter((t) => t.symbol === symbol).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
+  /** N2 — the signed net of ALL of today's executions in `symbol` (ours + untracked; + product, R3b). */
+  private tradeNet(s: Snapshot, symbol: string, product?: Product, strict = false): number {
+    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product, strict)).reduce((n, t) => n + (t.side === "BUY" ? t.qty : -t.qty), 0);
   }
 
-  /** N2 — the signed net the position book shows for `symbol` today (longs − shorts). */
-  private positionNet(s: Snapshot, symbol: string): number {
+  /** N2 — the signed net the position book shows for `symbol` today (longs − shorts; + product, R3b). */
+  private positionNet(s: Snapshot, symbol: string, product?: Product): number {
     return (s.net ?? [])
-      .filter((p) => p.symbol === symbol && !p.holdingSale)
+      .filter((p) => p.symbol === symbol && !p.holdingSale && (product === undefined || p.product === product))
       .reduce((n, p) => n + (p.side === "SHORT" ? -p.qty : p.qty), 0);
   }
 
   /** The VWAP of today's untracked exit-side executions (any qty), for the P&L of a manual exit. */
   private untrackedExitVwap(s: Snapshot, pos: PositionRecord): number | null {
     const side = exitOrderSide(pos.side);
-    const c = this.untrackedTrades(s, pos.symbol).filter((t) => t.side === side && t.price !== undefined);
+    const c = this.untrackedTrades(s, pos.symbol, pos.product, true).filter((t) => t.side === side && t.price !== undefined);
     const q = c.reduce((n, t) => n + t.qty, 0);
     return q > 0 ? c.reduce((v, t) => v + t.qty * t.price!, 0) / q : null;
   }
@@ -630,10 +668,13 @@ export class PositionSupervisor {
     this.report.flattened += 1;
   }
 
-  /** M2 — today's executions in `symbol` that are not ours (no tracked id, no tag of ours). */
-  private untrackedTrades(s: Snapshot, symbol: string): BrokerTrade[] {
+  /**
+   * M2 — today's executions in `symbol` that are not ours (no tracked id, no tag of ours). R3b —
+   * with `product`, only that product's (a trade of unknown product still counts: conservative).
+   */
+  private untrackedTrades(s: Snapshot, symbol: string, product?: Product, strict = false): BrokerTrade[] {
     const tracked = this.trackedOrderIds();
-    return s.trades.filter((t) => t.symbol === symbol && !tracked.has(t.orderId) && !isOurTag(t.ordertag));
+    return s.trades.filter((t) => t.symbol === symbol && sameProduct(t.product, product, strict) && !tracked.has(t.orderId) && !isOurTag(t.ordertag));
   }
 
   /** The VWAP of untracked exit-side trades that add up to the position's quantity, else null. */
@@ -641,7 +682,7 @@ export class PositionSupervisor {
     const side = exitOrderSide(pos.side);
     const tracked = this.trackedOrderIds();
     const cands = s.trades.filter(
-      (t) => t.symbol === pos.symbol && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
+      (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product, true) && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
     );
     const qty = cands.reduce((n, t) => n + t.qty, 0);
     if (qty !== this.mgr.heldQty(pos) || qty === 0) return null;
@@ -681,7 +722,7 @@ export class PositionSupervisor {
         const f = ordersRepo.latestForRole(this.db, id, "F");
         const tagged = f ? s.trades.filter((t) => t.ordertag === f.ordertag && t.price !== undefined) : [];
         const manual = s.trades.filter(
-          (t) => t.symbol === pos.symbol && t.side === exitSide && t.qty === this.mgr.heldQty(pos) && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
+          (t) => t.symbol === pos.symbol && sameProduct(t.product, pos.product, true) && t.side === exitSide && t.qty === this.mgr.heldQty(pos) && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
         );
         const legacy = s.book.find(
           (o) => o.side === exitSide && !tracked.has(o.orderId) && o.symbol === pos.symbol && o.qty === this.mgr.heldQty(pos) && o.status === "complete" && !!o.avgPrice,
@@ -1001,7 +1042,7 @@ export class PositionSupervisor {
     const pos = positionsRepo.getById(this.db, intent.positionId);
     if (!pos || (pos.status !== "pending" && pos.status !== "open")) return false;
     if (intent.state === "intent" || intent.state === "unknown") return true; // being resolved
-    if (intent.role === "F") return true; // H2 — our working exit
+    if (intent.role === "F" || intent.role === "Q") return true; // H2 — our working exit (R3b: the square-off too)
     return [this.entryOrderId(pos.id), pos.slOrderId, pos.targetOrderId].includes(o.orderId);
   }
 
@@ -1058,7 +1099,7 @@ export class PositionSupervisor {
    * trader's own re-buy): re-open it and re-arm through the guard. P1 row_reopened_held.
    */
   private async reopenJustClosed(s: Snapshot, g: OrphanPosition, excess: number): Promise<boolean> {
-    if (s.tradesReadable && this.untrackedTrades(s, g.symbol).length > 0) return false;
+    if (s.tradesReadable && this.untrackedTrades(s, g.symbol, g.product).length > 0) return false;
     const since = new Date(s.at.getTime() - REOPEN_WINDOW_MS).toISOString();
     const rows = this.db
       .query<{ id: number }, [string, string, string, string, string]>(
@@ -1126,14 +1167,16 @@ export class PositionSupervisor {
     this.alert("P1", "supervisor_row_error", { positionId, message: errMsg(e) });
   }
 
-  /** Quantity our OPEN rows hold on symbol + side in the lane, excluding one row. */
-  private openQty(lane: PositionMode, symbol: string, side: PositionSide, excludeId: number): number {
+  /** Quantity our OPEN rows hold on symbol + side (+ product, R3b) in the lane, excluding one row. */
+  private openQty(lane: PositionMode, symbol: string, side: PositionSide, excludeId: number, product?: Product): number {
+    const byProduct = product !== undefined ? " AND p.product = ?" : "";
+    const args: (string | number)[] = [symbol, side, lane, excludeId, ...(product !== undefined ? [product] : [])];
     return (
       this.db
-        .query<{ n: number | null }, [string, string, string, number]>(
-          `SELECT SUM(${HELD_SQL}) AS n FROM positions p WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?`,
+        .query<{ n: number | null }, (string | number)[]>(
+          `SELECT SUM(${HELD_SQL}) AS n FROM positions p WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?${byProduct}`,
         )
-        .get(symbol, side, lane, excludeId)?.n ?? 0
+        .get(...args)?.n ?? 0
     );
   }
 
@@ -1207,8 +1250,9 @@ export class PositionSupervisor {
     else audit();
   }
 
+  /** R24 — the IST trading date (never the UTC one: 00:00–05:30 IST is already today). */
   private today(): string {
-    return this.now().toISOString().slice(0, 10);
+    return istDate(this.now());
   }
 }
 
@@ -1217,15 +1261,29 @@ export class PositionSupervisor {
  * delivery holdings minus today's holdings sales. `pos` (a CNC row from an earlier day with no
  * holdings API) → Infinity: it cannot be proven gone, so it is never closed.
  */
-function heldQty(s: Snapshot, symbol: string, side: PositionSide, pos: PositionRecord | null): number {
+function heldQty(s: Snapshot, symbol: string, side: PositionSide, pos: PositionRecord | null, product?: Product): number {
+  // R3b — only the row's PRODUCT counts: the trader's own CNC shares are not our MIS position.
+  const prod = pos?.product ?? product;
   const net = (s.net ?? [])
-    .filter((p) => p.symbol === symbol && !p.holdingSale && (p.side ?? "LONG") === side)
+    .filter((p) => p.symbol === symbol && !p.holdingSale && (p.side ?? "LONG") === side && (prod === undefined || p.product === prod))
     .reduce((n, p) => n + p.qty, 0);
   if (side !== "LONG" || pos === null || pos.product !== "CNC") return net;
   if (s.holdings === null) return Number.POSITIVE_INFINITY;
   const held = s.holdings.filter((h) => h.symbol === symbol).reduce((n, h) => n + h.qty, 0);
   const sold = (s.net ?? []).filter((p) => p.symbol === symbol && p.holdingSale).reduce((n, p) => n + p.qty, 0);
   return net + held - sold;
+}
+
+/**
+ * R3b — a trade of product `t` may belong to a row of product `want`. Lenient (default): an
+ * unknown trade product matches — right for BLOCKING (N3) and for holding on a contradiction (G1).
+ * Strict (R3b review L4): an unknown trade product does NOT match — for CORROBORATING a flat and
+ * for PRICING an exit, where an unknown trade must never count as ours.
+ */
+function sameProduct(t: Product | undefined, want: Product | undefined, strict = false): boolean {
+  if (want === undefined) return true;
+  if (t === undefined) return !strict;
+  return t === want;
 }
 
 function isOurTag(tag: string | undefined): boolean {
@@ -1237,25 +1295,15 @@ function vwap(trades: readonly BrokerTrade[]): number {
   return trades.reduce((v, t) => v + t.qty * (t.price ?? 0), 0) / q;
 }
 
-function istDate(d: Date): string {
-  return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
-}
-
-/** R1 review (part 1, H3) — Mon–Fri 09:15–15:30 IST (no holiday calendar: inject one). */
-export function defaultTradingWindow(now: Date): boolean {
-  const ist = new Date(now.getTime() + IST_OFFSET_MS);
-  const day = ist.getUTCDay();
-  const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return day >= 1 && day <= 5 && m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
-}
 
 /**
- * R1 re-verify addendum — the trading window minus NSE holidays (IST `YYYY-MM-DD`, e.g. from
- * NSE_HOLIDAYS). On a holiday the supervisor is read-only. The full exchange calendar is R3.
+ * R3b — the trading window from THE NSE calendar (src/util/calendar.ts: the built-in NSE list +
+ * NSE_HOLIDAYS), plus any `extraHolidays`. On a holiday (and on a read-only special session) the
+ * supervisor is read-only.
  */
-export function makeTradingWindow(holidays: readonly string[]): (now: Date) => boolean {
-  const off = new Set(holidays);
-  return (now) => defaultTradingWindow(now) && !off.has(new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10));
+export function makeTradingWindow(extraHolidays: readonly string[] = [], calendar: TradingCalendar = nseCalendar()): (now: Date) => boolean {
+  const off = new Set(extraHolidays);
+  return (now) => calendar.inMarketHours(now) && !off.has(istDate(now));
 }
 
 /**

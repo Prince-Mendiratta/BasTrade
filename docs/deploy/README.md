@@ -217,8 +217,9 @@ statement. A row whose flatten is in an earlier day's book is audited once
 - **One missed read is never proof:** a stop missing from one order-book snapshot is re-armed only
   if it is missing again on the next pass (or its id shows a terminal status; legs from an earlier
   day are known expired).
-- **No order placement outside 09:15–15:30 IST** (Mon–Fri, minus `NSE_HOLIDAYS`; a custom calendar can be
-  injected via `inTradingWindow`). A failed flatten never closes a row the broker still holds.
+- **No order placement outside 09:15–15:30 IST on an NSE trading day** (R3b: the built-in NSE
+  calendar, `src/util/calendar.ts`, plus `NSE_HOLIDAYS`; a custom window can be injected via
+  `inTradingWindow`). A failed flatten never closes a row the broker still holds.
 - **Same-day DB restore:** live entries wait (503 `tag_sequence_unverified`) until today's order
   and trade books were read and the positions sequence moved past every ordertag seen.
 - **Partly filled entry + failed stop:** the entry is cancelled first and the final filled qty is
@@ -318,9 +319,23 @@ statement. A row whose flatten is in an earlier day's book is audited once
   lost. Since R2 it is accepted into the inbox and **held** until live entries are ready, or until
   it goes stale. A missing / yesterday's session still raises P1 `live_refused_session_stale`
   (once a day) — log in (`POST /api/session`) before 09:15 IST.
-- **NSE holidays:** set `NSE_HOLIDAYS` to comma-separated IST dates (e.g.
-  `NSE_HOLIDAYS=2026-12-25,2027-01-26`; invalid entries are ignored). On those dates the supervisor
-  is read-only, exactly as outside 09:15–15:30 Mon–Fri. The full exchange calendar arrives with R3.
+- **NSE holidays:** since R3b the 2026 list is BUILT IN (verified against NSE's primary sources;
+  see `docs/runbooks/square-off.md`). `NSE_HOLIDAYS` (comma-separated IST dates, e.g.
+  `NSE_HOLIDAYS=2027-03-22`; invalid entries are ignored) merges on top — use it for 2027 until the
+  built-in list is updated (P1 `calendar_coverage_low` fires daily from 30 days before the list
+  runs out, i.e. from 1 Dec 2026). On a holiday the supervisor is read-only and alerts SKIP
+  `outside_hours`.
+
+## End-of-day square-off (Wave 2 R3b)
+
+See `docs/runbooks/square-off.md`. In short: our own watchdog squares off every open MIS position
+(live and paper) at `squareOffTime` (default **15:00**, futures `futSquareOffTime` **15:10**) —
+before Angel's 15:10 equity auto square-off (₹20/order) — and no new entry is accepted after
+`lastEntryTime` (default **14:55**). **These times are the trader's decision.** It runs on every
+supervisor-loop tick and once at boot (the catch-up), and is idempotent across restarts
+(`eod_run`). Pages: `squareoff_missed`, `squareoff_failed`, `squareoff_gave_up`,
+`squareoff_cancel_unproven`, `squareoff_unresolved`, `squareoff_stuck`, `squareoff_no_session`,
+`expiry_contract_open`, `calendar_coverage_low` (P1) and `eod_late` (P2).
 
 ## Durable alert intake (Wave 2 R2)
 
@@ -486,3 +501,129 @@ an alert burst during boot and a SIGTERM mid-processing.
 R2 keeps writing the old `idempotency` table in the same commit, so rolling back to pre-R2 code
 keeps the dedup history. Pre-R2 code ignores `alert_inbox`: rows still `received` at the rollback
 are not replayed by it.
+
+## Session, feeds and the scrip master (Wave 2 R3a)
+
+"Trading day" here is the NSE calendar (`src/util/calendar.ts`: the built-in holiday list, plus
+`NSE_HOLIDAYS` added on top) — the same predicate the alert worker uses (`wired.isTradingDay`). The
+R3b square-off's live lane uses the same session picture: it waits briefly while a re-mint is coming,
+and treats a dead or missing session as not ready (P1 `squareoff_no_session`).
+
+Code: `src/broker/sessionManager.ts`, `src/broker/feedManager.ts`, `src/broker/feed.ts`,
+`src/broker/orderUpdates.ts`, `src/broker/scripMasterRefresh.ts`, `src/broker/authErrors.ts`.
+Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure, a full simulated day).
+
+### The session (SessionManager)
+
+- **A session counts only if it was minted on today's IST date.** An earlier day's row is not used:
+  the REST client sends no JWT with it, and neither socket dials Angel with it.
+- **Generate Session** (`POST /api/session`) goes through the SessionManager. A second press in the
+  day hot-swaps the new tokens into the SAME LTP feed and order-update socket (it used to open a
+  second feed and leave the old one reconnecting with dead tokens).
+- **Re-mint on a session error.** When an authed call fails with a session error code, ONE login
+  runs (concurrent failures share it), the feeds swap tokens, and a retry-safe call (a read or a
+  cancel) is re-sent once. The REST layer never re-sends `placeOrder` / `modifyOrder`; instead:
+  - **an entry** rejected at the gateway for its token (HTTP 401, AG8001/AG8002/AG8003 — it never
+    reached the exchange) is **re-queued once** (`AUTH_REQUEUE_ENTRY`, default on). In one
+    transaction the position stays `failed`, the same inbox row returns to `received` (held
+    `session_reminting`, `auth_requeued=1`), with an audit row and P2 `entry_auth_requeued`. The
+    worker re-decides it from scratch (fresh price, caps, lockout, band; a new position and
+    ordertag), still bounded by `MAX_ALERT_AGE_S` from the ORIGINAL receipt. A second rejection, or
+    AB1010/AB1011, or an ambiguous outcome, is not re-queued;
+  - **a stop / target / flatten** rejected at the gateway for its token (the same 401 /
+    AG8001–AG8003 set; AB1010/AB1011 keep R1's existing path) is re-placed ONCE (attempt bumped)
+    after waiting up to 10 s for the re-mint — a token blip at fill time no longer flattens the
+    trade. Only if that fails does the old path (flatten) run;
+  - alerts arriving while the re-mint runs or is owed are HELD (`session_reminting`), not sent. When
+    no re-mint will happen (re-mint disabled, a daily cap reached, credentials rejected) they are held
+    `session_dead` (and go stale) until a manual Generate Session.
+- **The mint never waits on the sockets.** The persisted session is the mint; the socket hot-swap
+  runs detached. Both sockets have a 10 s handshake timeout. P1 `session_mint_stuck` if one login
+  stays in flight more than 30 s.
+- **Automatic logins are bounded.** At most `SESSION_MINT_MAX_ATTEMPTS_PER_DAY` (default 5)
+  automatic login ATTEMPTS per IST day, auto-mint and re-mint together (P1
+  `session_mint_attempts_exhausted`). A **credential rejection** (AB1000–AB1002, or an invalid
+  TOTP / MPIN / password message) stops them at once: manual only for the day, P1
+  `session_credentials_rejected` (both "Invalid totp" and Angel's "Login Id or password is invalid"
+  word orders are recognised). A successful manual Generate Session clears it. (A changed MPIN
+  or TOTP secret would otherwise hammer Angel's login from our registered IP and risk a block.)
+  Guards against a loop: a token rejected within `SESSION_REMINT_COOLDOWN_MS` of its mint is not
+  re-minted at once (P1 `session_rejected_after_mint`, retried after backoff); at most
+  `SESSION_REMINT_MAX_PER_DAY` re-mints (P1 `session_remint_exhausted`); a failed login backs off
+  (P1 `session_mint_failed`). A re-mint needs a session minted today: with auto-mint off it never
+  creates the day's first session. If Angel ever invalidates our token because someone logged in
+  elsewhere with the same API key, the daily cap stops a ping-pong.
+- **Session error codes** (`src/broker/authErrors.ts`): `AG8001` "Invalid Token", `AG8002` "Token
+  Expired", `AG8003` "Token missing", `AB1010` "AMX Session Expired" and `AB1011` "Client not
+  login" are all DOC-VERIFIED (listed exactly in Angel's official exceptions table); LIVE CAPTURE
+  PENDING — pin the live envelopes from the first capture. HTTP 401 counts; HTTP 403 does NOT
+  (Angel uses 403 for its rate limit).
+- **A rejected socket handshake** (Bun's client reports only "Expected 101 status code", with no
+  HTTP status) twice in a row → one authed REST read checks the session. A session error there
+  re-mints. If the read succeeds, the cause is something else: P1 `feed_handshake_rejected`.
+- **Auto-mint: `AUTO_MINT_SESSION`, default OFF. This is Prince's decision.** When on, the
+  SessionManager logs in at `AUTO_MINT_AT` (08:45 IST) on trading days. It catches up after a late
+  boot and retries with backoff until the close. **It becomes mandatory once any symbol carries a
+  position overnight**, because the 09:15 re-arm needs a session before the open.
+- P1 `no_session` fires once at `NO_SESSION_ALERT_AT` (09:10) on a trading day with no session,
+  whatever the auto-mint flag says.
+- **The capital confirmation is never automatic.** It stays the trader's morning click.
+
+### The sockets (FeedManager)
+
+- One owner of the trading LTP feed and the order-update socket. The tick recorder keeps its own
+  socket.
+- Reconnects use jittered exponential backoff, from 0.5 s up to a 30 s cap.
+- A keepalive runs every 10 s on both sockets: the text `ping` plus a protocol ping. **Half-open
+  detection:** if nothing comes back for 30 s, the socket is reconnected.
+- **The no-tick watchdog** runs in market hours only:
+  - no tick on any subscribed token for `FEED_NO_TICK_RECONNECT_MS` → reconnect + P1 `ltp_no_ticks`.
+    Each forced reconnect that brings no tick doubles the gap before the next (cap 5 min), so a
+    small book in a lull does not reconnect, and kick the supervisor, every window;
+  - an enabled symbol with no tick for `FEED_STALE_ALERT_MS` → P1 `ltp_symbol_stale` (once per
+    episode);
+  - the order-update socket down for `ORDER_UPDATES_DOWN_ALERT_MS` → P1 `order_updates_down`.
+- The enabled symbols — plus every symbol still holding an open or pending position, by its stored
+  contract — are re-read every 5 s, and the feed subscribes or unsubscribes the difference live. A
+  symbol enabled mid-day is priced without a restart; disabling one never drops a held position's
+  price.
+- The price cache is keyed by `exchangeType:token`, so NSE and NFO tokens cannot collide.
+- Every socket RE-connect kicks the supervisor, which catches up fills missed while it was down
+  (K18).
+- `GET /api/metrics` → `health.session`, `health.feeds`. These show:
+  - per-symbol tick age;
+  - reconnect counts;
+  - socket states;
+  - the live-readiness inputs.
+
+### Live-entry readiness (`LIVE_REQUIRES_FEEDS`, default on)
+
+A LIVE entry needs all of the following:
+- a session valid today that is not being re-minted;
+- the order-update socket open (or `ANGEL_USE_ORDER_POLLER=1`);
+- a tick for the symbol within `LIVE_FRESH_TICK_MS`.
+
+Otherwise the alert is **held** (`order_stream_down`, `ltp_unhealthy`, `session_reminting`,
+`session_dead`) and
+retried. It is still bounded by `MAX_ALERT_AGE_S`: an alert that waits too long ends `stale` and is
+never traded. With `HOLD_LIVE_ON_MISSING_LTP` (default on), a live alert with no fresh LTP is also
+held rather than skipped `outside_price_band`. Paper is unchanged.
+
+### The scrip master (daily refresh)
+
+- It refreshes once per IST trading day at `SCRIP_REFRESH_AT` (08:30), and at boot when the cache
+  file is from an earlier IST day. A cache already downloaded today after 08:30 (a mid-morning
+  restart) counts as today's run.
+- The daily run and its retries happen only before 09:15 (parsing the real master blocks the event
+  loop for about 190 ms); the boot catch-up may run at any time.
+- The download is bounded, then validated before anything changes:
+  - it must be a JSON array;
+  - it must contain equity rows, at least 90% of the previous master's equity rows;
+  - it must be at least half the previous row count;
+  - every enabled or held (equity) symbol the master in use resolves must still resolve.
+- If it passes, the file is written atomically (temp file + rename) and the resolver is swapped by
+  one reference. A lookup already in flight finishes on the old resolver.
+- **A failure keeps the old master**, in memory and on disk, with P1 `scrip_master_refresh_failed`
+  (once a day). It is retried every 5 minutes. The resolver is never emptied.
+- Open positions keep their stored contract snapshots (F1), so a refresh never changes an open
+  position's contract.

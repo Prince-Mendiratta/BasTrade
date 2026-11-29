@@ -127,7 +127,8 @@ export interface ReplayResult {
  */
 export function replay(input: ReplayInput): ReplayResult {
   const settings = input.settings;
-  const trailingEndMin = hhmmToMinutes(settings.tradingEnd);
+  // R3b — MIS squares off at squareOffTime, as live (absent = the pre-R3b tradingEnd, 15:15).
+  const trailingEndMin = hhmmToMinutes(settings.squareOffTime ?? settings.tradingEnd);
 
   // Running engine inputs, mutated across signals exactly as the live path's repos would be.
   const openPositions: OpenPosition[] = [];
@@ -378,7 +379,7 @@ function walkToExit(
     const ct = parseTs(c.timestamp);
     // Only candles at/after the entry minute are part of the holding period.
     if (ct.getTime() < entryMs) continue;
-    // Past the session end (15:15 IST) → out of the holding window; stop walking.
+    // Past the square-off time (squareOffTime, else tradingEnd) → out of the holding window.
     if (istMinutesOfDay(ct) > tradingEndMin) break;
 
     lastInSession = c;

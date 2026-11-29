@@ -99,6 +99,10 @@ describe("settingsRepo", () => {
       // paper_total_capital=0. An INSERT that omits them picks up these defaults.
       globalPaperMode: true,
       paperTotalCapital: 0,
+      // R3b — end-of-day defaults (the trader's decision; a proposal).
+      lastEntryTime: "14:55",
+      squareOffTime: "15:00",
+      futSquareOffTime: "15:10",
     });
   });
 

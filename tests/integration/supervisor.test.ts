@@ -157,7 +157,7 @@ describe("R05 — never close a row while the broker still holds the position", 
     const id = await openPosition();
     for (const o of working("stop").concat(working("target"))) broker.setOrderStatus(o.id, "CANCELLED");
     broker.setNetPositions([]);
-    broker.addExternalTrade({ orderId: "manual-1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 });
+    broker.addExternalTrade({ orderId: "manual-1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510, product: "MIS" });
     await supervisor().runOnce(); // first flat sighting
     await supervisor().runOnce(); // second consecutive → closed
     expect(pos(id)).toMatchObject({ status: "closed" });
@@ -169,7 +169,7 @@ describe("R05 — never close a row while the broker still holds the position", 
   it("broker flat but the stop is still working → (corroborated by a manual exit trade) the stop is cancelled, the row closes", async () => {
     const id = await openPosition();
     broker.setNetPositions([]);
-    broker.addExternalTrade({ orderId: "manual-2", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2500 });
+    broker.addExternalTrade({ orderId: "manual-2", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2500, product: "MIS" });
     await supervisor().runOnce();
     await supervisor().runOnce();
     expect(pos(id).status).toBe("closed");
@@ -286,7 +286,7 @@ describe("protect_failed settlement", () => {
     broker.failNextFlatten();
     await broker.markFilled(entryOrderId, 2500);
     unsub();
-    broker.addExternalTrade({ orderId: "manual-sq", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490 });
+    broker.addExternalTrade({ orderId: "manual-sq", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2490, product: "MIS" });
     broker.setNetPositions([]);
     await supervisor().runOnce();
     expect(db.query<{ pnl: number }, []>("SELECT pnl FROM positions").get()!.pnl).toBe(-100);

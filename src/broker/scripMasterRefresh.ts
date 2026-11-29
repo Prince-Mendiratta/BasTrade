@@ -1,0 +1,254 @@
+// Wave 2 R3a — the daily scrip-master refresh (audit 05 R19, §4.4).
+//
+// The resolver used to be built once at boot (the live copy was 14 days old). Now:
+//   • once per IST trading day at/after SCRIP_REFRESH_AT (default 08:30, before the open), and at
+//     boot (the first tick) when the on-disk cache is from an earlier IST day;
+//   • a cache already downloaded today at/after the refresh time (a mid-morning restart) counts as
+//     today's run;
+//   • the download is bounded (timeoutMs) and validated BEFORE anything changes: it must be a JSON
+//     array, contain at least one equity row of the configured exchanges, and be at least
+//     `minFractionOfPrevious` of the previous master's row count (a truncated file is refused);
+//   • on success: the cache is written atomically (temp file + rename) and the resolver is swapped
+//     with ONE reference assignment (DeferredResolver.set) — a lookup already holding the old
+//     resolver finishes on it; nothing is ever half-built;
+//   • on failure: the old master stays in memory and on disk, P1 scrip_master_refresh_failed (once a
+//     day), retried every retryEveryMs until the day's run succeeds. The resolver is never emptied.
+//   • open positions keep their stored contract snapshots (F1): follow-up orders are placed by the
+//     position's key and fall back to the stored tradingsymbol / tick when the new master lacks it.
+
+import { statSync } from "node:fs";
+import { buildResolver, type Exchange, type InstrumentResolver, type ScripMasterRow } from "./instruments.ts";
+import { DEFAULT_DOWNLOAD_TIMEOUT_MS, SCRIP_MASTER_URL, writeCacheAtomic } from "./instrumentMaster.ts";
+import { istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
+import { getLogger } from "../observability/logger.ts";
+
+export interface ScripRefreshDeps {
+  url?: string;
+  cachePath: string;
+  exchanges?: readonly Exchange[];
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  /** Swap the new resolver in (bootstrap: DeferredResolver.set) and see the rows (T0b futures rows). */
+  apply: (resolver: InstrumentResolver, rows: readonly ScripMasterRow[]) => void;
+  alert?: (kind: string, payload: Record<string, unknown>) => void;
+  now?: () => Date;
+  /** SCRIP_REFRESH_AT, IST "HH:MM". Default 08:30. */
+  refreshAt?: string;
+  isTradingDay?: (isoDate: string) => boolean;
+  /** Refuse a download smaller than this fraction of the previous master. Default 0.5. */
+  minFractionOfPrevious?: number;
+  /** After a failed daily run, retry at most this often. Default 5 min. */
+  retryEveryMs?: number;
+  /**
+   * R3a review — the daily run and its retries happen only before this IST time (default 09:15, the
+   * open): parsing the real master blocks the event loop for ~190 ms. The boot catch-up is exempt.
+   */
+  noRefreshAfter?: string;
+  /** R3a review — refuse a download with fewer than this fraction of the previous EQUITY rows. Default 0.9. */
+  minEquityFraction?: number;
+  /** R3a review — the master in use: every required symbol it resolves must still resolve. */
+  current?: InstrumentResolver;
+  /** R3a review — the enabled symbols ∪ the open-position (equity) symbols. */
+  requiredSymbols?: () => readonly string[];
+}
+
+export interface ScripRefreshStatus {
+  /** IST date of the master in use (cache mtime at boot, else the last refresh). */
+  cacheDate: string | null;
+  lastRefreshAt: string | null;
+  lastError: string | null;
+  rows: number | null;
+}
+
+export class ScripMasterRefresher {
+  private readonly now: () => Date;
+  private readonly refreshAt: number;
+  private readonly isTradingDay: (isoDate: string) => boolean;
+  private readonly minFraction: number;
+  private readonly retryEveryMs: number;
+  private cacheDay: string | null = null;
+  private cacheMinute = 0;
+  private booted = false;
+  private inflight: Promise<"refreshed" | "failed"> | null = null;
+  private lastAttemptAt = 0;
+  private lastRefreshAt: string | null = null;
+  private lastError: string | null = null;
+  private rows: number | null = null;
+  private equityRows: number | null = null;
+  private readonly noRefreshAfter: number;
+  private readonly minEquityFraction: number;
+  private alertedDay: string | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(private readonly deps: ScripRefreshDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.refreshAt = parseHhmm(deps.refreshAt ?? "08:30");
+    this.isTradingDay = deps.isTradingDay ?? ((d) => nseCalendar().isTradingDay(d));
+    this.minFraction = Math.min(1, Math.max(0, deps.minFractionOfPrevious ?? 0.5));
+    this.retryEveryMs = Math.max(1_000, deps.retryEveryMs ?? 5 * 60_000);
+    this.noRefreshAfter = parseHhmm(deps.noRefreshAfter ?? "09:15");
+    this.minEquityFraction = Math.min(1, Math.max(0, deps.minEquityFraction ?? 0.9));
+    try {
+      const m = new Date(statSync(deps.cachePath).mtimeMs);
+      this.cacheDay = istDate(m);
+      this.cacheMinute = istMinute(m);
+    } catch {
+      this.cacheDay = null;
+    }
+  }
+
+  /** The row count of the master loaded at boot (the plausibility baseline). */
+  noteRows(n: number): void {
+    if (Number.isFinite(n) && n > 0) this.rows = n;
+  }
+
+  /** R3a review — the boot master's rows: the total and the equity-row baselines. */
+  noteMaster(rows: readonly ScripMasterRow[]): void {
+    this.noteCounts(rows.length, countEquity(rows, this.deps.exchanges ?? ["NSE"]));
+  }
+
+  /** The same baselines from counts (the boot path does not keep the 38 MB array around). */
+  noteCounts(total: number, equity: number): void {
+    this.noteRows(total);
+    if (Number.isFinite(equity) && equity > 0) this.equityRows = equity;
+  }
+
+  /** One scheduler step: the boot catch-up (first tick), then the daily run. */
+  async tick(): Promise<void> {
+    if (this.inflight) return;
+    const now = this.now();
+    const today = istDate(now);
+    if (!this.booted) {
+      this.booted = true;
+      if (this.cacheDay === null || this.cacheDay < today) {
+        this.lastAttemptAt = now.getTime();
+        await this.refresh("boot_stale_cache");
+        return;
+      }
+    }
+    const minute = istMinute(now);
+    if (!this.isTradingDay(today) || minute < this.refreshAt || minute >= this.noRefreshAfter) return;
+    const doneToday = this.cacheDay === today && this.cacheMinute >= this.refreshAt;
+    if (doneToday) return;
+    if (this.lastAttemptAt !== 0 && now.getTime() - this.lastAttemptAt < this.retryEveryMs && this.lastError !== null) return;
+    this.lastAttemptAt = now.getTime();
+    await this.refresh("daily");
+  }
+
+  /** Download, validate, write atomically, swap. Single-flight. Never throws. */
+  refresh(reason: string): Promise<"refreshed" | "failed"> {
+    if (this.inflight) return this.inflight;
+    const p = this.doRefresh(reason).finally(() => {
+      if (this.inflight === p) this.inflight = null;
+    });
+    this.inflight = p;
+    return p;
+  }
+
+  start(intervalMs = 60_000): void {
+    if (this.timer) return;
+    void this.tick();
+    this.timer = setInterval(() => void this.tick(), intervalMs);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  status(): ScripRefreshStatus {
+    return { cacheDate: this.cacheDay, lastRefreshAt: this.lastRefreshAt, lastError: this.lastError, rows: this.rows };
+  }
+
+  // ── internals ───────────────────────────────────────────────────────────────
+
+  private async doRefresh(reason: string): Promise<"refreshed" | "failed"> {
+    const log = getLogger();
+    const url = this.deps.url ?? SCRIP_MASTER_URL;
+    const exchanges = this.deps.exchanges ?? ["NSE"];
+    const t0 = performance.now();
+    let text: string;
+    let rows: ScripMasterRow[];
+    let resolver: InstrumentResolver;
+    try {
+      const doFetch = this.deps.fetchImpl ?? fetch;
+      const res = await doFetch(url, { signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      text = await res.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error("the download is not JSON");
+      }
+      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("the download is empty");
+      rows = parsed as ScripMasterRow[];
+      const equity = countEquity(rows, exchanges);
+      if (equity === 0) throw new Error(`no equity rows for ${exchanges.join(",")}`);
+      if (this.rows !== null && rows.length < this.rows * this.minFraction) {
+        throw new Error(`implausibly small: ${rows.length} rows vs ${this.rows} before`);
+      }
+      if (this.equityRows !== null && equity < this.equityRows * this.minEquityFraction) {
+        throw new Error(`too few equity rows: ${equity} vs ${this.equityRows} before`);
+      }
+      resolver = buildResolver(rows, exchanges);
+      // Every required symbol the master IN USE resolves must still resolve (a symbol it never had —
+      // a typo, a new listing not in yesterday's file — is not a regression).
+      const missing: string[] = [];
+      for (const sym of this.deps.requiredSymbols?.() ?? []) {
+        let had = true;
+        try {
+          this.deps.current?.resolve(sym);
+        } catch {
+          had = false;
+        }
+        if (!had || !this.deps.current) continue;
+        try {
+          resolver.resolve(sym);
+        } catch {
+          missing.push(sym);
+        }
+      }
+      if (missing.length > 0) throw new Error(`required symbols missing from the new master: ${missing.join(",")}`);
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      this.lastError = why;
+      log.error("scrip_master_refresh_failed", { reason, why });
+      const today = istDate(this.now());
+      if (this.alertedDay !== today) {
+        this.alertedDay = today;
+        try {
+          this.deps.alert?.("scrip_master_refresh_failed", { reason, why, cacheDate: this.cacheDay });
+        } catch {
+          /* never break the refresh */
+        }
+      }
+      return "failed";
+    }
+    // Validated: persist (atomic), then swap in memory. A failed write keeps the swap (the master in
+    // memory is good) but reports it — the next boot falls back to the previous file.
+    try {
+      writeCacheAtomic(this.deps.cachePath, text);
+    } catch (e) {
+      log.error("scrip_master_cache_write_failed", { message: e instanceof Error ? e.message : String(e) });
+    }
+    this.deps.apply(resolver, rows);
+    const now = this.now();
+    this.cacheDay = istDate(now);
+    this.cacheMinute = istMinute(now);
+    this.rows = rows.length;
+    this.equityRows = countEquity(rows, exchanges);
+    this.lastRefreshAt = now.toISOString();
+    this.lastError = null;
+    log.info("scrip_master_refreshed", { reason, rows: rows.length, ms: Math.round(performance.now() - t0) });
+    return "refreshed";
+  }
+}
+
+export function countEquity(rows: readonly ScripMasterRow[], exchanges: readonly Exchange[]): number {
+  const allowed = new Set<string>(exchanges);
+  let n = 0;
+  for (const r of rows) if (r && allowed.has(r.exch_seg) && typeof r.symbol === "string" && r.symbol.endsWith("-EQ")) n += 1;
+  return n;
+}

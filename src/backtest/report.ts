@@ -115,6 +115,13 @@ export interface BacktestReport {
   maxDailyLoss: number;
   /** Batch B — which directions were replayed (the ingest side filter). */
   sides: SideFilter;
+  /**
+   * R3b — the MIS square-off time the replay used (IST "HH:MM"); absent = the pre-R3b 15:15
+   * (tradingEnd). Present only when the run passed it, so older pinned outputs stay byte-identical.
+   */
+  squareOffTime?: string;
+  /** R3b — the equity last-entry time the replay used, when set. */
+  lastEntryTime?: string;
 }
 
 export interface BuildReportInput {
@@ -127,6 +134,9 @@ export interface BuildReportInput {
   maxDailyLoss?: number;
   /** Batch B — which directions were replayed; defaults to "both". Display only. */
   sides?: SideFilter;
+  /** R3b — the square-off / last-entry times the replay used (stated in every rendering). */
+  squareOffTime?: string;
+  lastEntryTime?: string;
 }
 
 /** Aggregate a ReplayResult + strategy baseline into a structured {@link BacktestReport}. */
@@ -228,6 +238,8 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     deltaNetPnl: bastrade.netPnl - strategy.netPnl,
     maxDailyLoss: input.maxDailyLoss ?? 0,
     sides: input.sides ?? "both",
+    ...(input.squareOffTime !== undefined ? { squareOffTime: input.squareOffTime } : {}),
+    ...(input.lastEntryTime !== undefined ? { lastEntryTime: input.lastEntryTime } : {}),
   };
 }
 
@@ -422,7 +434,7 @@ export function renderReportConsole(r: BacktestReport): string {
 
   // Honesty caveat + assumptions (fixes #3 / #5).
   L.push("  ── Read this ────────────────────────────────────────────────────────");
-  for (const line of CAVEAT_LINES) L.push(`  ${line}`);
+  for (const line of caveatLines(r)) L.push(`  ${line}`);
   L.push("");
   L.push("═══════════════════════════════════════════════════════════════════════");
   return L.join("\n");
@@ -455,6 +467,17 @@ const CAVEAT_LINES: readonly string[] = [
   "due at minute T is booked before a signal at minute T (so caps/halt/lockout fire correctly",
   "relative to later same-minute signals); EOD square-off at 15:15 IST.",
 ];
+
+/**
+ * R3b — the caveat with the square-off (and last-entry) time the run actually used. A report
+ * without them (a pre-R3b run) keeps the original 15:15 wording byte for byte.
+ */
+function caveatLines(r: BacktestReport): readonly string[] {
+  if (r.squareOffTime === undefined && r.lastEntryTime === undefined) return CAVEAT_LINES;
+  const tail = `relative to later same-minute signals); EOD square-off at ${r.squareOffTime ?? "15:15"} IST` +
+    (r.lastEntryTime !== undefined ? `; last entry ${r.lastEntryTime} IST.` : ".");
+  return [...CAVEAT_LINES.slice(0, -1), tail];
+}
 
 /** Render the report as a Markdown string (the saved artifact). */
 export function renderReportMarkdown(r: BacktestReport): string {
@@ -494,7 +517,7 @@ export function renderReportMarkdown(r: BacktestReport): string {
       ` — ${r.bastrade.halted ? "FIRED (subsequent entries blocked)" : "not triggered"}`,
   );
   L.push("");
-  L.push("> **Read this — NOT apples-to-apples.** " + CAVEAT_LINES.join(" "));
+  L.push("> **Read this — NOT apples-to-apples.** " + caveatLines(r).join(" "));
   L.push("");
   L.push("## By side — long vs short");
   L.push("");

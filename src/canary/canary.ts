@@ -24,6 +24,7 @@
 //
 // Everything written is redacted (session tokens, API key, client code, MPIN) before it hits disk.
 
+import { istDate, nseCalendar } from "../util/calendar.ts";
 import type { OrderUpdate } from "../broker/types.ts";
 import type { Instrument, ScripMasterRow } from "../broker/instruments.ts";
 import { roundToTickDirected } from "../broker/tick.ts";
@@ -85,11 +86,13 @@ function ist(now: Date): Date {
   return new Date(now.getTime() + IST_OFFSET_MS);
 }
 
-/** Weekday and 09:20:00 ≤ IST time ≤ 15:00:00. */
-export function isCanaryWindow(now: Date): boolean {
+/** An NSE trading day (the shared calendar: weekends + holidays closed) and 09:20:00 ≤ IST time ≤ 15:00:00. */
+export function isCanaryWindow(
+  now: Date,
+  isTradingDay: (istDate: string) => boolean = (d) => nseCalendar().isTradingDay(d),
+): boolean {
+  if (!isTradingDay(istDate(now))) return false;
   const d = ist(now);
-  const dow = d.getUTCDay();
-  if (dow === 0 || dow === 6) return false;
   const t = d.toISOString().slice(11, 19);
   return t >= "09:20:00" && t <= "15:00:00";
 }

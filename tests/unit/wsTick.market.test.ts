@@ -119,10 +119,12 @@ describe("parseMarketTick", () => {
   });
 
   it("does not change the trading feed's parseLtpTick", () => {
-    // parseLtpTick still ignores non-LTP modes and keeps its LtpTick shape (no exchangeType).
+    // parseLtpTick still ignores non-LTP modes. Wave 2 R3a deliberately added `exchangeType`: the
+    // trading feed's cache is keyed by exchangeType:token (an NSE and an NFO token can collide).
     const q = frame({ mode: 2, exchange: 2, token: "58875", ltpPaise: 1 });
     expect(parseLtpTick(q)).toBeNull();
     const l = parseLtpTick(frame({ mode: 1, exchange: 1, token: "2885", ltpPaise: 49_505, size: 47 }));
-    expect(Object.keys(l!).sort()).toEqual(["exchangeTimestamp", "ltp", "sequenceNumber", "token"]);
+    expect(Object.keys(l!).sort()).toEqual(["exchangeTimestamp", "exchangeType", "ltp", "sequenceNumber", "token"]);
+    expect(l!.exchangeType).toBe(1);
   });
 });

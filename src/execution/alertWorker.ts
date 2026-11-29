@@ -48,7 +48,9 @@ import {
   type InboxRecord,
   type PositionMode,
 } from "../store/repositories.ts";
+import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { getLogger } from "../observability/logger.ts";
+import { istDate } from "../util/calendar.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
@@ -84,8 +86,12 @@ export interface AlertWorkerDeps {
   orderManager: OrderManager;
   now: () => Date;
   tracer: TraceRecorder;
-  /** R1 — live entries wait for today's session + the verified tag sequence (held, not refused). */
-  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  /**
+   * R1 — live entries wait for today's session + the verified tag sequence (held, not refused).
+   * R3a — called with the alert's symbol: production also requires a fresh tick for it and the
+   * order-update stream. A reason starting "ltp_" is per symbol (never reused for the rest of a pass).
+   */
+  ensureLiveEntriesReady?: (symbol?: string) => Promise<LiveReadiness>;
   /** R1 re-verify N1(a) — while required and not verified, LIVE entries are skipped. */
   ordertagEcho?: { required: boolean; verified: boolean };
   /** MAX_ALERT_AGE_S: a row older than this (since receipt, or since TradingView fired it) is stale. */
@@ -97,8 +103,25 @@ export interface AlertWorkerDeps {
    * (the feeds are coming up after a restart) is held and retried instead. 0 disables.
    */
   ltpWarmupMs?: number;
+  /**
+   * R3a — a LIVE alert that fails only because there is no fresh LTP (a feed reconnecting, a token
+   * being re-minted) is HELD ('ltp_unhealthy', bounded by MAX_ALERT_AGE_S) instead of skipped
+   * outside_price_band. Paper is unaffected. Production on; default off.
+   */
+  holdLiveOnMissingLtp?: boolean;
+  /**
+   * R3a review — AUTH_REQUEUE_ENTRY: an entry rejected at the gateway for its token (definitive, see
+   * isGatewayTokenRejection) re-queues its inbox row ONCE instead of failing it. Default off here;
+   * production on.
+   */
+  authRequeueEntry?: boolean;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
+  /**
+   * R3b — the NSE calendar: an alert on a non-trading IST day (a holiday, a weekend, a read-only
+   * special session) SKIPs `outside_hours`. Production wires src/util/calendar.ts; absent = no check.
+   */
+  isTradingDay?: (istDate: string) => boolean;
 }
 
 /** What processing one row ended in (for the pass loop). */
@@ -113,7 +136,7 @@ function p1Once(db: Database, now: Date, kind: string, payload: Record<string, u
 }
 
 function istDateOf(d: Date): string {
-  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return istDate(d);
 }
 
 function firedAtMs(raw: string | null): number | undefined {
@@ -458,6 +481,12 @@ export class AlertWorker {
       return "held";
     };
 
+    // ── R3b: the exchange calendar (before the session gate: no no_session P1 on a holiday) ──
+    if (this.deps.isTradingDay && !this.deps.isTradingDay(istDate(nowDate))) {
+      trace.mark("calendar.gate", { ok: false, date: istDate(nowDate) });
+      return skip("outside_hours");
+    }
+
     // ── session gate (as before R2: no session row at all → SKIP no_session, P1 once a day) ──
     const hasSession = angelSessionRepo.get(db) !== undefined;
     trace.mark("session.gate", { ok: hasSession });
@@ -483,7 +512,7 @@ export class AlertWorker {
       }
       const at = now();
       const market: MarketContext = { ltp, now: at };
-      const today = at.toISOString().slice(0, 10);
+      const today = istDate(at); // R24 — the IST trading date
       // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
       const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
       // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.
@@ -564,6 +593,14 @@ export class AlertWorker {
           ) {
             return { kind: "outcome", outcome: hold("ltp_cold") };
           }
+          if (
+            this.deps.holdLiveOnMissingLtp &&
+            ev.mode === "live" &&
+            ev.decision.reason === "outside_price_band" &&
+            !Number.isFinite(ev.ltp)
+          ) {
+            return { kind: "outcome", outcome: hold("ltp_unhealthy") };
+          }
           return { kind: "outcome", outcome: skip(ev.decision.reason, ev.mode) };
         }
         const order = ev.decision.order;
@@ -598,14 +635,15 @@ export class AlertWorker {
       let reason: string | null = this.passNotReady;
       if (reason === null) {
         try {
-          const r = await this.deps.ensureLiveEntriesReady!();
+          const r = await this.deps.ensureLiveEntriesReady!(row.symbol);
           reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
         } catch {
           reason = "tag_sequence_unverified";
         }
       }
       if (reason !== null) {
-        this.passNotReady = reason;
+        // R3a — a per-symbol reason (a stale tick) must not hold the other symbols' rows of this pass.
+        if (!reason.startsWith("ltp_")) this.passNotReady = reason;
         if (reason === "session_stale" || reason === "no_session") {
           try {
             p1Once(db, nowDate, "live_refused_session_stale", { symbol: row.symbol, reason });
@@ -665,6 +703,25 @@ export class AlertWorker {
         // text stays in OUR audit log only; it is never returned to a caller.
         const pos = positionsRepo.getById(db, r.positionId);
         const entryOrderId = db.query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?").get(r.positionId)?.e ?? null;
+        // R3a review — a gateway token rejection: the entry never reached the exchange. Re-queue the
+        // SAME row once (the worker re-decides it from scratch after the re-mint), in one transaction.
+        if (pos?.status === "failed" && this.deps.authRequeueEntry && isGatewayTokenRejection(e)) {
+          const requeued = db.transaction(() => {
+            if (!inboxRepo.requeueAfterAuth(db, row.id, now())) return false;
+            const payload = JSON.stringify({ inboxId: row.id, symbol: row.symbol, positionId: r.positionId, ordertag: r.ordertag, code: (e as { errorcode?: string }).errorcode });
+            auditRepo.append(db, "decision", payload, "HOLD", "entry_auth_requeued", sinceReceiptMs());
+            auditRepo.append(db, "error", payload, "P2", "alert:P2:entry_auth_requeued");
+            return true;
+          })();
+          if (requeued) {
+            trace.mark("inbox.auth_requeued", { id: row.id, ordertag: r.ordertag });
+            log.warn("webhook_entry_auth_requeued", { symbol: row.symbol, message });
+            this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+            this.scheduleRetry();
+            metrics.incError();
+            return;
+          }
+        }
         if (pos?.status === "failed") {
           db.transaction(() => {
             inboxRepo.finish(db, row.id, { state: "failed", decision: "PLACE", reason: "place_failed", at: now() });

@@ -95,7 +95,7 @@ describe("G1 — a flat position book contradicted by the trade book", () => {
 
   it("a real manual square-off (the trade book nets to 0) still closes the row", async () => {
     const id = await openPosition();
-    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 });
+    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510, product: "MIS" });
     broker.setNetPositions([]);
     for (let i = 0; i < 4; i++) await pass();
     expect(positionsRepo.getById(db, id)!.status).toBe("closed");
@@ -164,11 +164,11 @@ describe("G1b — re-open a just-closed row the broker still holds", () => {
 
   it("not re-opened when the trade book shows the trader's own trades in the symbol (a manual re-buy)", async () => {
     const id = await openPosition();
-    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 });
+    broker.addExternalTrade({ orderId: "MAN-S", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510, product: "MIS" });
     broker.setNetPositions([]);
     for (let i = 0; i < 4; i++) await pass();
     expect(positionsRepo.getById(db, id)!.status).toBe("closed");
-    broker.addExternalTrade({ orderId: "MAN-B", symbol: "RELIANCE", side: "BUY", qty: 10, price: 2512 });
+    broker.addExternalTrade({ orderId: "MAN-B", symbol: "RELIANCE", side: "BUY", qty: 10, price: 2512, product: "MIS" });
     broker.setNetPositions(HELD);
     for (let i = 0; i < 2; i++) await pass();
     expect(positionsRepo.getById(db, id)!.status).toBe("closed");

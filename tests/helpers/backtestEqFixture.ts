@@ -98,6 +98,9 @@ export async function runEqGolden(): Promise<EqGoldenOutput> {
     totalCapital: 1_000_000,
     tradingStart: "09:15",
     tradingEnd: "15:15",
+    // R3b — the replay now squares off at squareOffTime; this pinned run keeps the pre-R3b 15:15
+    // explicitly, so its bytes do not change (the CLI default is the live 15:00).
+    squareOffTime: "15:15",
     webhookSecret: SECRET,
     globalPaperMode: false,
     paperTotalCapital: 0,

@@ -59,3 +59,13 @@ describe("ReconcilerLoop with a time-varying cadence", () => {
     loop.stop();
   });
 });
+
+describe("supervisorInterval — the NSE calendar (R3a/R3b cleanup)", () => {
+  it("5 min all day on a weekday NSE holiday (Christmas 2026, a Friday)", () => {
+    expect(supervisorInterval(ist("2026-12-25T11:00:00"))).toBe(300_000);
+  });
+  it("an injected trading-day test is honoured", () => {
+    expect(supervisorInterval(ist("2026-11-30T11:00:00"), () => false)).toBe(300_000);
+    expect(supervisorInterval(ist("2026-11-30T11:00:00"), () => true)).toBe(15_000);
+  });
+});

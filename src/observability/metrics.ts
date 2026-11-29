@@ -30,6 +30,8 @@ export interface MetricsSnapshot {
    * registered (RECORDER_ENABLED). Each value is that recorder's stats() at snapshot time.
    */
   recorders?: Record<string, unknown>;
+  /** Wave 2 R3a — health sections (session, feeds, scripMaster), present once registered. */
+  health?: Record<string, unknown>;
 }
 
 export class Metrics {
@@ -42,6 +44,7 @@ export class Metrics {
   private realizedPnl = 0;
   private lastReconcileAt: string | null = null;
   private readonly recorders = new Map<string, () => unknown>();
+  private readonly healthSections = new Map<string, () => unknown>();
 
   constructor(now: Date = new Date()) {
     this.bootAt = now.toISOString();
@@ -74,12 +77,19 @@ export class Metrics {
     this.recorders.set(name, stats);
   }
 
+  /** R3a — expose a health section under `health.<name>` in every snapshot (latest registration wins). */
+  registerHealth(name: string, fn: () => unknown): void {
+    this.healthSections.set(name, fn);
+  }
+
   snapshot(): MetricsSnapshot {
     const byReason: Record<string, number> = {};
     for (const [k, v] of this.byReason) byReason[k] = v;
     const recorders = this.recorderStats();
+    const health = this.healthStats();
     return {
       ...(recorders ? { recorders } : {}),
+      ...(health ? { health } : {}),
       boot_at: this.bootAt,
       webhooks_total: this.webhooks,
       webhooks_by_reason: byReason,
@@ -89,6 +99,19 @@ export class Metrics {
       realized_pnl_today: this.realizedPnl,
       last_reconcile_at: this.lastReconcileAt,
     };
+  }
+
+  private healthStats(): Record<string, unknown> | undefined {
+    if (this.healthSections.size === 0) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const [name, fn] of this.healthSections) {
+      try {
+        out[name] = fn();
+      } catch (e) {
+        out[name] = { error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+    return out;
   }
 
   private recorderStats(): Record<string, unknown> | undefined {

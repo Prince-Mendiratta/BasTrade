@@ -37,7 +37,13 @@ CREATE TABLE IF NOT EXISTS settings (
   global_paper_mode  INTEGER NOT NULL DEFAULT 1,
   -- Paper's own capital cap, isolated from live's total_capital so paper deployment
   -- cannot eat into live's budget and vice versa.
-  paper_total_capital REAL   NOT NULL DEFAULT 0
+  paper_total_capital REAL   NOT NULL DEFAULT 0,
+  -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
+  -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
+  -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).
+  last_entry_time     TEXT   NOT NULL DEFAULT '14:55',
+  square_off_time     TEXT   NOT NULL DEFAULT '15:00',
+  fut_square_off_time TEXT   NOT NULL DEFAULT '15:10'
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -112,7 +118,12 @@ CREATE TABLE IF NOT EXISTS positions (
   -- counts before it fills (closes the concurrent-alert cap bypass, audit R12).
   capital_charge     REAL,
   -- Wave 2 R2: the alert_inbox row that opened this position (NULL for pre-R2 / orphan rows).
-  inbox_id           INTEGER
+  inbox_id           INTEGER,
+  -- Wave 2 R3b — our own end-of-day square-off of this (MIS) row: NULL (not started) |
+  -- 'squaring' (written BEFORE its legs are cancelled: the supervisor must not re-arm them) |
+  -- 'gave_up' (the attempts ran out: protection re-armed, P1) | 'done'. eod_attempts counts rounds.
+  eod_state          TEXT,
+  eod_attempts       INTEGER NOT NULL DEFAULT 0
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -180,7 +191,9 @@ CREATE TABLE IF NOT EXISTS alert_inbox (
   entry_order_id TEXT,
   held_reason    TEXT,                              -- why a 'received' row is waiting (e.g. not ready)
   attempts       INTEGER NOT NULL DEFAULT 0,
-  updated_at     TEXT    NOT NULL
+  updated_at     TEXT    NOT NULL,
+  -- R3a review: 1 once the entry was rejected at the gateway for its token and the row re-queued.
+  auth_requeued  INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_inbox_idem ON alert_inbox(idem_key);
 CREATE INDEX IF NOT EXISTS idx_alert_inbox_open ON alert_inbox(state, id) WHERE state IN ('received', 'processing');
@@ -296,3 +309,20 @@ CREATE TABLE IF NOT EXISTS trace_events (
 CREATE INDEX IF NOT EXISTS idx_trace_events_trace    ON trace_events(trace_id, ts_us, seq);
 CREATE INDEX IF NOT EXISTS idx_trace_events_stage_ts ON trace_events(stage, ts_us);
 CREATE INDEX IF NOT EXISTS idx_trace_events_ts       ON trace_events(ts_us);
+
+-- Wave 2 R3b — the end-of-day square-off's run-once record, per IST date, lane and segment
+-- (EQ / FUT). A restart reads it: 'done' is never re-run; 'running' resumes (the exit-capacity
+-- guard and the square-off intents prevent a double sell); 'missed' = past Angel's cut-off with
+-- positions open (Angel's RMS owns them; the supervisor books what it did); 'failed' = attempts
+-- exhausted (P1, protection re-armed).
+CREATE TABLE IF NOT EXISTS eod_run (
+  date        TEXT    NOT NULL,
+  lane        TEXT    NOT NULL,
+  segment     TEXT    NOT NULL,
+  state       TEXT    NOT NULL,
+  rounds      INTEGER NOT NULL DEFAULT 0,
+  started_at  TEXT,
+  finished_at TEXT,
+  detail      TEXT,
+  PRIMARY KEY (date, lane, segment)
+);

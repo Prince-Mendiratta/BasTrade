@@ -187,3 +187,11 @@ describe("recorderConfigFromEnv", () => {
     expect(recorderConfigFromEnv({ RECORDER_MODE: "depth" }).mode).toBe("snap");
   });
 });
+
+describe("isInRecordingWindow — the NSE calendar (R3a/R3b cleanup)", () => {
+  it("never on a weekday NSE holiday (Christmas 2026, a Friday) — the socket is not dialed", () => {
+    const w = parseRecordingWindow("09:00-15:45");
+    expect(isInRecordingWindow(new Date("2026-12-25T11:00:00+05:30"), w)).toBe(false);
+    expect(isInRecordingWindow(new Date("2026-12-24T11:00:00+05:30"), w)).toBe(true);
+  });
+});
