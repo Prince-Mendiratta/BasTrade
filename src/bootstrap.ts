@@ -326,7 +326,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     apiKey: cfg.angel.apiKey,
     clientCode: cfg.angel.clientCode,
     session: () => sessionManager.current(),
-    subscriptions: () => enabledSubscriptions(db, cfg.resolver),
+    // R3a review M2 — enabled symbols ∪ every symbol still holding an open / pending position.
+    subscriptions: () => feedSubscriptions(db, cfg.resolver),
     // WSOrderUpdates is a LIVE-only feed: drive the LIVE broker's emitOrderUpdate (its subscribers
     // include the RoutingBroker's fan-out).
     orderUpdateBroker: live,
@@ -482,7 +483,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
     connectLtpFeed,
-    enabledSubscriptions: () => enabledSubscriptions(db, cfg.resolver),
+    enabledSubscriptions: () => feedSubscriptions(db, cfg.resolver),
     // Symmetry with G.1 — start the order-update push client on /api/session success too,
     // so a fresh-day workflow (server up → first login) brings BOTH feeds online without
     // a restart. Only wired when the poller fallback is NOT active.
@@ -580,6 +581,45 @@ export function enabledSubscriptions(
       out.push({ symbol: cfg.symbol, token: inst.symboltoken });
     } catch {
       // Symbol not in the scrip master → skip and let the operator fix it via the dashboard.
+    }
+  }
+  return out;
+}
+
+/** SmartAPI WebSocket exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm). */
+const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3 };
+
+/**
+ * R3a review M2 — what the trading LTP feed subscribes: every enabled symbol, PLUS every symbol with
+ * an open or pending position (by the position's stored contract — token + exchange — or, for a
+ * pre-F1 row with no snapshot, by resolving its symbol). Disabling a symbol must not drop the price
+ * of a position it still holds (paper SL / target / EOD fills, the supervisor's orphan-protect).
+ * Deduplicated by exchangeType:token, enabled symbols first.
+ */
+export function feedSubscriptions(db: Database, resolver: InstrumentResolver): readonly FeedSubscription[] {
+  const out: FeedSubscription[] = [];
+  const seen = new Set<string>();
+  const add = (s: FeedSubscription): void => {
+    const key = `${s.exchangeType ?? 1}:${s.token}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+  for (const s of enabledSubscriptions(db, resolver)) add({ ...s, exchangeType: s.exchangeType ?? 1 });
+  const rows = db
+    .query<{ symbol: string; inst_exchange: string | null; inst_token: string | null }, []>(
+      "SELECT symbol, inst_exchange, inst_token FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
+    )
+    .all();
+  for (const r of rows) {
+    if (r.inst_token && r.inst_exchange && EXCHANGE_TYPE[r.inst_exchange] !== undefined) {
+      add({ symbol: r.symbol, token: r.inst_token, exchangeType: EXCHANGE_TYPE[r.inst_exchange] });
+      continue;
+    }
+    try {
+      add({ symbol: r.symbol, token: resolver.resolve(r.symbol).symboltoken, exchangeType: 1 });
+    } catch {
+      /* not in the master: nothing to subscribe (the supervisor alarms on the position itself) */
     }
   }
   return out;

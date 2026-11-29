@@ -23,7 +23,7 @@
 
 import { config } from "./config.ts";
 import { assertAuthConfigured } from "./server/auth.ts";
-import { wireApp, enabledSubscriptions } from "./bootstrap.ts";
+import { wireApp, feedSubscriptions } from "./bootstrap.ts";
 import { loadInstrumentResolver } from "./broker/instrumentMaster.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { angelSessionRepo, auditRepo } from "./store/repositories.ts";
@@ -278,7 +278,7 @@ await listenFirstBoot({
           run: () => {
             // R3a — only TODAY's session: an earlier day's row carries dead tokens (audit R09-B).
             if (!wired.sessionManager.isValidToday()) return;
-            const subs = enabledSubscriptions(wired.db, resolver);
+            const subs = feedSubscriptions(wired.db, resolver);
             if (subs.length > 0) {
               wired.connectLtpFeed(subs).catch((e) => log.warn("boot_ltp_feed_failed", { message: safeMsg(e) }));
             }
