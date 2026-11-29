@@ -88,6 +88,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // R1 — partial exit fills: each protective leg's executed quantity + average price.
   { table: "orders", column: "filled_qty", def: "INTEGER" },
   { table: "orders", column: "avg_price", def: "REAL" },
+  // R1 review 2 — the supervisor's first flat sighting of an open row.
+  { table: "positions", column: "flat_seen_at", def: "TEXT" },
 ];
 
 /**

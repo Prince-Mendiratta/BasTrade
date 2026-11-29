@@ -252,14 +252,15 @@ describe("a STOP with an unknown outcome", () => {
     expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");
   });
 
-  it("lookups cannot prove anything → the existing flatten path; the stop intent stays 'unknown'", async () => {
+  it("lookups cannot prove anything → HOLD (P1), no flatten (R1 review 2 H3); the stop intent stays 'unknown'", async () => {
     const { entryOrderId, positionId } = await filledEntry();
     broker.timeoutNextPlace("stop", { accepted: false });
     broker.failNextOrderBookReads(3);
     await broker.markFilled(entryOrderId, 2500);
-    expect(states(positionId)).toEqual([["E", 0, "placed"], ["S", 0, "unknown"], ["F", 0, "placed"]]);
-    expect(positionsRepo.getById(db, positionId)!.status).toBe("closed");
+    expect(states(positionId)).toEqual([["E", 0, "placed"], ["S", 0, "unknown"]]);
+    expect(positionsRepo.getById(db, positionId)!.status).toBe("pending");
     expect(errors("stop_unknown_unresolved")).toBe(1);
+    expect(ordersOf("flatten")).toHaveLength(0);
   });
 
   it("evidence the position is already gone at the broker → no flatten (it would open a reverse position), held + audited", async () => {

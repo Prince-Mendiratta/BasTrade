@@ -39,7 +39,7 @@ describe("ReconcilerLoop with a time-varying cadence", () => {
     expect(delays.length).toBeGreaterThanOrEqual(runs);
   });
 
-  it("kick() runs a pass now and coalesces with one already running", async () => {
+  it("kick() runs a pass now; kicks during a running pass coalesce into ONE rerun (R1 review 2 L2)", async () => {
     let runs = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -51,10 +51,11 @@ describe("ReconcilerLoop with a time-varying cadence", () => {
       intervalFor: () => 60_000,
     });
     loop.kick();
-    loop.kick(); // coalesced
+    loop.kick(); // during the pass → one rerun
+    loop.kick(); // coalesced into the same rerun
     release();
     await Bun.sleep(5);
-    expect(runs).toBe(1);
+    expect(runs).toBe(2);
     loop.stop();
   });
 });

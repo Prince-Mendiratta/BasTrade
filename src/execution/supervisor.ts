@@ -109,11 +109,16 @@ export interface SupervisorReport {
 }
 
 const CANARY_TAG_PREFIX = "BTCANARY";
+/** R1 review 2 (C2) — a position's HELD quantity in SQL (filled entry − executed exit legs). */
+export const HELD_SQL =
+  "p.qty - COALESCE((SELECT SUM(COALESCE(o.filled_qty, 0)) FROM orders o WHERE o.position_id = p.id AND o.role IN ('S','T','F','Q')), 0)";
 const DEFAULT_GRACE_MS = 30_000;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
 interface Snapshot {
   lane: PositionMode;
+  /** R1 review 2 (C1) — taken BEFORE the reads: rows touched after (this − grace) are skipped. */
+  at: Date;
   book: BrokerOrder[];
   byId: Map<string, BrokerOrder>;
   byTag: Map<string, BrokerOrder>;
@@ -136,6 +141,8 @@ export class PositionSupervisor {
   private readonly tracer: TraceRecorder;
   private readonly echoVerified: boolean;
   private report!: SupervisorReport;
+  /** Rows a rule acted on in THIS pass: later rules must not judge them from the (older) snapshot. */
+  private touched = new Set<number>();
 
   constructor(deps: SupervisorDeps) {
     this.db = deps.db;
@@ -156,6 +163,7 @@ export class PositionSupervisor {
       promoted: 0, rearmed: 0, booked: 0, closed: 0, adopted: 0, failedEntries: 0,
       settled: 0, orphanOrdersCancelled: 0, orphanPositions: 0, flattened: 0, alerts: 0,
     };
+    this.touched = new Set();
     for (const lane of this.lanes) {
       const snap = await this.snapshot(lane);
       this.staleIntents(lane);
@@ -172,6 +180,7 @@ export class PositionSupervisor {
   // ── snapshot ────────────────────────────────────────────────────────────────────
 
   private async snapshot(lane: PositionMode): Promise<Snapshot> {
+    const at = this.now();
     // The order book is the one read the pass cannot do without — let it throw (the loop logs).
     const book = await this.broker.listOrders(lane);
     const byId = new Map<string, BrokerOrder>();
@@ -198,7 +207,7 @@ export class PositionSupervisor {
     } catch (e) {
       this.alert("P2", "holdings_unreadable", { lane, message: errMsg(e) });
     }
-    return { lane, book, byId, byTag, trades, net, holdings };
+    return { lane, at, book, byId, byTag, trades, net, holdings };
   }
 
   // ── leftover entry intents (a crash between the intent commit and the REST response) ──
@@ -219,9 +228,17 @@ export class PositionSupervisor {
         const orderId = inBook?.orderId ?? inTrades?.orderId;
         if (orderId !== undefined) {
           this.mgr.adoptEntryOrder(id, intent.id, orderId);
+          this.touched.add(id);
           this.report.adopted += 1;
           this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
-          continue; // the pending rule below handles its fill
+          // Its state is IN this snapshot (we just found it there): protect an executed entry now.
+          const filled = inBook ? (inBook.status === "complete" ? (inBook.filledQty ?? intent.qty) : (inBook.filledQty ?? 0)) : (inTrades?.qty ?? 0);
+          if (filled > 0) {
+            const status = inBook ? (inBook.status === "complete" ? "FILLED" : inBook.status === "open" ? "OPEN" : "CANCELLED") : "FILLED";
+            await this.mgr.processEntryFill(id, inBook?.avgPrice ?? inTrades?.price, filled, status);
+            if (positionsRepo.getById(this.db, id)!.status === "open") this.report.promoted += 1;
+          }
+          continue;
         }
         if (s.net === null) continue; // cannot rule out an executed entry
         if (!this.echoVerified && !this.bookEchoesTags(s, intent.ordertag)) {
@@ -257,13 +274,15 @@ export class PositionSupervisor {
       try {
         const pos = positionsRepo.getById(this.db, id);
         if (!pos || pos.status !== "pending") continue;
+        if (this.isFresh(pos, s)) continue; // C1 — its ack / fill may postdate the snapshot
         const entryId = this.entryOrderId(id)!;
         const o = s.byId.get(entryId);
         const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
         if (o && filled > 0) {
           // R01 — filled while nobody was listening: the same idempotent fill handler.
           const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
-          await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
+          this.touched.add(id);
+        await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
           if (positionsRepo.getById(this.db, id)!.status === "open") {
             this.report.promoted += 1;
             this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
@@ -306,11 +325,13 @@ export class PositionSupervisor {
       .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
       .all(s.lane)
       .map((r) => r.id);
-    let positionsAlerted = false;
     for (const id of ids) {
       try {
         const pos = positionsRepo.getById(this.db, id);
         if (!pos || pos.status !== "open") continue;
+        // R1 review 2 (C1) — a row opened / changed during (or just before) the snapshot is
+        // judged on the next pass: the snapshot may predate its fill or legs.
+        if (this.isFresh(pos, s)) continue;
         const sl = pos.slOrderId ? s.byId.get(pos.slOrderId) : undefined;
         const tg = pos.targetOrderId ? s.byId.get(pos.targetOrderId) : undefined;
 
@@ -327,52 +348,69 @@ export class PositionSupervisor {
         if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
 
         if (s.net === null) {
-          if (!positionsAlerted) this.alert("P1", "positions_unreadable_skip", { lane: s.lane });
-          positionsAlerted = true;
+          this.alertOnce(`positions_unreadable_skip:${s.lane}:${this.today()}`, "P1", "positions_unreadable_skip", { lane: s.lane });
           continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
         }
-        // R1 — a leg that partly executed while we were away: shrink the other leg first, and
-        // expect the broker to hold only what is left.
-        let exited = 0;
+        // R1 — a leg that partly executed while we were away: record it (the other leg shrinks).
         for (const leg of [sl, tg]) {
           if (leg && leg.status === "open" && (leg.filledQty ?? 0) > 0) {
             await this.mgr.recordPartialExit(id, leg.orderId, leg.filledQty!, leg.avgPrice ?? null);
-            exited += leg.filledQty!;
           }
         }
-        const held = heldQty(s, pos.symbol, pos.side, pos);
-        const attributable = held - this.openQty(s.lane, pos.symbol, pos.side, id);
+        const now = positionsRepo.getById(this.db, id)!;
+        const expected = this.mgr.heldQty(now); // C2 — from the DB leg fills
+        const brokerHeld = heldQty(s, pos.symbol, pos.side, pos);
+        const attributable = brokerHeld - this.openQty(s.lane, pos.symbol, pos.side, id);
 
-        if (attributable >= pos.qty - exited) {
-          // R05 — the broker holds it: never close; re-arm whatever protection is missing.
+        if (attributable >= expected) {
+          // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
+          if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
+          if (this.untrackedTrades(s, pos.symbol).length > 0) {
+            // M2 — the trader also trades this symbol today: never place legs against their shares.
+            this.alertOnce(`mixed_account_hold:${id}:${this.today()}`, "P1", "mixed_account_hold", { positionId: id, symbol: pos.symbol });
+            continue;
+          }
+          await this.mgr.fitLegs(id, s.book);
           const needStop = !sl || sl.status !== "open";
           const needTarget = !tg || tg.status !== "open";
           if (needStop || needTarget) {
-            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget });
+            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book });
             this.report.rearmed += r.rearmed;
             if (r.flattened) {
               this.report.flattened += 1;
-              this.alert("P1", "rearm_failed", { positionId: id, symbol: pos.symbol });
-            } else if (r.held) this.alert("P1", "rearm_held", { positionId: id, reason: r.held });
+              this.alertOnce(`rearm_failed:${id}:${this.today()}`, "P1", "rearm_failed", { positionId: id, symbol: pos.symbol });
+            } else if (r.held) this.alertOnce(`rearm_held:${id}:${this.today()}`, "P1", "rearm_held", { positionId: id, reason: r.held });
             if (r.rearmed > 0) this.traced(id, { kind: "protection_rearmed", legs: r.rearmed });
           }
           continue;
         }
         if (attributable > 0) {
-          this.alert("P1", "position_partially_exited_externally", { positionId: id, held: attributable, qty: pos.qty });
+          this.alertOnce(`partially_exited:${id}:${this.today()}`, "P1", "position_partially_exited_externally", {
+            positionId: id, held: attributable, expected,
+          });
           continue;
         }
-        // Flat at the broker: a manual / RMS exit. Cancel what still works, close, book from trades.
-        const cancel = [sl, tg].filter((o): o is BrokerOrder => !!o && o.status === "open").map((o) => o.orderId);
-        const price = this.exitPriceFromTrades(s, pos);
+        // Flat at the broker. C1 — closed only when seen flat on TWO consecutive passes AND
+        // corroborated (an untracked exit-side execution, or none of our legs still working).
+        const firstSeen = positionsRepo.getFlatSeen(this.db, id);
+        if (!firstSeen || Date.parse(firstSeen) >= s.at.getTime()) {
+          if (!firstSeen) positionsRepo.setFlatSeen(this.db, id, s.at);
+          continue;
+        }
+        const legsWorking = [sl, tg].some((o) => !!o && o.status === "open");
+        const exitTrade = this.exitPriceFromTrades(s, now);
+        if (legsWorking && exitTrade === null) {
+          this.alertOnce(`flat_uncorroborated:${id}:${this.today()}`, "P1", "flat_uncorroborated", { positionId: id, symbol: pos.symbol });
+          continue;
+        }
         const reason = afterClose ? "eod" : "manual";
-        if (await this.mgr.bookExternalExit(id, { price, reason, cancel })) {
+        if (await this.mgr.bookExternalExit(id, { price: exitTrade, reason })) {
           this.report.closed += 1;
           this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
             auditRepo.append(
               this.db,
               "order",
-              JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: price }),
+              JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: exitTrade }),
               "RECONCILE",
               `open_gone_from_broker:${reason}`,
             ),
@@ -384,6 +422,20 @@ export class PositionSupervisor {
     }
   }
 
+  /** C1 — was this row opened or any of its legs changed at/after (snapshot − grace)? */
+  private isFresh(pos: PositionRecord, s: Snapshot): boolean {
+    if (this.touched.has(pos.id)) return true;
+    const cutoff = s.at.getTime() - this.graceMs;
+    const touched = [pos.openedAt, ordersRepo.lastChangeAt(this.db, pos.id)].filter((t): t is string => !!t);
+    return touched.some((t) => Date.parse(t) > cutoff);
+  }
+
+  /** M2 — today's executions in `symbol` that are not ours (no tracked id, no tag of ours). */
+  private untrackedTrades(s: Snapshot, symbol: string): BrokerTrade[] {
+    const tracked = this.trackedOrderIds();
+    return s.trades.filter((t) => t.symbol === symbol && !tracked.has(t.orderId) && !isOurTag(t.ordertag));
+  }
+
   /** The VWAP of untracked exit-side trades that add up to the position's quantity, else null. */
   private exitPriceFromTrades(s: Snapshot, pos: PositionRecord): number | null {
     const side = exitOrderSide(pos.side);
@@ -392,7 +444,7 @@ export class PositionSupervisor {
       (t) => t.symbol === pos.symbol && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
     );
     const qty = cands.reduce((n, t) => n + t.qty, 0);
-    if (qty !== pos.qty || qty === 0) return null;
+    if (qty !== this.mgr.heldQty(pos) || qty === 0) return null;
     return cands.reduce((v, t) => v + t.qty * t.price!, 0) / qty;
   }
 
@@ -429,10 +481,10 @@ export class PositionSupervisor {
         const f = ordersRepo.latestForRole(this.db, id, "F");
         const tagged = f ? s.trades.filter((t) => t.ordertag === f.ordertag && t.price !== undefined) : [];
         const manual = s.trades.filter(
-          (t) => t.symbol === pos.symbol && t.side === exitSide && t.qty === pos.qty && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
+          (t) => t.symbol === pos.symbol && t.side === exitSide && t.qty === this.mgr.heldQty(pos) && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
         );
         const legacy = s.book.find(
-          (o) => o.side === exitSide && !tracked.has(o.orderId) && o.symbol === pos.symbol && o.qty === pos.qty && o.status === "complete" && !!o.avgPrice,
+          (o) => o.side === exitSide && !tracked.has(o.orderId) && o.symbol === pos.symbol && o.qty === this.mgr.heldQty(pos) && o.status === "complete" && !!o.avgPrice,
         );
         price = tagged.length > 0 ? vwap(tagged) : manual.length > 0 ? manual[0]!.price : legacy?.avgPrice;
       }
@@ -460,7 +512,8 @@ export class PositionSupervisor {
         );
         continue;
       }
-      const pnl = realizedPnl(pos.side, pos.entryPrice, price, pos.qty);
+      // M3 — the remainder at the flatten / manual price, plus any executed partial exits.
+      const pnl = this.mgr.exitPnl(pos, price) ?? realizedPnl(pos.side, pos.entryPrice, price, this.mgr.heldQty(pos));
       const exitFill = price;
       this.db.transaction(() => {
         this.db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, id);
@@ -485,13 +538,26 @@ export class PositionSupervisor {
   // ── orphan orders ───────────────────────────────────────────────────────────────
 
   private async orphanOrders(s: Snapshot): Promise<void> {
+    const cutoff = s.at.getTime() - this.graceMs;
     for (const o of s.book) {
       if (o.status !== "open") continue;
       const tag = o.ordertag ?? "";
       if (tag.startsWith(CANARY_TAG_PREFIX)) continue; // the live canary's own orders
-      if (isOurTag(tag)) {
+      const parsed = parseOrdertag(tag);
+      if (parsed && !tag.startsWith(CANARY_TAG_PREFIX)) {
         const intent = ordersRepo.getByOrdertag(this.db, tag);
+        if (intent && Date.parse(intent.updatedAt) > cutoff) continue; // C1 — too fresh to judge
         if (intent && this.isLive(intent, o)) continue;
+        // H2 — our own exit order (a flatten: protect_failed, growth extra, orphan rows) is never
+        // cancelled while working, nor is any order that would REDUCE a position the broker holds.
+        if (parsed.role === "F") {
+          this.alertOnce(`flatten_working:${o.orderId}`, "P1", "flatten_working", { orderId: o.orderId, ordertag: tag, symbol: o.symbol });
+          continue;
+        }
+        if (this.reducesHeldPosition(s, o)) {
+          this.alertOnce(`orphan_reducing:${o.orderId}`, "P1", "orphan_order_reducing", { orderId: o.orderId, ordertag: tag, symbol: o.symbol, side: o.side });
+          continue;
+        }
         // Ours and stale (a superseded leg, a closed position's sibling, a lost DB row): cancel.
         const variety = intent?.kind.startsWith("STOPLOSS") || o.triggerPrice !== undefined ? "STOPLOSS" : "NORMAL";
         try {
@@ -515,12 +581,22 @@ export class PositionSupervisor {
     }
   }
 
+  /** H2 — would `o` reduce a net position the broker currently holds in its symbol? */
+  private reducesHeldPosition(s: Snapshot, o: BrokerOrder): boolean {
+    if (s.net === null) return true; // unknown → assume it does (never cancel blind)
+    const longs = s.net.filter((p) => p.symbol === o.symbol && !p.holdingSale && (p.side ?? "LONG") === "LONG").reduce((n, p) => n + p.qty, 0);
+    const shorts = s.net.filter((p) => p.symbol === o.symbol && p.side === "SHORT").reduce((n, p) => n + p.qty, 0);
+    const holdings = (s.holdings ?? []).filter((h) => h.symbol === o.symbol).reduce((n, h) => n + h.qty, 0);
+    return o.side === "SELL" ? longs + holdings > 0 : shorts > 0;
+  }
+
   /** Is this working, tagged order a leg we still own? */
   private isLive(intent: OrderIntentRecord, o: BrokerOrder): boolean {
     if (intent.positionId === null) return false;
     const pos = positionsRepo.getById(this.db, intent.positionId);
     if (!pos || (pos.status !== "pending" && pos.status !== "open")) return false;
     if (intent.state === "intent" || intent.state === "unknown") return true; // being resolved
+    if (intent.role === "F") return true; // H2 — our working exit
     return [this.entryOrderId(pos.id), pos.slOrderId, pos.targetOrderId].includes(o.orderId);
   }
 
@@ -618,7 +694,7 @@ export class PositionSupervisor {
     return (
       this.db
         .query<{ n: number | null }, [string, string, string, number]>(
-          "SELECT SUM(qty) AS n FROM positions WHERE status = 'open' AND symbol = ? AND side = ? AND mode = ? AND id != ?",
+          `SELECT SUM(${HELD_SQL}) AS n FROM positions p WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?`,
         )
         .get(symbol, side, lane, excludeId)?.n ?? 0
     );
@@ -629,7 +705,7 @@ export class PositionSupervisor {
     return (
       this.db
         .query<{ n: number | null }, [string, string, string]>(
-          "SELECT SUM(qty) AS n FROM positions WHERE status IN ('open', 'pending') AND symbol = ? AND side = ? AND mode = ?",
+          `SELECT SUM(${HELD_SQL}) AS n FROM positions p WHERE p.status IN ('open', 'pending') AND p.symbol = ? AND p.side = ? AND p.mode = ?`,
         )
         .get(symbol, side, lane)?.n ?? 0
     );

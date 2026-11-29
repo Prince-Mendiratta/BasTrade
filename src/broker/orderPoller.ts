@@ -25,7 +25,8 @@ const DEFAULT_INTERVAL_MS = 2000;
  */
 export interface PollableBroker {
   listOrders(): Promise<readonly BrokerOrder[]>;
-  emitOrderUpdate(update: OrderUpdate): void;
+  /** R1 review 2 (L4) — awaited: a handler failure leaves the order unmarked (re-polled). */
+  emitOrderUpdate(update: OrderUpdate): void | Promise<void>;
 }
 
 export interface OrderPollerDeps {
@@ -44,7 +45,7 @@ export class OrderPoller {
   private readonly broker: PollableBroker;
   private readonly intervalMs: number;
   private readonly onError: (e: unknown) => void;
-  private readonly emitted = new Map<string, BrokerOrderStatus>();
+  private readonly emitted = new Map<string, BrokerOrderStatus | string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
 
@@ -91,9 +92,11 @@ export class OrderPoller {
       // would cause a double-FILLED. Downstream is already idempotent (handleOrderUpdate
       // guards by row status), but stopping it here keeps the audit log clean too.
       if (last === "complete" || last === "cancelled" || last === "rejected") continue;
-      if (last === o.status) continue;
-      // We only forward transitions to terminal statuses; intermediate "open" → "open" is a no-op.
-      const wireStatus = toWireStatus(o.status);
+      const filled = o.filledQty ?? 0;
+      // R1 review 2 (M4) — a working order with a (new) partial fill is forwarded as OPEN + filledQty.
+      const key = o.status === "open" && filled > 0 ? `open:${filled}` : o.status;
+      if (last === key) continue;
+      const wireStatus = toWireStatus(o.status) ?? (filled > 0 ? "OPEN" : null);
       if (!wireStatus) {
         this.emitted.set(o.orderId, o.status);
         continue;
@@ -102,9 +105,9 @@ export class OrderPoller {
       if (o.avgPrice !== undefined) update.avgPrice = o.avgPrice;
       // R1b — carry the tag and the executed quantity (a cancel after a partial fill).
       if (o.ordertag !== undefined) update.ordertag = o.ordertag;
-      if (o.filledQty !== undefined && o.filledQty > 0) update.filledQty = o.filledQty;
+      if (filled > 0) update.filledQty = filled;
       await this.broker.emitOrderUpdate(update);
-      this.emitted.set(o.orderId, o.status);
+      this.emitted.set(o.orderId, key);
     }
   }
 }

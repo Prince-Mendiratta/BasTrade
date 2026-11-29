@@ -337,7 +337,7 @@ describe("M4 / L1 / L2", () => {
     const { orderId } = await b.placeOrder({ purpose: "entry", positionSide: "LONG", symbol: "X", qty: 10, product: "MIS", side: "BUY", kind: "MARKET" });
     b.fillSilently(orderId, 100, 4);
     const poller = new OrderPoller({
-      broker: { listOrders: (m, o) => b.listOrders(m, o), emitOrderUpdate: async (u: OrderUpdate) => void seen.push(u) },
+      broker: { listOrders: () => b.listOrders(), emitOrderUpdate: async (u: OrderUpdate) => void seen.push(u) },
     });
     await poller.pollOnce();
     await poller.pollOnce();
@@ -348,7 +348,7 @@ describe("M4 / L1 / L2", () => {
     await mgr.handleOrderUpdate({ orderId: "late-1", status: "FILLED", avgPrice: 2500, ordertag: "B261130E0000010" });
     expect(mgr.unmatchedCount()).toBe(1);
     const m = mgr as unknown as { applyTo: (...a: unknown[]) => Promise<void>; route: (...a: unknown[]) => unknown };
-    m.route = () => ({ kind: "entry", positionId: 1 });
+    m.route = (u: unknown) => ((u as OrderUpdate).orderId === "late-1" ? { kind: "entry", positionId: 1 } : null);
     m.applyTo = async () => {
       throw new Error("db busy");
     };

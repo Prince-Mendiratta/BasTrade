@@ -106,7 +106,8 @@ describe("the supervisor shrinks the stop for a target that partly filled while 
     const { sl, tg } = await open();
     broker.fillSilently(tg, 2550, 4);
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 6, product: "MIS" }]);
-    await new PositionSupervisor({ db, broker, orderManager: mgr, now: () => NOW, alert: () => {} }).runOnce();
+    // A minute later (the supervisor judges rows untouched for its grace period).
+    await new PositionSupervisor({ db, broker, orderManager: mgr, now: () => new Date(NOW.getTime() + 60_000), alert: () => {} }).runOnce();
     expect(order(sl).qty).toBe(6);
     expect(row().status).toBe("open");
   });

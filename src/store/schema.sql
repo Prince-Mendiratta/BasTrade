@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS positions (
   entry_qty          INTEGER,
   -- Wave 2 R1b: 'stale' = a protect_failed row the supervisor can no longer settle (its flatten is
   -- in a previous day's order book): audited once and then left for the operator, not re-logged.
-  settle_state       TEXT
+  settle_state       TEXT,
+  -- R1 review 2 (C1): when the supervisor first saw the broker FLAT on this open row. A row is
+  -- closed as an external exit only on a SECOND consecutive flat pass (and corroborated).
+  flat_seen_at       TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

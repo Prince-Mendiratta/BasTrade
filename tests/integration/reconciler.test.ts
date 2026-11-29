@@ -25,6 +25,18 @@ import {
 } from "../../src/store/repositories.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 
+/**
+ * R1 review 2 (C1): the supervisor closes a row the broker is flat on only on a SECOND
+ * consecutive flat pass. These v1 scenarios inspect the converged state, so run two passes (the
+ * second a second later) with no freshness grace (their rows were written "now").
+ */
+async function reconcileSettled(d: { broker: Parameters<typeof reconcile>[0]["broker"]; db: Parameters<typeof reconcile>[0]["db"]; now: () => Date }): Promise<void> {
+  await reconcile({ ...d, supervisor: { inFlightGraceMs: 0 } });
+  const t = d.now().getTime() + 1000;
+  await reconcile({ ...d, now: () => new Date(t), supervisor: { inFlightGraceMs: 0 } });
+}
+
+
 const TODAY = "2026-05-23";
 // 10:00 IST (UTC 04:30) — inside trading hours; "manual" is the expected reason for open-gone.
 const NOW_INTRADAY = new Date("2026-05-23T04:30:00.000Z");
@@ -87,7 +99,7 @@ describe("reconciler", () => {
     dayStateRepo.update(db, TODAY, { deployedCapital: 25000, tradesCount: 1 });
 
     const beforeOrders = broker.getOrders().length;
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     // Position closed, exit_reason=manual (inside trading hours), capital freed.
     const row = db
@@ -125,7 +137,7 @@ describe("reconciler", () => {
     });
     dayStateRepo.update(db, TODAY, { deployedCapital: 25000 });
 
-    await reconcile({ broker, db, now: () => NOW_AFTER_CLOSE });
+    await reconcileSettled({ broker, db, now: () => NOW_AFTER_CLOSE });
 
     const row = db
       .query<{ status: string; exit_reason: string | null }, [number]>(
@@ -162,7 +174,7 @@ describe("reconciler", () => {
     // working entries, so state the premise — the broker holds the filled 10 — explicitly.
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ status: string }, [number]>("SELECT status FROM positions WHERE id = ?")
@@ -187,7 +199,7 @@ describe("reconciler", () => {
       targetPct: 2,
     });
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ status: string; exit_reason: string | null }, [number]>(
@@ -213,7 +225,7 @@ describe("reconciler", () => {
       targetPct: 2,
     });
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ status: string; exit_reason: string | null }, [number]>(
@@ -236,7 +248,7 @@ describe("reconciler", () => {
       targetPct: 2,
     });
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ status: string }, [number]>("SELECT status FROM positions WHERE id = ?")
@@ -264,7 +276,7 @@ describe("reconciler", () => {
       .query<{ id: number }, []>("SELECT last_insert_rowid() AS id")
       .get()!.id;
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ pnl: number | null }, [number]>("SELECT pnl FROM positions WHERE id = ?")
@@ -292,7 +304,7 @@ describe("reconciler", () => {
        VALUES ('RELIANCE', 10, 'MIS', 2500, ?, 'closed', 'protect_failed', ?, ?)`,
     ).run(entryId, NOW_INTRADAY.toISOString(), NOW_INTRADAY.toISOString());
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const day = dayStateRepo.get(db, TODAY)!;
     expect(day.realizedPnl).toBe(-50);
@@ -308,7 +320,7 @@ describe("reconciler", () => {
       .query<{ id: number }, []>("SELECT last_insert_rowid() AS id")
       .get()!.id;
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcile({ broker, db, now: () => NOW_INTRADAY }); // one pass (settlement has no 2-pass rule)
 
     const row = db
       .query<{ pnl: number | null }, [number]>("SELECT pnl FROM positions WHERE id = ?")
@@ -331,12 +343,12 @@ describe("reconciler", () => {
        VALUES ('RELIANCE', 10, 'MIS', 2500, ?, 'closed', 'protect_failed', ?, ?)`,
     ).run(entryId, NOW_INTRADAY.toISOString(), NOW_INTRADAY.toISOString());
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
     const after1 = dayStateRepo.get(db, TODAY)!.realizedPnl;
     expect(after1).toBe(-50);
 
     // Second run: the row's pnl is already set → no further adjustment to realizedPnl.
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
     expect(dayStateRepo.get(db, TODAY)!.realizedPnl).toBe(after1);
   });
 
@@ -344,7 +356,7 @@ describe("reconciler", () => {
 
   it("is a no-op on a fresh DB (no positions, no errors, no orders placed)", async () => {
     const beforeOrders = broker.getOrders().length;
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
     expect(broker.getOrders().length).toBe(beforeOrders);
     // No error audit rows generated.
     expect(countErrors(db, "")).toBe(0);
@@ -374,7 +386,7 @@ describe("reconciler", () => {
     });
 
     const beforeIds = new Set(broker.getOrders().map((o) => o.id));
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
     const afterIds = new Set(broker.getOrders().map((o) => o.id));
     // The set of broker order ids is unchanged (no placements, no cancellations of new ids).
     expect([...afterIds]).toEqual([...beforeIds]);
@@ -401,7 +413,7 @@ describe("reconciler", () => {
       targetOrderId: "ghost-t2",
     });
 
-    await reconcile({ broker, db, now: () => past });
+    await reconcileSettled({ broker, db, now: () => past });
     const row = db
       .query<{ exit_reason: string | null }, []>(
         "SELECT exit_reason FROM positions ORDER BY id DESC LIMIT 1",

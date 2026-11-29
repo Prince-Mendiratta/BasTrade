@@ -122,7 +122,10 @@ export class UnknownOrderResolver {
    * `opts.delaysMs` overrides the read schedule — e.g. a single read for an intent left over
    * from before a restart (minutes old, so eventual consistency no longer matters).
    */
-  async resolve(intent: OrderIntentRecord, opts: { delaysMs?: readonly number[] } = {}): Promise<Resolution> {
+  async resolve(
+    intent: OrderIntentRecord,
+    opts: { delaysMs?: readonly number[]; book?: readonly BrokerOrder[] } = {},
+  ): Promise<Resolution> {
     const tag = intent.ordertag;
     const lane = intent.mode;
     const read = { timeoutMs: this.readTimeoutMs };
@@ -132,17 +135,22 @@ export class UnknownOrderResolver {
     let failedReads = 0;
     let lastError = "";
     let echoProven = this.echoVerified;
-    for (const delay of opts.delaysMs ?? (intent.role === "E" ? this.delaysMs : this.protectiveDelaysMs)) {
-      await this.sleep(Math.max(delay, this.limiterWaitMs()));
-      let book: BrokerOrder[];
-      try {
-        book = await this.broker.listOrders(lane, read);
-      } catch (e) {
-        failedReads += 1;
-        lastError = errMsg(e);
-        continue;
-      } finally {
-        lastBookReadAt.set(this.broker, performance.now());
+    const schedule = opts.book ? [0] : (opts.delaysMs ?? (intent.role === "E" ? this.delaysMs : this.protectiveDelaysMs));
+    for (const delay of schedule) {
+      if (!opts.book) await this.sleep(Math.max(delay, this.limiterWaitMs()));
+      let book: readonly BrokerOrder[];
+      if (opts.book) {
+        book = opts.book; // R1 review 2 (H3): the supervisor's pass snapshot — no extra read
+      } else {
+        try {
+          book = await this.broker.listOrders(lane, read);
+        } catch (e) {
+          failedReads += 1;
+          lastError = errMsg(e);
+          continue;
+        } finally {
+          lastBookReadAt.set(this.broker, performance.now());
+        }
       }
       const hit = book.find((o) => o.ordertag === tag);
       if (hit) {
@@ -314,8 +322,10 @@ export class UnknownOrderResolver {
   private openQtyExcluding(intent: OrderIntentRecord): number {
     const row = this.db
       .query<{ n: number | null }, [string, string, string, number]>(
-        `SELECT SUM(qty) AS n FROM positions
-          WHERE status = 'open' AND symbol = ? AND side = ? AND mode = ? AND id != ?`,
+        `SELECT SUM(p.qty - COALESCE((SELECT SUM(COALESCE(o.filled_qty, 0)) FROM orders o
+                  WHERE o.position_id = p.id AND o.role IN ('S','T','F','Q')), 0)) AS n
+           FROM positions p
+          WHERE p.status = 'open' AND p.symbol = ? AND p.side = ? AND p.mode = ? AND p.id != ?`,
       )
       .get(intent.symbol, intent.positionSide, intent.mode, intent.positionId ?? -1);
     return row?.n ?? 0;

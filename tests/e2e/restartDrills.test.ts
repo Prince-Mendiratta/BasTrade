@@ -34,6 +34,8 @@ let baseUrl: string;
 let dir: string;
 let dbPath: string;
 let clock: number;
+/** Connections of "killed" cores — closed only after the drill. */
+const abandoned: Database[] = [];
 
 beforeAll(() => {
   api = new MockSmartApi();
@@ -48,7 +50,7 @@ class Core {
   constructor(faultAt: string | null = null, readonly echo = true) {
     this.db = openDb(dbPath);
     this.angel = new AngelBroker({
-      rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", orderTimeoutMs: 150, readTimeoutMs: 2000 }),
+      rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", orderTimeoutMs: 150, readTimeoutMs: 2000, readMinIntervalMs: 0 }),
       resolver: RESOLVER,
       ltpSource: { getLtp: () => 2500 },
       db: this.db,
@@ -83,9 +85,12 @@ class Core {
       supervisor: { ordertagEchoVerified: this.echo, alert: () => {} },
     });
   }
-  /** SIGKILL: no checkpoint, no cleanup — the next core reopens the same file. */
+  /**
+   * SIGKILL: no close, no checkpoint — the handle is simply abandoned (its WAL left as is) and the
+   * next core opens a SECOND connection on the same file, which must recover from the WAL.
+   */
   kill(): void {
-    this.db.close(false);
+    abandoned.push(this.db);
   }
 }
 
@@ -102,7 +107,10 @@ beforeEach(() => {
   dayStateRepo.ensureToday(db, TODAY);
   db.close();
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  while (abandoned.length) abandoned.pop()!.close(false);
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const of = (type: string, side?: "BUY" | "SELL") =>
   api.orders.filter((o) => o.ordertype === type && (side === undefined || o.transactiontype === side));
@@ -126,6 +134,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     await expect(c1.mgr.placeEntry(INTENT)).rejects.toThrow(SimulatedCrash);
     c1.kill();
     clock += 60_000;
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     expect(positionsRepo.getById(c2.db, 1)!.status).toBe("failed");
@@ -139,10 +148,12 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     await expect(c1.mgr.placeEntry(INTENT)).rejects.toThrow(SimulatedCrash);
     c1.kill();
     clock += 60_000;
+    clock += 60_000;
     const c2 = new Core(null, false);
     await c2.supervise();
     expect(positionsRepo.getById(c2.db, 1)!.status).toBe("pending");
     expect(api.orders).toHaveLength(0);
+    invariants(c2);
     c2.kill();
   });
 
@@ -178,6 +189,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     const { entryOrderId, positionId } = await c1.mgr.placeEntry(INTENT);
     c1.kill();
     api.fill(entryOrderId, 2500); // nobody is listening
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     const report = await c2.supervise();
     expect(report.promoted).toBe(1);
@@ -209,6 +221,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     api.fill(entryOrderId, 2500);
     await expect(c1.push(api.get(entryOrderId))).rejects.toThrow(SimulatedCrash);
     c1.kill();
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     expect(of("STOPLOSS_MARKET")).toHaveLength(1);
@@ -224,6 +237,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     api.fill(entryOrderId, 2500);
     await expect(c1.push(api.get(entryOrderId))).rejects.toThrow(SimulatedCrash);
     c1.kill();
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     expect(api.orders).toHaveLength(3);
@@ -236,6 +250,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     await protectedPosition(c1);
     c1.kill();
     api.fill(workingOf("STOPLOSS_MARKET")[0]!.orderid, 2475);
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     const row = c2.db.query<{ status: string; exit_reason: string; pnl: number }, []>("SELECT status, exit_reason, pnl FROM positions").get()!;
@@ -253,6 +268,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     api.fill(stop.orderid, 2475);
     await expect(c1.push(api.get(stop.orderid))).rejects.toThrow(SimulatedCrash);
     c1.kill();
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     expect(c2.db.query<{ exit_reason: string }, []>("SELECT exit_reason FROM positions").get()!.exit_reason).toBe("stop_loss");
@@ -269,6 +285,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     await expect(c1.push(api.get(stop.orderid))).rejects.toThrow(SimulatedCrash);
     expect(workingOf("LIMIT")).toHaveLength(0); // the cancel went out before the "kill"
     c1.kill();
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     expect(c2.db.query<{ exit_reason: string; pnl: number }, []>("SELECT exit_reason, pnl FROM positions").get()).toEqual({ exit_reason: "stop_loss", pnl: -250 });
@@ -283,6 +300,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     api.fill(entryOrderId, 2500);
     await expect(c1.push(api.get(entryOrderId))).rejects.toThrow(SimulatedCrash);
     c1.kill();
+    clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     const before = api.orders.length;
@@ -291,5 +309,48 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     expect(r.rearmed + r.promoted + r.booked + r.closed).toBe(0);
     invariants(c2);
     c2.kill();
+  });
+
+  it("partial exit drill — the target fills 4/10 while down; boot shrinks the stop to 6; RMS cancels it; re-armed for 6 (I7)", async () => {
+    const c1 = new Core();
+    await protectedPosition(c1);
+    const tg = workingOf("LIMIT")[0]!;
+    api.fill(tg.orderid, 2550, 4);
+    c1.kill();
+    clock += 60_000;
+    const c2 = new Core();
+    await c2.supervise();
+    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity)).toEqual([6]);
+    invariants(c2);
+    workingOf("STOPLOSS_MARKET")[0]!.status = "cancelled"; // RMS / operator cancels it
+    clock += 60_000;
+    await c2.supervise();
+    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity - o.filled)).toEqual([6]);
+    expect(positionsRepo.getById(c2.db, 1)!.status).toBe("open");
+    invariants(c2);
+    c2.kill();
+  });
+
+  it("racing drill — a supervisor pass whose snapshot straddles a live entry fill never closes or strips the position", async () => {
+    const c = new Core();
+    const { entryOrderId } = await c.mgr.placeEntry(INTENT);
+    const realHold = c.angel.listHoldings.bind(c.angel);
+    c.angel.listHoldings = async (...a) => {
+      api.fill(entryOrderId, 2500);
+      await c.push(api.get(entryOrderId)); // handled live while the snapshot is being taken
+      return realHold(...a);
+    };
+    await c.supervise(); // its net read preceded the fill
+    c.angel.listHoldings = realHold;
+    expect(positionsRepo.getById(c.db, 1)!.status).toBe("open");
+    clock += 15_000;
+    await c.supervise();
+    clock += 60_000;
+    await c.supervise();
+    expect(positionsRepo.getById(c.db, 1)!.status).toBe("open");
+    expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
+    expect(workingOf("LIMIT")).toHaveLength(1);
+    invariants(c);
+    c.kill();
   });
 });

@@ -196,13 +196,15 @@ describe("H2 — malformed place responses", () => {
 });
 
 describe("H3 — no stray protective order", () => {
-  it("scratch C: stop accepted but unresolvable → flatten, then the stop is re-resolved and CANCELLED", async () => {
+  it("scratch C: stop accepted but unresolvable → HOLD (P1, no flatten — R1 review 2 H3): the live stop protects it", async () => {
     const { entryOrderId } = await mgr.placeEntry(INTENT);
     broker.timeoutNextPlace("stop", { accepted: true });
     broker.failNextOrderBookReads(3);
     await broker.markFilled(entryOrderId, 2500);
-    expect(pos().status).toBe("closed");
-    expect(working("stop")).toHaveLength(0);
+    expect(pos().status).toBe("pending");
+    expect(of("flatten")).toHaveLength(0);
+    expect(working("stop")).toHaveLength(1); // never a flatten next to a live stop
+    expect(audits("alert:P1:stop_unresolved_hold")).toHaveLength(1);
   });
 
   it("scratch E: target accepted but unresolved, then the SL fills → the stray target is cancelled", async () => {
@@ -374,7 +376,7 @@ describe("LOW", () => {
     tracer.resume = () => {
       throw new Error("tracer broken");
     };
-    await new PositionSupervisor({ db, broker, orderManager: mgr, now: () => NOW, tracer, alert: () => {} }).runOnce();
+    await new PositionSupervisor({ db, broker, orderManager: mgr, now: () => new Date(NOW.getTime() + 60_000), tracer, alert: () => {} }).runOnce();
     expect(pos(positionId).status).toBe("open");
     expect(working("stop")).toHaveLength(1);
   });

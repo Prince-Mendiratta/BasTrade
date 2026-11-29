@@ -37,6 +37,9 @@ let alerts: SupervisorAlert[];
 let clock: Date;
 
 function supervisor(extra: Partial<ConstructorParameters<typeof PositionSupervisor>[0]> = {}): PositionSupervisor {
+  // Each pass runs a little later: the supervisor (R1 review 2, C1) leaves rows touched within its
+  // grace to the next pass, and closes a flat row only on a second consecutive flat pass.
+  clock = new Date(clock.getTime() + 60_000);
   return new PositionSupervisor({
     db,
     broker,
@@ -151,16 +154,19 @@ describe("R05 — never close a row while the broker still holds the position", 
     for (const o of working("stop").concat(working("target"))) broker.setOrderStatus(o.id, "CANCELLED");
     broker.setNetPositions([]);
     broker.addExternalTrade({ orderId: "manual-1", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2510 });
-    await supervisor().runOnce();
+    await supervisor().runOnce(); // first flat sighting
+    await supervisor().runOnce(); // second consecutive → closed
     expect(pos(id)).toMatchObject({ status: "closed" });
     const row = db.query<{ exit_reason: string; pnl: number | null }, []>("SELECT exit_reason, pnl FROM positions").get()!;
     expect(row).toEqual({ exit_reason: "manual", pnl: 100 });
     expect(dayStateRepo.get(db, TODAY)!.deployedCapital).toBe(0);
   });
 
-  it("broker flat but the stop is still working → the stop is cancelled before the row closes", async () => {
+  it("broker flat but the stop is still working → (corroborated by a manual exit trade) the stop is cancelled, the row closes", async () => {
     const id = await openPosition();
     broker.setNetPositions([]);
+    broker.addExternalTrade({ orderId: "manual-2", symbol: "RELIANCE", side: "SELL", qty: 10, price: 2500 });
+    await supervisor().runOnce();
     await supervisor().runOnce();
     expect(pos(id).status).toBe("closed");
     expect(working("stop")).toHaveLength(0);
@@ -298,7 +304,9 @@ describe("orphan detection", () => {
   it("a working order with OUR tag and no live intent is cancelled (audited); BTCANARY and manual orders are not", async () => {
     await openPosition();
     holdLong();
-    broker.addExternalOrder({ id: "stale-1", symbol: "RELIANCE", side: "SELL", qty: 10, kind: "STOPLOSS_MARKET", ordertag: "B261127S0000090" });
+    // On a symbol the broker is flat on (a stale order that would REDUCE a held position is only
+    // alerted — R1 review 2, H2).
+    broker.addExternalOrder({ id: "stale-1", symbol: "INFY", side: "SELL", qty: 10, kind: "STOPLOSS_MARKET", ordertag: "B261127S0000090" });
     broker.addExternalOrder({ id: "canary-1", symbol: "SBIN", side: "BUY", qty: 1, kind: "LIMIT", ordertag: "BTCANARYE1130103000" });
     broker.addExternalOrder({ id: "manual-1", symbol: "TCS", side: "BUY", qty: 1, kind: "LIMIT" });
     await supervisor().runOnce();

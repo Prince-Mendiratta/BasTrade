@@ -21,6 +21,18 @@ import {
 } from "../../src/store/repositories.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 
+/**
+ * R1 review 2 (C1): the supervisor closes a row the broker is flat on only on a SECOND
+ * consecutive flat pass. These v1 scenarios inspect the converged state, so run two passes (the
+ * second a second later) with no freshness grace (their rows were written "now").
+ */
+async function reconcileSettled(d: { broker: Parameters<typeof reconcile>[0]["broker"]; db: Parameters<typeof reconcile>[0]["db"]; now: () => Date }): Promise<void> {
+  await reconcile({ ...d, supervisor: { inFlightGraceMs: 0 } });
+  const t = d.now().getTime() + 1000;
+  await reconcile({ ...d, now: () => new Date(t), supervisor: { inFlightGraceMs: 0 } });
+}
+
+
 const TODAY = "2026-05-23";
 // 10:00 IST (UTC 04:30) — inside trading hours; "manual" is the expected reason for open-gone.
 const NOW_INTRADAY = new Date("2026-05-23T04:30:00.000Z");
@@ -84,7 +96,7 @@ describe("reconciler per-mode isolation (K.1)", () => {
       paperDeployedCapital: 35000,
     });
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     // Live row closed manual; live capital released.
     const liveRow = db
@@ -146,7 +158,7 @@ describe("reconciler per-mode isolation (K.1)", () => {
       .query<{ id: number }, []>("SELECT last_insert_rowid() AS id")
       .get()!.id;
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     // Live row settled.
     const liveRow = db
@@ -178,7 +190,7 @@ describe("reconciler per-mode isolation (K.1)", () => {
       mode: "paper",
     });
 
-    await reconcile({ broker, db, now: () => NOW_INTRADAY });
+    await reconcileSettled({ broker, db, now: () => NOW_INTRADAY });
 
     const row = db
       .query<{ status: string }, [number]>("SELECT status FROM positions WHERE id = ?")

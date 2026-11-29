@@ -114,9 +114,16 @@ export class ReconcilerLoop {
 
   /** R1b — run a pass now (a feed reconnected: updates may have been missed). Coalesced. */
   kick(): void {
-    if (this.running) return;
+    // R1 review 2 (L2) — a kick during a pass is not dropped: the pass reruns once it ends
+    // (the reconnect may have happened after that pass took its snapshot).
+    if (this.running) {
+      this.rerun = true;
+      return;
+    }
     void this.tick();
   }
+
+  private rerun = false;
 
   private chain: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -161,6 +168,10 @@ export class ReconcilerLoop {
       this.onError(e);
     } finally {
       this.running = false;
+    }
+    if (this.rerun) {
+      this.rerun = false;
+      await this.tick();
     }
   }
 }

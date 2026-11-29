@@ -430,6 +430,12 @@ export class MockBroker implements Broker {
     else o.status = "FILLED";
   }
 
+  /** R1 review 2 — the executed quantity of an order (partial fills of a working order included). */
+  filledOf(orderId: OrderId): number {
+    const o = this.findOrder(orderId);
+    return o.status === "FILLED" ? o.qty : (this.partialFills.get(orderId) ?? 0);
+  }
+
   /** R1b — force an order's status (an RMS / operator cancel at the broker GUI, …), silently. */
   setOrderStatus(orderId: OrderId, status: OrderStatus): void {
     this.findOrder(orderId).status = status;

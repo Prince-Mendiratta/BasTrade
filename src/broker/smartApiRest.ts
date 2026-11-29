@@ -36,7 +36,21 @@ export interface SmartApiRestDeps {
   orderTimeoutMs?: number;
   /** Wave 2 R1a — hard timeout (ms) for every other call (reads, login). Default 5000. */
   readTimeoutMs?: number;
+  /**
+   * R1 review 2 (H3) — minimum spacing (ms) between calls to the SAME rate-limited read endpoint
+   * (getOrderBook / getTradeBook / getPosition / getHolding: 1 req/s each), shared by every caller
+   * of this client (supervisor, resolver, poller). Default 1000.
+   */
+  readMinIntervalMs?: number;
 }
+
+/** R1 review 2 (H3) — the read endpoints Angel rate-limits to about 1 request per second. */
+const RATE_LIMITED_READS: ReadonlySet<string> = new Set([
+  "/rest/secure/angelbroking/order/v1/getOrderBook",
+  "/rest/secure/angelbroking/order/v1/getTradeBook",
+  "/rest/secure/angelbroking/order/v1/getPosition",
+  "/rest/secure/angelbroking/portfolio/v1/getHolding",
+]);
 
 /** Default hard timeouts (Wave 2 R1a). */
 export const DEFAULT_ORDER_TIMEOUT_MS = 3000;
@@ -98,6 +112,8 @@ export interface SmartApiEnvelope<T> {
 
 export class SmartApiRest {
   private readonly fetchImpl: typeof fetch;
+  /** Per-endpoint next allowed send time (ms, performance clock). */
+  private readonly nextSlot = new Map<string, number>();
 
   constructor(private readonly deps: SmartApiRestDeps) {
     this.fetchImpl = deps.fetchImpl ?? fetch;
@@ -110,6 +126,7 @@ export class SmartApiRest {
    */
   async post<T>(path: string, body: unknown, opts: { authed?: boolean; timeoutMs?: number } = {}): Promise<T> {
     const authed = opts.authed ?? true;
+    await this.rateLimit(path);
     // Wave 2 R1a — every call has a hard deadline covering the response headers AND the body.
     // One attempt only: nothing here ever re-sends a request.
     const timeoutMs = opts.timeoutMs ?? this.timeoutMsFor(path);
@@ -153,6 +170,17 @@ export class SmartApiRest {
       );
     }
     return envelope.data;
+  }
+
+  /** Reserve this endpoint's next slot and wait for it (no-op for order mutations / login). */
+  private async rateLimit(path: string): Promise<void> {
+    if (!RATE_LIMITED_READS.has(path)) return;
+    const gap = this.deps.readMinIntervalMs ?? 1000;
+    if (gap <= 0) return;
+    const now = performance.now();
+    const slot = Math.max(now, this.nextSlot.get(path) ?? 0);
+    this.nextSlot.set(path, slot + gap);
+    if (slot > now) await new Promise((r) => setTimeout(r, slot - now));
   }
 
   /** The hard timeout applied to `path`: the order timeout for order mutations, else the read timeout. */

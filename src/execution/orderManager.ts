@@ -51,7 +51,7 @@
 // locks the symbol for both sides).
 
 import type { Database } from "bun:sqlite";
-import type { Broker, BrokerOrderStatus, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
+import type { Broker, BrokerOrder, BrokerOrderStatus, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
 import type { ContractSnapshot, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
@@ -348,7 +348,10 @@ export class OrderManager {
    * 'failed' if the broker shows it rejected/cancelled); absent → 'failed' (via 'absent');
    * unresolved → stays 'unknown'. Marks `order.resolved` and audits every non-adoption loudly.
    */
-  private async resolveIntent(intentId: number, opts: { delaysMs?: readonly number[] } = {}): Promise<Resolution> {
+  private async resolveIntent(
+    intentId: number,
+    opts: { delaysMs?: readonly number[]; book?: readonly BrokerOrder[] } = {},
+  ): Promise<Resolution> {
     const intent = ordersRepo.getById(this.db, intentId)!;
     const r = await this.resolver.resolve(intent, opts);
     const at = this.now();
@@ -742,8 +745,15 @@ export class OrderManager {
       for (const e of [...this.unmatched]) {
         const target = this.route(e.update);
         if (target === null) continue;
+        try {
+          await this.applyTo(target, e.update);
+        } catch (err) {
+          if (err instanceof SimulatedCrash) throw err;
+          // R1 review 2 (L1) — kept for the next drain (and the supervisor), loudly.
+          auditRepo.append(this.db, "error", JSON.stringify({ update: e.update, message: errMsg(err) }), null, `order_update_drain_failed: ${errMsg(err)}`);
+          continue;
+        }
         this.unmatched = this.unmatched.filter((x) => x !== e);
-        await this.applyTo(target, e.update);
       }
     } finally {
       this.draining = false;
@@ -800,14 +810,19 @@ export class OrderManager {
     let held: string | null = null;
     /** R1a review C1 — the stop was found already EXECUTED: open, then book the stop exit. */
     let slExecuted: number | null = null;
+    let heldReason: string | null = null;
     try {
       // The spec is built INSIDE the try (a policy throw must still take the flatten path);
       // mark() never throws, so the sent-mark cannot trip it.
       const slSpec = withInstrument(this.policy.stop({ ...leg, level: slLevel }), pos.instrument);
       // R1b — adopt-first: a stop this position already placed (before a crash) is reused.
       const out = await this.adoptOrPlace(pos, slSpec, "protect.sl.sent");
-      if (out.kind === "unresolved" && out.reason === "evidence") held = errMsg(out.error);
-      else if (out.kind !== "placed") throw out.error;
+      if (out.kind === "unresolved") {
+        // R1 review 2 (H3) — not proven either way: HOLD, never flatten blind (a live stop plus a
+        // flatten can open a reverse position). The supervisor re-examines the pending row.
+        held = errMsg(out.error);
+        heldReason = out.reason;
+      } else if (out.kind !== "placed") throw out.error;
       else {
         sl = { orderId: out.placed.orderId, price: heldStopPrice(out.placed, slLevel), intentId: out.intentId };
         if (out.executed) slExecuted = out.executed.avgPrice;
@@ -822,9 +837,9 @@ export class OrderManager {
         null,
         `stop_loss_place_failed: ${errMsg(e)}`,
       );
-      await this.flatten(pos, fillPrice, "stop_loss_place_failed");
-      // R1a review H3 — a stop whose outcome stayed unknown may be LIVE: find it and cancel it.
+      // R1 review 2 (H3) — a stop whose outcome stayed unknown may be LIVE: cancel it BEFORE the exit.
       await this.sweepUnknownLegs(pos, ["S"], null);
+      await this.flatten(pos, fillPrice, "stop_loss_place_failed");
       return;
     }
     if (sl === null) {
@@ -836,7 +851,7 @@ export class OrderManager {
         "error",
         JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: held }),
         "P1",
-        "alert:P1:stop_evidence_hold",
+        heldReason === "evidence" ? "alert:P1:stop_evidence_hold" : "alert:P1:stop_unresolved_hold",
       );
       return;
     }
@@ -962,12 +977,19 @@ export class OrderManager {
    * tagged working order of this position first. A stop that cannot be re-armed → flatten (never
    * naked); a target that cannot → audit only. Returns how many legs are now (re)armed.
    */
-  async rearm(positionId: number, legs: { stop: boolean; target: boolean }): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
+  async rearm(
+    positionId: number,
+    legs: { stop: boolean; target: boolean },
+    opts: { book?: readonly BrokerOrder[] } = {},
+  ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
     return this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
       const res = { rearmed: 0, flattened: false, held: null as string | null };
       if (!pos || pos.status !== "open" || pos.entryPrice === null) return res;
-      const leg = { symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
+      // R1 review 2 (C2) — size every new leg from what is still HELD after partial exits.
+      const held = this.heldQty(pos);
+      if (held <= 0) return res;
+      const leg = { symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode };
       const levels =
         pos.slPct !== null && pos.targetPct !== null ? protectiveLevels(pos.side, pos.entryPrice, pos.slPct, pos.targetPct) : null;
       if (legs.stop) {
@@ -975,12 +997,12 @@ export class OrderManager {
         let out: FollowUpOutcome;
         try {
           if (level === undefined) throw new Error("no stop level");
-          out = await this.adoptOrPlace(pos, withInstrument(this.policy.stop({ ...leg, level }), pos.instrument), "protect.sl.sent");
+          out = await this.adoptOrPlace(pos, withInstrument(this.policy.stop({ ...leg, level }), pos.instrument), "protect.sl.sent", opts.book);
         } catch (e) {
           if (e instanceof SimulatedCrash) throw e;
           out = { kind: "failed", error: e };
         }
-        if (out.kind === "placed") {
+        if (out.kind === "placed" && !out.executed) {
           const price = heldStopPrice(out.placed, level!);
           const intentId = out.intentId;
           const orderId = out.placed.orderId;
@@ -990,10 +1012,18 @@ export class OrderManager {
           })();
           mark("protect.sl.rearmed", { positionId: pos.id, orderId });
           res.rearmed += 1;
-        } else if (out.kind === "unresolved" && out.reason === "evidence") {
+        } else if (out.kind === "placed" && out.executed) {
+          // The stop we find already executed: book that exit (lockout, sibling cancelled).
+          positionsRepo.setLegs(this.db, pos.id, { slOrderId: out.placed.orderId });
+          const now = positionsRepo.getById(this.db, pos.id)!;
+          await this.onProtectiveFilled(now, out.placed.orderId, out.executed.avgPrice);
+          return res;
+        } else if (out.kind === "unresolved") {
+          // R1 review 2 (H3) — not proven either way: HOLD (P1), never flatten blind — a live
+          // stop plus a flatten could open a reverse position.
           res.held = errMsg(out.error);
           return res;
-        } else {
+        } else if (out.kind === "failed") {
           auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id }), null, `rearm_stop_failed: ${errMsg(out.error)}`);
           await this.flattenOpenPosition(pos, "rearm_failed");
           res.flattened = true;
@@ -1004,7 +1034,7 @@ export class OrderManager {
         const level = pos.targetPrice ?? levels?.targetLevel;
         try {
           if (level === undefined) throw new Error("no target level");
-          const out = await this.adoptOrPlace(pos, withInstrument(this.policy.target({ ...leg, level }), pos.instrument), "protect.target.sent");
+          const out = await this.adoptOrPlace(pos, withInstrument(this.policy.target({ ...leg, level }), pos.instrument), "protect.target.sent", opts.book);
           if (out.kind !== "placed") throw out.error;
           const price = heldTargetPrice(out.placed, level);
           const intentId = out.intentId;
@@ -1024,27 +1054,80 @@ export class OrderManager {
   }
 
   /**
-   * The broker no longer holds an OPEN position (a manual / RMS exit). Cancel its still-working
-   * legs, close the row, release its capital and book the P&L when the exit price is known.
+   * R1 review 2 (H1) — shrink any WORKING leg that could close more than is held (an oversized
+   * stop left by a failed partial-exit resize, say). `book` is the pass's order-book snapshot.
+   * A resize that fails keeps the leg (P1) — never two stops, never a blind cancel.
    */
-  async bookExternalExit(
-    positionId: number,
-    exit: { price: number | null; reason: "manual" | "eod"; cancel: readonly OrderId[] },
-  ): Promise<boolean> {
+  async fitLegs(positionId: number, book: readonly BrokerOrder[]): Promise<number> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open") return 0;
+      const held = this.heldQty(pos);
+      let fitted = 0;
+      for (const [role, id] of [["S", pos.slOrderId], ["T", pos.targetOrderId]] as const) {
+        if (!id) continue;
+        const o = book.find((x) => x.orderId === id);
+        if (!o || o.status !== "open") continue;
+        const left = o.qty - (o.filledQty ?? 0);
+        if (left <= held) continue;
+        const level = role === "S" ? pos.slPrice : pos.targetPrice;
+        if (level === null) continue;
+        // The broker's order qty includes what this leg already executed.
+        const newQty = held + (o.filledQty ?? 0);
+        const base = { symbol: pos.symbol, qty: newQty, product: pos.product, positionSide: pos.side, mode: pos.mode };
+        const spec = withInstrument(role === "S" ? this.policy.stop({ ...base, level }) : this.policy.target({ ...base, level }), pos.instrument);
+        try {
+          if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
+          await this.broker.modifyOrder(id, spec);
+          const intent = ordersRepo.getByBrokerOrderId(this.db, id);
+          if (intent) ordersRepo.setQty(this.db, intent.id, newQty, this.now());
+          fitted += 1;
+        } catch (e) {
+          if (e instanceof SimulatedCrash) throw e;
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId, orderId: id, left, held, message: errMsg(e) }), "P1", "alert:P1:leg_oversized");
+        }
+      }
+      return fitted;
+    });
+  }
+
+  /**
+   * The broker no longer holds an OPEN position (a manual / RMS exit). Cancel its still-working
+   * DB legs (read under the lock — never a stale snapshot's list), close the row, release its
+   * capital and book the P&L (the remainder at `price` plus any executed partial exits).
+   */
+  async bookExternalExit(positionId: number, exit: { price: number | null; reason: "manual" | "eod" }): Promise<boolean> {
     return this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
       if (!pos || pos.status !== "open") return false;
-      for (const id of exit.cancel) {
+      for (const id of [pos.slOrderId, pos.targetOrderId]) {
+        if (!id) continue;
         try {
-          await this.broker.cancelOrder(id);
+          await this.broker.cancelOrder(id, { variety: id === pos.slOrderId ? "STOPLOSS" : "NORMAL" });
         } catch (e) {
           mark("oco.cancel.error", { orderId: id, message: errMsg(e) });
         }
       }
-      const pnl = exit.price !== null && pos.entryPrice !== null ? realizedPnl(pos.side, pos.entryPrice, exit.price, pos.qty) : null;
-      this.closeOpenRow(pos, exit.reason, pnl, null);
+      this.closeOpenRow(pos, exit.reason, this.exitPnl(pos, exit.price), null);
       return true;
     });
+  }
+
+  /** R1 review 2 (C2) — what a position still holds: the filled entry minus executed exit legs. */
+  heldQty(pos: PositionRecord): number {
+    return pos.qty - ordersRepo.exitedQty(this.db, pos.id);
+  }
+
+  /**
+   * P&L of a position closed with its remainder exited at `remainderPrice` (null = unknown →
+   * null, unless nothing remains): the remainder plus every executed partial exit.
+   */
+  exitPnl(pos: PositionRecord, remainderPrice: number | null): number | null {
+    if (pos.entryPrice === null) return null;
+    const held = this.heldQty(pos);
+    if (held > 0 && remainderPrice === null) return null;
+    const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty), 0);
+    return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held) : 0) + legs;
   }
 
   /** Flatten a position nobody owns (orphan policy "flatten"): a tagged exit on an 'orphan' row. */
@@ -1094,28 +1177,36 @@ export class OrderManager {
    * release its capital. Call under the position lock.
    */
   private async flattenOpenPosition(pos: PositionRecord, why: string): Promise<void> {
-    if (pos.targetOrderId) {
+    // R1 review 2 (H3) — an unknown stop may be live: find and cancel it BEFORE sending an exit.
+    await this.sweepUnknownLegs(pos, ["S", "T"], null);
+    for (const [id, variety] of [[pos.targetOrderId, "NORMAL"], [pos.slOrderId, "STOPLOSS"]] as const) {
+      if (!id) continue;
       try {
-        await this.broker.cancelOrder(pos.targetOrderId);
+        await this.broker.cancelOrder(id, { variety });
       } catch (e) {
-        mark("oco.cancel.error", { orderId: pos.targetOrderId, message: errMsg(e) });
+        mark("oco.cancel.error", { orderId: id, message: errMsg(e) });
       }
     }
+    // R1 review 2 (C2) — exit only what is still HELD (partial exits already sold the rest).
+    const held = this.heldQty(pos);
     let flattenOrderId: OrderId | null = null;
-    try {
-      const spec = withInstrument(
-        this.policy.flatten({ symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
-        pos.instrument,
-      );
-      const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
-      if (out.kind !== "placed") throw out.error;
-      ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
-      flattenOrderId = out.placed.orderId;
-    } catch (e) {
-      if (e instanceof SimulatedCrash) throw e;
-      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, why }), null, `flatten_sell_failed: ${errMsg(e)}`);
+    if (held > 0) {
+      try {
+        const spec = withInstrument(
+          this.policy.flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+          pos.instrument,
+        );
+        const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
+        if (out.kind !== "placed") throw out.error;
+        ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
+        flattenOrderId = out.placed.orderId;
+      } catch (e) {
+        if (e instanceof SimulatedCrash) throw e;
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, why }), null, `flatten_sell_failed: ${errMsg(e)}`);
+      }
     }
-    this.closeOpenRow(pos, "protect_failed", null, flattenOrderId);
+    // P&L settles later from the flatten's fill (remainder) plus the executed partial exits.
+    this.closeOpenRow(pos, "protect_failed", held > 0 ? null : this.exitPnl(pos, null), flattenOrderId);
   }
 
   /** Close an OPEN row (any exit we did not see as a leg fill): capital, P&L + halt when known. */
@@ -1191,7 +1282,7 @@ export class OrderManager {
       const held = net
         .filter((p) => p.symbol === pos.symbol && !p.holdingSale && (p.side ?? "LONG") === pos.side)
         .reduce((n, p) => n + p.qty, 0);
-      holds = held >= pos.qty;
+      holds = held >= this.heldQty(pos);
     } catch {
       holds = false; // cannot prove it is still held → do not send a second exit
     }
@@ -1212,7 +1303,12 @@ export class OrderManager {
    * caller must not flatten); rejected / cancelled / absent → place a fresh attempt. Otherwise
    * place normally (R1a placeFollowUp: unknown → lookup, absent → re-placed once).
    */
-  private async adoptOrPlace(pos: PositionRecord, spec: OrderSpec, sentStage: string): Promise<FollowUpOutcome> {
+  private async adoptOrPlace(
+    pos: PositionRecord,
+    spec: OrderSpec,
+    sentStage: string,
+    book?: readonly BrokerOrder[],
+  ): Promise<FollowUpOutcome> {
     const role = roleForPurpose(spec.purpose);
     const prior = ordersRepo.latestForRole(this.db, pos.id, role);
     if (prior && (prior.state === "intent" || prior.state === "unknown" || prior.state === "placed")) {
@@ -1220,7 +1316,8 @@ export class OrderManager {
         ordersRepo.markUnknown(this.db, prior.id, "in flight when the process stopped", this.now());
       }
       // The intent predates a restart: one read is enough (eventual consistency is long over).
-      const r = await this.resolveIntent(prior.id, { delaysMs: [0] });
+      // R1 review 2 (H3) — the supervisor's pass snapshot is reused when given (no extra read).
+      const r = await this.resolveIntent(prior.id, book ? { book } : { delaysMs: [0] });
       if (r.kind === "found") {
         if (r.status === "open" || r.status === "complete") {
           mark("order.adopted", { ordertag: prior.ordertag, orderId: r.orderId, via: r.via, role, status: r.status });
@@ -1249,31 +1346,43 @@ export class OrderManager {
     if (!leg || filled <= leg.filledQty) return; // a duplicate / stale partial
     ordersRepo.recordLegFill(this.db, leg.id, filled, avgPrice, this.now());
     const siblingId = isStop ? pos.targetOrderId : pos.slOrderId;
-    const sibling = siblingId ? ordersRepo.getByBrokerOrderId(this.db, siblingId) : undefined;
-    const remaining = pos.qty - filled - (sibling?.filledQty ?? 0);
+    const remaining = this.heldQty(pos); // R1 review 2 (C2): after this fill
     mark("partial.exit", { positionId, orderId, filled, remaining });
     if (remaining <= 0 || !siblingId) return; // fully executed: the FILLED update closes it
-    const base = { symbol: pos.symbol, qty: remaining, product: pos.product, positionSide: pos.side, mode: pos.mode };
+    const sibling = ordersRepo.getByBrokerOrderId(this.db, siblingId);
+    const siblingDone = sibling?.filledQty ?? 0;
     const level = isStop ? pos.targetPrice : pos.slPrice;
     if (level === null) return;
-    const spec = withInstrument(isStop ? this.policy.target({ ...base, level }) : this.policy.stop({ ...base, level }), pos.instrument);
+    const spec = this.legSpec(pos, isStop ? "target" : "stop", remaining + siblingDone, level);
     try {
       if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
       await this.broker.modifyOrder(siblingId, spec);
+      if (sibling) ordersRepo.setQty(this.db, sibling.id, remaining + siblingDone, this.now());
       return;
     } catch (e) {
       if (e instanceof SimulatedCrash) throw e;
       mark("partial.exit.modify_error", { positionId, siblingId, message: errMsg(e) });
+      if (isAmbiguousBrokerError(e)) {
+        // R1 review 2 (H1) — the modify may have landed: keep the old leg, let the supervisor fit it.
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, siblingId, remaining, message: errMsg(e) }), "P1", "alert:P1:partial_exit_modify_unknown");
+        return;
+      }
     }
-    // Could not shrink the sibling: never leave it oversized.
-    try {
-      await this.broker.cancelOrder(siblingId, { variety: isStop ? "NORMAL" : "STOPLOSS" });
-    } catch (e) {
-      mark("oco.cancel.error", { orderId: siblingId, message: errMsg(e) });
+    // A definite modify rejection: replace the sibling — but only once it is PROVEN gone.
+    const gone = await this.cancelProven(siblingId, isStop ? "NORMAL" : "STOPLOSS", pos.mode);
+    if (!gone) {
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId, siblingId, remaining }),
+        "P1",
+        isStop ? "alert:P1:partial_exit_target_oversized" : "alert:P1:partial_exit_stop_oversized",
+      );
+      return; // never two working stops: the supervisor fits the old one
     }
-    // Re-place the sibling at the held size (attempt bumped). An ambiguous re-place follows the
-    // unknown rules; a leg left `unknown` is swept as a stray on the exit (H3).
-    const out = await this.placeFollowUp(pos.id, spec, isStop ? "protect.target.sent" : "protect.sl.sent", true);
+    positionsRepo.clearLeg(this.db, pos.id, isStop ? "target" : "stop");
+    const fresh = this.legSpec(pos, isStop ? "target" : "stop", remaining, level);
+    const out = await this.placeFollowUp(pos.id, fresh, isStop ? "protect.target.sent" : "protect.sl.sent", true);
     if (out.kind === "placed") {
       const intentId = out.intentId;
       const newId = out.placed.orderId;
@@ -1298,8 +1407,38 @@ export class OrderManager {
       auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_target_missing");
       return;
     }
+    if (out.kind === "unresolved") {
+      // H3 — the re-placed stop may be live: hold (the exit sweep / supervisor resolves it).
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_stop_unresolved");
+      return;
+    }
     auditRepo.append(this.db, "error", JSON.stringify({ positionId, remaining, message: errMsg(out.error) }), "P1", "alert:P1:partial_exit_unprotected");
-    await this.flattenOpenPosition({ ...pos, qty: remaining }, "partial_exit_stop_replace_failed");
+    await this.flattenOpenPosition(positionsRepo.getById(this.db, pos.id)!, "partial_exit_stop_replace_failed");
+  }
+
+  /** A stop / target spec for `pos` at `level` and `qty` (the position's lane and contract). */
+  private legSpec(pos: PositionRecord, kind: "stop" | "target", qty: number, level: number): OrderSpec {
+    const base = { symbol: pos.symbol, qty, product: pos.product, positionSide: pos.side, mode: pos.mode, level };
+    return withInstrument(kind === "stop" ? this.policy.stop(base) : this.policy.target(base), pos.instrument);
+  }
+
+  /**
+   * R1 review 2 (H1) — cancel `orderId` and report whether it is PROVEN no longer working: the
+   * cancel was acknowledged, or a book read shows it cancelled / rejected / complete.
+   */
+  private async cancelProven(orderId: OrderId, variety: "NORMAL" | "STOPLOSS", lane: PositionMode): Promise<boolean> {
+    try {
+      await this.broker.cancelOrder(orderId, { variety });
+      return true;
+    } catch (e) {
+      mark("oco.cancel.error", { orderId, message: errMsg(e) });
+    }
+    try {
+      const o = (await this.broker.listOrders(lane, { timeoutMs: 2000 })).find((x) => x.orderId === orderId);
+      return !!o && o.status !== "open";
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1319,6 +1458,8 @@ export class OrderManager {
     try {
       if (pos.slPrice === null) throw new Error("open position without a stop price");
       await modify(pos.slOrderId, withInstrument(this.policy.stop({ ...leg, level: pos.slPrice }), pos.instrument));
+      const si = pos.slOrderId ? ordersRepo.getByBrokerOrderId(this.db, pos.slOrderId) : undefined;
+      if (si) ordersRepo.setQty(this.db, si.id, filled, this.now()); // R1 review 2: intent follows the modify
     } catch (e) {
       if (e instanceof SimulatedCrash) throw e;
       auditRepo.append(
@@ -1346,6 +1487,8 @@ export class OrderManager {
     if (pos.targetOrderId !== null && pos.targetPrice !== null) {
       try {
         await modify(pos.targetOrderId, withInstrument(this.policy.target({ ...leg, level: pos.targetPrice }), pos.instrument));
+        const ti = ordersRepo.getByBrokerOrderId(this.db, pos.targetOrderId);
+        if (ti) ordersRepo.setQty(this.db, ti.id, filled, this.now());
       } catch (e) {
         if (e instanceof SimulatedCrash) throw e;
         auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, filled }), null, `partial_fill_target_not_grown: ${errMsg(e)}`);
@@ -1398,11 +1541,14 @@ export class OrderManager {
     // LONG: (exit − entry) × qty. SHORT: (entry − exit) × qty (side.ts).
     // R1 — the other leg may have executed part of the position earlier (a partial exit): this
     // fill closes the rest, and the P&L counts both parts.
-    const otherLeg = siblingOrderId ? ordersRepo.getByBrokerOrderId(this.db, siblingOrderId) : undefined;
-    const otherFilled = otherLeg && otherLeg.filledQty > 0 && otherLeg.avgPrice !== null ? otherLeg.filledQty : 0;
+    // R1 review 2 (M3) — every OTHER exit attempt's executed part counts (a replaced stop too);
+    // this order's cumulative fill is the rest of the held quantity.
+    const others = ordersRepo.exitFills(this.db, pos.id).filter((f) => f.brokerOrderId !== filledOrderId);
+    const otherFilled = others.reduce((n, f) => n + f.qty, 0);
+    const entry = pos.entryPrice;
     const pnl =
-      realizedPnl(pos.side, pos.entryPrice, exitFill, pos.qty - otherFilled) +
-      (otherFilled > 0 ? realizedPnl(pos.side, pos.entryPrice, otherLeg!.avgPrice!, otherFilled) : 0);
+      realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled) +
+      others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty), 0);
     const cost = pos.entryPrice * pos.qty;
     const closedAt = this.now();
     const today = this.today();

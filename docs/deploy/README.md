@@ -190,3 +190,19 @@ symbol and quantity — usually the operator's manual square-off, but it could b
 manual trade of the same size. Check the audit row (`protect_failed_settled`) against the broker
 statement. A row whose flatten is in an earlier day's book is audited once
 (`protect_failed_unsettled:stale_previous_day`) and then left for the operator.
+
+### Supervisor safety rules added by the R1 review (part 2)
+
+- **Freshness grace (30 s).** A position whose entry, fill or legs changed within 30 s of a pass's
+  snapshot is left to the next pass — the snapshot (4 sequential REST reads) can predate them.
+- **Two flat passes + corroboration.** A row is closed as an external (manual / RMS) exit only when
+  the broker is flat on it on two consecutive passes AND either an untracked exit-side execution
+  is in the trade book or none of its legs is still working. Otherwise a P1 `flat_uncorroborated`.
+- **Held quantity.** After a partial exit every new stop / target / flatten is sized from what is
+  still held (filled entry − executed exit legs); no working exit order may exceed it (I7).
+- **Never cancelled by the orphan pass:** our own working flatten, or any order that would reduce
+  a position the broker holds — those raise a P1 instead.
+- **Mixed account.** If today's trade book shows trades in a symbol that are not ours, the
+  supervisor holds (P1 `mixed_account_hold`) rather than placing legs against the trader's shares.
+- **Canary note (unverified):** whether `getHolding` quantity is already reduced by today's
+  DELIVERY sale. The supervisor assumes it is NOT (holdings − today's sale = held).

@@ -723,6 +723,24 @@ export const positionsRepo = {
     ).run(legs.slOrderId ?? null, legs.slPrice ?? null, legs.targetOrderId ?? null, legs.targetPrice ?? null, id);
   },
 
+  /** R1 review 2 — a leg was cancelled and not replaced: its pointer must not linger. */
+  clearLeg(db: Database, id: number, leg: "stop" | "target"): void {
+    db.query(
+      leg === "stop"
+        ? "UPDATE positions SET sl_order_id = NULL WHERE id = ? AND status = 'open'"
+        : "UPDATE positions SET target_order_id = NULL WHERE id = ? AND status = 'open'",
+    ).run(id);
+  },
+
+  /** R1 review 2 (C1) — the supervisor's flat sighting (null clears it). */
+  setFlatSeen(db: Database, id: number, at: Date | null): void {
+    db.query("UPDATE positions SET flat_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, id);
+  },
+
+  getFlatSeen(db: Database, id: number): string | null {
+    return db.query<{ f: string | null }, [number]>("SELECT flat_seen_at AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
+  },
+
   /** Wave 2 R1b — close an OPEN row for an exit we did not see as a leg fill. */
   closeOpen(db: Database, id: number, reason: ExitReason, pnl: number | null, closedAt: Date, flattenOrderId: string | null): void {
     db.query(
@@ -1551,6 +1569,45 @@ export const ordersRepo = {
     db.query(
       `UPDATE orders SET state = 'unknown', error = ?, updated_at = ? WHERE id = ? AND state = 'intent'`,
     ).run(error, at.toISOString(), id);
+  },
+
+  /**
+   * R1 review 2 (C2) — quantity of a position already executed by its EXIT legs (every stop /
+   * target / flatten attempt, a replaced stop included). Held quantity = filled entry − this.
+   */
+  exitedQty(db: Database, positionId: number): number {
+    return (
+      db
+        .query<{ n: number | null }, [number]>(
+          "SELECT SUM(COALESCE(filled_qty, 0)) AS n FROM orders WHERE position_id = ? AND role IN ('S','T','F','Q')",
+        )
+        .get(positionId)?.n ?? 0
+    );
+  },
+
+  /** R1 review 2 — the exit legs' executed parts (for P&L after partial exits). */
+  exitFills(db: Database, positionId: number): { intentId: number; brokerOrderId: string | null; qty: number; avgPrice: number }[] {
+    return db
+      .query<{ id: number; b: string | null; q: number; a: number }, [number]>(
+        "SELECT id, broker_order_id AS b, filled_qty AS q, avg_price AS a FROM orders WHERE position_id = ? AND role IN ('S','T','F','Q') AND filled_qty > 0 AND avg_price IS NOT NULL",
+      )
+      .all(positionId)
+      .map((r) => ({ intentId: r.id, brokerOrderId: r.b, qty: r.q, avgPrice: r.a }));
+  },
+
+  /** R1 review 2 — the leg's quantity after a modify (what the broker now holds for it). */
+  setQty(db: Database, id: number, qty: number, at: Date): void {
+    db.query("UPDATE orders SET qty = ?, updated_at = ? WHERE id = ?").run(qty, at.toISOString(), id);
+  },
+
+  /** Touch an intent (a leg changed) so the supervisor treats its position as fresh. */
+  touch(db: Database, id: number, at: Date): void {
+    db.query("UPDATE orders SET updated_at = ? WHERE id = ?").run(at.toISOString(), id);
+  },
+
+  /** The latest change to any intent of a position (ISO), or null. */
+  lastChangeAt(db: Database, positionId: number): string | null {
+    return db.query<{ t: string | null }, [number]>("SELECT MAX(updated_at) AS t FROM orders WHERE position_id = ?").get(positionId)?.t ?? null;
   },
 
   /** R1 — record a protective leg's cumulative executed quantity + average price. */

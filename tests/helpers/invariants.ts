@@ -7,6 +7,7 @@
 //   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
 //   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
 //   I6  every stop-loss exit has its lockout row
+//   I7  (R1 review 2) no working exit-side order can close more than its position still holds
 
 import type { Database } from "bun:sqlite";
 import { parseOrdertag } from "../../src/execution/ordertag.ts";
@@ -44,7 +45,9 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
       continue;
     }
     const r = mine[0]!;
-    if (r.qty !== Math.abs(n.qty)) v.push(`I1: ${n.symbol} broker ${Math.abs(n.qty)} vs row ${r.qty}`);
+    // A legitimate partial exit: compare against what the row still HOLDS.
+    const held = r.qty - ordersRepo.exitedQty(db, r.id);
+    if (held !== Math.abs(n.qty)) v.push(`I1: ${n.symbol} broker ${Math.abs(n.qty)} vs row held ${held}`);
     if (!working.some((o) => o.orderid === r.sl_order_id)) v.push(`I1: position ${r.id} (${n.symbol}) has no working stop`);
   }
   for (const r of open) {
@@ -70,7 +73,7 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     .filter((r) => r.status === "closed" && r.pnl !== null && (r.closed_at ?? "").startsWith(today))
     .reduce((s, r) => s + r.pnl!, 0);
   if (Math.abs((day?.realizedPnl ?? 0) - realized) > 1e-6) v.push(`I4: realized ${day?.realizedPnl} vs Σ closed ${realized}`);
-  const deployed = open.reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0);
+  const deployed = open.reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0); // entry × filled
   if (Math.abs((day?.deployedCapital ?? 0) - deployed) > 1e-6) v.push(`I4: deployed ${day?.deployedCapital} vs Σ open ${deployed}`);
 
   // I5
@@ -88,6 +91,17 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     if (c.E > 1) v.push(`I5: position ${id} has ${c.E} entry orders`);
     if (c.S > 1) v.push(`I5: position ${id} has ${c.S} working stops`);
     if (c.T > 1) v.push(`I5: position ${id} has ${c.T} working targets`);
+  }
+
+  // I7 — working exit-side remaining qty ≤ the position's held qty
+  for (const o of working) {
+    const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+    if (!t || t.role === "E") continue;
+    const r = rows.find((x) => x.id === t.seq);
+    if (!r) continue;
+    const held = r.status === "open" ? r.qty - ordersRepo.exitedQty(db, r.id) : 0;
+    const left = o.quantity - o.filled;
+    if (left > held) v.push(`I7: ${o.orderid} (${o.ordertype}) can close ${left}, position ${r.id} holds ${held}`);
   }
 
   // I6
