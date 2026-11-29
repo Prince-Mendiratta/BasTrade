@@ -8,6 +8,9 @@
 import { test, expect, request as playwrightRequest, type Page } from "@playwright/test";
 import { APP_URL } from "./test-env";
 
+/** Must match NO_SESSION_ERROR in app/lib/auth/session-middleware.ts. */
+const NO_SESSION_ERROR = "unauthorized: no operator session";
+
 /** Strings that only appear in the mock core's data (positions, symbols, traces, settings). */
 const SECRET_DATA = ["SBIN", "E2EMIS", "entryPrice", "maxDailyLoss", "01JE2ETRACE", "e2e-mock"];
 
@@ -94,8 +97,11 @@ test.describe("server functions without a session", () => {
         // TanStack Start answers a thrown server-fn error as HTTP 200 with a
         // serialised { result: undefined, error } body, so assert on the body:
         // the error must be "unauthorized" and none of the data may be present.
-        expect(body, `${c.name} did not reject as unauthorized (status ${res.status()})`).toMatch(
-          /"message":\{[^}]*"s":"unauthorized"\}/,
+        // The message is the GLOBAL session middleware's (app/start.ts), not the
+        // per-handler check's — proof the default-deny runs before any handler,
+        // so even a server fn that forgot its own check would be stopped.
+        expect(body, `${c.name} was not rejected by the session middleware (status ${res.status()})`).toContain(
+          `"s":"${NO_SESSION_ERROR}"`,
         );
         for (const marker of SECRET_DATA) {
           expect(body, `${c.name} leaked "${marker}" without a session`).not.toContain(marker);

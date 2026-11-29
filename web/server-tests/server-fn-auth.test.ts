@@ -20,6 +20,7 @@ import { describe, test, expect, vi, beforeAll } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanSource, AUTH_ROUTE } from "./support/server-fn-scan";
 
 // ── the explicit allow-list (keep it at ONE) ─────────────────────────────────
 const UNAUTHENTICATED_ALLOWED = new Set(["fetchSession"]);
@@ -106,15 +107,65 @@ function serverFns(): Array<{ module: string; name: string; fn: RecordedFn }> {
   return out;
 }
 
-describe("server functions require an operator session", () => {
+describe("static scan: every server fn / server route stays visible to the checks", () => {
+  test("no file under app/ violates the scan rules", () => {
+    const violations = walk(join(webRoot, "app")).flatMap((f) =>
+      scanSource(relative(webRoot, f), readFileSync(f, "utf8")),
+    );
+    expect(violations).toEqual([]);
+  });
+
   test("every module that calls createServerFn( is enumerated here", () => {
     const found = walk(join(webRoot, "app"))
-      .filter((f) => /createServerFn\s*\(/.test(readFileSync(f, "utf8").replace(/\/\/.*$/gm, "")))
+      .filter((f) => /\bcreateServerFn\s*[(<]/.test(readFileSync(f, "utf8").replace(/\/\/.*$/gm, "")))
       .map((f) => relative(webRoot, f))
       .sort();
     expect(found).toEqual([...SERVER_FN_MODULES].sort());
   });
 
+  describe("the scanner catches each bypass (fixtures)", () => {
+    const ok = 'import { createServerFn } from "@tanstack/react-start";\nexport const a = createServerFn({ method: "GET" }).handler(async () => {\n  await requireOperatorSession();\n  return 1;\n});\n';
+    test("a well-formed module passes", () => {
+      expect(scanSource("app/server/x.ts", ok)).toEqual([]);
+    });
+    test("aliased import", () => {
+      const src = 'import { createServerFn as mk } from "@tanstack/react-start";\nexport const a = mk({ method: "GET" }).handler(async () => 1);\n';
+      expect(scanSource("app/server/x.ts", src).join()).toMatch(/alias/);
+    });
+    test("namespace import", () => {
+      const src = 'import * as start from "@tanstack/react-start";\nexport const a = start.createServerFn({ method: "GET" }).handler(async () => 1);\n';
+      expect(scanSource("app/server/x.ts", src).join()).toMatch(/namespace import/);
+    });
+    test("generic call", () => {
+      const src = 'import { createServerFn } from "@tanstack/react-start";\nexport const a = createServerFn<"GET">({ method: "GET" }).handler(async () => 1);\n';
+      expect(scanSource("app/server/x.ts", src).join()).toMatch(/generic/);
+    });
+    test("non-exported server fn", () => {
+      const src = 'import { createServerFn } from "@tanstack/react-start";\nconst hidden = createServerFn({ method: "GET" }).handler(async () => 1);\nexport const use = () => hidden;\n';
+      expect(scanSource("app/server/x.ts", src).join()).toMatch(/not in the form/);
+    });
+    test("inline / default-exported server fn", () => {
+      const src = 'import { createServerFn } from "@tanstack/react-start";\nexport default createServerFn({ method: "GET" }).handler(async () => 1);\n';
+      expect(scanSource("app/server/x.ts", src).join()).toMatch(/not in the form/);
+    });
+    test("a commented-out call does not count", () => {
+      const src = ok + "// const hidden = createServerFn({ method: 'GET' })\n/* createServerFn<'x'>( */\n";
+      expect(scanSource("app/server/x.ts", src)).toEqual([]);
+    });
+    test("an unguarded server route handler in routes/api", () => {
+      const src = 'export const Route = createFileRoute("/api/positions")({\n  server: { handlers: { GET: async () => Response.json({ secret: 1 }) } },\n});\n';
+      expect(scanSource("app/routes/api/positions.ts", src).join()).toMatch(/server route handler without requireOperatorSession/);
+    });
+    test("a guarded server route handler passes; the Better Auth route is exempt", () => {
+      const guarded = 'export const Route = createFileRoute("/api/x")({\n  server: { handlers: { GET: async () => { await requireOperatorSession(); return Response.json({}); } } },\n});\n';
+      expect(scanSource("app/routes/api/x.ts", guarded)).toEqual([]);
+      const auth = 'export const Route = createFileRoute("/api/auth/$")({ server: { handlers: { GET: h, POST: h } } });\n';
+      expect(scanSource(AUTH_ROUTE, auth)).toEqual([]);
+    });
+  });
+});
+
+describe("server functions require an operator session", () => {
   test("the enumeration finds the server functions (sanity)", () => {
     const names = serverFns().map((s) => s.name);
     expect(names).toContain("fetchSession");
