@@ -140,4 +140,19 @@ describe("M1 — a session error on a protective leg is re-placed once, not flat
       expect(pos().exit_reason).toBe("protect_failed");
     });
   }
+
+  it("merge (b): a session-error exit whose re-check refuses the re-send surfaces as ResendRefusedError (square-off: P1 squareoff_not_held, no re-arm)", async () => {
+    const m = mgr();
+    const { entryOrderId, positionId } = await m.placeEntry(INTENT);
+    await broker.markFilled(entryOrderId, 2500);
+    expect(pos().status).toBe("open");
+    broker.setNetPositions([]); // the broker no longer holds it (the trader closed it by hand)
+    broker.fail.flatten = 1; // the square-off exit is rejected at the gateway for its token
+    const r = await m.squareOffPosition(positionId, { maxAttempts: 3 });
+    expect(r.kind).toBe("failed");
+    const reasons = db.query<{ reason: string }, []>("SELECT reason FROM audit_log").all().map((x) => x.reason);
+    expect(reasons).toContain("alert:P1:squareoff_not_held");
+    expect(reasons).not.toContain("alert:P1:squareoff_stop_rearmed");
+    expect(waits.length).toBe(1);
+  });
 });

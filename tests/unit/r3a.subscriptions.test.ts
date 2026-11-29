@@ -54,4 +54,15 @@ describe("feedSubscriptions (M2)", () => {
     db.query("UPDATE positions SET status = 'closed' WHERE id = ?").run(id);
     expect(feedSubscriptions(db, RESOLVER)).toEqual([]);
   });
+
+  it("a PAPER position being squared off (its symbol disabled) keeps its price too", () => {
+    const db = openDb(":memory:");
+    symbolsRepo.upsert(db, sym("TCS", false));
+    positionsRepo.insertPending(db, {
+      symbol: "TCS", qty: 1, product: "MIS", entryOrderId: "paper-1", slPct: 1, targetPct: 2, mode: "paper",
+      instrument: { kind: "EQ", underlying: "TCS", exchange: "NSE", token: "11536", tradingsymbol: "TCS-EQ", lotSize: 1, tickSize: 0.05 },
+    });
+    db.query("UPDATE positions SET status = 'open', eod_state = 'squaring'").run();
+    expect(feedSubscriptions(db, RESOLVER)).toEqual([{ symbol: "TCS", token: "11536", exchangeType: 1 }]);
+  });
 });
