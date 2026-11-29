@@ -105,7 +105,11 @@ describe("SmartApiRest — hard timeouts", () => {
   });
 
   it("a refused connection is a typed NETWORK error", async () => {
-    const dead = new SmartApiRest({ baseUrl: "http://127.0.0.1:1", apiKey: "k", getJwt: () => "jwt" });
+    // An OS-picked port that was bound and then released — nothing real listens there.
+    const tmp = Bun.serve({ port: 0, fetch: () => new Response("") });
+    const port = tmp.port;
+    tmp.stop(true);
+    const dead = new SmartApiRest({ baseUrl: `http://127.0.0.1:${port}`, apiKey: "k", getJwt: () => "jwt" });
     expect(await codeOf(dead.post(BOOK, {}))).toBe("NETWORK");
   });
 
