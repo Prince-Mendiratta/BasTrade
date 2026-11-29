@@ -123,3 +123,12 @@ describe("synthetic (rule-derived) contracts for expired months", () => {
     expect(resolveContract(all, { date: "2026-11-20", rollDays: 3, holidays: HOLIDAYS })!.traded.expiry).toBe("2026-12-29");
   });
 });
+
+describe("synthetic contracts never duplicate a month the master lists", () => {
+  it("even when a missing holiday moves the rule-derived expiry (26 Jan vs the master's 25 Jan)", () => {
+    const live = contractsFromMaster(MASTER, "NIFTY");
+    const synth = syntheticContracts({ underlying: "NIFTY", from: "2026-11-01", to: "2027-01-10", lotSize: 65, tickSize: 0.1, holidays: [], existing: live });
+    // November (expired) and March 2027 (beyond the far month) are added; Dec / Jan / Feb are not.
+    expect(synth.map((c) => c.expiry)).toEqual(["2026-11-24", "2027-03-30"]);
+  });
+});
