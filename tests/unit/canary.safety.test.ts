@@ -12,7 +12,7 @@ import {
   type CanaryOptions,
   type CanaryRest,
 } from "../../src/canary/canary.ts";
-import type { Instrument } from "../../src/broker/instruments.ts";
+import type { Instrument, ScripMasterRow } from "../../src/broker/instruments.ts";
 
 const NOW = new Date("2026-11-30T10:30:00+05:30");
 const FRESH_FEED = "30-Nov-2026 10:29:55"; // IST, 5 s old
@@ -32,7 +32,7 @@ interface Script {
   onPlace?: () => void;
 }
 
-function harness(s: Script, opts: Partial<CanaryOptions> = {}) {
+function harness(s: Script, opts: Partial<CanaryOptions> = {}, futures: ScripMasterRow[] = []) {
   const calls: string[] = [];
   const bodies: { path: string; body: Row }[] = [];
   const lines: string[] = [];
@@ -69,7 +69,7 @@ function harness(s: Script, opts: Partial<CanaryOptions> = {}) {
         captures: [],
         orderUpdates: { async start() {}, stop() {} },
         resolveEquity: () => ({ exchange: "NSE", tradingsymbol: "SBIN-EQ", symboltoken: "3045", tickSize: 0.05 }) as Instrument,
-        futuresRows: () => [],
+        futuresRows: () => futures,
         now: () => NOW,
         publicIp: async () => REGISTERED_STATIC_IP,
         secrets: [],
@@ -201,16 +201,29 @@ describe("C5 (extra) — a fresh quote before the modify", () => {
   const q = (ltp: number, feed = FRESH_FEED) => ({ fetched: [{ symbolToken: "3045", ltp, lowerCircuit: 640, upperCircuit: 960, exchFeedTime: feed }] });
   const book = (n: number, calls: string[]): Row[] => (n === 1 ? [] : [open({ orderstatus: calls.includes("cancelOrder") ? "cancelled" : "open" })]);
 
-  it("re-quotes before the modify and prices the modify from the NEW LTP (≤ 0.9 × fresh LTP)", async () => {
-    const h = harness({ quote: (n) => (n === 1 ? q(800) : q(790)), book });
+  it("equity: re-quotes before the modify; the modify stays ≤ 0.9 × the fresh LTP", async () => {
+    const h = harness({ quote: (n) => (n === 1 ? q(800) : q(810)), book });
     const r = await h.run();
     expect(r.outcome.status).toBe("ok");
     expect(h.calls.filter((c) => c === "quote")).toHaveLength(2);
-    expect(h.calls.indexOf("quote", 1)).toBeLessThan(h.calls.indexOf("modifyOrder"));
-    const modify = h.bodies.find((b) => b.path === "modifyOrder")!.body;
-    // placed at 720 (0.9 × 800); 1 % lower would be 712.8 > 0.9 × 790 = 711 → 711.
-    expect(Number(modify.price)).toBe(711);
-    expect(r.prices.modify).toBe(711);
+    expect(h.calls.lastIndexOf("quote")).toBeLessThan(h.calls.indexOf("modifyOrder"));
+    const modify = Number(h.bodies.find((b) => b.path === "modifyOrder")!.body.price);
+    expect(modify).toBe(712.8); // 1 % under the working 720, and ≤ 0.9 × 810
+    expect(r.quoteBeforeModify?.ltp).toBe(810);
+  });
+
+  it("nfo: the modify is priced from the NEW LTP, not the one from before the place", async () => {
+    const fut = [
+      { token: "58875", symbol: "NIFTY29DEC26FUT", name: "NIFTY", exch_seg: "NFO", tick_size: "10.000000", instrumenttype: "FUTIDX", expiry: "29DEC2026", lotsize: "65" },
+    ];
+    const fq = (ltp: number) => ({ fetched: [{ symbolToken: "58875", ltp, exchFeedTime: FRESH_FEED }] });
+    const h = harness({ quote: (n) => (n === 1 ? fq(26000) : fq(25950)), book }, { mode: "nfo", symbol: undefined }, fut);
+    const r = await h.run();
+    expect(r.outcome.status).toBe("ok");
+    const place = Number(h.bodies.find((b) => b.path === "placeOrder")!.body.price);
+    const modify = Number(h.bodies.find((b) => b.path === "modifyOrder")!.body.price);
+    expect(place).toBe(25610); // 1.5 % under 26 000
+    expect(modify).toBe(25495.8); // 1.75 % under the FRESH 25 950 (the stale LTP would give 25 545)
   });
 
   it("skips the modify (and cancels) if the market moved towards the working order", async () => {

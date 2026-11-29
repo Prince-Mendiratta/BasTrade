@@ -20,8 +20,8 @@
 // Files: <root>/<IST YYYY-MM-DD>/<name>.ndjson. The day comes from each record's own receive
 // timestamp, so a batch straddling IST midnight is split across two files.
 
-import { appendFile, chmod, mkdir, rename, unlink } from "node:fs/promises";
-import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { appendFile, chmod, mkdir, readdir, rename, rmdir, stat, unlink } from "node:fs/promises";
+import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
@@ -272,7 +272,7 @@ export async function compressFinishedDays(opts: CompressOptions): Promise<strin
   const made: string[] = [];
   let days: string[];
   try {
-    days = readdirSync(opts.root);
+    days = await readdir(opts.root);
   } catch {
     return [];
   }
@@ -309,17 +309,17 @@ export async function compressFinishedDays(opts: CompressOptions): Promise<strin
 
 /**
  * Delete `fileNames` (and their .gz) from day directories older than `today − retentionDays`, then remove day
- * directories left empty. Other files (other recorders' data) are untouched. Returns the
- * deleted file paths. Never throws (a failed delete is skipped).
+ * directories left empty. Other files (other recorders' data) are untouched. Resolves to the
+ * deleted file paths. Async (fs/promises) so it never blocks the event loop. Never throws.
  */
-export function pruneRecordings(opts: PruneOptions): string[] {
+export async function pruneRecordings(opts: PruneOptions): Promise<string[]> {
   if (opts.retentionDays <= 0 || !existsSync(opts.root)) return [];
   const cutoffMs = Date.parse(`${opts.today}T00:00:00Z`) - opts.retentionDays * 86_400_000;
   const cutoff = new Date(cutoffMs).toISOString().slice(0, 10);
   const deleted: string[] = [];
   let days: string[];
   try {
-    days = readdirSync(opts.root);
+    days = await readdir(opts.root);
   } catch {
     return [];
   }
@@ -327,16 +327,18 @@ export function pruneRecordings(opts: PruneOptions): string[] {
     if (!DAY_DIR_RE.test(day) || day >= cutoff) continue;
     const dir = join(opts.root, day);
     try {
-      if (!statSync(dir).isDirectory()) continue;
+      if (!(await stat(dir)).isDirectory()) continue;
       for (const f of opts.fileNames) {
         for (const p of [join(dir, f), join(dir, `${f}.gz`)]) {
-          if (existsSync(p)) {
-            unlinkSync(p);
+          try {
+            await unlink(p);
             deleted.push(p);
+          } catch {
+            /* absent */
           }
         }
       }
-      if (readdirSync(dir).length === 0) rmdirSync(dir);
+      if ((await readdir(dir)).length === 0) await rmdir(dir);
     } catch {
       /* skip this day */
     }

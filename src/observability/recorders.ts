@@ -92,7 +92,9 @@ export function createRawRecorder(
   return new RawRecorder({
     root: cfg.dir,
     flushIntervalMs: cfg.flushIntervalMs,
-    maxBuffer: cfg.bufferMax,
+    // RECORDER_BUFFER_MAX sizes the tick writer; the raw writers stay small (webhook: 2 000
+    // default inside RawRecorder; order updates ≤ 10 000) because /webhook has no rate limit.
+    maxBuffer: Math.min(cfg.bufferMax, 10_000),
     maxWebhookBytesPerDay: cfg.webhookMaxBytesPerDay,
     secrets,
     ...(webhookSecret ? { webhookSecret } : {}),
@@ -184,8 +186,8 @@ export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null
       const today = istDateOf(now());
       const gz = await compressFinishedDays({ root: cfg.dir, fileNames: [...TICK_FILES, ...RAW_RECORDING_FILES], today });
       const removed = [
-        ...(deps.raw?.prune(cfg.rawRetentionDays, today) ?? []),
-        ...pruneRecordings({ root: cfg.dir, fileNames: TICK_FILES, retentionDays: cfg.tickRetentionDays, today }),
+        ...((await deps.raw?.prune(cfg.rawRetentionDays, today)) ?? []),
+        ...(await pruneRecordings({ root: cfg.dir, fileNames: TICK_FILES, retentionDays: cfg.tickRetentionDays, today })),
       ];
       if (gz.length > 0 || removed.length > 0) log.info("recordings_maintained", { compressed: gz.length, pruned: removed.length });
     } catch (e) {

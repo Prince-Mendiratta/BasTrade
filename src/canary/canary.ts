@@ -331,6 +331,8 @@ export interface CanaryReport {
     ageSec: number | null;
   } | null;
   prices: { place?: number; modify?: number | null };
+  /** The fresh quote the modify was priced from. */
+  quoteBeforeModify?: { ltp: number; lowerCircuit: number | null; upperCircuit: number | null; exchFeedTime: unknown; ageSec: number };
   steps: RestCapture[];
   orderBookEntries: Record<string, unknown>;
   orderUpdates: { recv_ts_us: number; message: unknown }[];
@@ -512,27 +514,10 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
 
     // 2. Quote (LTP + band). C5 — it must be for OUR token and fresh.
     checkAbort();
-    const q = await step<{ fetched?: Record<string, unknown>[] }>("quote", CANARY_PATHS.quote, {
-      mode: "FULL",
-      exchangeTokens: { [exchange]: [symboltoken] },
-    });
-    const row = q?.fetched?.find((r) => String(r.symbolToken ?? r.symboltoken ?? "") === symboltoken);
-    if (!row) throw new CanaryRefused("quote_missing", `refused: the quote did not include ${exchange}:${symboltoken}`);
-    const ltp = num(row.ltp);
-    const lowerCircuit = num(row.lowerCircuit);
-    const upperCircuit = num(row.upperCircuit);
-    const feedMs = parseExchangeTime(row.exchFeedTime);
-    const ageSec = feedMs === undefined ? null : Math.round((deps.now().getTime() - feedMs) / 100) / 10;
-    report.quote = { ltp, lowerCircuit, upperCircuit, exchFeedTime: row.exchFeedTime ?? null, ageSec };
-    if (ltp === null) throw new CanaryRefused("no_ltp", "refused: the quote carried no LTP");
-    const maxAge = opts.maxQuoteAgeSec ?? DEFAULT_MAX_QUOTE_AGE_SEC;
-    if (ageSec === null) throw new CanaryRefused("quote_time_unknown", "refused: the quote carried no usable exchFeedTime, so its LTP cannot be trusted");
-    if (Math.abs(ageSec) > maxAge) {
-      throw new CanaryRefused(
-        "stale_quote",
-        `refused: the quote is ${ageSec}s old (exchFeedTime ${String(row.exchFeedTime)}; limit ${maxAge}s) — stale feed or an illiquid instrument`,
-      );
-    }
+    const first = await readQuote("quote");
+    report.quote = first;
+    const ltp = first.ltp;
+    const { lowerCircuit, upperCircuit } = first;
 
     // 3. Prices (every guard runs before anything is sent).
     let price: number;
@@ -623,7 +608,14 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       return report;
     }
 
-    // 6. Modify (price lower).
+    // 6. Modify (price lower) — priced from a FRESH quote (the first one is seconds old by now),
+    //    re-checked for staleness and distance. If the market moved towards the working order,
+    //    or the fresh quote is unusable, skip the modify and cancel straight away.
+    if (modifyPrice !== null && report.orderId) {
+      checkAbort();
+      modifyPrice = await freshModifyPrice(price, tick, lowerCircuit);
+      report.prices.modify = modifyPrice;
+    }
     if (modifyPrice !== null && report.orderId) {
       checkAbort();
       await step("modify", CANARY_PATHS.modify, {
@@ -648,7 +640,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
         markFilled(afterModify, "after the modify");
         return report;
       }
-    } else {
+    } else if (!report.outcome.warnings.some((w) => w.startsWith("modify skipped"))) {
       report.outcome.warnings.push("modify skipped (no room inside the band, or no order id)");
     }
 
@@ -680,6 +672,82 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     printSummary();
   }
   return report;
+
+  interface QuoteSnapshot {
+    ltp: number;
+    lowerCircuit: number | null;
+    upperCircuit: number | null;
+    exchFeedTime: unknown;
+    ageSec: number;
+  }
+
+  /** One FULL quote for our token. Refuses (CanaryRefused) if it is missing, has no LTP, or is stale. */
+  async function readQuote(name: string): Promise<QuoteSnapshot> {
+    const q = await step<{ fetched?: Record<string, unknown>[] }>(name, CANARY_PATHS.quote, {
+      mode: "FULL",
+      exchangeTokens: { [exchange]: [symboltoken] },
+    });
+    const row = q?.fetched?.find((r) => String(r.symbolToken ?? r.symboltoken ?? "") === symboltoken);
+    if (!row) throw new CanaryRefused("quote_missing", `refused: the quote did not include ${exchange}:${symboltoken}`);
+    const ltp = num(row.ltp);
+    const feedMs = parseExchangeTime(row.exchFeedTime);
+    const ageSec = feedMs === undefined ? null : Math.round((deps.now().getTime() - feedMs) / 100) / 10;
+    if (ltp === null || ltp <= 0) throw new CanaryRefused("no_ltp", "refused: the quote carried no LTP");
+    const maxAge = opts.maxQuoteAgeSec ?? DEFAULT_MAX_QUOTE_AGE_SEC;
+    if (ageSec === null) throw new CanaryRefused("quote_time_unknown", "refused: the quote carried no usable exchFeedTime, so its LTP cannot be trusted");
+    if (Math.abs(ageSec) > maxAge) {
+      throw new CanaryRefused(
+        "stale_quote",
+        `refused: the quote is ${ageSec}s old (exchFeedTime ${String(row.exchFeedTime)}; limit ${maxAge}s) — stale feed or an illiquid instrument`,
+      );
+    }
+    return { ltp, lowerCircuit: num(row.lowerCircuit), upperCircuit: num(row.upperCircuit), exchFeedTime: row.exchFeedTime ?? null, ageSec };
+  }
+
+  /**
+   * C5 (addendum) — re-quote and price the modify from the NEW LTP. Returns null (modify skipped,
+   * with a warning; the caller cancels) if the fresh quote is unusable, if the market has moved
+   * towards the working order, or if no lower price fits inside every guard.
+   */
+  async function freshModifyPrice(placed: number, tick: number, firstLc: number | null): Promise<number | null> {
+    const skip = (why: string): null => {
+      report.outcome.warnings.push(`modify skipped: ${why}; cancelling now`);
+      log(`[canary] modify skipped: ${why}; cancelling now`);
+      return null;
+    };
+    let fq: QuoteSnapshot;
+    try {
+      fq = await readQuote("quote_before_modify");
+    } catch (e) {
+      if (e instanceof CanaryRefused) return skip(`fresh quote unusable (${e.message.replace(/^refused: /, "")})`);
+      throw e;
+    }
+    report.quoteBeforeModify = fq;
+    if (opts.mode === "equity") {
+      const lc = fq.lowerCircuit ?? firstLc;
+      if (lc === null) return skip("price band unknown in the fresh quote");
+      const ratio = placed / fq.ltp;
+      if (ratio > EQUITY_MAX_FRACTION + 1e-9) return skip(`the market moved towards the order (it is now ${ratio.toFixed(3)} × LTP ${fq.ltp})`);
+      const onePct = equityModifyPrice({ price: placed, tick, lowerCircuit: lc });
+      if (onePct === null) return skip("no lower price inside the band");
+      const cap = roundToTickDirected(fq.ltp * EQUITY_MAX_FRACTION, tick, "down");
+      const m = Math.min(onePct, cap);
+      if (!(m < placed) || m < lc) return skip("no lower price inside the band and ≤ 0.9 × the fresh LTP");
+      return m;
+    }
+    const offNow = ((fq.ltp - placed) / fq.ltp) * 100;
+    if (offNow < NFO_MIN_OFFSET_PCT) return skip(`the market moved towards the order (it is now ${offNow.toFixed(2)}% below LTP ${fq.ltp})`);
+    let m: number;
+    try {
+      m = nfoLimitPrice({ ltp: fq.ltp, tick, offsetPct: opts.nfoModifyOffsetPct ?? 1.75 });
+    } catch (e) {
+      return skip(e instanceof Error ? e.message.replace(/^refused: /, "") : String(e));
+    }
+    const lc = fq.lowerCircuit ?? firstLc;
+    if (lc !== null && m < lc) return skip(`the modify price ${m} is below the lower band ${lc}`);
+    if (!(m < placed)) return skip(`the fresh modify price ${m} is not below the working price ${placed}`);
+    return m;
+  }
 
   async function finalCheck(): Promise<void> {
     try {

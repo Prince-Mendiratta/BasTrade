@@ -9,7 +9,7 @@
 //
 // Disk safety (review R2/R3): a webhook BODY is stored only when it is JSON carrying the
 // configured webhook secret. Anything that would fail the secret check (invalid_json, bad_secret,
-// no secret configured) or is too large is recorded as metadata only (arrival, status, trace id,
+// no secret configured), got a non-2xx answer, or is too large is recorded as metadata only (arrival, status, trace id,
 // size, sha256) so spam cannot fill the disk; webhooks.ndjson also has a per-IST-day byte cap
 // (RECORDER_WEBHOOK_MAX_MB_PER_DAY, default 20). Writers pause below the free-disk floor.
 //
@@ -61,6 +61,7 @@ const SECRET_KEYS = [
   "token",
   "accesstoken",
   "access_token",
+  "auth",
   "passphrase",
   "sessionsecret",
 ];
@@ -74,26 +75,43 @@ const KEY_SCALAR_RE = /"((?:[^"\\]|\\.)*)"(\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\
 const PLAIN_PAIR_RE =
   /\b(secret|webhooksecret|password|passwd|mpin|totp|token|jwt|jwttoken|feedtoken|refreshtoken|apikey|api_key|clientcode|client_code|authorization)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi;
 
-/** Secret values shorter than this are ignored (never shred ordinary text with "s"/"ab"). */
-const MIN_SECRET_LEN = 6;
+/**
+ * Secret values shorter than this are ignored (never shred ordinary text with "s"/"ab"). Values
+ * from MIN_SECRET_LEN up to SHORT_SECRET_LEN (e.g. a 4-digit MPIN) are replaced only as a whole
+ * token — not when they sit inside a longer word or number — so an order id or price that merely
+ * contains the digits survives.
+ */
+const MIN_SECRET_LEN = 4;
+const SHORT_SECRET_LEN = 6;
 
 function isSecretKey(k: string): boolean {
   return SECRET_KEY_SET.has(k.toLowerCase());
 }
 
+const escapeRe = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const tokenRe = (v: string): RegExp => new RegExp(`(?<![A-Za-z0-9])${escapeRe(v)}(?![A-Za-z0-9])`, "g");
+
+function containsSecret(text: string, v: string): boolean {
+  if (!text.includes(v)) return false;
+  return v.length >= SHORT_SECRET_LEN ? true : tokenRe(v).test(text);
+}
+
 function substituteValues(text: string, values: readonly string[]): string {
   let out = text;
-  for (const v of values) if (out.includes(v)) out = out.split(v).join("***");
+  for (const v of values) {
+    if (!out.includes(v)) continue;
+    out = v.length >= SHORT_SECRET_LEN ? out.split(v).join("***") : out.replace(tokenRe(v), "***");
+  }
   return out;
 }
 
 /** True if a parsed JSON value still holds a secret: a secret key with a non-redacted value, or a secret value. */
 function stillLeaks(v: unknown, values: readonly string[]): boolean {
-  if (typeof v === "string") return values.some((s) => v.includes(s));
+  if (typeof v === "string") return values.some((s) => containsSecret(v, s));
   if (Array.isArray(v)) return v.some((x) => stillLeaks(x, values));
   if (v !== null && typeof v === "object") {
     for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
-      if (values.some((s) => k.includes(s))) return true;
+      if (values.some((s) => containsSecret(k, s))) return true;
       if (isSecretKey(k)) {
         if (child !== null && child !== "***") return true;
         continue;
@@ -174,8 +192,13 @@ export interface RawRecorderDeps {
   root: string;
   /** Flush cadence (ms). 0 = manual (tests). Default 1000. */
   flushIntervalMs?: number;
-  /** Per-file buffer cap. Default 10 000. */
+  /** Order-update buffer cap. Default 10 000. */
   maxBuffer?: number;
+  /**
+   * Webhook buffer cap. Default 2 000 — /webhook has no rate limit, so a burst must not pile up
+   * in memory between 1 s flushes; beyond it arrivals are dropped and counted.
+   */
+  maxWebhookBuffer?: number;
   /** Bodies longer than this (chars) are recorded as metadata only (too_large). Default 16 384. */
   maxBodyBytes?: number;
   /** Secret values to scrub (read at flush time). More can be added with addSecrets(). */
@@ -202,7 +225,7 @@ export interface RawRecorderStats {
 
 export const RAW_RECORDING_FILES = ["webhooks.ndjson", "order-updates.ndjson"] as const;
 
-export type BodyOmitReason = "invalid_json" | "bad_secret" | "too_large";
+export type BodyOmitReason = "invalid_json" | "bad_secret" | "too_large" | "non_2xx";
 
 export class RawRecorder {
   private readonly root: string;
@@ -235,6 +258,7 @@ export class RawRecorder {
     };
     this.webhooks = new DailyNdjsonWriter<WebhookEntry>({
       ...common,
+      maxBuffer: deps.maxWebhookBuffer ?? 2_000,
       name: "webhooks",
       tsUsOf: (e) => e.recvTsUs,
       serialise: (e) => this.serialiseWebhook(e),
@@ -300,8 +324,8 @@ export class RawRecorder {
     await Promise.all([this.webhooks.flush(), this.orderUpdates.flush()]);
   }
 
-  /** Delete raw recordings (and their .gz) older than `retentionDays`. Returns deleted paths. */
-  prune(retentionDays: number, today: string): string[] {
+  /** Delete raw recordings (and their .gz) older than `retentionDays`. Resolves to deleted paths. */
+  prune(retentionDays: number, today: string): Promise<string[]> {
     return pruneRecordings({ root: this.root, fileNames: RAW_RECORDING_FILES, retentionDays, today });
   }
 
@@ -367,7 +391,10 @@ export class RawRecorder {
       } catch {
         want = null;
       }
-      if (typeof want === "string" && want.length > 0 && want === got) return null;
+      if (typeof want === "string" && want.length > 0 && want === got) {
+        // A valid secret but a non-2xx answer (e.g. invalid_strategy_id): still metadata only.
+        return e.status !== null && (e.status < 200 || e.status >= 300) ? "non_2xx" : null;
+      }
     }
     return "bad_secret";
   }

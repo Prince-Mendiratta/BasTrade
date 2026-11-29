@@ -20,9 +20,18 @@ actually sends back. The capture is saved as a redacted fixture that tests can p
 | `equity` | BUY LIMIT, **1 share** of `--symbol` | `0.9 × LTP`, rounded **down** to the tick. Hard cap ≤ 0.9 × LTP, and never below the stock's lower circuit (read from the FULL quote). If the quote has no band, it aborts. | `DELIVERY` (default) or `INTRADAY` (`--product`) |
 | `nfo` | BUY LIMIT, **1 lot** (qty = `lotsize` from the scrip master, in units, e.g. 65) of the **near-month NIFTY future** | **1.5 % below LTP**, rounded down to the contract tick (₹0.10; the master stores `10.000000` paise). It is allowed only between 1.0 % and 1.9 % below. | `INTRADAY` |
 
-Steps: guards → session → quote → start the order-update listener → **place** → wait →
-order book → **modify** (equity −1 %, NFO to 1.75 % below) → wait → order book → **cancel** →
-wait → **final order-book check**.
+Steps: guards → session → quote → order-book preflight → start the order-update listener →
+**place** → wait → order book → **fresh quote** → **modify** (equity −1 % and ≤ 0.9 × the fresh
+LTP; NFO to 1.75 % below the fresh LTP) → wait → order book → **cancel** → wait → **final
+order-book check**.
+
+The modify is priced from a quote taken just before it, not from the first one, which is a few
+seconds old by then. The modify is skipped and the order cancelled at once in any of these
+cases:
+- the fresh quote is stale or missing;
+- the market has moved towards the working order (equity: the order is now above 0.9 × LTP;
+  NFO: it is now less than 1 % below LTP);
+- no lower price fits every guard.
 
 ### Why NFO is 1.5 % below, not "≤ 0.97 × LTP"
 
@@ -251,8 +260,9 @@ What gets written, one JSON object per line:
   secret (redacted to `***`):
   `{"recv_ts_us":…,"path":"/webhook","status":200,"trace_id":"01K…","bytes":96,"body":"{\"secret\":\"***\",…}"}`
   Anything that fails the secret check (plain text / invalid JSON, a wrong or missing secret,
-  no secret configured) or is larger than 16 KB is stored as **metadata only**, so spam cannot
-  fill the disk:
+  no secret configured), gets a non-2xx answer, or is larger than 16 KB is stored as **metadata
+  only**, so spam cannot fill the disk. `/webhook` has no rate limit, so the webhook buffer is
+  also kept small (2 000 lines between 1 s flushes; extra arrivals are dropped and counted):
   `{"recv_ts_us":…,"path":"/webhook","status":400,"trace_id":"01K…","bytes":48,"body_omitted":"invalid_json","body_sha256":"44fd…"}`
 - `order-updates.ndjson`:
   `{"recv_ts_us":…,"raw":"{\"user-id\":\"***\",…}"}`
