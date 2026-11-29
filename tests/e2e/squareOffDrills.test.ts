@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../../src/store/db.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
-import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
+import { BrokerError, SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { buildResolver } from "../../src/broker/instruments.ts";
 import { PaperBroker } from "../../src/broker/paper.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
@@ -37,7 +37,10 @@ const TODAY = "2026-11-30";
 const ist = (hhmm: string, date = TODAY): number => Date.parse(`${date}T${hhmm}:00.000+05:30`);
 const LONG: OrderIntent = { symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" };
 const SHORT: OrderIntent = { ...LONG, side: "SELL" };
-const RESOLVER = buildResolver([{ token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" }]);
+const RESOLVER = buildResolver([
+  { token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" },
+  { token: "11536", symbol: "TCS-EQ", name: "TCS", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" },
+]);
 const CAL = new TradingCalendar();
 
 let api: MockSmartApi;
@@ -59,7 +62,11 @@ class Core {
   readonly mgr: OrderManager;
   readonly alerts: SupervisorAlert[] = [];
   readonly watchdog: SquareOffWatchdog;
-  constructor(faultAt: string | null = null) {
+  constructor(
+    faultAt: string | null = null,
+    /** R3a+R3b merge drills — the M1 session-wait hook and a custom live-readiness check. */
+    opts: { awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>; liveReady?: () => boolean | Promise<boolean> } = {},
+  ) {
     this.db = openDb(dbPath);
     this.angel = new AngelBroker({
       rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", orderTimeoutMs: 300, readTimeoutMs: 2000, readMinIntervalMs: 0 }),
@@ -71,6 +78,7 @@ class Core {
     this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), undefined, undefined, {
       instruments: RESOLVER,
       unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
+      ...(opts.awaitSessionUsable ? { awaitSessionUsable: opts.awaitSessionUsable } : {}),
       fault: (p) => {
         if (p === fault) {
           fault = null;
@@ -85,7 +93,7 @@ class Core {
       now: () => new Date(clock),
       calendar: CAL,
       lanes: ["live"],
-      liveReady: () => true,
+      liveReady: opts.liveReady ?? (() => true),
       alert: (a) => this.alerts.push(a),
     });
   }
@@ -839,5 +847,132 @@ describe("paper square-off — same watchdog, same times (R25: never a stop-loss
     expect(row(p.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
     p.paper.close();
     p.db.close();
+  });
+});
+
+// ── R3a + R3b merge (review-r3b M-1, L-1) ─────────────────────────────────────────────────────
+describe("merge drills — the re-check is tri-state; the deadline is re-checked during a tick", () => {
+  const stopsWorking = () => api.working().filter((o) => roleOf(o) === "S");
+  const p1 = (db: Database, code: string) => db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM audit_log WHERE reason = ?").get(`alert:P1:${code}`)!.n;
+
+  it("M-1 R-F: the Q is rejected AG8001, the re-mint lands, but the positions READ fails → the stop is re-armed at once (not 'not held')", async () => {
+    const c = new Core(null, { awaitSessionUsable: async () => true });
+    const id = await protectedPosition(c);
+    const realPlace = c.angel.placeOrder.bind(c.angel);
+    (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("AG8001", "Invalid Token");
+      return realPlace(spec);
+    };
+    (c.angel as unknown as { listOpenPositions: () => Promise<never> }).listOpenPositions = async () => {
+      throw new Error("positions read timeout");
+    };
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(row(c.db, id).status).toBe("open");
+    expect(stopsWorking()).toHaveLength(1);
+    expect(positionsRepo.getById(c.db, id)!.slOrderId).not.toBeNull();
+    expect(p1(c.db, "squareoff_not_held")).toBe(0);
+    expect(p1(c.db, "squareoff_stop_rearmed")).toBe(1);
+    delete (c.angel as unknown as { listOpenPositions?: unknown }).listOpenPositions;
+    invariants(c);
+    c.kill();
+  });
+
+  it("M-1 (proven-absent branch): an ambiguous Q proven absent + an unreadable re-check → re-armed, not 'not held'", async () => {
+    const c = new Core();
+    const id = await protectedPosition(c);
+    const realPlace = c.angel.placeOrder.bind(c.angel);
+    (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("TIMEOUT", "timed out"); // never reached the mock
+      return realPlace(spec);
+    };
+    (c.angel as unknown as { listOpenPositions: () => Promise<never> }).listOpenPositions = async () => {
+      throw new Error("positions read timeout");
+    };
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(stopsWorking()).toHaveLength(1);
+    expect(p1(c.db, "squareoff_not_held")).toBe(0);
+    expect(row(c.db, id).status).toBe("open");
+    delete (c.angel as unknown as { listOpenPositions?: unknown }).listOpenPositions;
+    invariants(c);
+    c.kill();
+  });
+
+  it("M-1 control: a POSITIVE not-held read still refuses the re-send (ResendRefusedError → squareoff_not_held, no stop re-armed)", async () => {
+    const c = new Core(null, { awaitSessionUsable: async () => true });
+    const id = await protectedPosition(c);
+    const realPlace = c.angel.placeOrder.bind(c.angel);
+    (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("AG8001", "Invalid Token");
+      return realPlace(spec);
+    };
+    (c.angel as unknown as { listOpenPositions: () => Promise<unknown[]> }).listOpenPositions = async () => []; // flat at the broker
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    expect(p1(c.db, "squareoff_not_held")).toBe(1);
+    expect(p1(c.db, "squareoff_stop_rearmed")).toBe(0);
+    void id;
+    c.kill();
+  });
+
+  it("L-1: liveReady takes us past Angel's 15:10 deadline → the MISSED branch (no exit of ours, the stop kept), P1 squareoff_missed", async () => {
+    const c = new Core(null, {
+      liveReady: async () => {
+        clock = ist("15:10") + 2_000; // a re-mint wait that ran past the deadline
+        return true;
+      },
+    });
+    const id = await protectedPosition(c);
+    clock = ist("15:09") + 55_000;
+    await c.watchdog.tick();
+    expect(squareOffs()).toHaveLength(0);
+    expect(stopsWorking()).toHaveLength(1);
+    expect(c.codes()).toContain("P1:squareoff_missed");
+    expect(row(c.db, id).status).toBe("open");
+    invariants(c);
+    c.kill();
+  });
+
+  it("L-1: the first position's round runs past the deadline → the NEXT position takes the missed branch (its stop kept)", async () => {
+    const c = new Core();
+    const a = await protectedPosition(c);
+    const b = await protectedPosition(c, { ...LONG, symbol: "TCS" });
+    const realPlace = c.angel.placeOrder.bind(c.angel);
+    (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
+      const r = await realPlace(spec);
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") clock = ist("15:10") + 1_000; // slow cancels / confirms
+      return r;
+    };
+    clock = ist("15:09") + 50_000;
+    await c.watchdog.tick();
+    expect(squareOffs().map((o) => o.symbolname)).toEqual(["RELIANCE"]);
+    expect(positionsRepo.getById(c.db, b)!.slOrderId).not.toBeNull();
+    expect(api.working().filter((o) => roleOf(o) === "S" && o.symbolname === "TCS")).toHaveLength(1);
+    expect(c.codes()).toContain("P1:squareoff_missed");
+    void a;
+    c.kill();
+  });
+
+  it("L-1: the M1 re-place wait is capped so it cannot cross the deadline", async () => {
+    const waits: number[] = [];
+    const c = new Core(null, {
+      awaitSessionUsable: async (ms) => {
+        waits.push(ms);
+        return false;
+      },
+    });
+    await protectedPosition(c);
+    const realPlace = c.angel.placeOrder.bind(c.angel);
+    (c.angel as unknown as { placeOrder: typeof realPlace }).placeOrder = async (spec) => {
+      if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("AG8001", "Invalid Token");
+      return realPlace(spec);
+    };
+    clock = ist("15:09") + 55_000; // 5 s before 15:10
+    await c.watchdog.tick();
+    expect(waits.length).toBe(1);
+    expect(waits[0]!).toBeLessThanOrEqual(5_000);
+    expect(stopsWorking()).toHaveLength(1); // the failed round re-armed the stop
+    c.kill();
   });
 });
