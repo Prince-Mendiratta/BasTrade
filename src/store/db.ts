@@ -139,7 +139,13 @@ export const BUSY_TIMEOUT_MS = 5000;
  *     DB file stays in WAL mode. BACKUPS must now copy bastrade.db together with -wal/-shm, or
  *     use `VACUUM INTO` (see docs/deploy/README.md). closeDb() checkpoints on graceful shutdown.
  *   • synchronous=FULL: every commit is fsynced — a committed write-ahead order intent survives
- *     a power loss. (NORMAL would be faster but can lose the last commits on power failure.)
+ *     a power loss. DECIDED (lead, 2026-11-29) — keep FULL. Measured on the production VM's disk
+ *     (file DB, 400 iterations): one commit 3.1 ms median / 5.2 ms p95 under WAL+FULL vs
+ *     0.016 ms under WAL+NORMAL (vs 12.6 ms under the old rollback journal); placeEntry 6.7–7.0 ms
+ *     vs 0.10 ms. Why FULL anyway: the ~10–12 ms of pre-POST commits is negligible next to
+ *     TradingView's ~4 s delivery and Angel's REST latency; R2's durable alert inbox needs a
+ *     fsync-durable commit (with NORMAL a power cut could lose an alert we already answered 200
+ *     to); and R2 folds the 3–4 pre-POST commits into one transaction per webhook (→ 1–2 fsyncs).
  *   • busy_timeout: a second connection (a backup, a CLI) waits instead of failing a money write.
  * ":memory:" DBs keep their in-memory journal.
  */
