@@ -21,6 +21,7 @@ import type {
   Broker,
   BrokerOrder,
   BrokerPosition,
+  BrokerTrade,
   LtpSource,
   OrderId,
   OrderSpec,
@@ -86,6 +87,11 @@ export class RoutingBroker implements Broker {
   /** Pick the underlying broker for `symbol` based on the resolved mode. */
   private brokerFor(symbol: string): Broker {
     return this.resolveMode(symbol) === "paper" ? this.paper : this.live;
+  }
+
+  /** The underlying broker of a lane. */
+  private laneBroker(mode: RoutingMode): Broker {
+    return mode === "paper" ? this.paper : this.live;
   }
 
   // ── Symbol-routed methods ─────────────────────────────────────────────────
@@ -171,7 +177,12 @@ export class RoutingBroker implements Broker {
   }
 
   /** Merge BOTH brokers' positions, tagging each with mode='paper'|'live'. */
-  async listOpenPositions(): Promise<BrokerPosition[]> {
+  async listOpenPositions(mode?: RoutingMode): Promise<BrokerPosition[]> {
+    // R1a — a lane-scoped read touches only that lane's broker.
+    if (mode !== undefined) {
+      const rows = await this.laneBroker(mode).listOpenPositions();
+      return rows.map((p) => ({ ...p, mode }));
+    }
     const [paper, live] = await Promise.all([
       this.paper.listOpenPositions(),
       this.live.listOpenPositions(),
@@ -183,12 +194,31 @@ export class RoutingBroker implements Broker {
   }
 
   /** Merge BOTH brokers' order books, tagging each with mode. */
-  async listOrders(): Promise<BrokerOrder[]> {
+  async listOrders(mode?: RoutingMode): Promise<BrokerOrder[]> {
+    // R1a — a lane-scoped read touches only that lane's broker.
+    if (mode !== undefined) {
+      const rows = await this.laneBroker(mode).listOrders();
+      return rows.map((o) => ({ ...o, mode }));
+    }
     const [paper, live] = await Promise.all([this.paper.listOrders(), this.live.listOrders()]);
     return [
       ...paper.map((o) => ({ ...o, mode: "paper" as const })),
       ...live.map((o) => ({ ...o, mode: "live" as const })),
     ];
+  }
+
+  /**
+   * Wave 2 R1a — the trade book: one lane when `mode` is given, else both (a lane whose broker
+   * has no trade book contributes nothing).
+   */
+  async listTrades(mode?: RoutingMode): Promise<BrokerTrade[]> {
+    const read = async (m: RoutingMode): Promise<BrokerTrade[]> => {
+      const b = this.laneBroker(m);
+      return b.listTrades ? (await b.listTrades()).map((t) => ({ ...t, mode: m })) : [];
+    };
+    if (mode !== undefined) return read(mode);
+    const [paper, live] = await Promise.all([read("paper"), read("live")]);
+    return [...paper, ...live];
   }
 
   /**

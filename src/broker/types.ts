@@ -186,6 +186,9 @@ export interface BrokerOrder {
   instrument?: InstrumentKey;
   /** Wave 2 R1a — the client tag, when the broker reports it (Angel: unverified, caveat (a)). */
   ordertag?: string;
+  /** Wave 2 R1a — the trigger / limit the broker holds (lets an adopted order record its price). */
+  triggerPrice?: number;
+  limitPrice?: number;
 }
 
 /**
@@ -319,7 +322,7 @@ export interface Broker {
    * Implementations must reflect actual net long exposure (real positions held),
    * not merely pending/unfilled orders.
    */
-  listOpenPositions(): Promise<BrokerPosition[]>;
+  listOpenPositions(mode?: "paper" | "live"): Promise<BrokerPosition[]>;
 
   /**
    * Return the broker's order book — every order placed (or visible) for this session today,
@@ -327,8 +330,19 @@ export interface Broker {
    * whether DB-tracked order ids are still live (status "open") and to settle protect_failed
    * rows from a SELL fill's avgPrice. The AngelBroker calls getOrderBook (rate-limited 1/s);
    * the MockBroker maps its in-memory list.
+   *
+   * Wave 2 R1a — `mode` (RoutingBroker only) reads just that lane's book, so resolving a live
+   * order never depends on the paper book (and vice versa). Concrete brokers ignore it; the
+   * same holds for listOpenPositions(mode).
    */
-  listOrders(): Promise<BrokerOrder[]>;
+  listOrders(mode?: "paper" | "live"): Promise<BrokerOrder[]>;
+
+  /**
+   * Wave 2 R1a (OPTIONAL) — today's trade book (executions). Used to cross-check an order whose
+   * outcome is unknown and that the order book does not show. `mode` (RoutingBroker only) reads
+   * just that lane; concrete brokers ignore it.
+   */
+  listTrades?(mode?: "paper" | "live"): Promise<BrokerTrade[]>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

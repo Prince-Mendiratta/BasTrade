@@ -28,6 +28,7 @@ import type {
   BrokerPosition,
   BrokerOrder,
   BrokerOrderStatus,
+  BrokerTrade,
   LtpSource,
   ProtectiveOrderResult,
   OrderUpdate,
@@ -46,6 +47,7 @@ const PLACE_ORDER = "/rest/secure/angelbroking/order/v1/placeOrder";
 const CANCEL_ORDER = "/rest/secure/angelbroking/order/v1/cancelOrder";
 const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
 const GET_ORDER_BOOK = "/rest/secure/angelbroking/order/v1/getOrderBook";
+const GET_TRADE_BOOK = "/rest/secure/angelbroking/order/v1/getTradeBook";
 
 /** SmartAPI producttype for each of our products. */
 export type SmartApiProductType = "INTRADAY" | "DELIVERY" | "CARRYFORWARD";
@@ -117,6 +119,22 @@ interface OrderBookRow {
   averageprice?: string | number;
   filledshares?: string | number;
   /** Wave 2 R1a — the client tag. Whether getOrderBook echoes it is unverified (caveat (a)). */
+  ordertag?: string;
+  triggerprice?: string | number;
+  price?: string | number;
+}
+
+/** SmartAPI getTradeBook row — only the fields the unknown-order cross-check consumes. */
+interface TradeBookRow {
+  orderid: string;
+  tradingsymbol: string;
+  symbolname?: string;
+  symboltoken?: string;
+  exchange?: string;
+  transactiontype: string;
+  fillsize?: string | number;
+  fillprice?: string | number;
+  /** Unverified: the trade book may not echo the client tag. */
   ordertag?: string;
 }
 
@@ -357,7 +375,36 @@ export class AngelBroker implements Broker {
       const instrument = rowKey(r);
       if (instrument) out.instrument = instrument;
       if (typeof r.ordertag === "string" && r.ordertag !== "") out.ordertag = r.ordertag;
+      const trig = r.triggerprice === undefined ? NaN : Number(r.triggerprice);
+      if (Number.isFinite(trig) && trig > 0) out.triggerPrice = trig;
+      const px = r.price === undefined ? NaN : Number(r.price);
+      if (Number.isFinite(px) && px > 0) out.limitPrice = px;
       return out;
+    });
+  }
+
+  /**
+   * Wave 2 R1a — normalised getTradeBook (today's executions). The unknown-order resolver reads
+   * it after the order book has not shown a tagged order. Whether rows carry `ordertag` is
+   * unverified; without it this read cannot match anything and the resolver relies on the net
+   * position cross-check.
+   */
+  async listTrades(): Promise<BrokerTrade[]> {
+    const rows = await this.rest.post<TradeBookRow[] | null>(GET_TRADE_BOOK, {});
+    if (!rows) return [];
+    return rows.map((r) => {
+      const t: BrokerTrade = {
+        orderId: r.orderid,
+        symbol: r.symbolname ?? r.tradingsymbol,
+        side: r.transactiontype === "SELL" ? "SELL" : "BUY",
+        qty: Number(r.fillsize ?? 0),
+      };
+      const px = r.fillprice === undefined ? NaN : Number(r.fillprice);
+      if (Number.isFinite(px) && px > 0) t.price = px;
+      const instrument = rowKey(r);
+      if (instrument) t.instrument = instrument;
+      if (typeof r.ordertag === "string" && r.ordertag !== "") t.ordertag = r.ordertag;
+      return t;
     });
   }
 

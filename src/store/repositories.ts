@@ -1428,11 +1428,28 @@ export const ordersRepo = {
   },
 
   /** Definitely not at the broker: 'failed' (+ the error; via 'absent' after a lookup). */
-  markFailed(db: Database, id: number, error: string, at: Date, via: OrderResolvedVia | null = null): void {
+  markFailed(
+    db: Database,
+    id: number,
+    error: string,
+    at: Date,
+    via: OrderResolvedVia | null = null,
+    brokerOrderId: string | null = null,
+  ): void {
     db.query(
-      `UPDATE orders SET state = 'failed', error = ?, resolved_via = COALESCE(?, resolved_via), updated_at = ?
+      `UPDATE orders SET state = 'failed', error = ?, resolved_via = COALESCE(?, resolved_via),
+              broker_order_id = COALESCE(?, broker_order_id), updated_at = ?
         WHERE id = ? AND state IN ('intent', 'unknown')`,
-    ).run(error, via, at.toISOString(), id);
+    ).run(error, via, brokerOrderId, at.toISOString(), id);
+  },
+
+  /** An `unknown` stays unknown after a lookup that proved nothing: record why. */
+  noteUnresolved(db: Database, id: number, detail: string, at: Date): void {
+    db.query("UPDATE orders SET error = ?, updated_at = ? WHERE id = ? AND state = 'unknown'").run(
+      detail,
+      at.toISOString(),
+      id,
+    );
   },
 
   /** Ambiguous outcome: 'unknown' (+ the error). Only from 'intent'. */

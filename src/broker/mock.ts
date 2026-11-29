@@ -41,6 +41,7 @@ import type {
   BrokerPosition,
   BrokerOrder,
   BrokerOrderStatus,
+  BrokerTrade,
   ProtectiveOrderResult,
   OrderUpdate,
   OrderUpdateHandler,
@@ -48,9 +49,17 @@ import type {
 import type { InstrumentKey, Product } from "../engine/types.ts";
 import { assertWellFormedSpec, v1LongSpec } from "./orderSpec.ts";
 import { nowUs } from "../observability/trace.ts";
+import { BrokerError } from "./smartApiRest.ts";
 
 export type OrderType = "MARKET_BUY" | "MARKET_SELL" | "STOP_LOSS" | "TARGET";
-export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED";
+export type OrderStatus = "OPEN" | "FILLED" | "CANCELLED" | "REJECTED";
+
+/** Wave 2 R1a — an injected ambiguous placement outcome (see timeoutNextPlace). */
+interface TimeoutInjection {
+  accepted: boolean;
+  status?: OrderStatus;
+  remaining: number;
+}
 
 /** Full internal order record, including mock-specific fields. */
 export interface MockOrder {
@@ -88,6 +97,12 @@ export class MockBroker implements Broker {
   private failNextStopLossError: Error | null = null;
   private failNextTargetError: Error | null = null;
   private failNextFlattenError: Error | null = null;
+  // Wave 2 R1a — ambiguity / order-book fault injection (test-only).
+  private timeouts = new Map<OrderPurpose, TimeoutInjection>();
+  private hiddenBookReads = 0;
+  private failingBookReads = 0;
+  private bookReads = 0;
+  private netPositions: BrokerPosition[] | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
 
@@ -97,6 +112,18 @@ export class MockBroker implements Broker {
    * a realised exit, not a working order, so it never contributes to listOpenPositions.
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
+    // R1a — an injected ambiguous outcome wins over the definite-failure flags: the POST "times
+    // out", having (accepted) or not having reached the book.
+    const timeout = this.timeouts.get(spec.purpose);
+    if (timeout) {
+      timeout.remaining -= 1;
+      if (timeout.remaining <= 0) this.timeouts.delete(spec.purpose);
+      if (timeout.accepted) {
+        const { orderId } = await this.record(spec);
+        if (timeout.status !== undefined) this.findOrder(orderId).status = timeout.status;
+      }
+      throw new BrokerError("TIMEOUT", `MockBroker: ${spec.purpose} placement timed out`);
+    }
     if (spec.purpose === "stop" && this.failNextStopLossError) {
       const err = this.failNextStopLossError;
       this.failNextStopLossError = null;
@@ -112,6 +139,11 @@ export class MockBroker implements Broker {
       this.failNextFlattenError = null;
       throw err;
     }
+    return this.record(spec);
+  }
+
+  /** Validate + store a spec as an order and return what the broker accepted. */
+  private async record(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
     const id = this.allocateId();
     const order: MockOrder = {
@@ -199,6 +231,7 @@ export class MockBroker implements Broker {
   }
 
   async listOpenPositions(): Promise<BrokerPosition[]> {
+    if (this.netPositions !== null) return this.netPositions.map((p) => ({ ...p }));
     return this.orders
       .filter((o) => o.purpose === "entry" && o.status === "OPEN")
       .map((o) => {
@@ -217,16 +250,46 @@ export class MockBroker implements Broker {
    * The side is the order's own transaction side from its spec (a short's stop is a BUY).
    */
   async listOrders(): Promise<BrokerOrder[]> {
+    this.bookReads += 1;
+    if (this.failingBookReads > 0) {
+      this.failingBookReads -= 1;
+      throw new BrokerError("NETWORK", "MockBroker: order book unavailable");
+    }
+    if (this.hiddenBookReads > 0) {
+      this.hiddenBookReads -= 1;
+      return [];
+    }
     return this.orders.map((o) => {
       const side = o.side;
       const status: BrokerOrderStatus =
-        o.status === "FILLED" ? "complete" : o.status === "CANCELLED" ? "cancelled" : "open";
+        o.status === "FILLED"
+          ? "complete"
+          : o.status === "CANCELLED"
+            ? "cancelled"
+            : o.status === "REJECTED"
+              ? "rejected"
+              : "open";
       const out: BrokerOrder = { orderId: o.id, symbol: o.symbol, qty: o.qty, side, status };
       if (o.fillPrice !== undefined) out.avgPrice = o.fillPrice;
       if (o.instrument !== undefined) out.instrument = { ...o.instrument };
       if (o.ordertag !== undefined) out.ordertag = o.ordertag;
+      if (o.triggerPrice !== undefined) out.triggerPrice = o.triggerPrice;
+      if (o.limitPrice !== undefined) out.limitPrice = o.limitPrice;
       return out;
     });
+  }
+
+  /** R1a — the trade book: every FILLED order as one execution (tag echoed). */
+  async listTrades(): Promise<BrokerTrade[]> {
+    return this.orders
+      .filter((o) => o.status === "FILLED")
+      .map((o) => {
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        if (o.fillPrice !== undefined) t.price = o.fillPrice;
+        if (o.instrument !== undefined) t.instrument = { ...o.instrument };
+        if (o.ordertag !== undefined) t.ordertag = o.ordertag;
+        return t;
+      });
   }
 
   // ── Test-only hooks ───────────────────────────────────────────────────────
@@ -264,6 +327,39 @@ export class MockBroker implements Broker {
   /** Batch B — make the NEXT flatten (either side) reject, one-shot. */
   failNextFlatten(error: Error = new Error("MockBroker: flatten failed")): void {
     this.failNextFlattenError = error;
+  }
+
+  // ── Wave 2 R1a — ambiguity + order-book fault injection ──────────────────
+
+  /**
+   * Make the next `times` (default 1) placements of `purpose` end in a TIMEOUT BrokerError. With
+   * `accepted`, the order IS recorded first (the response was lost; `status` overrides its state,
+   * e.g. REJECTED); without, it never reached the book.
+   */
+  timeoutNextPlace(purpose: OrderPurpose, opts: { accepted: boolean; status?: OrderStatus; times?: number }): void {
+    const inj: TimeoutInjection = { accepted: opts.accepted, remaining: opts.times ?? 1 };
+    if (opts.status !== undefined) inj.status = opts.status;
+    this.timeouts.set(purpose, inj);
+  }
+
+  /** The next `n` order-book reads return an empty book (eventual consistency). */
+  hideNextOrderBookReads(n: number): void {
+    this.hiddenBookReads = n;
+  }
+
+  /** The next `n` order-book reads throw a NETWORK BrokerError. */
+  failNextOrderBookReads(n: number): void {
+    this.failingBookReads = n;
+  }
+
+  /** How many times listOrders has been called. */
+  countOrderBookReads(): number {
+    return this.bookReads;
+  }
+
+  /** Override listOpenPositions with a fixed net book (null restores the synthesised view). */
+  setNetPositions(positions: BrokerPosition[] | null): void {
+    this.netPositions = positions === null ? null : positions.map((p) => ({ ...p }));
   }
 
   /**

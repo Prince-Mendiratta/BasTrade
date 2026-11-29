@@ -51,6 +51,7 @@ import type {
   BrokerOrder,
   BrokerOrderStatus,
   BrokerPosition,
+  BrokerTrade,
   OrderId,
   OrderSpec,
   PlacedOrder,
@@ -230,8 +231,23 @@ export class PaperBroker implements Broker {
         out.instrument = { exchange: o.exchange, token: o.symboltoken };
       }
       if (o.ordertag !== null) out.ordertag = o.ordertag;
+      if (o.triggerPrice !== null) out.triggerPrice = o.triggerPrice;
+      if (o.limitPrice !== null) out.limitPrice = o.limitPrice;
       return out;
     });
+  }
+
+  /** Wave 2 R1a — the paper trade book: every completed paper order as one execution. */
+  async listTrades(): Promise<BrokerTrade[]> {
+    return paperOrdersRepo
+      .listAll(this.db)
+      .filter((o) => o.status === "complete")
+      .map((o) => {
+        const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
+        if (o.fillPrice !== null) t.price = o.fillPrice;
+        if (o.ordertag !== null) t.ordertag = o.ordertag;
+        return t;
+      });
   }
 
   onOrderUpdate(handler: OrderUpdateHandler): () => void {
