@@ -22,6 +22,8 @@ const LTP_FRAME_BYTES = 47;
 export interface LtpTick {
   /** Instrument token as a string, e.g. "2885". */
   token: string;
+  /** R3a — 1 nse_cm, 2 nse_fo, … (tokens are unique only within an exchange). */
+  exchangeType: number;
   /** Last traded price in RUPEES (paise ÷ 100). */
   ltp: number;
   /** Exchange timestamp in ms. */
@@ -71,6 +73,7 @@ export function parseLtpTick(buf: Buffer): LtpTick | null {
   const raw = ltpParser.parse(buf) as unknown as RawLtp;
   return {
     token: raw.token,
+    exchangeType: raw.exchange_type,
     ltp: raw.last_traded_price / 100,
     exchangeTimestamp: raw.exchange_timestamp,
     sequenceNumber: raw.sequence_number,

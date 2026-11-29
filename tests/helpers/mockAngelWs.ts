@@ -42,7 +42,7 @@ export class MockAngelWs {
   private port = 0;
 
   start(): string {
-    this.server = Bun.serve<Conn, undefined>({
+    this.server = Bun.serve<Conn>({
       port: this.port,
       fetch: (req, server) => {
         this.handshakes += 1;
