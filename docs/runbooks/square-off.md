@@ -81,6 +81,11 @@ the same run. An open row's still-working entry remainder is cancelled before it
   re-arm) is treated as naked: re-armed, then the naked deadline.
 - A square-off proven absent and NOT re-sent because the position is no longer held in that
   product (the trader closed it) re-arms nothing (P1 `squareoff_not_held`); the supervisor settles it.
+- **Order-book outage:** each round first reads the order book; unreadable → the round does
+  nothing (P1 `squareoff_book_unreadable`). If a cancel was acknowledged and the book THEN became
+  unreadable, the leg may already be gone (P1 `squareoff_stop_possibly_gone` / `…target…`): it stays
+  counted (no second exit), and the next readable pass re-checks it first — the supervisor re-arms
+  a stop it finds cancelled, or the next round carries on with the exit.
 - An exit still working after 60 s → `squareoff_stuck` (P1 live, P2 paper).
 - No Angel session today → P1 `squareoff_no_session` (no live order can be placed).
 

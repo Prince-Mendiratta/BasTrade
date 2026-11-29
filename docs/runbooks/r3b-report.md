@@ -211,3 +211,14 @@ Commits: `a520f26` (tests first), `b99ba91` (test adjustments, below), `38bcfe4`
 - 19 R1 manual-trade fixtures (`addExternalTrade`) now carry `product: "MIS"`. Every Angel trade has a `producttype`, so a trade with NO product is now "unknown", which never corroborates or prices an exit (L4).
 
 **Cost of H1:** a cancel that stays "cancel pending" adds about 1 s of re-reads (paced by the REST limiter) before the round gives up. No production read happens on the webhook hot path.
+
+## Nit round (APPROVED_WITH_NITS)
+
+| Nit | Fix | Test |
+|---|---|---|
+| N1 a row closed by a leg fill after an unproven cancel kept `eod_state='squaring'` | every close (`onProtectiveFilled`, `closeOpenRow`) sets a squaring row to `done` | H1 "STOP cancel acked but pending …" asserts `eod_state: "done"` |
+| N2 a book outage mid-round could leave the row unprotected | (a) each round starts with one order-book read; unreadable → no round, P1 `squareoff_book_unreadable`; (b) a cancel acked then unconfirmable → P1 `squareoff_<leg>_possibly_gone`, the leg stays counted; (c) the supervisor trusts a squaring row's stop only if its snapshot shows it WORKING, so a cancelled one is re-armed on the next readable pass; otherwise the next round proceeds with the exit | squareOffDrills "N2": skip on an unreadable book; acked-then-down → re-armed on the next readable supervisor pass, then the exit, 10 sold; same with no supervisor pass → the next round exits |
+| N3 `futLastEntry ≤ futSquareOffTime` only in the CLI | one validator `validateEodOrder` (`eodTimes.ts`) for the API (on stored + requested values) and the futures CLI. `futLastEntry` is not a stored setting yet (F4), so the API check activates as soon as it is | eodSettings "N3 …" |
+| N4 (optional) a part-filled pending entry is protected then immediately cancelled | **left as is**: skipping protection means opening the row through a different path than `onEntryFilled`. The churn costs two extra orders, and the row is never naked | — |
+
+The H2 wiring test now expects `squareoff_book_unreadable` (the live round is skipped up front) instead of `squareoff_cancel_unproven`.
