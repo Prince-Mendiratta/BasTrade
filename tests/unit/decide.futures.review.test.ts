@@ -159,9 +159,10 @@ describe("L4 — ₹ figures on the intent are rounded to paise", () => {
     expect(placed(runFut({ config: { product: "NRML" } })).capitalCharge).toBe(209_000);
   });
   it("riskAtStop rounds to 2 dp", () => {
-    // 65 × 25,701.3 × 1% = 16,705.845 → 16,705.85
-    const o = placed(runFut({ market: { ltp: 25_701.3 } }));
-    expect(o.riskAtStop).toBe(16_705.85);
+    // 65 × 25,701.37 × 1% = 16,705.8905 → 16,705.89 (not a half-paisa tie: those are not
+    // representable in binary floats, e.g. 16,705.845 is stored as 16,705.844999…).
+    const o = placed(runFut({ market: { ltp: 25_701.37 } }));
+    expect(o.riskAtStop).toBe(16_705.89);
     // A 1-lot margin of 1,90,000.123 → 1,90,000.12
     expect(placed(runFut({ instrument: { marginPerLot: 190_000.123 } })).capitalCharge).toBe(190_000.12);
   });

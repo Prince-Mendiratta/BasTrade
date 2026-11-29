@@ -18,12 +18,14 @@
 //
 // Wave 2 F2 — index futures (symbolConfig.kind = "FUT"). An EQ symbol with none of the F2 fields
 // decides byte-identically (pinned by tests/unit/decide.futures.golden.test.ts). FUT additions:
-//   4c futures_not_configured · 4d invalid_exit_config · 4e contract_unresolved  (after 4)
+//   4c futures_not_configured (also: an unknown kind) · 4d invalid_exit_config ·
+//   4e contract_unresolved  (after 4)
 //   4a short_requires_mis → EQ only (a FUT short is allowed under MIS and NRML)
-//   5 lockout and 9 one-position → matched by the symbol OR its underlying
+//   5 lockout and 9 one-position → FUT: matched by the symbol OR its underlying (EQ: symbol, as before)
 //   8 outside_hours → FUT ends at the earlier of tradingEnd and futLastEntry
-//   8a expiry_cutoff → the contract expires today and it is past futExpiryCutoff
-//   12 band → against bandRef (band_ref_unavailable when that LTP is missing)
+//   8a expiry_cutoff → the contract expires today and (NRML, at any time | MIS, past futExpiryCutoff)
+//   12 band → against bandRef (band_ref_unavailable when that LTP is missing); with a non-traded
+//      bandRef the traded LTP must also sit within futMaxBasisPct (default 2%) of the reference
 //   13 FUT replaces the notional capital fit with the leverage gates:
 //      margin_unavailable · insufficient_margin · insufficient_capital · notional_cap ·
 //      risk_per_trade · risk_budget
@@ -32,10 +34,12 @@
 import type { DecideFn, ExitSpec } from "./types.ts";
 import {
   bandReferenceLtp,
+  basisWithinBound,
   contractResolved,
   exitSpecOf,
   futuresConfigured,
   istDate,
+  knownKind,
   sizeFutures,
   snapshotOf,
   strictHhmm,
@@ -94,8 +98,9 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   const isFut = symbolConfig.kind === "FUT";
 
   // 4c. Futures are OFF until the futures risk settings and the symbol's futures fields are all
-  //     configured (fail closed). Equity never reads them.
-  if (isFut && !futuresConfigured(symbolConfig, settings)) {
+  //     configured (fail closed). Equity never reads them. An UNKNOWN kind (not absent / EQ / FUT)
+  //     is refused here too — it must never fall into the equity path.
+  if (!knownKind(symbolConfig.kind) || (isFut && !futuresConfigured(symbolConfig, settings))) {
     return { type: "SKIP", reason: "futures_not_configured" };
   }
 
@@ -126,9 +131,13 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
 
   // 5. Re-entry lock — a stop-loss exit today bars re-entry (target exits do not). The lock
   //    is per SYMBOL, regardless of side: a stopped-out short also blocks a long, and vice versa.
-  //    F2: matched by the symbol OR its underlying (a FUT lockout may be stored under "NIFTY").
+  //    F2: a FUT symbol matches by the symbol OR its underlying (a lockout may be stored under
+  //    "NIFTY"). EQ matches by symbol only, exactly as before F2.
   const underlying = underlyingOf(symbolConfig);
-  if (day.stoppedOutToday.includes(symbolConfig.symbol) || day.stoppedOutToday.includes(underlying)) {
+  if (
+    day.stoppedOutToday.includes(symbolConfig.symbol) ||
+    (isFut && day.stoppedOutToday.includes(underlying))
+  ) {
     return { type: "SKIP", reason: "stopped_out_today" };
   }
 
@@ -152,19 +161,25 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "outside_hours" };
   }
 
-  // 8a. Expiry-day cut-off: no new entry in a contract that expires TODAY (IST) after the cut-off.
+  // 8a. Expiry day (IST) of the contract: no NRML (carry-forward) entry at all — it could only be
+  //     carried into settlement — and no MIS entry after futExpiryCutoff.
   if (
     isFut &&
     instrument?.expiry === istDate(market.now) &&
-    nowMin > (strictHhmm(settings.futExpiryCutoff) as number)
+    (symbolConfig.product === "NRML" || nowMin > (strictHhmm(settings.futExpiryCutoff) as number))
   ) {
     return { type: "SKIP", reason: "expiry_cutoff" };
   }
 
   // 9. One position per symbol, EITHER side — never stack, and an opposite alert never
   //    closes or reverses an open position (SELL is not "close my long").
-  //    F2: matched by the symbol OR the underlying (another contract of NIFTY is still NIFTY).
-  if (openPositions.some((p) => p.symbol === symbolConfig.symbol || (p.underlying ?? p.symbol) === underlying)) {
+  //    F2: a FUT symbol also matches by underlying (another NIFTY contract is still NIFTY). EQ
+  //    matches by symbol only, exactly as before F2 (a stray `underlying` on a row changes nothing).
+  if (
+    openPositions.some(
+      (p) => p.symbol === symbolConfig.symbol || (isFut && (p.underlying ?? p.symbol) === underlying),
+    )
+  ) {
     return { type: "SKIP", reason: "position_exists" };
   }
 
@@ -194,13 +209,22 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   if (refLtp < floor || refLtp > ceil) {
     return { type: "SKIP", reason: "outside_price_band" };
   }
+  //     F2 (FUT): with a non-traded reference the band never saw the TRADED LTP, which sizes the
+  //     trade — bound it against the reference (a bad tick / wrong-token LTP must not size it).
+  if (isFut && (symbolConfig.bandRef ?? "traded") !== "traded" && !basisWithinBound(market.ltp, refLtp, settings)) {
+    return { type: "SKIP", reason: "outside_price_band" };
+  }
 
   // K.3 — the routing lane (see step 14).
   const mode: "paper" | "live" =
     settings.globalPaperMode || symbolConfig.paperMode === true ? "paper" : "live";
 
   // 13 (FUT). Leverage gates replace the notional capital fit; then PLACE with lots × lotSize.
-  if (isFut && instrument !== undefined) {
+  //     A FUT symbol ALWAYS returns from this block: it can never reach the equity capital check.
+  if (isFut) {
+    if (instrument === undefined) {
+      return { type: "SKIP", reason: "contract_unresolved" }; // unreachable after 4e; defensive
+    }
     const sizing = sizeFutures(symbolConfig, settings, instrument, market.ltp, exit);
     const blocked = futuresRiskGate(sizing, instrument, settings, openPositions, day, market.now);
     if (blocked !== null) {
