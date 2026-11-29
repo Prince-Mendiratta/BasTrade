@@ -3,7 +3,8 @@
 //
 //   I1  every broker net position has exactly one DB `open` row with a WORKING stop (or flat)
 //   I2  every working broker order with our tag maps to a DB intent that is a live leg
-//   I3  (inbox — arrives with R2; not applicable yet)
+//   I3  (Wave 2 R2) every inbox row is terminal, or 'received' within the staleness window, or
+//       'processing' on an entry R1 has not resolved yet; ≤ 1 position per alert (checkInbox)
 //   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
 //   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
 //   I6  every stop-loss exit has its lockout row
@@ -173,6 +174,37 @@ export function checkMockExitQty(db: Database, broker: import("../../src/broker/
     const excess = entryFilled - (p.status === "pending" ? 0 : p.qty);
     if (x > excess) v.push(`I7: position ${p.id} excess flattens ${x} > entry ${entryFilled} − qty ${p.qty}`);
     if (executed > entryFilled) v.push(`I7: position ${p.id} exits executed ${executed} > entry ${entryFilled} (reverse)`);
+  }
+  return v;
+}
+
+/**
+ * Wave 2 R2 — I3 (+ the per-alert half of I5): every alert_inbox row is terminal (done / failed /
+ * stale), or 'received' and still inside the staleness window, or 'processing' on a position whose
+ * entry is still unresolved (pending, no entry order id: R1's supervisor owns it). A PLACE-done row
+ * points at its position's acknowledged entry, and no alert opened more than one position.
+ */
+export function checkInbox(db: Database, now: Date, maxAlertAgeS: number): string[] {
+  const v: string[] = [];
+  type R = { id: number; state: string; decision: string | null; received_at: string; position_id: number | null; entry_order_id: string | null };
+  for (const r of db.query<R, []>("SELECT id, state, decision, received_at, position_id, entry_order_id FROM alert_inbox").all()) {
+    const positions = db
+      .query<{ id: number; status: string; entry_order_id: string | null }, [number]>("SELECT id, status, entry_order_id FROM positions WHERE inbox_id = ?")
+      .all(r.id);
+    if (positions.length > 1) v.push(`I5: alert ${r.id} opened ${positions.length} positions`);
+    if (r.state === "received") {
+      const age = (now.getTime() - Date.parse(r.received_at)) / 1000;
+      if (age > maxAlertAgeS) v.push(`I3: alert ${r.id} is still 'received' at ${age.toFixed(0)} s (> ${maxAlertAgeS} s)`);
+      if (positions.length > 0) v.push(`I3: alert ${r.id} is 'received' but already has a position`);
+    } else if (r.state === "processing") {
+      const p = positions[0];
+      if (!p || p.status !== "pending" || p.entry_order_id !== null) v.push(`I3: alert ${r.id} is 'processing' but its entry is settled (${p?.status ?? "no position"})`);
+    } else if (r.state === "done" && r.decision === "PLACE") {
+      const p = positions[0];
+      if (!p || p.entry_order_id === null || p.entry_order_id !== r.entry_order_id) v.push(`I3: alert ${r.id} PLACE-done without its acknowledged entry`);
+    } else if (!["done", "failed", "stale"].includes(r.state)) {
+      v.push(`I3: alert ${r.id} in unknown state ${r.state}`);
+    }
   }
   return v;
 }
