@@ -19,6 +19,7 @@
 
 import type { Database } from "bun:sqlite";
 import { settingsRepo, dayStateRepo, auditRepo } from "../store/repositories.ts";
+import { istDate } from "../util/calendar.ts";
 
 export interface CapitalDeps {
   db: Database;
@@ -56,7 +57,7 @@ export async function handleCapital(req: Request, deps: CapitalDeps): Promise<Re
     }
   }
 
-  const today = now().toISOString().slice(0, 10);
+  const today = istDate(now()); // R24 — the IST trading date
   // Atomic (M7): set the cap + confirm today in one transaction so they can't diverge.
   db.transaction(() => {
     dayStateRepo.ensureToday(db, today);

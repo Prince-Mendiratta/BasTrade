@@ -49,6 +49,7 @@ import {
   type PositionMode,
 } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
+import { istDate } from "../util/calendar.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
@@ -113,7 +114,7 @@ function p1Once(db: Database, now: Date, kind: string, payload: Record<string, u
 }
 
 function istDateOf(d: Date): string {
-  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return istDate(d);
 }
 
 function firedAtMs(raw: string | null): number | undefined {
@@ -483,7 +484,7 @@ export class AlertWorker {
       }
       const at = now();
       const market: MarketContext = { ltp, now: at };
-      const today = at.toISOString().slice(0, 10);
+      const today = istDate(at); // R24 — the IST trading date
       // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
       const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
       // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.

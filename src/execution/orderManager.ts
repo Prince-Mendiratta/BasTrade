@@ -59,6 +59,7 @@ import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
+import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
@@ -2280,8 +2281,9 @@ export class OrderManager {
   }
 
   /** Today's date (YYYY-MM-DD) from the injected clock. */
+  /** R24 — the IST trading date (00:00–05:30 IST is already today; the UTC date is not). */
   private today(): string {
-    return this.now().toISOString().slice(0, 10);
+    return istDate(this.now());
   }
 }
 
