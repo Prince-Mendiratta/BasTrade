@@ -15,13 +15,13 @@ import { createHash } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import type { ServerWebSocket } from "bun";
 
-export function ltpFrame(token: string, ltpPaise: number, exchangeType = 1): Buffer {
+export function ltpFrame(token: string, ltpPaise: number, exchangeType = 1, exchangeTsMs = Date.now(), seq = 1): Buffer {
   const buf = Buffer.alloc(47);
   buf.writeInt8(1, 0); // subscription_mode = LTP
   buf.writeInt8(exchangeType, 1);
   buf.write(token, 2, "ascii");
-  buf.writeBigInt64LE(1n, 27);
-  buf.writeBigInt64LE(BigInt(Date.now()), 35);
+  buf.writeBigInt64LE(BigInt(seq), 27);
+  buf.writeBigInt64LE(BigInt(Math.floor(exchangeTsMs)), 35);
   buf.writeInt32LE(ltpPaise, 43);
   return buf;
 }
