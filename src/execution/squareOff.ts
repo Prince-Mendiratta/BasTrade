@@ -32,7 +32,7 @@
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
-import { istDate, istHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
+import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
 import { squareOffWindow, type EodSegment } from "./eodTimes.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
@@ -142,30 +142,32 @@ export class SquareOffWatchdog {
     if (lane === "live") {
       const past = cands.filter((c) => hhmm >= c.deadline);
       if (past.length > 0) {
-        // Angel's RMS owns these now: no order of ours (it would race the RMS / hit SmartAPI's
-        // 15:15–15:20 block). The supervisor books what the RMS did.
-        report.missed += past.length;
-        for (const c of past) {
-          if (positionsRepo.getEod(this.db, c.pos.id).state === "squaring") positionsRepo.setEodState(this.db, c.pos.id, "gave_up");
-          // R3b review M2 — a held row with no stop and no exit in flight gets its stop back NOW
-          // (through the guard): Angel's RMS must not be the only backstop.
-          if (c.pos.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
-        }
-        eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
-        this.alertOnce(`squareoff_missed:${lane}:${segment}:${date}`, "P1", "squareoff_missed", {
-          lane, segment, date, deadline: past[0]!.deadline, positions: past.map((c) => ({ positionId: c.pos.id, symbol: c.pos.symbol, side: c.pos.side })),
-        });
+        await this.missed(lane, segment, date, at, past, report);
         return;
       }
       if (!(await this.liveReady())) {
         this.alertOnce(`squareoff_no_session:${date}`, "P1", "squareoff_no_session", { lane, segment, date, positions: cands.map((c) => c.pos.id) });
         return;
       }
+      // R3a+R3b merge L-1 — liveReady may have waited (a re-mint): re-read the clock. Past the
+      // deadline now → the missed branch for everything (our orders would hit SmartAPI's block).
+      const late = cands.filter((c) => istHHMM(this.now()) >= c.deadline);
+      if (late.length > 0) {
+        await this.missed(lane, segment, date, this.now(), late, report);
+        return;
+      }
     }
 
     eodRunRepo.set(this.db, date, lane, segment, "running", at, { round: true });
     let gaveUp = 0;
+    const missedNow: Candidate[] = [];
     for (const c of cands) {
+      // L-1 — each round (cancels, confirms, a token re-place) takes time: re-check the deadline
+      // before EVERY position. Past it, the rest take the missed branch (the stop kept / re-armed).
+      if (lane === "live" && istHHMM(this.now()) >= c.deadline) {
+        missedNow.push(c);
+        continue;
+      }
       if (c.late) this.alertOnce(`eod_late:${c.pos.id}`, "P2", "eod_late", { positionId: c.pos.id, symbol: c.pos.symbol, openedAt: c.pos.openedAt });
       if (c.pos.status === "pending") {
         const e = await this.mgr.squareOffPending(c.pos.id);
@@ -175,13 +177,39 @@ export class SquareOffWatchdog {
         if (e !== "opened") continue;
         // Part-filled: square the filled quantity off in this same run.
       }
-      const out = await this.mgr.squareOffPosition(c.pos.id, { maxAttempts: this.maxAttempts });
+      const out = await this.mgr.squareOffPosition(c.pos.id, {
+        maxAttempts: this.maxAttempts,
+        ...(lane === "live" ? { deadlineAt: deadlineEpoch(date, c.deadline) } : {}),
+      });
       this.record(c, out, report, date);
       if (out.kind === "gave_up" || (out.kind === "skipped" && out.why === "gave_up")) gaveUp += 1;
+    }
+    if (missedNow.length > 0) {
+      await this.missed(lane, segment, date, this.now(), missedNow, report);
+      return;
     }
     const left = [...this.openMis(lane, segment), ...this.openMis(lane, segment, "pending")].filter((p) => cands.some((c) => c.pos.id === p.id));
     if (left.length === 0) eodRunRepo.set(this.db, date, lane, segment, "done", this.now());
     else if (gaveUp > 0 && gaveUp === left.length) eodRunRepo.set(this.db, date, lane, segment, "failed", this.now());
+  }
+
+  /**
+   * Past the deadline: Angel's RMS owns these now — no order of ours (it would race the RMS / hit
+   * SmartAPI's 15:15–15:20 block). The supervisor books what the RMS did.
+   */
+  private async missed(lane: PositionMode, segment: EodSegment, date: string, at: Date, past: readonly Candidate[], report: SquareOffReport): Promise<void> {
+    report.missed += past.length;
+    for (const c of past) {
+      if (positionsRepo.getEod(this.db, c.pos.id).state === "squaring") positionsRepo.setEodState(this.db, c.pos.id, "gave_up");
+      // R3b review M2 — a held row with no stop and no exit in flight gets its stop back NOW
+      // (through the guard): Angel's RMS must not be the only backstop.
+      const fresh = positionsRepo.getById(this.db, c.pos.id);
+      if (fresh?.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
+    }
+    eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
+    this.alertOnce(`squareoff_missed:${lane}:${segment}:${date}`, "P1", "squareoff_missed", {
+      lane, segment, date, deadline: past[0]!.deadline, positions: past.map((c) => ({ positionId: c.pos.id, symbol: c.pos.symbol, side: c.pos.side })),
+    });
   }
 
   private record(c: Candidate, out: SquareOffOutcome, report: SquareOffReport, date: string): void {
@@ -290,4 +318,9 @@ function defaultAlert(db: Database): (a: SupervisorAlert) => void {
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** An IST "HH:MM" on IST `date` → epoch ms (L-1: the deadline as an instant). */
+function deadlineEpoch(date: string, hhmm: string): number {
+  return istMidnight(date).getTime() + (hhmmMinutes(hhmm) ?? 0) * 60_000;
 }

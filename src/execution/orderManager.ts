@@ -103,7 +103,19 @@ interface SendOpts {
    * entryFilled − pos.qty − ΣX (see excessCapacity). Absent → an X is refused (fail closed).
    */
   entryFilled?: number;
+  /**
+   * R3a+R3b merge L-1 — epoch ms (the manager's clock) past which no session-error wait may run: the
+   * square-off passes its segment's deadline so the M1 re-place wait never crosses it.
+   */
+  waitUntil?: number;
 }
+
+/**
+ * R3a+R3b merge M-1 — a re-send re-check is TRI-STATE: held (re-send), not_held (a POSITIVE read
+ * shows it gone → ResendRefusedError), unreadable (the read failed → an ordinary failure, so the
+ * caller re-arms — the exit is definitely not at the broker in either case).
+ */
+export type ResendCheck = "held" | "not_held" | "unreadable";
 
 /** R1a — a follow-up's final outcome, after any lookup / single re-place. */
 type FollowUpOutcome =
@@ -520,7 +532,7 @@ export class OrderManager {
     replaceOnce: boolean,
     extra: Record<string, unknown> = {},
     /** Called right before a re-send; false → do not re-send (e.g. the quantity is already gone). */
-    beforeReplace?: () => Promise<boolean>,
+    beforeReplace?: () => Promise<ResendCheck>,
     opts: SendOpts = {},
   ): Promise<FollowUpOutcome> {
     let out = await this.sendFollowUp(positionId, spec, sentStage, extra, opts);
@@ -533,8 +545,10 @@ export class OrderManager {
       const tag = out.ordertag;
       mark("order.session_retry", { ordertag: tag, purpose: spec.purpose });
       let ready = false;
+      // L-1 — never wait past the caller's deadline (the square-off's): no time left → no re-place.
+      const waitMs = Math.min(SESSION_RETRY_WAIT_MS, opts.waitUntil !== undefined ? opts.waitUntil - this.now().getTime() : SESSION_RETRY_WAIT_MS);
       try {
-        ready = await this.opts.awaitSessionUsable(SESSION_RETRY_WAIT_MS);
+        ready = waitMs > 0 ? await this.opts.awaitSessionUsable(waitMs) : false;
       } catch {
         ready = false;
       }
@@ -548,9 +562,11 @@ export class OrderManager {
       if (ready) {
         // The merge with R3b — a refused re-check is R3b's ResendRefusedError (e.g. the square-off then
         // reports "not held" instead of re-arming a stop against a flat position), never the token error.
-        if (beforeReplace && !(await beforeReplace())) {
-          return { kind: "failed", error: new ResendRefusedError(`${tag} rejected for its token; not re-sent (re-check refused)`) };
+        const verdict = beforeReplace ? await beforeReplace() : "held";
+        if (verdict === "not_held") {
+          return { kind: "failed", error: new ResendRefusedError(`${tag} rejected for its token; not re-sent (re-check: not held)`) };
         }
+        if (verdict === "unreadable") return { kind: "failed", error: new Error(`${tag} rejected for its token; not re-sent (re-check unreadable)`) };
         out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag, after: "session_error" }, opts);
       }
     }
@@ -565,9 +581,11 @@ export class OrderManager {
       }
       if (!canReplace) return { kind: "failed", error: new Error(`${tag} proven absent at the broker`) };
       canReplace = false;
-      if (beforeReplace && !(await beforeReplace())) {
-        return { kind: "failed", error: new ResendRefusedError(`${tag} proven absent; not re-sent (re-check refused)`) };
+      const verdict = beforeReplace ? await beforeReplace() : "held";
+      if (verdict === "not_held") {
+        return { kind: "failed", error: new ResendRefusedError(`${tag} proven absent; not re-sent (re-check: not held)`) };
       }
+      if (verdict === "unreadable") return { kind: "failed", error: new Error(`${tag} proven absent; not re-sent (re-check unreadable)`) };
       out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag }, opts);
     }
     return out;
@@ -1607,7 +1625,7 @@ export class OrderManager {
    * applies, so nothing can ever sell more than is held. Bounded: after `maxAttempts` rounds the
    * stop is re-armed and the caller pages P1.
    */
-  async squareOffPosition(positionId: number, opts: { maxAttempts: number }): Promise<SquareOffOutcome> {
+  async squareOffPosition(positionId: number, opts: { maxAttempts: number; /** L-1 — epoch ms: no session wait past it. */ deadlineAt?: number }): Promise<SquareOffOutcome> {
     return this.withLock(positionId, async () => {
       let pos = positionsRepo.getById(this.db, positionId);
       if (!pos || pos.status !== "open") return { kind: "closed" };
@@ -1713,7 +1731,10 @@ export class OrderManager {
         pos.instrument,
       );
       const snap = pos;
-      const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: "eod" }, () => this.resendFlattenCheck(snap), { role: "Q" });
+      const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: "eod" }, () => this.resendFlattenCheck(snap), {
+        role: "Q",
+        ...(opts.deadlineAt !== undefined ? { waitUntil: opts.deadlineAt } : {}),
+      });
       if (out.kind === "placed") {
         ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
         auditRepo.append(this.db, "order", JSON.stringify({ positionId, qty: held, orderId: out.placed.orderId }), "SQUAREOFF", "squareoff_sent");
@@ -2058,8 +2079,9 @@ export class OrderManager {
   }
 
   /** R1a review M1 — re-send a flatten only if the broker STILL holds the position (re-read now). */
-  private async resendFlattenCheck(pos: PositionRecord): Promise<boolean> {
+  private async resendFlattenCheck(pos: PositionRecord): Promise<ResendCheck> {
     let holds = false;
+    let readable = true;
     try {
       const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000 });
       // R1 review (part 1, M4) — the same contract: by token when both sides carry one.
@@ -2073,16 +2095,19 @@ export class OrderManager {
         .reduce((n, p) => n + p.qty, 0);
       holds = held >= this.heldQty(pos);
     } catch {
-      holds = false; // cannot prove it is still held → do not send a second exit
+      // Cannot prove it is still held → no second exit. M-1: but NOT "not held" either — the caller
+      // must treat it as an ordinary failure (re-arm), never as a flat position.
+      holds = false;
+      readable = false;
     }
     auditRepo.append(
       this.db,
       "error",
-      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, resent: holds }),
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, resent: holds, readable }),
       "P1",
-      holds ? "alert:P1:flatten_resent" : "alert:P1:flatten_absent_not_resent",
+      holds ? "alert:P1:flatten_resent" : readable ? "alert:P1:flatten_absent_not_resent" : "alert:P1:flatten_recheck_unreadable",
     );
-    return holds;
+    return holds ? "held" : readable ? "not_held" : "unreadable";
   }
 
   /**

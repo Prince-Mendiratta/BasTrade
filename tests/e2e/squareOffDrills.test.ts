@@ -886,13 +886,20 @@ describe("merge drills — the re-check is tri-state; the deadline is re-checked
       if (spec.ordertag && parseOrdertag(spec.ordertag)?.role === "Q") throw new BrokerError("TIMEOUT", "timed out"); // never reached the mock
       return realPlace(spec);
     };
-    (c.angel as unknown as { listOpenPositions: () => Promise<never> }).listOpenPositions = async () => {
-      throw new Error("positions read timeout");
+    // The tag lookup's read works (the Q is PROVEN absent); the re-send re-check's read, right
+    // after it, fails.
+    const realList = c.angel.listOpenPositions.bind(c.angel);
+    let reads = 0;
+    (c.angel as unknown as { listOpenPositions: typeof realList }).listOpenPositions = async (mode, opts) => {
+      reads += 1;
+      if (reads > 1) throw new Error("positions read timeout");
+      return realList(mode, opts);
     };
     clock = ist("15:00");
     await c.watchdog.tick();
     expect(stopsWorking()).toHaveLength(1);
     expect(p1(c.db, "squareoff_not_held")).toBe(0);
+    expect(p1(c.db, "flatten_recheck_unreadable")).toBe(1);
     expect(row(c.db, id).status).toBe("open");
     delete (c.angel as unknown as { listOpenPositions?: unknown }).listOpenPositions;
     invariants(c);
