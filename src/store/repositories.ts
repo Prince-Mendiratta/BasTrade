@@ -340,7 +340,11 @@ export interface InsertPendingInput {
   symbol: string;
   qty: number;
   product: Product;
-  entryOrderId: string;
+  /**
+   * The entry's broker order id. Wave 2 R1a: null when the row is written AHEAD of the broker
+   * call (write-ahead) — attachEntryOrder sets it on the ack (or when the order is found by tag).
+   */
+  entryOrderId: string | null;
   slPct: number;
   targetPct: number;
   /** Optional — defaults to 'live'. */
@@ -460,7 +464,16 @@ function toPositionRecord(row: PositionRow): PositionRecord {
   };
 }
 
-export type ExitReason = "stop_loss" | "target" | "eod" | "manual" | "protect_failed" | "unfilled";
+export type ExitReason =
+  | "stop_loss"
+  | "target"
+  | "eod"
+  | "manual"
+  | "protect_failed"
+  | "unfilled"
+  // Wave 2 R1a — status 'failed': the entry never reached the broker (definite rejection, or
+  // proven absent after an ambiguous outcome). Not an active, open or closed position.
+  | "entry_failed";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
@@ -618,6 +631,37 @@ export const positionsRepo = {
             ? "target"
             : "flatten";
     return { positionId: row.id, traceId: row.trace_id, leg, side: row.side === "SHORT" ? "SHORT" : "LONG" };
+  },
+
+  /**
+   * Wave 2 R1a — the entry order was acknowledged (or found by its ordertag): record its broker id
+   * on the write-ahead row and the lane the id belongs to. Only touches a still-`pending` row
+   * that has no entry id yet, so it can never re-point an existing position.
+   */
+  attachEntryOrder(db: Database, id: number, entryOrderId: string, mode: PositionMode): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE positions SET entry_order_id = ?, mode = ?
+          WHERE id = ? AND status = 'pending' AND entry_order_id IS NULL`,
+      )
+      .run(entryOrderId, mode, id);
+    return changes === 1;
+  },
+
+  /**
+   * Wave 2 R1a — the entry is definitely NOT at the broker (rejected, or proven absent after an
+   * ambiguous outcome): status 'failed', exit_reason 'entry_failed'. Invisible to every active /
+   * open / closed view (as if no row had been written, the pre-R1a behaviour). Only touches a
+   * still-`pending` row without an entry id.
+   */
+  markEntryFailed(db: Database, id: number, at: Date): boolean {
+    const { changes } = db
+      .query(
+        `UPDATE positions SET status = 'failed', exit_reason = 'entry_failed', closed_at = ?
+          WHERE id = ? AND status = 'pending' AND entry_order_id IS NULL`,
+      )
+      .run(at.toISOString(), id);
+    return changes === 1;
   },
 
   /** Find a position by id (any status). */
@@ -1233,6 +1277,232 @@ export const auditRepo = {
 
 // ── paper_orders (Phase 4 / Batch I.1) ──────────────────────────────────────────────
 //
+// ── orders (Wave 2 R1a — write-ahead order intents) ──────────────────────────
+
+/** E entry · S stop · T target · F flatten · Q square-off (mirrors src/execution/ordertag.ts). */
+export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q";
+export type OrderIntentState = "intent" | "placed" | "failed" | "unknown";
+/** How an `unknown` intent was settled. */
+export type OrderResolvedVia = "orderbook" | "tradebook" | "absent";
+
+interface OrderIntentRow {
+  id: number;
+  position_id: number | null;
+  role: string;
+  attempt: number;
+  ordertag: string;
+  mode: string;
+  symbol: string;
+  inst_exchange: string | null;
+  inst_token: string | null;
+  side: string;
+  position_side: string;
+  qty: number;
+  kind: string;
+  product: string;
+  trigger_price: number | null;
+  limit_price: number | null;
+  state: string;
+  broker_order_id: string | null;
+  error: string | null;
+  resolved_via: string | null;
+  trace_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrderIntentRecord {
+  id: number;
+  positionId: number | null;
+  role: OrderIntentRole;
+  attempt: number;
+  ordertag: string;
+  mode: PositionMode;
+  symbol: string;
+  instExchange: string | null;
+  instToken: string | null;
+  side: "BUY" | "SELL";
+  positionSide: PositionSide;
+  qty: number;
+  kind: string;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  state: OrderIntentState;
+  brokerOrderId: string | null;
+  error: string | null;
+  resolvedVia: OrderResolvedVia | null;
+  traceId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InsertOrderIntentInput {
+  positionId: number | null;
+  role: OrderIntentRole;
+  attempt: number;
+  ordertag: string;
+  mode: PositionMode;
+  symbol: string;
+  instrument: { exchange: string; token: string } | null;
+  side: "BUY" | "SELL";
+  positionSide: PositionSide;
+  qty: number;
+  kind: string;
+  product: Product;
+  triggerPrice: number | null;
+  limitPrice: number | null;
+  traceId: string | null;
+  at: Date;
+}
+
+function toOrderIntentRecord(r: OrderIntentRow): OrderIntentRecord {
+  return {
+    id: r.id,
+    positionId: r.position_id,
+    role: r.role as OrderIntentRole,
+    attempt: r.attempt,
+    ordertag: r.ordertag,
+    mode: r.mode as PositionMode,
+    symbol: r.symbol,
+    instExchange: r.inst_exchange,
+    instToken: r.inst_token,
+    side: r.side === "SELL" ? "SELL" : "BUY",
+    positionSide: toSide(r.position_side),
+    qty: r.qty,
+    kind: r.kind,
+    product: r.product as Product,
+    triggerPrice: r.trigger_price,
+    limitPrice: r.limit_price,
+    state: r.state as OrderIntentState,
+    brokerOrderId: r.broker_order_id,
+    error: r.error,
+    resolvedVia: r.resolved_via as OrderResolvedVia | null,
+    traceId: r.trace_id,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export const ordersRepo = {
+  /** Commit an intent (state 'intent') BEFORE the broker call. Returns the row id. */
+  insertIntent(db: Database, p: InsertOrderIntentInput): number {
+    const at = p.at.toISOString();
+    db.query(
+      `INSERT INTO orders
+         (position_id, role, attempt, ordertag, mode, symbol, inst_exchange, inst_token, side, position_side,
+          qty, kind, product, trigger_price, limit_price, state, trace_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?)`,
+    ).run(
+      p.positionId,
+      p.role,
+      p.attempt,
+      p.ordertag,
+      p.mode,
+      p.symbol,
+      p.instrument?.exchange ?? null,
+      p.instrument?.token ?? null,
+      p.side,
+      p.positionSide,
+      p.qty,
+      p.kind,
+      p.product,
+      p.triggerPrice,
+      p.limitPrice,
+      p.traceId,
+      at,
+      at,
+    );
+    return db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get()!.id;
+  },
+
+  /**
+   * The broker has the order: 'placed' + its id. Allowed from 'intent' or 'unknown' (adoption by
+   * tag); `via` records how an unknown was resolved.
+   */
+  markPlaced(db: Database, id: number, brokerOrderId: string, at: Date, via: OrderResolvedVia | null = null): void {
+    db.query(
+      `UPDATE orders SET state = 'placed', broker_order_id = ?, resolved_via = COALESCE(?, resolved_via), updated_at = ?
+        WHERE id = ? AND state IN ('intent', 'unknown')`,
+    ).run(brokerOrderId, via, at.toISOString(), id);
+  },
+
+  /** Definitely not at the broker: 'failed' (+ the error; via 'absent' after a lookup). */
+  markFailed(db: Database, id: number, error: string, at: Date, via: OrderResolvedVia | null = null): void {
+    db.query(
+      `UPDATE orders SET state = 'failed', error = ?, resolved_via = COALESCE(?, resolved_via), updated_at = ?
+        WHERE id = ? AND state IN ('intent', 'unknown')`,
+    ).run(error, via, at.toISOString(), id);
+  },
+
+  /** Ambiguous outcome: 'unknown' (+ the error). Only from 'intent'. */
+  markUnknown(db: Database, id: number, error: string, at: Date): void {
+    db.query(
+      `UPDATE orders SET state = 'unknown', error = ?, updated_at = ? WHERE id = ? AND state = 'intent'`,
+    ).run(error, at.toISOString(), id);
+  },
+
+  /** Correct the lane once the broker order id proves it (entry with no explicit intent mode). */
+  setMode(db: Database, id: number, mode: PositionMode): void {
+    db.query("UPDATE orders SET mode = ? WHERE id = ?").run(mode, id);
+  },
+
+  getById(db: Database, id: number): OrderIntentRecord | undefined {
+    const r = db.query<OrderIntentRow, [number]>("SELECT * FROM orders WHERE id = ?").get(id);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  getByOrdertag(db: Database, ordertag: string): OrderIntentRecord | undefined {
+    const r = db.query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE ordertag = ?").get(ordertag);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  getByBrokerOrderId(db: Database, brokerOrderId: string): OrderIntentRecord | undefined {
+    const r = db
+      .query<OrderIntentRow, [string]>("SELECT * FROM orders WHERE broker_order_id = ?")
+      .get(brokerOrderId);
+    return r ? toOrderIntentRecord(r) : undefined;
+  },
+
+  /** Every intent of a position, in placement order. */
+  listForPosition(db: Database, positionId: number): OrderIntentRecord[] {
+    return db
+      .query<OrderIntentRow, [number]>("SELECT * FROM orders WHERE position_id = ? ORDER BY id")
+      .all(positionId)
+      .map(toOrderIntentRecord);
+  },
+
+  /** Intents in the given states (the R1b supervisor's work list: 'intent' / 'unknown'). */
+  listByState(db: Database, states: readonly OrderIntentState[]): OrderIntentRecord[] {
+    if (states.length === 0) return [];
+    const marks = states.map(() => "?").join(", ");
+    return db
+      .query<OrderIntentRow, string[]>(`SELECT * FROM orders WHERE state IN (${marks}) ORDER BY id`)
+      .all(...states)
+      .map(toOrderIntentRecord);
+  },
+
+  /** The next attempt number for a position's leg (0 for its first placement). */
+  nextAttempt(db: Database, positionId: number, role: OrderIntentRole): number {
+    const r = db
+      .query<{ n: number | null }, [number, string]>(
+        "SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ?",
+      )
+      .get(positionId, role);
+    return r?.n === null || r?.n === undefined ? 0 : r.n + 1;
+  },
+
+  /** Is the position's entry order still in flight / unresolved ('intent' or 'unknown')? */
+  entryInFlight(db: Database, positionId: number): boolean {
+    const r = db
+      .query<{ id: number }, [number]>(
+        "SELECT id FROM orders WHERE position_id = ? AND role = 'E' AND state IN ('intent', 'unknown') LIMIT 1",
+      )
+      .get(positionId);
+    return r !== null;
+  },
+};
+
 // PaperBroker's own order book. Live orders never appear here. The PaperBroker persists
 // every order it places (so a restart can rebuild its in-flight set from this table) and
 // flips status open → complete on a simulated fill, or open → cancelled on cancelOrder.
@@ -1257,6 +1527,7 @@ interface PaperOrderRow {
   mode_at_place: string;
   exchange?: string | null;
   symboltoken?: string | null;
+  ordertag?: string | null;
 }
 
 export interface PaperOrderRecord {
@@ -1276,6 +1547,8 @@ export interface PaperOrderRecord {
   /** Wave 2 F1 — the spec's instrument key (null for a legacy symbol-only spec). */
   exchange: string | null;
   symboltoken: string | null;
+  /** Wave 2 R1a — the spec's client tag (null for an untagged spec). */
+  ordertag: string | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -1291,6 +1564,8 @@ export interface InsertPaperOrderInput {
   /** Wave 2 F1 — the spec's instrument key, when it carried one. */
   exchange?: string | null;
   symboltoken?: string | null;
+  /** Wave 2 R1a — the spec's client tag. */
+  ordertag?: string | null;
 }
 
 function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
@@ -1310,6 +1585,7 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     modeAtPlace: "paper",
     exchange: row.exchange ?? null,
     symboltoken: row.symboltoken ?? null,
+    ordertag: row.ordertag ?? null,
   };
 }
 
@@ -1321,8 +1597,8 @@ export const paperOrdersRepo = {
   insert(db: Database, p: InsertPaperOrderInput): void {
     db.query(
       `INSERT INTO paper_orders
-         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?)`,
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?)`,
     ).run(
       p.id,
       p.symbol,
@@ -1335,6 +1611,7 @@ export const paperOrdersRepo = {
       p.placedAt.toISOString(),
       p.exchange ?? null,
       p.symboltoken ?? null,
+      p.ordertag ?? null,
     );
   },
 

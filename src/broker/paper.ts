@@ -139,6 +139,7 @@ export class PaperBroker implements Broker {
       // Wave 2 F1 — paper keeps the instrument key too (NULL for a legacy symbol-only spec).
       exchange: spec.instrument?.exchange ?? null,
       symboltoken: spec.instrument?.token ?? null,
+      ordertag: spec.ordertag ?? null,
     });
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
@@ -225,6 +226,10 @@ export class PaperBroker implements Broker {
         status,
       };
       if (o.fillPrice !== null) out.avgPrice = o.fillPrice;
+      if (o.exchange && o.symboltoken && (o.exchange === "NSE" || o.exchange === "BSE" || o.exchange === "NFO")) {
+        out.instrument = { exchange: o.exchange, token: o.symboltoken };
+      }
+      if (o.ordertag !== null) out.ordertag = o.ordertag;
       return out;
     });
   }
@@ -314,6 +319,7 @@ export class PaperBroker implements Broker {
     if (!paperOrdersRepo.markFilled(this.db, order.id, fillPrice, this.now())) return;
     const update: OrderUpdate = { orderId: order.id, status: "FILLED", avgPrice: fillPrice };
     if (exitReason !== undefined) update.exitReason = exitReason;
+    if (order.ordertag !== null) update.ordertag = order.ordertag; // R1a — echo the client tag
     await this.emitOrderUpdate(update);
   }
 

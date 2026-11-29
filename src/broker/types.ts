@@ -70,6 +70,13 @@ export interface OrderSpec {
    * equity spec, resolved from `symbol` as in v1.
    */
   instrument?: InstrumentKey;
+  /**
+   * Wave 2 R1a — the client order tag (src/execution/ordertag.ts), ≤ 20 alphanumerics. The order
+   * manager stamps one on every order after committing the order's intent row, so an order whose
+   * REST outcome is ambiguous can be found in the order book. Angel sends it as `ordertag`; paper
+   * and mock echo it. Absent on legacy/tool specs.
+   */
+  ordertag?: string;
 }
 
 /**
@@ -124,6 +131,11 @@ export interface OrderUpdate {
   exchangeTimeMs?: number;
   /** v2 Batch A — epoch µs when the update came off the socket. Observability only. */
   receivedAtUs?: number;
+  /**
+   * Wave 2 R1a — the order's client tag when the broker echoes it (paper and mock always do; the
+   * Angel push payload is unverified, caveat (b)). Lets a fill be matched to its intent row.
+   */
+  ordertag?: string;
 }
 
 /** A subscriber invoked for every order update. */
@@ -172,6 +184,25 @@ export interface BrokerOrder {
   mode?: "paper" | "live";
   /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
   instrument?: InstrumentKey;
+  /** Wave 2 R1a — the client tag, when the broker reports it (Angel: unverified, caveat (a)). */
+  ordertag?: string;
+}
+
+/**
+ * Wave 2 R1a — one execution from the broker's trade book, normalised. Used to cross-check an
+ * order whose outcome is unknown and that the order book does not show.
+ */
+export interface BrokerTrade {
+  orderId: OrderId;
+  symbol: string;
+  side: "BUY" | "SELL";
+  /** Executed quantity of this fill. */
+  qty: number;
+  price?: number;
+  instrument?: InstrumentKey;
+  /** The client tag, when the trade book reports it (Angel: unverified). */
+  ordertag?: string;
+  mode?: "paper" | "live";
 }
 
 /**

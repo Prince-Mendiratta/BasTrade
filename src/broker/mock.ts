@@ -72,6 +72,8 @@ export interface MockOrder {
   fillPrice?: number;
   /** Wave 2 F1 — the spec's instrument key, when it carried one. */
   instrument?: InstrumentKey;
+  /** Wave 2 R1a — the spec's client tag, echoed on the order book and on updates. */
+  ordertag?: string;
 }
 
 export class MockBroker implements Broker {
@@ -126,6 +128,7 @@ export class MockBroker implements Broker {
     if (spec.triggerPrice !== undefined) order.triggerPrice = spec.triggerPrice;
     if (spec.limitPrice !== undefined) order.limitPrice = spec.limitPrice;
     if (spec.instrument !== undefined) order.instrument = { ...spec.instrument };
+    if (spec.ordertag !== undefined) order.ordertag = spec.ordertag;
     this.orders.push(order);
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
@@ -220,6 +223,8 @@ export class MockBroker implements Broker {
         o.status === "FILLED" ? "complete" : o.status === "CANCELLED" ? "cancelled" : "open";
       const out: BrokerOrder = { orderId: o.id, symbol: o.symbol, qty: o.qty, side, status };
       if (o.fillPrice !== undefined) out.avgPrice = o.fillPrice;
+      if (o.instrument !== undefined) out.instrument = { ...o.instrument };
+      if (o.ordertag !== undefined) out.ordertag = o.ordertag;
       return out;
     });
   }
@@ -276,7 +281,9 @@ export class MockBroker implements Broker {
     const order = this.findOrder(orderId);
     order.status = "FILLED";
     order.fillPrice = fillPrice;
-    return this.emitOrderUpdate({ orderId, status: "FILLED", avgPrice: fillPrice });
+    const update: OrderUpdate = { orderId, status: "FILLED", avgPrice: fillPrice };
+    if (order.ordertag !== undefined) update.ordertag = order.ordertag;
+    return this.emitOrderUpdate(update);
   }
 
   /**

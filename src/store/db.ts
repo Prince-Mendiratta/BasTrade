@@ -78,6 +78,9 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "inst_tick_size", def: "REAL" },
   { table: "paper_orders", column: "exchange", def: "TEXT" },
   { table: "paper_orders", column: "symboltoken", def: "TEXT" },
+  // Wave 2 R1a — the client ordertag on paper orders (the `orders` table itself is new, so
+  // schema.sql's CREATE TABLE IF NOT EXISTS creates it whole on an old DB).
+  { table: "paper_orders", column: "ordertag", def: "TEXT" },
 ];
 
 /**
@@ -94,6 +97,8 @@ const INDEX_MIGRATIONS: string[] = [
   // v2 Batch A — trace lookups (trace view joins its position + audit rows by trace id).
   "CREATE INDEX IF NOT EXISTS idx_positions_trace_id ON positions(trace_id) WHERE trace_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS idx_audit_log_trace_id ON audit_log(trace_id) WHERE trace_id IS NOT NULL",
+  // Wave 2 R1a — paper order lookup by client tag (after the column is ensured on old DBs).
+  "CREATE INDEX IF NOT EXISTS idx_paper_orders_ordertag ON paper_orders(ordertag) WHERE ordertag IS NOT NULL",
 ];
 
 function migrate(db: Database): void {

@@ -161,8 +161,49 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   mode_at_place TEXT NOT NULL DEFAULT 'paper',       -- always 'paper' (stored for clarity)
   -- Wave 2 F1: the instrument key the spec carried (NULL for a legacy symbol-only spec).
   exchange      TEXT,
-  symboltoken   TEXT
+  symboltoken   TEXT,
+  -- Wave 2 R1a: the spec's client ordertag, echoed on the paper order book and fill updates so
+  -- the ordertag lookup path is exercised hermetically (index in db.ts INDEX_MIGRATIONS).
+  ordertag      TEXT
 );
+
+-- Wave 2 R1a: write-ahead order intents (audit 05 §4.2). One row per PHYSICAL order, committed
+-- BEFORE the broker call, so an order whose REST outcome is lost (timeout, reset, crash between
+-- POST and record) can be found again by its ordertag instead of being re-sent.
+--   state  intent   committed, broker call in flight (or the process died during it)
+--          placed   the broker acknowledged it (broker_order_id set) — or it was found by tag
+--          failed   definitely not at the broker (a rejection, or proven absent after a lookup)
+--          unknown  ambiguous outcome (timeout / reset / unreadable / 5xx) and not yet resolved
+--   (R1b adds the working/filled/cancelled lifecycle via the adopt-first fill handler.)
+CREATE TABLE IF NOT EXISTS orders (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  position_id        INTEGER,                       -- positions.id (the ordertag's id part)
+  role               TEXT    NOT NULL,              -- E entry | S stop | T target | F flatten | Q square-off
+  attempt            INTEGER NOT NULL DEFAULT 0,    -- 0 first placement; +1 per re-place of the leg
+  ordertag           TEXT    NOT NULL,              -- 15 chars, see src/execution/ordertag.ts
+  mode               TEXT    NOT NULL,              -- 'paper' | 'live' — the lane it was routed to
+  symbol             TEXT    NOT NULL,
+  inst_exchange      TEXT,                          -- the instrument key sent (NULL = legacy symbol spec)
+  inst_token         TEXT,
+  side               TEXT    NOT NULL,              -- BUY | SELL (this order's transaction side)
+  position_side      TEXT    NOT NULL,              -- LONG | SHORT (the position it opens/protects)
+  qty                INTEGER NOT NULL,
+  kind               TEXT    NOT NULL,              -- MARKET | LIMIT | STOPLOSS_MARKET | STOPLOSS_LIMIT
+  product            TEXT    NOT NULL,              -- MIS | CNC | NRML
+  trigger_price      REAL,                          -- requested (raw, pre-tick-rounding)
+  limit_price        REAL,
+  state              TEXT    NOT NULL DEFAULT 'intent',
+  broker_order_id    TEXT,
+  error              TEXT,                          -- last broker error (failed / unknown)
+  resolved_via       TEXT,                          -- how an unknown was settled: orderbook | tradebook | absent
+  trace_id           TEXT,
+  created_at         TEXT    NOT NULL,
+  updated_at         TEXT    NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ordertag ON orders(ordertag);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_broker_order_id ON orders(broker_order_id) WHERE broker_order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orders_position ON orders(position_id, role, attempt);
+CREATE INDEX IF NOT EXISTS idx_orders_open_state ON orders(state) WHERE state IN ('intent', 'unknown');
 
 -- v2 Batch A: append-only high-resolution trace events. One row per stage mark. Written in
 -- batches off the hot path by src/observability/trace.ts; pruned after TRACE_RETENTION_DAYS.

@@ -38,6 +38,7 @@ import {
   dayStateRepo,
   settingsRepo,
   auditRepo,
+  ordersRepo,
   type ExitReason,
 } from "../store/repositories.ts";
 import { getTracer, type TraceRecorder, type TraceAttrs } from "../observability/trace.ts";
@@ -218,6 +219,10 @@ function reconcilePending(
   tracer: TraceRecorder,
 ): void {
   if (!row.entry_order_id) {
+    // Wave 2 R1a — a write-ahead row whose entry intent is still in flight ('intent') or
+    // unresolved ('unknown') legitimately has no order id yet. It is the order manager's (and the
+    // R1b supervisor's) to resolve by ordertag — leave it alone, quietly.
+    if (ordersRepo.entryInFlight(db, row.id)) return;
     // A pending row with no entry order id is a corrupt write — shout and skip.
     auditRepo.append(
       db,

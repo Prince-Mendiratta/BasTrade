@@ -24,6 +24,8 @@ const EXPECTED_TABLES = [
   "paper_orders",
   // v2 Batch A — append-only high-resolution trace events.
   "trace_events",
+  // Wave 2 R1a — write-ahead order intents.
+  "orders",
 ];
 
 describe("openDb", () => {

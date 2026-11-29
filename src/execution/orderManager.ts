@@ -56,6 +56,8 @@ import type { ContractSnapshot, OrderIntent } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
+import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
+import { isAmbiguousBrokerError, type BrokerError } from "../broker/smartApiRest.ts";
 import type { PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
@@ -63,6 +65,7 @@ import {
   lockoutRepo,
   settingsRepo,
   auditRepo,
+  ordersRepo,
 } from "../store/repositories.ts";
 import { getTracer, nowUs, type TraceRecorder } from "../observability/trace.ts";
 import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
@@ -77,6 +80,17 @@ import { currentTraceId, mark, runWithTrace } from "../observability/traceContex
 const PAPER_ORDER_ID_PREFIX = "paper-";
 function modeFromOrderId(orderId: OrderId): PositionMode {
   return orderId.startsWith(PAPER_ORDER_ID_PREFIX) ? "paper" : "live";
+}
+
+/** Wave 2 R1a — what happened to one broker call whose intent was committed first. */
+type SendOutcome =
+  | { kind: "placed"; placed: PlacedOrder }
+  | { kind: "failed"; error: unknown }
+  | { kind: "unknown"; error: unknown };
+
+/** The attempt char of one of our tags (0 if unparseable — trace attrs only). */
+function parseAttempt(ordertag: string): number {
+  return parseOrdertag(ordertag)?.attempt ?? 0;
 }
 
 export interface PlaceEntryResult {
@@ -109,9 +123,18 @@ export class OrderManager {
   ) {}
 
   /**
-   * Place the MARKET BUY entry and persist a `pending` position row (carrying the entry
-   * order id + the protective percentages, so the fill handler can derive SL/target from
-   * the real fill price even after a restart). The fill arrives later via handleOrderUpdate.
+   * Place the entry and persist its `pending` position row (carrying the protective percentages,
+   * so the fill handler derives SL/target from the real fill price even after a restart). The
+   * fill arrives later via handleOrderUpdate.
+   *
+   * Wave 2 R1a — WRITE-AHEAD. The pending row (no entry order id yet) and the entry's `orders`
+   * intent (with its ordertag, which embeds the row id) are committed in one transaction BEFORE
+   * the broker call. A crash or a lost response mid-POST therefore leaves a record that can be
+   * matched to the broker's order by tag. Outcomes:
+   *   ack                → intent 'placed'; the row gets the entry order id.
+   *   definite failure   → intent 'failed'; the row becomes 'failed' (never at the broker); throws.
+   *   ambiguous outcome  → intent 'unknown'; resolved by tag (see resolveUnknownEntry). An entry
+   *                        is NEVER re-sent.
    */
   async placeEntry(intent: OrderIntent): Promise<PlaceEntryResult> {
     const side = positionSideFor(intent.side);
@@ -131,41 +154,124 @@ export class OrderManager {
       quote: () => this.broker.getLtp(intent.symbol),
     });
     withInstrument(spec, instrument);
+
+    // Write-ahead: the pending row + the entry intent, atomically, before anything is sent.
+    // The row's mode is the gauntlet's lane; it is re-confirmed from the order id on the ack.
+    const traceId = currentTraceId();
+    const { positionId, intentId, ordertag } = this.db.transaction(() => {
+      const id = positionsRepo.insertPending(this.db, {
+        symbol: intent.symbol,
+        qty: intent.qty,
+        product: intent.product,
+        entryOrderId: null,
+        slPct: intent.slPct,
+        targetPct: intent.targetPct,
+        mode: intent.mode ?? "live",
+        // J.1 — carry the optional strategy attribution onto positions.strategy_id. Absent
+        // (or null) means "default" bucket in the Reports tab.
+        strategyId: intent.strategyId ?? null,
+        side,
+        // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
+        traceId,
+        instrument,
+      });
+      return { positionId: id, ...this.writeIntent(id, "E", spec, 0) };
+    })();
+    mark("order.intent", { ordertag, role: "E", attempt: 0, positionId, mode: spec.mode ?? null });
     mark("broker.sent", specAttrs(spec));
-    let entryOrderId: OrderId;
-    try {
-      ({ orderId: entryOrderId } = await this.broker.placeOrder(spec));
-    } catch (e) {
-      mark("broker.error", { purpose: "entry", message: errMsg(e) });
-      throw e;
+
+    const out = await this.dispatch(intentId, spec);
+    if (out.kind !== "placed") {
+      mark("broker.error", { purpose: "entry", ordertag, message: errMsg(out.error) });
+      positionsRepo.markEntryFailed(this.db, positionId, this.now());
+      throw out.error;
     }
-    mark("broker.ack", { purpose: "entry", orderId: entryOrderId, side: spec.side, positionSide: side });
-
-    // Persist the pending position FIRST so a crash between here and the fill leaves a
-    // reconcilable record (entry order id + pcts + status=pending). SL/target prices are
-    // computed from the REAL fill price in onEntryFilled, using the persisted percentages.
-    //
-    // Phase 4: tag the row with its routing mode (derived from the broker's order id
-    // prefix). Paper rows MUST be `mode='paper'` so paper P&L cannot pollute live P&L.
-    const positionId = positionsRepo.insertPending(this.db, {
-      symbol: intent.symbol,
-      qty: intent.qty,
-      product: intent.product,
-      entryOrderId,
-      slPct: intent.slPct,
-      targetPct: intent.targetPct,
-      mode: modeFromOrderId(entryOrderId),
-      // J.1 — carry the optional strategy attribution onto positions.strategy_id. Absent
-      // (or null) means "default" bucket in the Reports tab.
-      strategyId: intent.strategyId ?? null,
-      side,
-      // v2 Batch A — async events (fill, protective orders, exits) resume this trace.
-      traceId: currentTraceId(),
-      instrument,
-    });
+    const entryOrderId = out.placed.orderId;
+    mark("broker.ack", { purpose: "entry", orderId: entryOrderId, side: spec.side, positionSide: side, ordertag });
+    this.adoptEntry(positionId, intentId, entryOrderId);
     mark("position.pending", { positionId, side, mode: spec.mode ?? null });
-
     return { entryOrderId, positionId };
+  }
+
+  /**
+   * Record the entry's broker order id on the write-ahead row. Phase 4: the row's routing mode is
+   * (re)derived from the broker's order-id prefix — paper rows MUST be `mode='paper'` so paper P&L
+   * cannot pollute live P&L.
+   */
+  private adoptEntry(positionId: number, intentId: number, entryOrderId: OrderId): void {
+    const mode = modeFromOrderId(entryOrderId);
+    this.db.transaction(() => {
+      positionsRepo.attachEntryOrder(this.db, positionId, entryOrderId, mode);
+      ordersRepo.setMode(this.db, intentId, mode);
+    })();
+  }
+
+  /**
+   * Wave 2 R1a — commit the `orders` intent for `spec` (state 'intent') and stamp its ordertag on
+   * the spec. MUST run before the broker call. The tag embeds the position id and the attempt.
+   */
+  private writeIntent(positionId: number, role: OrderRole, spec: OrderSpec, attempt?: number): { intentId: number; ordertag: string } {
+    const at = this.now();
+    const n = attempt ?? ordersRepo.nextAttempt(this.db, positionId, role);
+    const ordertag = buildOrdertag({ at, role, seq: positionId, attempt: n });
+    spec.ordertag = ordertag;
+    const intentId = ordersRepo.insertIntent(this.db, {
+      positionId,
+      role,
+      attempt: n,
+      ordertag,
+      mode: spec.mode ?? "live",
+      symbol: spec.symbol,
+      instrument: spec.instrument ?? null,
+      side: spec.side,
+      positionSide: spec.positionSide,
+      qty: spec.qty,
+      kind: spec.kind,
+      product: spec.product,
+      triggerPrice: spec.triggerPrice ?? null,
+      limitPrice: spec.limitPrice ?? null,
+      traceId: currentTraceId(),
+      at,
+    });
+    return { intentId, ordertag };
+  }
+
+  /**
+   * Wave 2 R1a — send a spec whose intent is already committed, and settle the intent:
+   * ack → 'placed'; ambiguous error (timeout / reset / unreadable / 5xx) → 'unknown';
+   * anything else → 'failed'. Never retries.
+   */
+  private async dispatch(intentId: number, spec: OrderSpec): Promise<SendOutcome> {
+    try {
+      const placed = await this.broker.placeOrder(spec);
+      ordersRepo.markPlaced(this.db, intentId, placed.orderId, this.now());
+      return { kind: "placed", placed };
+    } catch (e) {
+      if (isAmbiguousBrokerError(e)) {
+        ordersRepo.markUnknown(this.db, intentId, errMsg(e), this.now());
+        mark("order.unknown", { ordertag: spec.ordertag ?? null, purpose: spec.purpose, code: (e as BrokerError).errorcode, message: errMsg(e) });
+        return { kind: "unknown", error: e };
+      }
+      ordersRepo.markFailed(this.db, intentId, errMsg(e), this.now());
+      return { kind: "failed", error: e };
+    }
+  }
+
+  /**
+   * Write the intent for a follow-up order (stop / target / flatten) of `positionId`, mark it,
+   * and send it. The spec's lane is the POSITION's mode (set by the caller).
+   */
+  private async sendFollowUp(
+    positionId: number,
+    spec: OrderSpec,
+    sentStage: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<SendOutcome & { ordertag: string; intentId: number }> {
+    const role = roleForPurpose(spec.purpose);
+    const { intentId, ordertag } = this.writeIntent(positionId, role, spec);
+    mark("order.intent", { ordertag, role, attempt: parseAttempt(ordertag), positionId, mode: spec.mode ?? null });
+    mark(sentStage, { ...specAttrs(spec), ...extra });
+    return { ...(await this.dispatch(intentId, spec)), ordertag, intentId };
   }
 
   /**
@@ -279,9 +385,9 @@ export class OrderManager {
       // The spec is built INSIDE the try (a policy throw must still take the flatten path);
       // mark() never throws, so the sent-mark cannot trip it.
       const slSpec = withInstrument(this.policy.stop({ ...leg, level: slLevel }), pos.instrument);
-      mark("protect.sl.sent", specAttrs(slSpec));
-      const placed = await this.broker.placeOrder(slSpec);
-      sl = { orderId: placed.orderId, price: heldStopPrice(placed, slLevel) };
+      const out = await this.sendFollowUp(pos.id, slSpec, "protect.sl.sent");
+      if (out.kind !== "placed") throw out.error;
+      sl = { orderId: out.placed.orderId, price: heldStopPrice(out.placed, slLevel) };
     } catch (e) {
       mark("protect.sl.error", { message: errMsg(e) });
       auditRepo.append(
@@ -302,9 +408,9 @@ export class OrderManager {
     let target: { orderId: OrderId; price: number } | null = null;
     try {
       const targetSpec = withInstrument(this.policy.target({ ...leg, level: targetLevel }), pos.instrument);
-      mark("protect.target.sent", specAttrs(targetSpec));
-      const placed = await this.broker.placeOrder(targetSpec);
-      target = { orderId: placed.orderId, price: heldTargetPrice(placed, targetLevel) };
+      const out = await this.sendFollowUp(pos.id, targetSpec, "protect.target.sent");
+      if (out.kind !== "placed") throw out.error;
+      target = { orderId: out.placed.orderId, price: heldTargetPrice(out.placed, targetLevel) };
     } catch (e) {
       mark("protect.target.error", { message: errMsg(e) });
       auditRepo.append(
@@ -479,9 +585,9 @@ export class OrderManager {
         }),
         pos.instrument, // the position's contract, never a fresh symbol lookup
       );
-      mark("flatten.sent", { ...specAttrs(flattenSpec), why });
-      const placed = await this.broker.placeOrder(flattenSpec);
-      flattenOrderId = placed.orderId;
+      const out = await this.sendFollowUp(pos.id, flattenSpec, "flatten.sent", { why });
+      if (out.kind !== "placed") throw out.error;
+      flattenOrderId = out.placed.orderId;
     } catch (e) {
       mark("flatten.error", { message: errMsg(e) });
       auditRepo.append(
@@ -570,6 +676,7 @@ function specAttrs(spec: OrderSpec): Record<string, unknown> {
     positionSide: spec.positionSide,
     kind: spec.kind,
     mode: spec.mode ?? null,
+    ...(spec.ordertag !== undefined ? { ordertag: spec.ordertag } : {}),
     ...(spec.instrument !== undefined ? { instrument: `${spec.instrument.exchange}:${spec.instrument.token}` } : {}),
     ...(spec.triggerPrice !== undefined ? { trigger: spec.triggerPrice } : {}),
     ...(spec.limitPrice !== undefined ? { limit: spec.limitPrice } : {}),

@@ -116,6 +116,8 @@ interface OrderBookRow {
   quantity: string | number;
   averageprice?: string | number;
   filledshares?: string | number;
+  /** Wave 2 R1a — the client tag. Whether getOrderBook echoes it is unverified (caveat (a)). */
+  ordertag?: string;
 }
 
 export interface AngelBrokerDeps {
@@ -178,7 +180,7 @@ export class AngelBroker implements Broker {
     const limit = needsLimit(spec)
       ? roundToTickDirected(spec.limitPrice!, inst.tickSize, spec.limitRounding ?? "nearest")
       : undefined;
-    const id = await this.place({
+    const payload: Record<string, string> = {
       variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",
       ordertype: spec.kind,
       transactiontype: spec.side,
@@ -192,7 +194,11 @@ export class AngelBroker implements Broker {
       tradingsymbol: inst.tradingsymbol,
       symboltoken: inst.symboltoken,
       exchange: inst.exchange,
-    });
+    };
+    // Wave 2 R1a — the client tag goes LAST, so a tagless (legacy/tool) spec stays byte-identical
+    // to the pinned v1 payloads.
+    if (spec.ordertag !== undefined) payload.ordertag = spec.ordertag;
+    const id = await this.place(payload);
     const out: PlacedOrder = { orderId: id };
     if (trigger !== undefined) out.triggerPrice = trigger;
     if (limit !== undefined) out.limitPrice = limit;
@@ -350,6 +356,7 @@ export class AngelBroker implements Broker {
       if (Number.isFinite(avg) && avg > 0) out.avgPrice = avg;
       const instrument = rowKey(r);
       if (instrument) out.instrument = instrument;
+      if (typeof r.ordertag === "string" && r.ordertag !== "") out.ordertag = r.ordertag;
       return out;
     });
   }
