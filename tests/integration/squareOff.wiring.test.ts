@@ -94,7 +94,8 @@ describe("square-off wiring", () => {
     expect(paperQ.map((o) => parseOrdertag(o.ordertag!)?.role)).toEqual(["Q"]);
     expect(positionsRepo.getById(db, Number(live))!.status).toBe("open");
     expect(positionsRepo.getById(db, Number(live))!.slOrderId).toBe("L2");
-    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:squareoff_cancel_unproven")).toBe(true);
+    // R3b nit N2 — the live round is skipped up front (its book is unreadable): nothing cancelled.
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:squareoff_book_unreadable")).toBe(true);
     w.tracer.stop();
   });
 });
