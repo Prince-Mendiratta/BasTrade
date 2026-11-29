@@ -8,6 +8,8 @@
 // HERMETIC: createApp + MockBroker + in-memory sqlite.
 
 import { describe, it, expect } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
@@ -54,5 +56,14 @@ describe("instanceFromEnv (fail-safe → prod)", () => {
     expect(instanceFromEnv("prod")).toBe("prod");
     expect(instanceFromEnv("dev")).toBe("dev");
     expect(instanceFromEnv(" TEST ")).toBe("test");
+  });
+});
+
+describe(".env.example documents BASTRADE_INSTANCE", () => {
+  it("lists the key with the fail-safe meaning of unset", () => {
+    const env = readFileSync(join(import.meta.dir, "..", "..", ".env.example"), "utf8");
+    expect(env).toMatch(/^#?\s*BASTRADE_INSTANCE=/m);
+    expect(env).toMatch(/unset[^\n]*prod/i);
+    expect(env).toMatch(/dev[^\n]*test|test[^\n]*dev/);
   });
 });
