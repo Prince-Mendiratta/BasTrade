@@ -102,7 +102,7 @@ export interface AppDeps {
    * the broker saw today (a same-day DB restore would otherwise re-use tags). LIVE entries are
    * refused (503) until it does. Omitted → no gate (tests, paper-only).
    */
-  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  ensureLiveEntriesReady?: (symbol?: string) => Promise<LiveReadiness>;
   /**
    * R1 re-verify N1(a) — `required` (LIVE_REQUIRES_ORDERTAG_ECHO, production default on) and
    * `verified` (ORDERTAG_ECHO_VERIFIED): while required and not verified, LIVE entries are skipped
@@ -124,6 +124,8 @@ export interface AppDeps {
     maxAlertAgeS?: number;
     holdRetryMs?: number;
     ltpWarmupMs?: number;
+    /** R3a — hold a LIVE alert with no fresh LTP instead of skipping it (see AlertWorkerDeps). */
+    holdLiveOnMissingLtp?: boolean;
     /** Body-size cap (default config.webhookMaxBodyBytes = 16 KB). */
     maxBodyBytes?: number;
   };
@@ -309,6 +311,7 @@ export function createApp(deps: AppDeps): App {
     maxAlertAgeS: deps.inbox?.maxAlertAgeS ?? config.maxAlertAgeS,
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
+    ...(deps.inbox?.holdLiveOnMissingLtp ? { holdLiveOnMissingLtp: true } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();

@@ -84,8 +84,12 @@ export interface AlertWorkerDeps {
   orderManager: OrderManager;
   now: () => Date;
   tracer: TraceRecorder;
-  /** R1 — live entries wait for today's session + the verified tag sequence (held, not refused). */
-  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  /**
+   * R1 — live entries wait for today's session + the verified tag sequence (held, not refused).
+   * R3a — called with the alert's symbol: production also requires a fresh tick for it and the
+   * order-update stream. A reason starting "ltp_" is per symbol (never reused for the rest of a pass).
+   */
+  ensureLiveEntriesReady?: (symbol?: string) => Promise<LiveReadiness>;
   /** R1 re-verify N1(a) — while required and not verified, LIVE entries are skipped. */
   ordertagEcho?: { required: boolean; verified: boolean };
   /** MAX_ALERT_AGE_S: a row older than this (since receipt, or since TradingView fired it) is stale. */
@@ -97,6 +101,12 @@ export interface AlertWorkerDeps {
    * (the feeds are coming up after a restart) is held and retried instead. 0 disables.
    */
   ltpWarmupMs?: number;
+  /**
+   * R3a — a LIVE alert that fails only because there is no fresh LTP (a feed reconnecting, a token
+   * being re-minted) is HELD ('ltp_unhealthy', bounded by MAX_ALERT_AGE_S) instead of skipped
+   * outside_price_band. Paper is unaffected. Production on; default off.
+   */
+  holdLiveOnMissingLtp?: boolean;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
 }
@@ -564,6 +574,14 @@ export class AlertWorker {
           ) {
             return { kind: "outcome", outcome: hold("ltp_cold") };
           }
+          if (
+            this.deps.holdLiveOnMissingLtp &&
+            ev.mode === "live" &&
+            ev.decision.reason === "outside_price_band" &&
+            !Number.isFinite(ev.ltp)
+          ) {
+            return { kind: "outcome", outcome: hold("ltp_unhealthy") };
+          }
           return { kind: "outcome", outcome: skip(ev.decision.reason, ev.mode) };
         }
         const order = ev.decision.order;
@@ -598,14 +616,15 @@ export class AlertWorker {
       let reason: string | null = this.passNotReady;
       if (reason === null) {
         try {
-          const r = await this.deps.ensureLiveEntriesReady!();
+          const r = await this.deps.ensureLiveEntriesReady!(row.symbol);
           reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
         } catch {
           reason = "tag_sequence_unverified";
         }
       }
       if (reason !== null) {
-        this.passNotReady = reason;
+        // R3a — a per-symbol reason (a stale tick) must not hold the other symbols' rows of this pass.
+        if (!reason.startsWith("ltp_")) this.passNotReady = reason;
         if (reason === "session_stale" || reason === "no_session") {
           try {
             p1Once(db, nowDate, "live_refused_session_stale", { symbol: row.symbol, reason });
