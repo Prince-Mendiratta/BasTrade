@@ -4,6 +4,14 @@ Research date: 28 Nov 2026 (a Saturday; the last session was Fri 27 Nov). Scope:
 
 All web access used the crawl4ai skill (Bright Data SERP plus the fetch core). Scratch files are in `/tmp/bastrade-research/fno/`. Source IDs `[F#]` are listed at the end. **UNVERIFIED** marks a claim with no primary source. **CONTRADICTION** marks sources that disagree.
 
+> **Update, 29 Nov 2026.** Prince decided:
+> - index futures only;
+> - the holding mode is chosen per symbol: intraday or carry-forward;
+> - SL and target can be set in % or in points, per symbol;
+> - the signal chart is still open.
+>
+> **§10** covers these topics in depth: carry-forward at Angel, overnight stops, rollover, expiry day, and point ranges. It ends with a recommendation for the signal chart. Where §1–§9 cover stock futures, treat that material as background only.
+
 ---
 
 ## 1. Executive summary (the facts that most change the design come first)
@@ -411,7 +419,190 @@ Spot index tokens for signal-side LTP: NIFTY `99926000`, BANKNIFTY `99926009` (`
 
 ---
 
-## 10. Sources
+## 10. Addendum (29 Nov 2026): index futures, intraday or carry-forward per symbol
+
+### 10.1 Summary of the addendum
+
+1. **The CARRYFORWARD (NRML) margin is the same whether you hold intraday or overnight.**
+   - Intraday positions get no leverage discount [F27][F28].
+   - The required margin can still rise overnight or intraday when the exchange revises risk parameters. Angel then expects the shortfall to be topped up in real time. If it is not, Angel auto-squares derivatives once the shortfall exceeds ₹1,000 [F4].
+   - Daily MTM on a carried future is settled in cash and must be paid by T+1 [F4].
+2. **No order type at Angel can keep a stop resting overnight on a future.**
+   - GTT is NSE/BSE only, with DELIVERY or MARGIN products. The `createRule` API returns error `AB9010 Invalid Exchange Segment` for anything else [F2].
+   - SL orders are DAY orders.
+   - The F&O pre-open (09:00–09:08) refuses SL orders [F14].
+   - Whether an after-market (AMO) SL-L order is accepted for NFO is **UNVERIFIED** (new Angel question 13).
+   - **The practical answer is to re-arm the stop at 09:15 and accept the gap risk.** Over 2 years, NIFTY's overnight gap had a p90 of 187 points and a p99 of 580 points. The maximum was 1,147–1,220 points (about 5%) [F26b].
+3. **A roll is two separate orders.**
+   - SmartAPI has no spread order; its varieties are NORMAL, STOPLOSS and ROBO [F2].
+   - One roll of 1 NIFTY lot costs about ₹992, the same as a round trip, because STT is charged on the sell of the old contract [F7][F39].
+   - The price gap between the two contracts is not a fee. It is the futures premium, and a long pays it gradually as it decays: about 92 points over 32 days today, roughly 3 points or ₹187 per lot per day [F25][F26].
+4. **On expiry day:**
+   - expiring index futures stop trading at 15:30 (from 7 Dec);
+   - the calendar-spread margin benefit is removed;
+   - Angel's INTRADAY square-off at 15:20 still applies [F15][F17][F4].
+5. **A NIFTY future left open into expiry is cash-settled** at the final settlement price: the index built from constituents' VWAP over 15:00–15:30 [F15]. STT is charged on *sales* of futures. NSE describes a settlement-day STT charge only for exercised options, so **no STT is expected on futures expiry settlement** (an inference from NSE's description) [F39]. Whether Angel charges brokerage on settlement is unknown (new Angel question 14).
+6. **Recommendation on the signal chart: use spot `NSE:NIFTY`.**
+   - Guard the alert price against the spot LTP (token 99926000).
+   - Execute on the resolved futures contract, with SL and target measured from the **futures fill**.
+   - Do not use `NIFTY1!`: its roll date is decided by TradingView's volume rule and will not match our roll date, which recreates the basis problem for several days a month.
+   - **One check is needed first.** The KK v9 BUY/SELL conditions require `volume > SMA(volume)×1.3` (`script.pine` l.60, l.166, l.190). TradingView does show volume for `NSE:NIFTY`: the daily bar for 27 Nov reads 316,493,318, a sum of constituent volume [F40]. That is cash-constituent volume, not futures volume, and its **intraday** availability is UNVERIFIED. The trader must confirm that the indicator fires on the spot chart before go-live.
+
+### 10.2 The CARRYFORWARD product at Angel
+
+| Topic | What we found | Source |
+|---|---|---|
+| Product codes | `CARRYFORWARD` = NRML, held overnight or to expiry; `INTRADAY` = MIS, closed by Angel at 15:20 for ₹20 per order | [F2][F4][F6] |
+| Margin, intraday vs overnight | The same SPAN+exposure margin for both. Exchanges' clarification: "no broker will be able to offer any additional intraday leverage on F&O". Zerodha's feed shows MIS = NRML. **CONTRADICTION in wording:** Angel's risk policy still describes Intraday as offering a "multiplier … subject to the maximum multiplier limit prescribed for the segment"; for F&O that maximum is 1× | [F27][F28][F4] |
+| Margin size | About 11.3% of notional, ≈ ₹1.9 lakh per NIFTY lot at 25,699 (an ESTIMATE; confirm with `margin/v1/batch` for `CARRYFORWARD`) | [F28][F2] |
+| Peak margin | Margin is collected upfront and checked at order entry, including in pre-open. If the exchange raises margins during the day, "the client is required to replenish the margin shortage on a real time basis". If not, Angel cancels pending derivative orders and auto-squares when the shortfall exceeds ₹1,000. Angel's shortfall excludes the same day's futures MTM. It also gives no hedge benefit between Intraday and Carry-forward products | [F4][F14] |
+| Overnight MTM | Carried futures are marked to market every day at the daily closing price. From 7 Dec that price is the VWAP of 15:15–15:45. MTM losses must be paid by T+1 | [F15 Q42–43][F4] |
+| Converting INTRADAY → CARRYFORWARD | Allowed through `convertPosition`, "subject to full margin being made available upfront"; the NFO payload is UNVERIFIED. Angel's 15:20 square-off does not touch CARRYFORWARD positions | [F2][F4] |
+| The 80% MTM rule | When intraday MTM loss reaches 80% of funds, Angel squares off all positions in all segments, *including carry-forward ones* | [F4] |
+
+**Design consequence.** A symbol set to "carry-forward" holds a `CARRYFORWARD` position from entry; it is not converted later. The morning capital confirmation must cover margin per lot × lots for every open carry position, plus a buffer for margin increases. The dashboard should show `getRMS` headroom at the start of the day.
+
+### 10.3 Keeping a stop overnight
+
+| Option | Available? | Behaviour | Verdict |
+|---|---|---|---|
+| GTT on the NFO future | **No**. "The currently supported exchange types are NSE and BSE only and the product types supported are DELIVERY and MARGIN only" (API docs). We could not check whether the Angel *app* offers GTT for F&O: the forum search now needs a login, and Google returned nothing specific | [F2] |
+| An SL order carried overnight | **No**. Orders are DAY (or IOC) only; no GTC | [F2] |
+| An AMO STOPLOSS_LIMIT placed in the evening | **UNVERIFIED**. SmartAPI treats after-hours orders as AMO [F2]. SL orders cannot enter the F&O pre-open [F14], so at best such an order would reach the exchange at 09:15 | Ask Angel (question 13); don't build on it |
+| **Re-arm at the open** | **Yes** | See the procedure below | **Recommended** |
+| Hedge with options | Out of scope (index futures only, and SmartAPI options carry their own rules) | — | Not for v1 |
+
+**Re-arm procedure:**
+1. At 09:08, read the futures pre-open equilibrium price (it becomes the open).
+2. If the open is already beyond the stop, exit at 09:15 with a marketable LIMIT inside LPP.
+3. Otherwise, place the SL-L and the target at 09:15:00.
+4. If BasTrade is down at 09:15, the position is unprotected until it recovers. The R3 watchdog and the dead-man's alert must cover this case.
+
+**What gap risk costs.** NIFTY spot, 27 Nov 2024 – 27 Nov 2026, 494 overnight gaps [F26b]:
+
+| Overnight \|gap\| | Points | % | ₹ per NIFTY lot (×65) |
+|---|---|---|---|
+| Median | 53 | 0.2% | ₹3,400 |
+| p90 | 187 | 0.8% | ₹12,100 |
+| p95 | 290 | 1.2% | ₹18,900 |
+| p99 | 580 | 2.4% | ₹37,700 |
+| Max (7 Apr 2025: −1,146 pts / −5.0%; 3 Feb 2026: +1,220 pts / +4.9%) | ~1,200 | ~5% | ~₹78,000 |
+
+- **How often gaps go against a long:** 15 of 494 sessions opened more than 1% lower and 50 opened more than 0.5% lower.
+- **Yahoo's index open is spot.** The futures open, set by the futures pre-open, gaps similarly but is not identical.
+- **Consequence for the daily loss limit:** a gap through the stop is a loss the daily max-loss halt cannot prevent. Size the carry lots so that a p99 gap fits the trader's tolerance (T).
+
+### 10.4 Rollover mechanics and costs
+
+- **Mechanics:**
+  - Rolling means closing the old contract and opening the next one, as two NORMAL orders; no spread order is available through SmartAPI [F2].
+  - **Sequence:** do *close-then-open* (sell the old, then buy the new). Buy-first briefly means two long contracts, and two longs are not a calendar spread, so both carry full margin.
+  - On non-expiry days, a calendar spread (long one month, short another) gets a margin benefit. On expiry day it does not [F17]. Our roll never holds such a spread except during a sell-first legging error.
+  - The legging risk for NIFTY is seconds of exposure in the most liquid contract.
+- **When to roll:** volume and OI move to the next month in the last days. SEBI puts next-month futures into the pre-open in the last 5 trading days "as liquidity shifts" [F16 §5.6.2]. Final NIFTY rollover runs about 73–80% (SECONDARY) [F32]. A roll 3–5 trading days before expiry, never on expiry day, is the recommendation (T). For Dec 2026 that means between 22 and 24 Dec.
+- **Cost of one roll** (1 lot; old leg 25,699.3, new leg assumed ≈ +150 points):
+
+  | Item | ₹ |
+  |---|---|
+  | Brokerage (2 orders) | 40 |
+  | STT (0.05% on the old-leg sell) | 835 |
+  | Exchange | 61 |
+  | SEBI | 3 |
+  | Stamp (new-leg buy) | 34 |
+  | GST | 19 |
+  | **Total** | **≈ ₹992 (≈ 15 points)** |
+
+  This comes on top of two bid-ask crossings.
+  - **Carry for a long:** the premium decays to zero at expiry, so a long future underperforms spot by the premium. Today that is about 92 points over 32 days, ≈ 3 points or ₹187 per lot per day. Each roll resets it to about one month's carry (SECONDARY roll-cost snippets show 0.5–0.6% per month) [F25][F26][F32].
+- **Stops and targets across a roll:**
+  - When the position moves to the next contract, the stop and target must move by the same price difference (new fill − old exit), so that the economic stop is unchanged.
+  - Alternatively, keep the levels in spot terms and translate them at each re-arm.
+  - The day-lockout and "one position per symbol" logic must treat a roll as the same position, not as a stop exit followed by a fresh entry.
+
+### 10.5 Expiry-day rules for index futures (from 7 Dec 2026)
+
+| Rule | Detail | Source |
+|---|---|---|
+| Expiry day | Last Tuesday, or the previous trading day if that is a holiday. Next three: 29 Dec 2026, 25 Jan 2027 (Mon), 23 Feb 2027 | [F11][F12][F1] |
+| Trading hours | The expiring index future trades until **15:30**; other months until 15:45 | [F15 Q15] |
+| Price band | ±3% band reset from 15:30 for *non-expiring* futures. The expiring contract has closed by then | [F15 Q28] |
+| Margin | No calendar-spread benefit when one leg expires that day. Angel computes shortfall "considering T Day expiry position" and gives expiring positions priority in its auto square-off | [F17][F4] |
+| Angel square-off | INTRADAY positions: 15:20 (₹20 per order). A carried position in the expiring contract is *not* squared off; it goes to settlement | [F4][F6] |
+| Pre-open | Next-month futures join the pre-open in the last 5 trading days | [F16 §5.6.2] |
+
+### 10.6 Leaving an index future open into expiry
+
+- **Settlement:**
+  - The clearing corporation closes the position at the **final settlement price**: the NIFTY value from constituents' VWAP over the **last 30 minutes of the cash continuous session** (15:00–15:30 under CAS 2.0) [F15 Q72].
+  - Index derivatives are cash-settled; there is no delivery [F9][F33]. The profit or loss is credited or debited with that day's settlement.
+- **Charges:**
+  - STT applies to *sales* of futures at the traded price. NSE's STT page describes a settlement-day levy only for options that are exercised [F39]. **Inference: no STT on a future settled at expiry.**
+  - Brokerage or a settlement charge at Angel is UNVERIFIED (Angel question 14).
+- **Why not to rely on it:**
+  1. The exit price is an average we cannot control, and it can differ from the 15:30 last trade.
+  2. A stop placed on the expiring contract stops working after 15:30.
+  3. With no roll, the position simply ends, which a carry-forward strategy does not intend.
+- **Recommendation:** always roll (or exit) before expiry day. Treat "still open at 15:15 on expiry day in the expiring contract" as an alertable fault.
+
+### 10.7 SL and target in % or points: typical NIFTY ranges
+
+NIFTY spot daily data, 27 Nov 2024 – 27 Nov 2026 (n = 495) [F26b]; the last close was 25,607.2:
+
+| Measure | Median | p75 | p90 | p95 | p99 |
+|---|---|---|---|---|---|
+| Daily high−low (points) | 209 | 284 | 380 | 450 | 612 |
+| Daily high−low (%) | 0.9% | 1.2% | 1.6% | 1.9% | 2.5% |
+| \|Open → close\| (points) | 92 | 165 | 254 | 330 | 458 |
+| \|Overnight gap\| (points) | 53 | 101 | 187 | 290 | 580 |
+
+For the last 12 months: high−low median 214, p90 409; gap median 64, p90 208. ATR(14) = 367 points; 6-month ATR = 257 [F26].
+
+**Points to rupees and percent** (1 lot = 65, at 25,699):
+
+| Points | % | ₹ per lot |
+|---|---|---|
+| 50 | 0.19% | 3,250 |
+| 100 | 0.39% | 6,500 |
+| 150 | 0.58% | 9,750 |
+| 200 | 0.78% | 13,000 |
+| 250 | 0.97% | 16,250 |
+| 300 | 1.17% | 19,500 |
+| 400 | 1.56% | 26,000 |
+
+**Notes for the engine:**
+- **Two modes per symbol:** `pct` or `points`.
+  - The level is computed from the **futures fill**.
+  - It is snapped to the 0.10 tick (`tick_size` / 100).
+  - It is validated so the SL-L gap stays at most 2% of the trigger [F14].
+- **% scales with the index; points do not.** A points setting needs periodic review by the trader (T).
+- **A target above about 450 points (the p95 of the daily range)** will rarely be hit in a single session. For intraday symbols, this is a reason to prefer smaller targets, or to accept that EOD square-off is the usual exit.
+- **Round-trip cost is about 15 points.** Any target below about 50 points is mostly cost.
+
+### 10.8 The signal chart: recommendation
+
+| | Spot `NSE:NIFTY` | Continuous `NSE:NIFTY1!` | A single contract (`NSE:NIFTYZ2026`) |
+|---|---|---|---|
+| Basis against what we trade | +92 points today (0.36%), decaying to 0 at expiry | ≈ 0 while TradingView's front contract matches ours; about one month's carry (~0.5%) when they differ | 0 |
+| Price-band guard | Compare against the **spot LTP** (WebSocket type 1, token 99926000): exact | Compare against the LTP of *TradingView's current front contract*, which we must infer. TradingView's switch date comes from its volume rule (for example, 6 business days before expiry); its other article says "at expiry" (CONTRADICTION) | Exact, but there is a new symbol every month |
+| Roll handling | None needed on the chart; our roll is independent | Price jump at the switch unless B-ADJ is on; indicator history shifts | Alerts must be recreated every month (manual, error-prone) |
+| Volume filter (`breakoutVol`) | Index volume = sum of constituents' cash volume; daily figure confirmed, **intraday UNVERIFIED** | Futures volume, which moves between contracts around the roll | Futures volume, but thin when the contract is far month |
+| History for backtests | Long 1-minute spot history from Angel (index token) | Up to the TradingView plan's bar limit; expired contracts unavailable at Angel | Short |
+
+**Recommendation: use spot `NSE:NIFTY` for signals** (decision for Prince and the trader):
+1. Alert on spot and send `{{close}}` and `{{time}}` as today.
+2. Configure each symbol with `signalInstrument = NSE:99926000` (spot) and `executionInstrument = resolve(NIFTY, now)`, the near month until the roll date.
+3. Run the band guard as |alert − spot LTP| ≤ band, with zero basis.
+4. Place the entry as a marketable LIMIT on the **futures** LTP, and set SL and target from the futures fill (§10.7).
+5. **Before go-live:** confirm in TradingView that Conditions 3 and 4 actually fire on `NSE:NIFTY` intraday. Volume is required by `breakoutVol`. If intraday index volume is missing or behaves badly, fall back to `NIFTY1!` with **B-ADJ off**. In that case, also read TradingView's switch icon each month and set our roll date to TradingView's switch date, so that the guard compares against the same contract.
+
+### 10.9 New questions for Angel support (continuing §9)
+
+13. Can a `STOPLOSS_LIMIT` (or `LIMIT`) order be placed as an **AMO on NFO** after the close? When is it released to the exchange: pre-open, or 09:15?
+14. For an index future left open into expiry, does Angel charge **brokerage or any fee on the cash settlement**? How does the settlement show up in the order book and positions (`getPosition`)?
+15. Does the Angel **app** offer GTT on F&O even though the API does not? Is NFO GTT on the API roadmap?
+16. For `CARRYFORWARD` futures, does `margin/v1/batch` return the full overnight requirement? Does Angel add any margin of its own above the exchange's SPAN+exposure for carried futures?
+
+## 11. Sources
 
 | ID | Source | URL | Date | Type |
 |---|---|---|---|---|
@@ -452,11 +643,14 @@ Spot index tokens for signal-side LTP: NIFTY `99926000`, BANKNIFTY `99926009` (`
 | F36 | Press summaries of SEBI/HO/MRD/TPD-1/P/CIR/2024/132 (Hindustan Times, Hans India). The SEBI primary did not resolve from our host | https://www.hindustantimes.com/business/sebi-tightens-f-o-rules-to-curb-derivatives-market-frenzy-what-has-changed-101727837635751.html | Oct 2024 | SECONDARY |
 | F37 | NSE/FAOP/76827 (mock of 10 Oct 2026; NNF-Algo ID validation live from 12 Oct 2026 per NSE/FAOP/76748) | https://nsearchives.nseindia.com/content/circulars/FAOP76827.pdf | 9 Oct 2026 | PRIMARY |
 | F38 | QuantPower, "TradingView Algo Trading in India" (charting the index while trading derivatives) | https://quantpower.tech/tradingview-algo-trading | Read 28 Nov 2026 | SECONDARY |
+| F26b | Yahoo Finance chart API, ^NSEI daily OHLC 27 Nov 2024 – 27 Nov 2026 (n = 495; high−low, open→close and gap distributions computed by us; largest gaps 7 Apr 2025 −5.0% and 3 Feb 2026 +4.9%) | https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?range=2y&interval=1d | Read 29 Nov 2026 | SECONDARY (data) |
+| F39 | NSE Equity Derivatives "Securities Transaction Tax" (Finance Act 2026 rates: sale of futures 0.05%, previously 0.02%, seller pays; futures valued at traded price; settlement-day STT described only for exercised options). Zerodha's STT page agrees on 0.05% from 1 Apr 2026 | https://www.nseindia.com/static/products-services/equity-derivatives-securities-transaction-tax ; https://support.zerodha.com/category/account-opening/resident-individual/ri-charges/articles/how-is-the-securities-transaction-tax-stt-calculated | Read 29 Nov 2026 | PRIMARY (NSE); SECONDARY (Zerodha) |
+| F40 | TradingView symbol page NSE:NIFTY (embedded daily bar for 27 Nov 2026 shows volume 316,493,318, close 25,607.2); search snippet of TradingView's blog "volume data has already been available for … Nifty 50 and Nifty Bank" | https://in.tradingview.com/symbols/NSE-NIFTY/ | Read 29 Nov 2026 | PRIMARY (vendor page); blog SECONDARY (snippet) |
 
 **Gaps and caveats:**
 - The SEBI site (sebi.gov.in) did not resolve from the VM, so SEBI's 2024 and Feb 2026 circulars were read only through exchange or press copies.
 - The NSE circular behind the Jan 2027 stock lot changes was not located.
-- The Finance Act 2026 text for STT was not fetched; Angel's price list is the evidence.
+- The Finance Act 2026 text for STT was not fetched. NSE's STT page (F39), which cites the Finance Act 2026 rates, and Angel's price list are the evidence.
 - An item from pareeksha.in (6 Oct 2026) describing "new" SEBI index-derivative measures repeats the Oct 2024 measures nearly verbatim and was **discarded as unreliable**.
 - Search hits about an "NSE trading hours to 4 pm from Jan 2027" are about the **Nairobi** Securities Exchange (CMA approval) and are not relevant.
 - The margin per lot is an estimate. Confirm it with `margin/v1/batch` after login (we did not log in to Angel, per the brief).
