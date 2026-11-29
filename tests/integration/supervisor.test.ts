@@ -204,7 +204,22 @@ describe("R06 — a protective exit missed while down", () => {
 });
 
 describe("leftover intents (a crash mid-placement)", () => {
-  it("an entry intent never sent (old, absent everywhere) → the position fails, nothing is sent", async () => {
+  it("an entry intent never sent (old, absent everywhere; tag echo verified) → the position fails, nothing is sent", async () => {
+    const positionId = positionsRepo.insertPending(db, {
+      symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2, mode: "live",
+    });
+    ordersRepo.insertIntent(db, {
+      positionId, role: "E", attempt: 0, ordertag: "B261130E0000010", mode: "live", symbol: "RELIANCE", instrument: null,
+      side: "BUY", positionSide: "LONG", qty: 10, kind: "MARKET", product: "MIS", triggerPrice: null, limitPrice: null,
+      traceId: null, at: new Date(NOW.getTime() - 120_000),
+    });
+    broker.setNetPositions([]);
+    await supervisor({ ordertagEchoVerified: true }).runOnce();
+    expect(pos(positionId).status).toBe("failed");
+    expect(broker.getOrders()).toHaveLength(0);
+  });
+
+  it("…while ordertag echo is UNVERIFIED (default) it is NOT failed: P1 alert, left for the operator", async () => {
     const positionId = positionsRepo.insertPending(db, {
       symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2, mode: "live",
     });
@@ -215,8 +230,8 @@ describe("leftover intents (a crash mid-placement)", () => {
     });
     broker.setNetPositions([]);
     await supervisor().runOnce();
-    expect(pos(positionId).status).toBe("failed");
-    expect(broker.getOrders()).toHaveLength(0);
+    expect(pos(positionId).status).toBe("pending");
+    expect(alerts.some((a) => a.code === "entry_unresolved_no_echo")).toBe(true);
   });
 
   it("an entry intent whose order IS at the broker (response lost in the crash) is adopted and protected", async () => {

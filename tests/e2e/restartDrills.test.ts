@@ -45,7 +45,7 @@ class Core {
   readonly db: Database;
   readonly angel: AngelBroker;
   readonly mgr: OrderManager;
-  constructor(faultAt: string | null = null) {
+  constructor(faultAt: string | null = null, readonly echo = true) {
     this.db = openDb(dbPath);
     this.angel = new AngelBroker({
       rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", orderTimeoutMs: 150, readTimeoutMs: 2000 }),
@@ -56,7 +56,8 @@ class Core {
     let fault = faultAt;
     this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), undefined, undefined, {
       instruments: RESOLVER,
-      unknownLookup: { sleep: async () => {} },
+      // The drills run in the post-canary world: Angel's book is known to echo ordertag.
+      unknownLookup: { sleep: async () => {}, ordertagEchoVerified: echo },
       fault: (p) => {
         if (p === fault) {
           fault = null;
@@ -74,7 +75,13 @@ class Core {
     return this.angel.emitOrderUpdate(u);
   }
   supervise() {
-    return reconcile({ broker: this.angel, db: this.db, now: () => new Date(clock), orderManager: this.mgr });
+    return reconcile({
+      broker: this.angel,
+      db: this.db,
+      now: () => new Date(clock),
+      orderManager: this.mgr,
+      supervisor: { ordertagEchoVerified: this.echo, alert: () => {} },
+    });
   }
   /** SIGKILL: no checkpoint, no cleanup — the next core reopens the same file. */
   kill(): void {
@@ -127,6 +134,18 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     c2.kill();
   });
 
+  it("K3' — same, while ordertag echo is UNVERIFIED: nothing is sent and the entry is NOT failed blind", async () => {
+    const c1 = new Core("before_send.E", false);
+    await expect(c1.mgr.placeEntry(INTENT)).rejects.toThrow(SimulatedCrash);
+    c1.kill();
+    clock += 60_000;
+    const c2 = new Core(null, false);
+    await c2.supervise();
+    expect(positionsRepo.getById(c2.db, 1)!.status).toBe("pending");
+    expect(api.orders).toHaveLength(0);
+    c2.kill();
+  });
+
   it("K4 — placeOrder accepted, then the connection drops → unknown → found by tag → adopted; the fill is protected", async () => {
     const c = new Core();
     api.faultNextPlace("drop");
@@ -149,6 +168,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     api.fill(entryOrderId, 2500);
     await c.push(api.get(entryOrderId));
     expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
+    expect(workingOf("LIMIT")).toHaveLength(1); // R1a review: protection exists, not just "placed"
     invariants(c);
     c.kill();
   });

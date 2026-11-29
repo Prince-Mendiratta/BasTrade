@@ -52,6 +52,7 @@ import type {
   BrokerOrderStatus,
   BrokerPosition,
   BrokerTrade,
+  ReadOpts,
   OrderId,
   OrderSpec,
   PlacedOrder,
@@ -207,7 +208,7 @@ export class PaperBroker implements Broker {
    * table (rows with mode='paper' AND status='open') so the per-mode RoutingBroker merge
    * shows paper and live positions side by side. Pending paper rows are NOT positions yet.
    */
-  async listOpenPositions(): Promise<BrokerPosition[]> {
+  async listOpenPositions(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerPosition[]> {
     interface Row {
       symbol: string;
       qty: number;
@@ -227,7 +228,7 @@ export class PaperBroker implements Broker {
   }
 
   /** Map paper_orders to the normalised BrokerOrder shape, status mapped identically to AngelBroker. */
-  async listOrders(): Promise<BrokerOrder[]> {
+  async listOrders(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerOrder[]> {
     const rows = paperOrdersRepo.listAll(this.db);
     return rows.map((o) => {
       const status: BrokerOrderStatus =
@@ -252,7 +253,7 @@ export class PaperBroker implements Broker {
   }
 
   /** Wave 2 R1a — the paper trade book: every completed paper order as one execution. */
-  async listTrades(): Promise<BrokerTrade[]> {
+  async listTrades(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerTrade[]> {
     return paperOrdersRepo
       .listAll(this.db)
       .filter((o) => o.status === "complete")

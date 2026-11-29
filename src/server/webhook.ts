@@ -55,7 +55,7 @@ import { serveStatic } from "./static.ts";
 import { config } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
-import { getTracer, type Trace, type TraceRecorder } from "../observability/trace.ts";
+import { getTracer, TraceRecorder, type Trace } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
 import type { Signal, MarketContext, DayState } from "../engine/types.ts";
 
@@ -230,6 +230,44 @@ const ATTR_MAX_LEN = 64;
 const clip = (v: unknown): string | null =>
   typeof v === "string" ? (v.length > ATTR_MAX_LEN ? v.slice(0, ATTR_MAX_LEN) : v) : null;
 
+/** A trace even when the recorder is broken (a discarding one), so the webhook always runs. */
+function newTraceSafe(tracer: TraceRecorder): Trace {
+  try {
+    return tracer.newTrace();
+  } catch {
+    return new TraceRecorder({}).newTrace();
+  }
+}
+
+/**
+ * The same trace, with every recording call guarded (a monkey-patched / broken trace cannot throw
+ * into the webhook). Reads (id, outcome, elapsedUs) pass through to the real handle.
+ */
+function guardTrace(t: Trace): Trace {
+  const g = Object.create(t) as Trace;
+  const safe =
+    <A extends unknown[]>(fn: (...a: A) => void) =>
+    (...a: A): void => {
+      try {
+        fn.apply(t, a);
+      } catch {
+        /* observability failure — swallowed by design */
+      }
+    };
+  g.mark = safe(t.mark);
+  g.markAt = safe(t.markAt);
+  g.measure = safe(t.measure);
+  g.setOutcome = safe(t.setOutcome);
+  g.elapsedUs = () => {
+    try {
+      return t.elapsedUs();
+    } catch {
+      return 0;
+    }
+  };
+  return g;
+}
+
 export function createApp(deps: AppDeps): App {
   const { broker, db } = deps;
   const now = deps.now ?? (() => new Date());
@@ -252,9 +290,12 @@ export function createApp(deps: AppDeps): App {
    * return the id in `x-trace-id`. Marks are in-memory pushes only; nothing is awaited.
    */
   async function handleWebhook(req: Request): Promise<Response> {
-    const trace = tracer.newTrace();
+    // R1a review — every direct trace call in the webhook goes through a guard: a throw after
+    // `idempotency.claimed` would otherwise consume the alert without placing the entry.
+    const raw = newTraceSafe(tracer);
+    const trace = guardTrace(raw);
     trace.mark("webhook.received");
-    const res = await runWithTrace(trace, () => handleWebhookTraced(req, trace));
+    const res = await runWithTrace(raw, () => handleWebhookTraced(req, trace));
     trace.mark("webhook.response", {
       status: res.status,
       decision: trace.outcome?.decision ?? null,

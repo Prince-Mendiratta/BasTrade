@@ -44,6 +44,12 @@ export const config = {
    */
   useOrderPoller: process.env.ANGEL_USE_ORDER_POLLER === "1",
   /**
+   * R1a review H1 — set to 1 only once the live canary has PROVEN that Angel's getOrderBook echoes
+   * `ordertag`. While 0 (default), an order not found by tag is never "proven absent" unless the
+   * same read showed one of today's known tagged orders with its tag.
+   */
+  ordertagEchoVerified: process.env.ORDERTAG_ECHO_VERIFIED === "1",
+  /**
    * Periodic reconciler interval (ms). Default 5 minutes — well under the 1 req/s budget
    * for getOrderBook. Env-overridable so the operator can crank it up during go-live.
    */

@@ -42,6 +42,7 @@ import type {
   BrokerOrder,
   BrokerOrderStatus,
   BrokerTrade,
+  ReadOpts,
   ProtectiveOrderResult,
   OrderUpdate,
   OrderUpdateHandler,
@@ -206,7 +207,7 @@ export class MockBroker implements Broker {
     };
     if (spec.triggerPrice !== undefined) order.triggerPrice = spec.triggerPrice;
     if (spec.limitPrice !== undefined) order.limitPrice = spec.limitPrice;
-    if (spec.instrument !== undefined) order.instrument = { ...spec.instrument };
+    if (spec.instrument !== undefined) order.instrument = { exchange: spec.instrument.exchange, token: spec.instrument.token };
     if (spec.ordertag !== undefined) order.ordertag = spec.ordertag;
     this.orders.push(order);
     const out: PlacedOrder = { orderId: id };
@@ -277,7 +278,7 @@ export class MockBroker implements Broker {
     return price;
   }
 
-  async listOpenPositions(): Promise<BrokerPosition[]> {
+  async listOpenPositions(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerPosition[]> {
     if (this.failingPositionReads > 0) {
       this.failingPositionReads -= 1;
       throw new BrokerError("NETWORK", "MockBroker: positions unavailable");
@@ -300,7 +301,7 @@ export class MockBroker implements Broker {
    *   CANCELLED → "cancelled" (terminal: not executed)
    * The side is the order's own transaction side from its spec (a short's stop is a BUY).
    */
-  async listOrders(): Promise<BrokerOrder[]> {
+  async listOrders(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerOrder[]> {
     this.bookReads += 1;
     if (this.failingBookReads > 0) {
       this.failingBookReads -= 1;
@@ -333,7 +334,7 @@ export class MockBroker implements Broker {
   }
 
   /** R1a — the trade book: every FILLED order as one execution (tag echoed). */
-  async listTrades(): Promise<BrokerTrade[]> {
+  async listTrades(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerTrade[]> {
     return [...this.orders
       .filter((o) => o.status === "FILLED")
       .map((o) => {
@@ -346,7 +347,7 @@ export class MockBroker implements Broker {
   }
 
   /** R1b — delivery holdings (null → no holdings API, like a broker that lacks one). */
-  async listHoldings(): Promise<BrokerPosition[]> {
+  async listHoldings(_mode?: "paper" | "live", _opts?: ReadOpts): Promise<BrokerPosition[]> {
     return (this.holdings ?? []).map((h) => ({ ...h }));
   }
 

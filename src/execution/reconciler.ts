@@ -24,7 +24,7 @@ export interface ReconcileDeps {
   /** R1b — the app's order manager (shared locks). Built around `broker` when omitted. */
   orderManager?: OrderManager;
   /** R1b — pass-through supervisor options (alert sink, orphan policy, lanes). */
-  supervisor?: Partial<Pick<SupervisorDeps, "alert" | "orphanPolicy" | "lanes" | "inFlightGraceMs">>;
+  supervisor?: Partial<Pick<SupervisorDeps, "alert" | "orphanPolicy" | "lanes" | "inFlightGraceMs" | "ordertagEchoVerified">>;
 }
 
 /** One supervisor pass. Idempotent: safe to call at boot, on reconnect and on a timer. */

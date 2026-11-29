@@ -52,7 +52,9 @@ function build(b: MockBroker = new MockBroker()): void {
   broker = b;
   slept = [];
   mgr = new OrderManager(broker, db, () => NOW, undefined, undefined, {
-    unknownLookup: { sleep: async (ms) => void slept.push(ms) },
+    // R1a review H1: these scenarios are about absent/found semantics once the order book is
+    // known to echo ordertag (the post-canary world); the unverified default is in r1aReview.
+    unknownLookup: { sleep: async (ms) => void slept.push(ms), ordertagEchoVerified: true },
   });
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
 }
@@ -83,7 +85,7 @@ describe("UnknownOrderResolver", () => {
     return ordersRepo.getById(db, id)!;
   }
   const resolver = (): UnknownOrderResolver =>
-    new UnknownOrderResolver({ broker, db, sleep: async (ms) => void slept.push(ms) });
+    new UnknownOrderResolver({ broker, db, sleep: async (ms) => void slept.push(ms), ordertagEchoVerified: true });
 
   it("reads the order book 3 times over ~5 s (0, 2.5 s, 2.5 s) before looking elsewhere", async () => {
     const intent = unknownEntryIntent();
@@ -134,7 +136,7 @@ describe("UnknownOrderResolver", () => {
     paper.failNextOrderBookReads(99); // a broken paper book must not block a live lookup
     const intent = unknownEntryIntent();
     const routing = new RoutingBroker({ db, paper, live });
-    const r = await new UnknownOrderResolver({ broker: routing, db, sleep: async () => {} }).resolve(intent);
+    const r = await new UnknownOrderResolver({ broker: routing, db, sleep: async () => {}, ordertagEchoVerified: true }).resolve(intent);
     expect(r).toEqual({ kind: "absent" });
     expect(live.countOrderBookReads()).toBe(3);
     expect(paper.countOrderBookReads()).toBe(0);
@@ -325,7 +327,7 @@ describe("a TARGET or FLATTEN with an unknown outcome", () => {
 describe("trace marks for unknown orders", () => {
   it("order.intent → order.unknown → order.resolved, each carrying the ordertag", async () => {
     const tracer = new TraceRecorder({ db, flushIntervalMs: 0 });
-    mgr = new OrderManager(broker, db, () => NOW, undefined, tracer, { unknownLookup: { sleep: async () => {} } });
+    mgr = new OrderManager(broker, db, () => NOW, undefined, tracer, { unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true } });
     broker.timeoutNextPlace("entry", { accepted: true });
     const trace = tracer.newTrace();
     const { positionId } = await runWithTrace(trace, () => mgr.placeEntry(INTENT));

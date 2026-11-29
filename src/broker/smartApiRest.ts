@@ -71,7 +71,17 @@ export class BrokerError extends Error {
  * re-POST blindly. Everything else (a business `status:false`, a 4xx, a local validation error,
  * a plain Error) is a DEFINITE failure.
  */
-const AMBIGUOUS_CODES: ReadonlySet<string> = new Set(["TIMEOUT", "NETWORK", "INVALID_JSON", "EMPTY_RESPONSE"]);
+const AMBIGUOUS_CODES: ReadonlySet<string> = new Set([
+  "TIMEOUT",
+  "NETWORK",
+  "INVALID_JSON",
+  "EMPTY_RESPONSE",
+  // R1a review M2 — Angel's generic server-side failures ("Something went wrong, please try
+  // after sometime" and kin): the order may have been accepted, so they are NOT a rejection.
+  "AB1004",
+  "AB2000",
+  "AB2001",
+]);
 
 export function isAmbiguousBrokerError(e: unknown): boolean {
   if (!(e instanceof BrokerError)) return false;

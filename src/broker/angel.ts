@@ -30,6 +30,7 @@ import type {
   BrokerOrderStatus,
   BrokerTrade,
   LtpSource,
+  ReadOpts,
   ProtectiveOrderResult,
   OrderUpdate,
   OrderUpdateHandler,
@@ -260,11 +261,18 @@ export class AngelBroker implements Broker {
   private instrumentFor(spec: OrderSpec): Instrument {
     const key = spec.instrument;
     if (key === undefined) return this.resolver.resolve(spec.symbol);
+    // R1a review LOW — the position's stored contract, when the master cannot supply it.
+    const stored = (): Instrument | null =>
+      key.tradingsymbol && key.tickSize && key.tickSize > 0
+        ? { tradingsymbol: key.tradingsymbol, symboltoken: key.token, tickSize: key.tickSize, exchange: key.exchange }
+        : null;
     if (this.resolver.byKey) {
       let c;
       try {
         c = this.resolver.byKey(key);
       } catch (e) {
+        const s = stored();
+        if (s) return s;
         throw new BrokerError("INSTRUMENT_UNKNOWN", e instanceof Error ? e.message : String(e));
       }
       // An equity key must belong to the spec's symbol — a mismatch means a wiring bug, and an
@@ -278,7 +286,14 @@ export class AngelBroker implements Broker {
       return c;
     }
     // A resolver without byKey (small fixtures): accept the key only if the symbol agrees.
-    const inst = this.resolver.resolve(spec.symbol);
+    let inst: Instrument;
+    try {
+      inst = this.resolver.resolve(spec.symbol);
+    } catch (e) {
+      const s = stored();
+      if (s) return s;
+      throw e;
+    }
     if (inst.exchange !== key.exchange || inst.symboltoken !== key.token) {
       throw new BrokerError(
         "INSTRUMENT_MISMATCH",
@@ -362,8 +377,8 @@ export class AngelBroker implements Broker {
     return src.getTickAgeUs?.(symbol);
   }
 
-  async listOpenPositions(): Promise<BrokerPosition[]> {
-    const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {});
+  async listOpenPositions(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerPosition[]> {
+    const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {}, timeoutOf(opts));
     if (!rows) return [];
     const out: BrokerPosition[] = [];
     for (const r of rows) {
@@ -398,8 +413,8 @@ export class AngelBroker implements Broker {
   }
 
   /** R1b — delivery holdings (settled + T1) as CNC LONG positions (getHolding). */
-  async listHoldings(): Promise<BrokerPosition[]> {
-    const rows = await this.rest.post<HoldingRow[] | null>(GET_HOLDING, {});
+  async listHoldings(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerPosition[]> {
+    const rows = await this.rest.post<HoldingRow[] | null>(GET_HOLDING, {}, timeoutOf(opts));
     if (!rows) return [];
     const out: BrokerPosition[] = [];
     for (const r of rows) {
@@ -437,8 +452,8 @@ export class AngelBroker implements Broker {
    * reconciler uses this to decide whether a DB-tracked order id is still live at the broker.
    * Rate-limited 1/s — call sparingly (once at boot for v1).
    */
-  async listOrders(): Promise<BrokerOrder[]> {
-    const rows = await this.rest.post<OrderBookRow[] | null>(GET_ORDER_BOOK, {});
+  async listOrders(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerOrder[]> {
+    const rows = await this.rest.post<OrderBookRow[] | null>(GET_ORDER_BOOK, {}, timeoutOf(opts));
     if (!rows) return [];
     return rows.map((r) => {
       const status = normaliseOrderStatus(r.orderstatus);
@@ -472,13 +487,14 @@ export class AngelBroker implements Broker {
    * unverified; without it this read cannot match anything and the resolver relies on the net
    * position cross-check.
    */
-  async listTrades(): Promise<BrokerTrade[]> {
-    const rows = await this.rest.post<TradeBookRow[] | null>(GET_TRADE_BOOK, {});
+  async listTrades(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerTrade[]> {
+    const rows = await this.rest.post<TradeBookRow[] | null>(GET_TRADE_BOOK, {}, timeoutOf(opts));
     if (!rows) return [];
     return rows.map((r) => {
       const t: BrokerTrade = {
         orderId: r.orderid,
-        symbol: r.symbolname ?? r.tradingsymbol,
+        // The trade book may carry only the tradingsymbol ("RELIANCE-EQ"): use the bare name.
+        symbol: r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, ""),
         side: r.transactiontype === "SELL" ? "SELL" : "BUY",
         qty: Number(r.fillsize ?? 0),
       };
@@ -511,9 +527,21 @@ export class AngelBroker implements Broker {
 
   /** POST placeOrder and return the broker order id (research §2). */
   private async place(payload: Record<string, string>): Promise<OrderId> {
-    const data = await this.rest.post<PlaceOrderResponse>(PLACE_ORDER, payload);
-    return data.orderid;
+    const data = await this.rest.post<PlaceOrderResponse | null>(PLACE_ORDER, payload);
+    // R1a review H2 — `status:true` with no data / no order id: the order may well be in the
+    // book, we just cannot tell which one. Ambiguous (resolved by ordertag), never a TypeError,
+    // and an empty string is never handed back as an order id.
+    const id = data && typeof data === "object" ? (data as { orderid?: unknown }).orderid : undefined;
+    if (typeof id !== "string" || id.trim() === "") {
+      throw new BrokerError("EMPTY_RESPONSE", "SmartAPI placeOrder returned success without an order id");
+    }
+    return id;
   }
+}
+
+/** A read's explicit timeout as SmartApiRest.post options (absent → the client's default). */
+function timeoutOf(opts: ReadOpts): { timeoutMs?: number } {
+  return opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {};
 }
 
 /** The instrument key of a getPosition / getOrderBook row, when it carries exchange + token. */

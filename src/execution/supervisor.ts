@@ -53,6 +53,7 @@ import { getTracer, type TraceAttrs, type TraceRecorder } from "../observability
 import { runWithTrace } from "../observability/traceContext.ts";
 import type { OrderManager } from "./orderManager.ts";
 import { parseOrdertag } from "./ordertag.ts";
+import { config } from "../config.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -88,6 +89,8 @@ export interface SupervisorDeps {
   alert?: (a: SupervisorAlert) => void;
   /** An entry intent younger than this is still in flight (its placeEntry is running). */
   inFlightGraceMs?: number;
+  /** R1a review H1 — defaults to config ORDERTAG_ECHO_VERIFIED. */
+  ordertagEchoVerified?: boolean;
   tracer?: TraceRecorder;
 }
 
@@ -131,6 +134,7 @@ export class PositionSupervisor {
   private readonly alertSink: (a: SupervisorAlert) => void;
   private readonly graceMs: number;
   private readonly tracer: TraceRecorder;
+  private readonly echoVerified: boolean;
   private report!: SupervisorReport;
 
   constructor(deps: SupervisorDeps) {
@@ -143,6 +147,7 @@ export class PositionSupervisor {
     this.alertSink = deps.alert ?? defaultAlert(deps.db);
     this.graceMs = deps.inFlightGraceMs ?? DEFAULT_GRACE_MS;
     this.tracer = deps.tracer ?? getTracer();
+    this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
   }
 
   /** One convergence pass over every supervised lane. Throws only if the order book is unreadable. */
@@ -153,6 +158,7 @@ export class PositionSupervisor {
     };
     for (const lane of this.lanes) {
       const snap = await this.snapshot(lane);
+      this.staleIntents(lane);
       await this.leftoverEntryIntents(snap);
       await this.pendingRows(snap);
       await this.openRows(snap);
@@ -204,29 +210,38 @@ export class PositionSupervisor {
       )
       .all(s.lane);
     for (const { id } of rows) {
-      const intent = ordersRepo.latestForRole(this.db, id, "E");
-      if (!intent || (intent.state !== "intent" && intent.state !== "unknown")) continue;
-      if (this.now().getTime() - Date.parse(intent.updatedAt) < this.graceMs) continue; // still in flight
-      const inBook = s.byTag.get(intent.ordertag);
-      const inTrades = s.trades.find((t) => t.ordertag === intent.ordertag);
-      const orderId = inBook?.orderId ?? inTrades?.orderId;
-      if (orderId !== undefined) {
-        this.mgr.adoptEntryOrder(id, intent.id, orderId);
-        this.report.adopted += 1;
-        this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
-        continue; // the pending rule below handles its fill
+      try {
+        const intent = ordersRepo.latestForRole(this.db, id, "E");
+        if (!intent || (intent.state !== "intent" && intent.state !== "unknown")) continue;
+        if (this.now().getTime() - Date.parse(intent.updatedAt) < this.graceMs) continue; // still in flight
+        const inBook = s.byTag.get(intent.ordertag);
+        const inTrades = s.trades.find((t) => t.ordertag === intent.ordertag);
+        const orderId = inBook?.orderId ?? inTrades?.orderId;
+        if (orderId !== undefined) {
+          this.mgr.adoptEntryOrder(id, intent.id, orderId);
+          this.report.adopted += 1;
+          this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
+          continue; // the pending rule below handles its fill
+        }
+        if (s.net === null) continue; // cannot rule out an executed entry
+        if (!this.echoVerified && !this.bookEchoesTags(s, intent.ordertag)) {
+          // R1a review H1 — "not in the book" proves nothing unless the book echoes our tags.
+          this.alertOnce(`entry_unresolved_no_echo:${intent.ordertag}`, "P1", "entry_unresolved_no_echo", { positionId: id, ordertag: intent.ordertag });
+          continue;
+        }
+        const pos = positionsRepo.getById(this.db, id)!;
+        const held = heldQty(s, pos.symbol, pos.side, null);
+        const explained = this.openQty(s.lane, pos.symbol, pos.side, id);
+        if (held > explained) {
+          this.alert("P1", "entry_unknown_evidence", { positionId: id, ordertag: intent.ordertag, held, explained });
+          continue;
+        }
+        this.mgr.failEntry(id, intent.id, "absent after restart");
+        this.report.failedEntries += 1;
+        this.traced(id, { kind: "entry_failed", ordertag: intent.ordertag });
+      } catch (e) {
+        this.rowError(id, e);
       }
-      if (s.net === null) continue; // cannot rule out an executed entry
-      const pos = positionsRepo.getById(this.db, id)!;
-      const held = heldQty(s, pos.symbol, pos.side, null);
-      const explained = this.openQty(s.lane, pos.symbol, pos.side, id);
-      if (held > explained) {
-        this.alert("P1", "entry_unknown_evidence", { positionId: id, ordertag: intent.ordertag, held, explained });
-        continue;
-      }
-      this.mgr.failEntry(id, intent.id, "absent after restart");
-      this.report.failedEntries += 1;
-      this.traced(id, { kind: "entry_failed", ordertag: intent.ordertag });
     }
   }
 
@@ -239,42 +254,46 @@ export class PositionSupervisor {
       )
       .all(s.lane);
     for (const { id } of rows) {
-      const pos = positionsRepo.getById(this.db, id);
-      if (!pos || pos.status !== "pending") continue;
-      const entryId = this.entryOrderId(id)!;
-      const o = s.byId.get(entryId);
-      const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
-      if (o && filled > 0) {
-        // R01 — filled while nobody was listening: the same idempotent fill handler.
-        const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
-        await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
-        if (positionsRepo.getById(this.db, id)!.status === "open") {
-          this.report.promoted += 1;
-          this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
+      try {
+        const pos = positionsRepo.getById(this.db, id);
+        if (!pos || pos.status !== "pending") continue;
+        const entryId = this.entryOrderId(id)!;
+        const o = s.byId.get(entryId);
+        const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
+        if (o && filled > 0) {
+          // R01 — filled while nobody was listening: the same idempotent fill handler.
+          const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
+          await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
+          if (positionsRepo.getById(this.db, id)!.status === "open") {
+            this.report.promoted += 1;
+            this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
+          }
+          continue;
         }
-        continue;
+        if (o && o.status === "open") continue; // still working: the fill may yet arrive
+        // Cancelled/rejected with nothing filled → unfilled. Vanished → manual (as before), unless
+        // the broker shows quantity nobody explains (then it is not ours to close).
+        if (!o && s.net !== null && heldQty(s, pos.symbol, pos.side, null) > this.openQty(s.lane, pos.symbol, pos.side, id)) {
+          this.alert("P1", "pending_entry_missing_but_held", { positionId: id, entryOrderId: entryId });
+          continue;
+        }
+        const exitReason: ExitReason = o ? "unfilled" : "manual";
+        this.db
+          .query("UPDATE positions SET status='closed', exit_reason=?, pnl=NULL, closed_at=? WHERE id=? AND status='pending'")
+          .run(exitReason, this.now().toISOString(), id);
+        this.report.closed += 1;
+        this.traced(id, { kind: "pending_gone_from_broker", exitReason }, () =>
+          auditRepo.append(
+            this.db,
+            "order",
+            JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason }),
+            "RECONCILE",
+            `pending_gone_from_broker:${exitReason}`,
+          ),
+        );
+      } catch (e) {
+        this.rowError(id, e);
       }
-      if (o && o.status === "open") continue; // still working: the fill may yet arrive
-      // Cancelled/rejected with nothing filled → unfilled. Vanished → manual (as before), unless
-      // the broker shows quantity nobody explains (then it is not ours to close).
-      if (!o && s.net !== null && heldQty(s, pos.symbol, pos.side, null) > this.openQty(s.lane, pos.symbol, pos.side, id)) {
-        this.alert("P1", "pending_entry_missing_but_held", { positionId: id, entryOrderId: entryId });
-        continue;
-      }
-      const exitReason: ExitReason = o ? "unfilled" : "manual";
-      this.db
-        .query("UPDATE positions SET status='closed', exit_reason=?, pnl=NULL, closed_at=? WHERE id=? AND status='pending'")
-        .run(exitReason, this.now().toISOString(), id);
-      this.report.closed += 1;
-      this.traced(id, { kind: "pending_gone_from_broker", exitReason }, () =>
-        auditRepo.append(
-          this.db,
-          "order",
-          JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason }),
-          "RECONCILE",
-          `pending_gone_from_broker:${exitReason}`,
-        ),
-      );
     }
   }
 
@@ -289,65 +308,69 @@ export class PositionSupervisor {
       .map((r) => r.id);
     let positionsAlerted = false;
     for (const id of ids) {
-      const pos = positionsRepo.getById(this.db, id);
-      if (!pos || pos.status !== "open") continue;
-      const sl = pos.slOrderId ? s.byId.get(pos.slOrderId) : undefined;
-      const tg = pos.targetOrderId ? s.byId.get(pos.targetOrderId) : undefined;
+      try {
+        const pos = positionsRepo.getById(this.db, id);
+        if (!pos || pos.status !== "open") continue;
+        const sl = pos.slOrderId ? s.byId.get(pos.slOrderId) : undefined;
+        const tg = pos.targetOrderId ? s.byId.get(pos.targetOrderId) : undefined;
 
-      // R06 — a leg executed while we were not listening: book it like the live fill would.
-      for (const leg of [sl, tg]) {
-        if (leg && leg.status === "complete" && leg.avgPrice !== undefined) {
-          if (await this.mgr.bookProtectiveFill(id, leg.orderId, leg.avgPrice)) {
-            this.report.booked += 1;
-            this.traced(id, { kind: "missed_exit_booked", orderId: leg.orderId });
+        // R06 — a leg executed while we were not listening: book it like the live fill would.
+        for (const leg of [sl, tg]) {
+          if (leg && leg.status === "complete" && leg.avgPrice !== undefined) {
+            if (await this.mgr.bookProtectiveFill(id, leg.orderId, leg.avgPrice)) {
+              this.report.booked += 1;
+              this.traced(id, { kind: "missed_exit_booked", orderId: leg.orderId });
+            }
+            break;
           }
-          break;
         }
-      }
-      if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
+        if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
 
-      if (s.net === null) {
-        if (!positionsAlerted) this.alert("P1", "positions_unreadable_skip", { lane: s.lane });
-        positionsAlerted = true;
-        continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
-      }
-      const held = heldQty(s, pos.symbol, pos.side, pos);
-      const attributable = held - this.openQty(s.lane, pos.symbol, pos.side, id);
-
-      if (attributable >= pos.qty) {
-        // R05 — the broker holds it: never close; re-arm whatever protection is missing.
-        const needStop = !sl || sl.status !== "open";
-        const needTarget = !tg || tg.status !== "open";
-        if (needStop || needTarget) {
-          const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget });
-          this.report.rearmed += r.rearmed;
-          if (r.flattened) {
-            this.report.flattened += 1;
-            this.alert("P1", "rearm_failed", { positionId: id, symbol: pos.symbol });
-          } else if (r.held) this.alert("P1", "rearm_held", { positionId: id, reason: r.held });
-          if (r.rearmed > 0) this.traced(id, { kind: "protection_rearmed", legs: r.rearmed });
+        if (s.net === null) {
+          if (!positionsAlerted) this.alert("P1", "positions_unreadable_skip", { lane: s.lane });
+          positionsAlerted = true;
+          continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
         }
-        continue;
-      }
-      if (attributable > 0) {
-        this.alert("P1", "position_partially_exited_externally", { positionId: id, held: attributable, qty: pos.qty });
-        continue;
-      }
-      // Flat at the broker: a manual / RMS exit. Cancel what still works, close, book from trades.
-      const cancel = [sl, tg].filter((o): o is BrokerOrder => !!o && o.status === "open").map((o) => o.orderId);
-      const price = this.exitPriceFromTrades(s, pos);
-      const reason = afterClose ? "eod" : "manual";
-      if (await this.mgr.bookExternalExit(id, { price, reason, cancel })) {
-        this.report.closed += 1;
-        this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
-          auditRepo.append(
-            this.db,
-            "order",
-            JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: price }),
-            "RECONCILE",
-            `open_gone_from_broker:${reason}`,
-          ),
-        );
+        const held = heldQty(s, pos.symbol, pos.side, pos);
+        const attributable = held - this.openQty(s.lane, pos.symbol, pos.side, id);
+
+        if (attributable >= pos.qty) {
+          // R05 — the broker holds it: never close; re-arm whatever protection is missing.
+          const needStop = !sl || sl.status !== "open";
+          const needTarget = !tg || tg.status !== "open";
+          if (needStop || needTarget) {
+            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget });
+            this.report.rearmed += r.rearmed;
+            if (r.flattened) {
+              this.report.flattened += 1;
+              this.alert("P1", "rearm_failed", { positionId: id, symbol: pos.symbol });
+            } else if (r.held) this.alert("P1", "rearm_held", { positionId: id, reason: r.held });
+            if (r.rearmed > 0) this.traced(id, { kind: "protection_rearmed", legs: r.rearmed });
+          }
+          continue;
+        }
+        if (attributable > 0) {
+          this.alert("P1", "position_partially_exited_externally", { positionId: id, held: attributable, qty: pos.qty });
+          continue;
+        }
+        // Flat at the broker: a manual / RMS exit. Cancel what still works, close, book from trades.
+        const cancel = [sl, tg].filter((o): o is BrokerOrder => !!o && o.status === "open").map((o) => o.orderId);
+        const price = this.exitPriceFromTrades(s, pos);
+        const reason = afterClose ? "eod" : "manual";
+        if (await this.mgr.bookExternalExit(id, { price, reason, cancel })) {
+          this.report.closed += 1;
+          this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
+            auditRepo.append(
+              this.db,
+              "order",
+              JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: price }),
+              "RECONCILE",
+              `open_gone_from_broker:${reason}`,
+            ),
+          );
+        }
+      } catch (e) {
+        this.rowError(id, e);
       }
     }
   }
@@ -550,6 +573,37 @@ export class PositionSupervisor {
 
   // ── helpers ─────────────────────────────────────────────────────────────────────
 
+  /** H1 — does this snapshot show one of the day's known tagged orders WITH its tag? */
+  private bookEchoesTags(s: Snapshot, sampleTag: string): boolean {
+    const rows = this.db
+      .query<{ b: string; t: string }, [string, string]>(
+        "SELECT broker_order_id AS b, ordertag AS t FROM orders WHERE broker_order_id IS NOT NULL AND mode = ? AND ordertag LIKE ?",
+      )
+      .all(s.lane, `B${sampleTag.slice(1, 7)}%`);
+    return rows.some((r) => s.byId.get(r.b)?.ordertag === r.t);
+  }
+
+  /** R1a review M5 — an intent still in flight / unresolved after the grace is audited (once). */
+  private staleIntents(lane: PositionMode): void {
+    const cutoff = new Date(this.now().getTime() - this.graceMs).toISOString();
+    const rows = this.db
+      .query<{ id: number; ordertag: string; role: string; state: string; position_id: number | null; updated_at: string }, [string, string]>(
+        "SELECT id, ordertag, role, state, position_id, updated_at FROM orders WHERE state IN ('intent','unknown') AND mode = ? AND updated_at < ?",
+      )
+      .all(lane, cutoff);
+    for (const r of rows) {
+      this.alertOnce(`intent_stale:${r.ordertag}`, "P1", "intent_stale_in_flight", {
+        ordertag: r.ordertag, role: r.role, state: r.state, positionId: r.position_id, since: r.updated_at,
+      });
+    }
+  }
+
+  /** One row's repair must never abort the pass for every other position: P1 and move on. */
+  private rowError(positionId: number, e: unknown): void {
+    if (e instanceof Error && e.name === "SimulatedCrash") throw e; // drills: a kill is a kill
+    this.alert("P1", "supervisor_row_error", { positionId, message: errMsg(e) });
+  }
+
   /** Quantity our OPEN rows hold on symbol + side in the lane, excluding one row. */
   private openQty(lane: PositionMode, symbol: string, side: PositionSide, excludeId: number): number {
     return (
@@ -611,21 +665,24 @@ export class PositionSupervisor {
     this.alert(level, code, payload);
   }
 
-  /** Mark the repair on the position's trace (if any) and run `audit` inside it. */
+  /**
+   * Mark the repair on the position's trace (if any) and run `audit` inside it. Tracing can never
+   * change a repair: a broken tracer only loses the mark (the audit row is still written, once).
+   */
   private traced(positionId: number, attrs: TraceAttrs, audit?: () => void): void {
-    const pos = positionsRepo.getById(this.db, positionId);
-    const traceId = pos?.traceId ?? null;
-    if (!traceId) {
-      audit?.();
-      return;
-    }
+    let t: ReturnType<TraceRecorder["resume"]> | null = null;
     try {
-      const t = this.tracer.resume(traceId);
-      t.mark("reconcile.repair", { positionId, ...attrs });
-      if (audit) runWithTrace(t, audit);
+      const traceId = positionsRepo.getById(this.db, positionId)?.traceId ?? null;
+      if (traceId) {
+        t = this.tracer.resume(traceId);
+        t.mark("reconcile.repair", { positionId, ...attrs });
+      }
     } catch {
-      audit?.();
+      /* observability failure — swallowed by design */
     }
+    if (!audit) return;
+    if (t) runWithTrace(t, audit);
+    else audit();
   }
 
   private today(): string {

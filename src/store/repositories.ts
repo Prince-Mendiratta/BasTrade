@@ -430,6 +430,15 @@ const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
  */
 function toSnapshot(row: PositionRow): ContractSnapshot | null {
   const kind = row.inst_kind;
+  const complete = !!(
+    row.inst_exchange && INST_EXCHANGES.has(row.inst_exchange) && row.inst_token && row.inst_tradingsymbol &&
+    row.inst_underlying && row.inst_lot_size != null && row.inst_tick_size != null
+  );
+  // R1a review LOW — a FUTURES row MUST carry its whole contract: re-resolving its symbol would
+  // trade the CURRENT contract, not the held one. Fail loudly rather than guess.
+  if (kind === "FUT" && !complete) {
+    throw new Error(`positionsRepo: position id=${row.id} has a partial FUT snapshot (corrupt row)`);
+  }
   if (
     (kind !== "EQ" && kind !== "FUT") ||
     !row.inst_exchange ||
@@ -1578,12 +1587,19 @@ export const ordersRepo = {
   },
 
   /** The next attempt number for a position's leg (0 for its first placement). */
-  nextAttempt(db: Database, positionId: number, role: OrderIntentRole): number {
-    const r = db
-      .query<{ n: number | null }, [number, string]>(
-        "SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ?",
-      )
-      .get(positionId, role);
+  nextAttempt(db: Database, positionId: number, role: OrderIntentRole, yymmdd?: string): number {
+    // R1a review LOW — attempts are counted per IST date (the tag carries the date, so the
+    // tag stays unique): a CNC re-armed every morning can never exhaust the 36 attempt chars.
+    const r =
+      yymmdd === undefined
+        ? db
+            .query<{ n: number | null }, [number, string]>("SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ?")
+            .get(positionId, role)
+        : db
+            .query<{ n: number | null }, [number, string, string]>(
+              "SELECT MAX(attempt) AS n FROM orders WHERE position_id = ? AND role = ? AND ordertag LIKE ?",
+            )
+            .get(positionId, role, `B${yymmdd}%`);
     return r?.n === null || r?.n === undefined ? 0 : r.n + 1;
   },
 
@@ -1591,7 +1607,7 @@ export const ordersRepo = {
   latestForRole(db: Database, positionId: number, role: OrderIntentRole): OrderIntentRecord | undefined {
     const r = db
       .query<OrderIntentRow, [number, string]>(
-        "SELECT * FROM orders WHERE position_id = ? AND role = ? ORDER BY attempt DESC, id DESC LIMIT 1",
+        "SELECT * FROM orders WHERE position_id = ? AND role = ? ORDER BY id DESC LIMIT 1",
       )
       .get(positionId, role);
     return r ? toOrderIntentRecord(r) : undefined;

@@ -58,7 +58,8 @@ import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.t
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
-import { UnknownOrderResolver, type Resolution } from "./orderResolver.ts";
+import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
+import { istYYMMDD } from "./ordertag.ts";
 import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
@@ -91,13 +92,41 @@ type SendOutcome =
 
 /** R1a — a follow-up's final outcome, after any lookup / single re-place. */
 type FollowUpOutcome =
-  | { kind: "placed"; placed: PlacedOrder; intentId: number }
+  /** `executed` — the order was found already COMPLETE (an executed stop / target), at that price. */
+  | { kind: "placed"; placed: PlacedOrder; intentId: number; executed?: { avgPrice: number } }
   | { kind: "failed"; error: unknown }
-  | { kind: "unresolved"; reason: "lookup_failed" | "evidence"; error: Error };
+  | { kind: "unresolved"; reason: UnresolvedReason; error: Error };
 
 /** R1b — an update that carries executed quantity (worth buffering until it can be matched). */
 function isFillBearing(u: OrderUpdate): boolean {
   return u.status === "FILLED" || (u.filledQty ?? 0) > 0;
+}
+
+/**
+ * A found protective / flatten order as a follow-up outcome: working → adopt it; COMPLETE → it
+ * already executed (`executed`, so the caller books the exit — never treats it as a live leg);
+ * rejected / cancelled → failed. An executed order without a price cannot be booked → evidence.
+ */
+function foundOutcome(
+  r: Extract<Resolution, { kind: "found" }>,
+  intentId: number,
+  tag: string,
+  purpose: OrderSpec["purpose"],
+): FollowUpOutcome {
+  if (r.status === "rejected" || r.status === "cancelled") {
+    return { kind: "failed", error: new Error(`${tag} found ${r.status} at the broker`) };
+  }
+  const placed: PlacedOrder = { orderId: r.orderId };
+  if (r.triggerPrice !== undefined) placed.triggerPrice = r.triggerPrice;
+  if (r.limitPrice !== undefined) placed.limitPrice = r.limitPrice;
+  // A flatten that already executed simply did its job (its fill settles the row later).
+  if (r.status === "complete" && (purpose === "stop" || purpose === "target")) {
+    if (r.avgPrice === undefined) {
+      return { kind: "unresolved", reason: "evidence", error: new Error(`${tag} already executed (no price)`) };
+    }
+    return { kind: "placed", placed, intentId, executed: { avgPrice: r.avgPrice } };
+  }
+  return { kind: "placed", placed, intentId };
 }
 
 /** A found order that can still become (or already is) a position leg. */
@@ -128,7 +157,13 @@ export interface OrderManagerOptions {
    * R1a — how an `unknown` order is looked up (see UnknownOrderResolver). Defaults: 3 order-book
    * reads at 0 s, 2.5 s, 2.5 s, real sleeps. Tests inject a no-wait sleep.
    */
-  unknownLookup?: { sleep?: (ms: number) => Promise<void>; delaysMs?: readonly number[] };
+  unknownLookup?: {
+    sleep?: (ms: number) => Promise<void>;
+    delaysMs?: readonly number[];
+    /** R1a review H1 — defaults to config ORDERTAG_ECHO_VERIFIED (false). */
+    ordertagEchoVerified?: boolean;
+    evidenceRecheckMs?: number;
+  };
   /**
    * R1b — the unmatched-update buffer: a fill for an order whose row / intent cannot be matched
    * yet (pushed before the REST response) waits here and is retried whenever an order id becomes
@@ -196,8 +231,11 @@ export class OrderManager {
     this.resolver = new UnknownOrderResolver({
       broker,
       db,
+      now,
       ...(opts.unknownLookup?.sleep !== undefined ? { sleep: opts.unknownLookup.sleep } : {}),
       ...(opts.unknownLookup?.delaysMs !== undefined ? { delaysMs: opts.unknownLookup.delaysMs } : {}),
+      ...(opts.unknownLookup?.ordertagEchoVerified !== undefined ? { ordertagEchoVerified: opts.unknownLookup.ordertagEchoVerified } : {}),
+      ...(opts.unknownLookup?.evidenceRecheckMs !== undefined ? { evidenceRecheckMs: opts.unknownLookup.evidenceRecheckMs } : {}),
     });
   }
 
@@ -350,24 +388,23 @@ export class OrderManager {
     sentStage: string,
     replaceOnce: boolean,
     extra: Record<string, unknown> = {},
+    /** Called right before a re-send; false → do not re-send (e.g. the quantity is already gone). */
+    beforeReplace?: () => Promise<boolean>,
   ): Promise<FollowUpOutcome> {
     let out = await this.sendFollowUp(positionId, spec, sentStage, extra);
     let canReplace = replaceOnce;
     while (out.kind === "unknown") {
       const tag = out.ordertag;
       const r = await this.resolveIntent(out.intentId);
-      if (r.kind === "found") {
-        if (!isWorking(r.status)) return { kind: "failed", error: new Error(`${tag} found ${r.status} at the broker`) };
-        const placed: PlacedOrder = { orderId: r.orderId };
-        if (r.triggerPrice !== undefined) placed.triggerPrice = r.triggerPrice;
-        if (r.limitPrice !== undefined) placed.limitPrice = r.limitPrice;
-        return { kind: "placed", placed, intentId: out.intentId };
-      }
+      if (r.kind === "found") return foundOutcome(r, out.intentId, tag, spec.purpose);
       if (r.kind === "unresolved") {
         return { kind: "unresolved", reason: r.reason, error: new Error(`${tag} outcome unknown (${r.reason}): ${r.detail}`) };
       }
       if (!canReplace) return { kind: "failed", error: new Error(`${tag} proven absent at the broker`) };
       canReplace = false;
+      if (beforeReplace && !(await beforeReplace())) {
+        return { kind: "failed", error: new Error(`${tag} proven absent; not re-sent (re-check refused)`) };
+      }
       out = await this.sendFollowUp(positionId, spec, sentStage, { ...extra, replaces: tag });
     }
     return out;
@@ -394,7 +431,7 @@ export class OrderManager {
    */
   private writeIntent(positionId: number, role: OrderRole, spec: OrderSpec, attempt?: number): { intentId: number; ordertag: string } {
     const at = this.now();
-    const n = attempt ?? ordersRepo.nextAttempt(this.db, positionId, role);
+    const n = attempt ?? ordersRepo.nextAttempt(this.db, positionId, role, istYYMMDD(at));
     const ordertag = buildOrdertag({ at, role, seq: positionId, attempt: n });
     spec.ordertag = ordertag;
     const intentId = ordersRepo.insertIntent(this.db, {
@@ -752,6 +789,8 @@ export class OrderManager {
     // flatten (that would open a reverse position) nor re-place: the row is held `pending`.
     let sl: { orderId: OrderId; price: number; intentId: number } | null = null;
     let held: string | null = null;
+    /** R1a review C1 — the stop was found already EXECUTED: open, then book the stop exit. */
+    let slExecuted: number | null = null;
     try {
       // The spec is built INSIDE the try (a policy throw must still take the flatten path);
       // mark() never throws, so the sent-mark cannot trip it.
@@ -760,7 +799,10 @@ export class OrderManager {
       const out = await this.adoptOrPlace(pos, slSpec, "protect.sl.sent");
       if (out.kind === "unresolved" && out.reason === "evidence") held = errMsg(out.error);
       else if (out.kind !== "placed") throw out.error;
-      else sl = { orderId: out.placed.orderId, price: heldStopPrice(out.placed, slLevel), intentId: out.intentId };
+      else {
+        sl = { orderId: out.placed.orderId, price: heldStopPrice(out.placed, slLevel), intentId: out.intentId };
+        if (out.executed) slExecuted = out.executed.avgPrice;
+      }
     } catch (e) {
       if (e instanceof SimulatedCrash) throw e;
       mark("protect.sl.error", { message: errMsg(e) });
@@ -772,10 +814,21 @@ export class OrderManager {
         `stop_loss_place_failed: ${errMsg(e)}`,
       );
       await this.flatten(pos, fillPrice, "stop_loss_place_failed");
+      // R1a review H3 — a stop whose outcome stayed unknown may be LIVE: find it and cancel it.
+      await this.sweepUnknownLegs(pos, ["S"], null);
       return;
     }
     if (sl === null) {
+      // R1a review H4 — the stop is held because the broker shows our quantity gone (re-checked).
+      // Loud: the supervisor re-examines this pending row on its next pass.
       mark("protect.sl.held", { positionId: pos.id, message: held ?? "no stop" });
+      auditRepo.append(
+        this.db,
+        "error",
+        JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, reason: held }),
+        "P1",
+        "alert:P1:stop_evidence_hold",
+      );
       return;
     }
     // Outside the try: nothing but a failed placeStopLoss may take the flatten path.
@@ -785,11 +838,13 @@ export class OrderManager {
     // 2. Target. If it fails, the position is STILL protected by its SL → keep it open and
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number; intentId: number } | null = null;
-    try {
+    let targetExecuted: number | null = null;
+    if (slExecuted === null) try {
       const targetSpec = withInstrument(this.policy.target({ ...leg, level: targetLevel }), pos.instrument);
       const out = await this.adoptOrPlace(pos, targetSpec, "protect.target.sent");
       if (out.kind !== "placed") throw out.error;
       target = { orderId: out.placed.orderId, price: heldTargetPrice(out.placed, targetLevel), intentId: out.intentId };
+      if (out.executed) targetExecuted = out.executed.avgPrice;
     } catch (e) {
       if (e instanceof SimulatedCrash) throw e;
       mark("protect.target.error", { message: errMsg(e) });
@@ -851,6 +906,14 @@ export class OrderManager {
       }
     })();
     mark("position.opened", { positionId, side: pos.side, mode, entryPrice: fillPrice, slOrderId, targetOrderId });
+    // R1a review C1 — a leg found already executed is an EXIT that happened: book it now (the
+    // OCO sibling is cancelled, a stop writes the lockout). Never left open with a stray sibling.
+    const executed =
+      slExecuted !== null ? { id: slOrderId, px: slExecuted } : targetExecuted !== null && targetOrderId !== null ? { id: targetOrderId, px: targetExecuted } : null;
+    if (executed) {
+      const opened = positionsRepo.getById(this.db, positionId);
+      if (opened && opened.status === "open") await this.onProtectiveFilled(opened, executed.id, executed.px);
+    }
   }
 
   // ── R1b — the PositionSupervisor's levers (each serialised on the position lock) ─────────
@@ -1030,7 +1093,7 @@ export class OrderManager {
         this.policy.flatten({ symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
         pos.instrument,
       );
-      const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why });
+      const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
       if (out.kind !== "placed") throw out.error;
       ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
       flattenOrderId = out.placed.orderId;
@@ -1070,6 +1133,65 @@ export class OrderManager {
   }
 
   /**
+   * R1a review H3 — never leave a stray protective order. For each of the position's legs (by
+   * role) whose latest intent is still `unknown`, look it up by tag once more: working → cancel
+   * it; not found / unreadable → a P1 audit, and it stays `unknown` (the supervisor's watch list:
+   * its orphan pass cancels it as soon as the book shows it).
+   */
+  private async sweepUnknownLegs(pos: PositionRecord, roles: readonly OrderRole[], except: OrderId | null): Promise<void> {
+    for (const role of roles) {
+      const intent = ordersRepo.latestForRole(this.db, pos.id, role);
+      if (!intent || intent.state !== "unknown") continue;
+      const r = await this.resolveIntent(intent.id, { delaysMs: [0] });
+      if (r.kind === "found" && r.orderId !== except) {
+        if (r.status === "open") {
+          try {
+            await this.broker.cancelOrder(r.orderId, { variety: intent.kind.startsWith("STOPLOSS") ? "STOPLOSS" : "NORMAL" });
+            auditRepo.append(this.db, "order", JSON.stringify({ positionId: pos.id, ordertag: intent.ordertag, orderId: r.orderId }), "CANCEL", "stray_order_cancelled");
+            mark("stray.cancelled", { ordertag: intent.ordertag, orderId: r.orderId });
+          } catch (e) {
+            auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, ordertag: intent.ordertag, orderId: r.orderId, message: errMsg(e) }), "P1", "alert:P1:stray_order_cancel_failed");
+          }
+        }
+        continue;
+      }
+      if (r.kind === "unresolved" || r.kind === "absent") {
+        if (r.kind === "unresolved") {
+          auditRepo.append(
+            this.db,
+            "error",
+            JSON.stringify({ positionId: pos.id, ordertag: intent.ordertag, role, reason: r.reason }),
+            "P1",
+            "alert:P1:stray_order_watch",
+          );
+        }
+      }
+    }
+  }
+
+  /** R1a review M1 — re-send a flatten only if the broker STILL holds the position (re-read now). */
+  private async resendFlattenCheck(pos: PositionRecord): Promise<boolean> {
+    let holds = false;
+    try {
+      const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000 });
+      const held = net
+        .filter((p) => p.symbol === pos.symbol && !p.holdingSale && (p.side ?? "LONG") === pos.side)
+        .reduce((n, p) => n + p.qty, 0);
+      holds = held >= pos.qty;
+    } catch {
+      holds = false; // cannot prove it is still held → do not send a second exit
+    }
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ positionId: pos.id, symbol: pos.symbol, qty: pos.qty, resent: holds }),
+      "P1",
+      holds ? "alert:P1:flatten_resent" : "alert:P1:flatten_absent_not_resent",
+    );
+    return holds;
+  }
+
+  /**
    * R1b — adopt-first placement of a protective leg. If this position already has a live attempt
    * of the leg (an `intent` / `unknown` / `placed` row — e.g. placed just before a crash), look it
    * up by tag first: still working → adopt it (no second stop); already executed → evidence (the
@@ -1086,19 +1208,9 @@ export class OrderManager {
       // The intent predates a restart: one read is enough (eventual consistency is long over).
       const r = await this.resolveIntent(prior.id, { delaysMs: [0] });
       if (r.kind === "found") {
-        if (r.status === "open") {
-          const placed: PlacedOrder = { orderId: r.orderId };
-          if (r.triggerPrice !== undefined) placed.triggerPrice = r.triggerPrice;
-          if (r.limitPrice !== undefined) placed.limitPrice = r.limitPrice;
-          mark("order.adopted", { ordertag: prior.ordertag, orderId: r.orderId, via: r.via, role });
-          return { kind: "placed", placed, intentId: prior.id };
-        }
-        if (r.status === "complete") {
-          return {
-            kind: "unresolved",
-            reason: "evidence",
-            error: new Error(`${prior.ordertag} already executed at the broker`),
-          };
+        if (r.status === "open" || r.status === "complete") {
+          mark("order.adopted", { ordertag: prior.ordertag, orderId: r.orderId, via: r.via, role, status: r.status });
+          return foundOutcome(r, prior.id, prior.ordertag, spec.purpose);
         }
         // rejected / cancelled → a fresh attempt below
       } else if (r.kind === "unresolved") {
@@ -1221,6 +1333,8 @@ export class OrderManager {
       }
     }
 
+    // R1a review H3 — a leg whose placement outcome stayed unknown may be live: find + cancel it.
+    await this.sweepUnknownLegs(pos, ["S", "T"], filledOrderId);
     this.fault("exit.after_cancel");
     // 2. Atomic DB commit (C2): close + free capital + add P&L + maybe halt + (SL) lockout.
     const settings = settingsRepo.get(this.db);
@@ -1296,8 +1410,9 @@ export class OrderManager {
         }),
         pos.instrument, // the position's contract, never a fresh symbol lookup
       );
-      // A flatten is adopted if found by tag, never re-sent (the existing failed-flatten path).
-      const out = await this.placeFollowUp(pos.id, flattenSpec, "flatten.sent", false, { why });
+      // Adopted if found by tag. R1a review M1: proven absent while the broker still holds the
+      // position → re-sent ONCE (attempt bumped), after re-checking the net position.
+      const out = await this.placeFollowUp(pos.id, flattenSpec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
       if (out.kind !== "placed") throw out.error;
       flattenOrderId = out.placed.orderId;
       flattenIntentId = out.intentId;
@@ -1407,7 +1522,16 @@ function specAttrs(spec: OrderSpec): Record<string, unknown> {
  * identity is the position's). A null snapshot leaves the spec on the legacy symbol path.
  */
 function withInstrument(spec: OrderSpec, instrument: ContractSnapshot | null): OrderSpec {
-  if (instrument) spec.instrument = { exchange: instrument.exchange, token: instrument.token };
+  // R1a review LOW — the stored tradingsymbol + tick ride along, so a scrip-master miss (byKey)
+  // can never fail both the stop and the flatten of a position we already hold.
+  if (instrument) {
+    spec.instrument = {
+      exchange: instrument.exchange,
+      token: instrument.token,
+      tradingsymbol: instrument.tradingsymbol,
+      tickSize: instrument.tickSize,
+    };
+  }
   return spec;
 }
 

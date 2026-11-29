@@ -8,6 +8,24 @@
 
 import type { InstrumentKey, PositionSide, Product } from "../engine/types.ts";
 
+/**
+ * R1a review M6 — options for a broker READ. `timeoutMs` overrides the REST read timeout (the
+ * unknown-order resolver uses ~2 s so a lookup cannot stretch the naked window).
+ */
+/**
+ * The instrument an order trades: its key, plus (follow-up orders) the position's stored
+ * tradingsymbol + tick so a scrip-master miss cannot block protecting a position we hold.
+ */
+export interface InstrumentRef extends InstrumentKey {
+  tradingsymbol?: string;
+  /** Rupees. */
+  tickSize?: number;
+}
+
+export interface ReadOpts {
+  timeoutMs?: number;
+}
+
 /** Opaque string alias for a broker-assigned order id. */
 export type OrderId = string;
 
@@ -69,7 +87,7 @@ export interface OrderSpec {
    * symbol maps to a different contract). Live brokers place by this key; absent = a legacy
    * equity spec, resolved from `symbol` as in v1.
    */
-  instrument?: InstrumentKey;
+  instrument?: InstrumentRef;
   /**
    * Wave 2 R1a — the client order tag (src/execution/ordertag.ts), ≤ 20 alphanumerics. The order
    * manager stamps one on every order after committing the order's intent row, so an order whose
@@ -338,7 +356,7 @@ export interface Broker {
    * Implementations must reflect actual net long exposure (real positions held),
    * not merely pending/unfilled orders.
    */
-  listOpenPositions(mode?: "paper" | "live"): Promise<BrokerPosition[]>;
+  listOpenPositions(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerPosition[]>;
 
   /**
    * Return the broker's order book — every order placed (or visible) for this session today,
@@ -351,14 +369,14 @@ export interface Broker {
    * order never depends on the paper book (and vice versa). Concrete brokers ignore it; the
    * same holds for listOpenPositions(mode).
    */
-  listOrders(mode?: "paper" | "live"): Promise<BrokerOrder[]>;
+  listOrders(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerOrder[]>;
 
   /**
    * Wave 2 R1a (OPTIONAL) — today's trade book (executions). Used to cross-check an order whose
    * outcome is unknown and that the order book does not show. `mode` (RoutingBroker only) reads
    * just that lane; concrete brokers ignore it.
    */
-  listTrades?(mode?: "paper" | "live"): Promise<BrokerTrade[]>;
+  listTrades?(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerTrade[]>;
 
   /**
    * Wave 2 R1b (OPTIONAL) — modify a WORKING order in place to `spec` (the full new order: same
@@ -371,7 +389,7 @@ export interface Broker {
    * Wave 2 R1b (OPTIONAL) — delivery holdings (settled + T1), as CNC LONG positions. A CNC
    * position bought on an earlier day lives here, not in the day's net positions.
    */
-  listHoldings?(mode?: "paper" | "live"): Promise<BrokerPosition[]>;
+  listHoldings?(mode?: "paper" | "live", opts?: ReadOpts): Promise<BrokerPosition[]>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

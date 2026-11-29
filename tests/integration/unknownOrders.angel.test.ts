@@ -37,7 +37,10 @@ beforeAll(() => {
       if (path === PLACE) {
         const orderid = `A-${placed.length + 1}`;
         placed.push({ orderid, body }); // accepted at the "exchange" before the response is sent
-        if (slowPlace > 0) await Bun.sleep(slowPlace);
+        // One-shot: only the next placement is slow (the protective legs after it are not).
+        const delay = slowPlace;
+        slowPlace = 0;
+        if (delay > 0) await Bun.sleep(delay);
         return env({ orderid });
       }
       const row = (p: Placed) => ({
