@@ -273,14 +273,27 @@ export class WSOrderUpdates {
   private open(): void {
     if (this.stopped) return;
     this.state = "connecting";
-    const ws = new WebSocket(this.url, {
-      headers: {
-        Authorization: `Bearer ${this.auth.jwtToken}`,
-        "x-client-code": this.deps.clientCode,
-        "x-api-key": this.deps.apiKey,
-        "x-feed-token": this.auth.feedToken,
-      },
-    });
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.url, {
+        headers: {
+          Authorization: `Bearer ${this.auth.jwtToken}`,
+          "x-client-code": this.deps.clientCode,
+          "x-api-key": this.deps.apiKey,
+          "x-feed-token": this.auth.feedToken,
+        },
+      });
+    } catch (e) {
+      // A constructor throw (a bad URL, a blocked target) is a failed attempt, never a throw out of a timer.
+      const m = (e as { message?: unknown } | null)?.message;
+      this.lastError = typeof m === "string" ? m : String(e);
+      if (this.firstOpen) {
+        this.firstOpen.reject(e);
+        this.firstOpen = null;
+      }
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
     // R3a review H1 — an upgrade the server never answers is a failed attempt, not a forever-connecting socket.
     this.clearHandshakeTimer();

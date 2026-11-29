@@ -363,15 +363,24 @@ export class LtpFeed implements LtpSource, TickSource {
     // A reconnect may have raced with close(); bail if we have since been closed.
     if (this.closed) return;
     this.state = "connecting";
-    const ws = new WebSocket(this.url, {
-      headers: {
-        // Raw jwt, NO "Bearer" prefix (research §6).
-        Authorization: this.auth.jwtToken,
-        "x-api-key": this.deps.apiKey,
-        "x-client-code": this.deps.clientCode,
-        "x-feed-token": this.auth.feedToken,
-      },
-    });
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.url, {
+        headers: {
+          // Raw jwt, NO "Bearer" prefix (research §6).
+          Authorization: this.auth.jwtToken,
+          "x-api-key": this.deps.apiKey,
+          "x-client-code": this.deps.clientCode,
+          "x-feed-token": this.auth.feedToken,
+        },
+      });
+    } catch (e) {
+      // A constructor throw (a bad URL, a blocked target) is a failed attempt like any other.
+      this.lastError = errorText(e);
+      this.settleFirst(e);
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
     // R3a review H1 — an upgrade the server never answers must not stay "connecting" forever.
     this.clearHandshakeTimer();
