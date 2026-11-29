@@ -49,8 +49,14 @@ export interface AngelSimOptions {
   tickWallMs?: number;
   /** Sim ms from an order's acceptance to its first match. Default 150. */
   exchangeLatencyMs?: number;
-  /** Continuous-session window (IST). Default 09:15–15:30. Outside it nothing matches or ticks. */
+  /** Continuous-session window (IST). Default 09:15–15:30. Outside it nothing matches. */
   session?: { open: string; close: string };
+  /**
+   * Pre-open window (IST) in which the LTP socket still ticks (no matching). Default 09:00–09:08, as
+   * NSE's pre-open call auction. Between it and the open the socket is silent. A subscribe always
+   * answers with a snapshot tick of the last price.
+   */
+  preOpen?: { from: string; to: string };
   /** Reject REST / socket auth unless it carries the CURRENT session's tokens. Default true. */
   checkAuth?: boolean;
   clientCode?: string;
@@ -122,6 +128,8 @@ export class AngelSim extends MockSmartApi {
   private sessionClosed = false;
   private readonly openMs: number;
   private readonly closeMs: number;
+  private readonly preOpenFrom: number;
+  private readonly preOpenTo: number;
   urls: AngelSimUrls | null = null;
   ltpFeed!: SocketControl;
   orderFeed!: SocketControl;
@@ -133,6 +141,7 @@ export class AngelSim extends MockSmartApi {
       tickWallMs: 25,
       exchangeLatencyMs: 150,
       session: { open: "09:15", close: "15:30" },
+      preOpen: { from: "09:00", to: "09:08" },
       checkAuth: true,
       clientCode: "SIM001",
       fill: {},
@@ -150,6 +159,8 @@ export class AngelSim extends MockSmartApi {
     const hm = (hhmm: string): number => Date.parse(`${this.opts.date}T${hhmm}:00+05:30`);
     this.openMs = hm(this.opts.session.open);
     this.closeMs = hm(this.opts.session.close);
+    this.preOpenFrom = hm(this.opts.preOpen.from);
+    this.preOpenTo = hm(this.opts.preOpen.to);
     this.lastT = Math.max(this.openMs, this.opts.clock.now());
   }
 
@@ -232,7 +243,7 @@ export class AngelSim extends MockSmartApi {
                 else if (f.action === 0) ws.data.subs.delete(key);
               }
             }
-            if (f.action === 1) this.emitTo(ws);
+            if (f.action === 1) this.emitTo(ws, true);
           } catch {
             /* not a JSON frame */
           }
@@ -593,7 +604,10 @@ export class AngelSim extends MockSmartApi {
       if (!this.sessionClosed) this.closeSession();
       return;
     }
-    if (now < this.openMs) return;
+    if (now < this.openMs) {
+      if (now >= this.preOpenFrom && now < this.preOpenTo) for (const ws of this.wsSockets.ltp) this.emitTo(ws);
+      return;
+    }
     const from = this.lastT;
     this.lastT = now;
     for (const symbol of this.symbolInfo.keys()) {
@@ -614,9 +628,9 @@ export class AngelSim extends MockSmartApi {
     for (const ws of this.wsSockets.ltp) this.emitTo(ws);
   }
 
-  private emitTo(ws: ServerWebSocket<WsData>): void {
+  private emitTo(ws: ServerWebSocket<WsData>, snapshot = false): void {
     const now = this.opts.clock.now();
-    if (!this.inSession(now)) return;
+    if (!snapshot && !this.inSession(now) && !(now >= this.preOpenFrom && now < this.preOpenTo)) return;
     for (const key of ws.data.subs) {
       const info = this.tokenToSymbol.get(key);
       if (!info) continue;
