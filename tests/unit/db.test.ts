@@ -28,6 +28,8 @@ const EXPECTED_TABLES = [
   "orders",
   // Wave 2 R2 — the durable alert inbox.
   "alert_inbox",
+  // Wave 2 R3b — the end-of-day square-off's run-once record.
+  "eod_run",
 ];
 
 describe("openDb", () => {

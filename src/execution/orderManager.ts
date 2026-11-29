@@ -153,6 +153,29 @@ function parseAttempt(ordertag: string): number {
   return parseOrdertag(ordertag)?.attempt ?? 0;
 }
 
+/**
+ * Wave 2 R3b — what one square-off round did for a position (SquareOffWatchdog):
+ *   closed           the row is closed (this round, or before it)
+ *   skipped          not ours to square off (not MIS) or the attempts already ran out
+ *   working          a square-off order is already working (its fill closes the row)
+ *   placed           the square-off order was sent (role Q, through the exit-capacity guard)
+ *   leg_filled       a stop / target executed while we cancelled it: booked as THAT exit
+ *   cancel_unproven  a leg's cancel is not proven: nothing sent (the guard would refuse anyway)
+ *   unresolved       an ambiguous outcome (or the guard refused): P1, the next round resolves it
+ *   failed           the broker definitely refused the square-off
+ *   gave_up          the attempts ran out: the stop is re-armed (P1)
+ */
+export type SquareOffOutcome =
+  | { kind: "closed" }
+  | { kind: "skipped"; why: string }
+  | { kind: "working" }
+  | { kind: "placed"; orderId: OrderId; qty: number }
+  | { kind: "leg_filled"; exitReason: "stop_loss" | "target" }
+  | { kind: "cancel_unproven"; orderId: OrderId }
+  | { kind: "unresolved"; reason: string }
+  | { kind: "failed"; message: string }
+  | { kind: "gave_up"; rearmed: number };
+
 export interface PlaceEntryResult {
   entryOrderId: OrderId;
   /** The id of the persisted `pending` positions row. */
@@ -698,7 +721,9 @@ export class OrderManager {
     // A protective leg's update before its position was promoted (or a stale leg): wait / ignore.
     if (pos.status === "pending" && (intent.role === "S" || intent.role === "T")) return null;
     // R1 review (F2) — a superseded leg / a flatten of a live position executed: its fill counts.
-    if ((pos.status === "open" || pos.status === "pending") && isFillBearing(update)) {
+    if ((pos.status === "open" || pos.status === "pending") && (isFillBearing(update) || (intent.role === "Q" && update.status !== "OPEN"))) {
+      // R3b — a square-off that ends unfilled (rejected / cancelled) is marked done at once, so
+      // the next round may try again.
       return { kind: "exitfill", positionId: pos.id, intentId: intent.id };
     }
     return { kind: "ignore" };
@@ -827,6 +852,11 @@ export class OrderManager {
     if (filled > intent.filledQty) ordersRepo.recordLegFill(this.db, intent.id, filled, update.avgPrice ?? null, this.now());
     if (update.status !== "OPEN") ordersRepo.markDone(this.db, intent.id, this.now(), `exit order ${update.status.toLowerCase()}`);
     if (intent.role === "X") return; // an excess flatten is outside the position's quantity
+    // R3b — our end-of-day square-off: once it has closed everything held, the row is booked 'eod'.
+    if (intent.role === "Q") {
+      this.closeSquaredOff(pos.id, intent.brokerOrderId ?? update.orderId);
+      return;
+    }
     auditRepo.append(this.db, "error", JSON.stringify({ positionId, intentId, role: intent.role, filled }), "P1", "alert:P1:superseded_exit_filled");
     if (pos.status === "open") await this.resizeLegsToHeld(positionsRepo.getById(this.db, positionId)!, null);
   }
@@ -1225,8 +1255,16 @@ export class OrderManager {
     legs: { stop: boolean; target: boolean },
     opts: { book?: readonly BrokerOrder[] } = {},
   ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
-    return this.withLock(positionId, async () => {
-      const pos = positionsRepo.getById(this.db, positionId);
+    return this.withLock(positionId, async () => this.rearmUnlocked(positionsRepo.getById(this.db, positionId), legs, opts));
+  }
+
+  /** `rearm` without taking the position lock (the caller holds it). */
+  private async rearmUnlocked(
+    pos: PositionRecord | null | undefined,
+    legs: { stop: boolean; target: boolean },
+    opts: { book?: readonly BrokerOrder[] } = {},
+  ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
+    {
       const res = { rearmed: 0, flattened: false, held: null as string | null };
       if (!pos || pos.status !== "open" || pos.entryPrice === null) return res;
       // R1 review 2 (C2) — size every new leg from what is still HELD after partial exits.
@@ -1293,7 +1331,7 @@ export class OrderManager {
         }
       }
       return res;
-    });
+    }
   }
 
   /**
@@ -1498,6 +1536,177 @@ export class OrderManager {
   }
 
   /** Flatten a position nobody owns (orphan policy "flatten"): a tagged exit on an 'orphan' row. */
+  // ── Wave 2 R3b — the end-of-day square-off (SquareOffWatchdog drives it) ─────────────
+
+  /**
+   * One square-off round for an OPEN MIS position, under its lock. Earlier square-off orders are
+   * settled first (a working one → nothing new; one that filled while nobody listened is booked).
+   * Otherwise, write-ahead `eod_state='squaring'` (so the supervisor does not re-arm the legs we
+   * are about to cancel), sweep unknown legs, cancel the target, then the stop — each PROVEN gone
+   * (a leg that executed meanwhile is booked as that exit, with its lockout) — and send ONE
+   * policy `flatten` for the HELD quantity as role Q, through sendFollowUp: the exit-capacity guard
+   * applies, so nothing can ever sell more than is held. Bounded: after `maxAttempts` rounds the
+   * stop is re-armed and the caller pages P1.
+   */
+  async squareOffPosition(positionId: number, opts: { maxAttempts: number }): Promise<SquareOffOutcome> {
+    return this.withLock(positionId, async () => {
+      let pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open") return { kind: "closed" };
+      if (pos.product !== "MIS") return { kind: "skipped", why: `product ${pos.product}` };
+      const eod = positionsRepo.getEod(this.db, positionId);
+      if (eod.state === "gave_up") return { kind: "skipped", why: "gave_up" };
+
+      // 1. Earlier square-off orders of this row (another process, an earlier round).
+      const earlier = await this.settleSquareOffs(pos);
+      if (earlier === "closed") return { kind: "closed" };
+      if (earlier === "working") return { kind: "working" };
+      if (earlier === "unresolved") return { kind: "unresolved", reason: "an earlier square-off is unresolved" };
+
+      // 2. Bounded rounds.
+      if (eod.attempts >= opts.maxAttempts) {
+        positionsRepo.setEodState(this.db, positionId, "gave_up");
+        const fresh = positionsRepo.getById(this.db, positionId)!;
+        let rearmed = 0;
+        if (fresh.status === "open" && this.heldQty(fresh) > 0) {
+          // Never leave it naked: re-arm the stop (and target) the round cancelled, through the guard.
+          rearmed = (await this.rearmUnlocked(fresh, { stop: !fresh.slOrderId, target: !fresh.targetOrderId })).rearmed;
+        }
+        return { kind: "gave_up", rearmed };
+      }
+
+      // 3. Write-ahead: from here the row is being squared off.
+      positionsRepo.setEodState(this.db, positionId, "squaring", true);
+
+      // 4. Unknown legs may be live: find and cancel them first (R1's rules), then any other
+      //    working stop / target of ours that is not a current leg.
+      await this.sweepUnknownLegs(pos, ["S", "T"], null);
+      for (const i of ordersRepo.listForPosition(this.db, pos.id)) {
+        if ((i.role !== "S" && i.role !== "T") || i.state !== "placed" || !i.brokerOrderId) continue;
+        if (i.brokerOrderId === pos.slOrderId || i.brokerOrderId === pos.targetOrderId) continue;
+        const gone = await this.cancelProven(i.brokerOrderId, i.role === "S" ? "STOPLOSS" : "NORMAL", pos.mode);
+        if (gone.filledQty !== undefined && gone.filledQty > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, gone.filledQty, gone.avgPrice ?? null, this.now());
+        if (!gone.proven) return { kind: "cancel_unproven", orderId: i.brokerOrderId };
+        ordersRepo.markDone(this.db, i.id, this.now(), "cancelled for the end-of-day square-off (non-current leg)");
+      }
+
+      // 5. The target, then the stop (the stop protects to the last moment).
+      for (const kind of ["target", "stop"] as const) {
+        pos = positionsRepo.getById(this.db, positionId)!;
+        if (pos.status !== "open") return { kind: "closed" };
+        const legId = kind === "stop" ? pos.slOrderId : pos.targetOrderId;
+        if (!legId) continue;
+        const intent = ordersRepo.getByBrokerOrderId(this.db, legId);
+        const gone = await this.cancelProven(legId, kind === "stop" ? "STOPLOSS" : "NORMAL", pos.mode);
+        const legQty = intent?.qty ?? this.heldQty(pos);
+        if (gone.filledQty !== undefined && gone.filledQty >= legQty && gone.avgPrice !== undefined) {
+          // It EXECUTED before the cancel landed: book that exit exactly as its fill would (a stop
+          // keeps its lockout). Nothing else is sent.
+          if (intent && gone.filledQty > intent.filledQty) ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice, this.now());
+          await this.onProtectiveFilled(pos, legId, gone.avgPrice);
+          positionsRepo.setEodState(this.db, positionId, "done");
+          return { kind: "leg_filled", exitReason: kind === "stop" ? "stop_loss" : "target" };
+        }
+        if (intent && gone.filledQty !== undefined && gone.filledQty > intent.filledQty) {
+          ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice ?? null, this.now());
+        }
+        if (!gone.proven) return { kind: "cancel_unproven", orderId: legId };
+        if (intent) ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled for the end-of-day square-off");
+        positionsRepo.clearLeg(this.db, positionId, kind);
+      }
+
+      // 6. Exit exactly what is still HELD (partial exits already closed the rest).
+      pos = positionsRepo.getById(this.db, positionId)!;
+      const held = this.heldQty(pos);
+      if (held <= 0) {
+        this.closeSquaredOff(positionId, null);
+        return { kind: "closed" };
+      }
+      const spec = withInstrument(
+        this.policy.flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+        pos.instrument,
+      );
+      const snap = pos;
+      const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: "eod" }, () => this.resendFlattenCheck(snap), { role: "Q" });
+      if (out.kind === "placed") {
+        ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
+        auditRepo.append(this.db, "order", JSON.stringify({ positionId, qty: held, orderId: out.placed.orderId }), "SQUAREOFF", "squareoff_sent");
+        return { kind: "placed", orderId: out.placed.orderId, qty: held };
+      }
+      if (out.kind === "unresolved") return { kind: "unresolved", reason: `${out.reason}: ${errMsg(out.error)}` };
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, qty: held, message: errMsg(out.error) }), null, "squareoff_failed");
+      return { kind: "failed", message: errMsg(out.error) };
+    });
+  }
+
+  /**
+   * R3b — the supervisor saw a square-off order of `positionId` executed (its push missed): record
+   * the CUMULATIVE fill and book the row 'eod' once nothing is held.
+   */
+  async recordSquareOffFill(positionId: number, intentId: number, filled: number, avgPrice: number | null, terminal: boolean): Promise<void> {
+    await this.withLock(positionId, async () => {
+      const i = ordersRepo.getById(this.db, intentId);
+      if (!i || i.role !== "Q") return;
+      if (filled > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, filled, avgPrice, this.now());
+      if (terminal) ordersRepo.markDone(this.db, i.id, this.now(), "square-off terminal (book)");
+      this.closeSquaredOff(positionId, i.brokerOrderId);
+    });
+  }
+
+  /** R3b — is this row being squared off (the supervisor must not re-arm or deadline-flatten it)? */
+  isSquaringOff(positionId: number): boolean {
+    return positionsRepo.getEod(this.db, positionId).state === "squaring";
+  }
+
+  /**
+   * The row's earlier square-off orders (call under the lock): unknown ones are resolved by tag;
+   * placed ones are read back (a fill nobody pushed is recorded). Returns whether one is still
+   * working, the row got closed, or an outcome is still unknown.
+   */
+  private async settleSquareOffs(pos: PositionRecord): Promise<"none" | "working" | "closed" | "unresolved"> {
+    let working = false;
+    let unresolved = false;
+    for (const i of ordersRepo.listForPosition(this.db, pos.id).filter((x) => x.role === "Q")) {
+      if (i.state === "intent" || i.state === "unknown") {
+        const r = await this.resolveIntent(i.id);
+        if (r.kind === "unresolved") {
+          unresolved = true;
+          continue;
+        }
+      }
+      const now = ordersRepo.getById(this.db, i.id)!;
+      if (now.state !== "placed" || !now.brokerOrderId) continue;
+      const o = await this.readOrder(pos.mode, now.brokerOrderId);
+      if (!o) {
+        working = true; // not visible this read: count it as working (never send a second exit)
+        continue;
+      }
+      const filled = o.status === "complete" ? (o.filledQty ?? now.qty) : (o.filledQty ?? 0);
+      if (filled > now.filledQty) ordersRepo.recordLegFill(this.db, now.id, filled, o.avgPrice ?? null, this.now());
+      if (o.status === "open") working = true;
+      else ordersRepo.markDone(this.db, now.id, this.now(), `square-off ${o.status}`);
+    }
+    if (this.closeSquaredOff(pos.id, null)) return "closed";
+    if (unresolved) return "unresolved";
+    return working ? "working" : "none";
+  }
+
+  /**
+   * Close a squared-off row once nothing is held: exit_reason 'eod' (no lockout), P&L from every
+   * executed exit leg (null + P1 when one of them has no price). Returns true when it closed.
+   */
+  private closeSquaredOff(positionId: number, orderId: OrderId | null): boolean {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open" || this.heldQty(pos) > 0) return false;
+    const priced = ordersRepo.exitFills(this.db, pos.id).reduce((n, f) => n + f.qty, 0);
+    const pnl = priced === ordersRepo.exitedQty(this.db, pos.id) ? this.exitPnl(pos, null) : null;
+    if (pnl === null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
+    const qId = orderId ?? ordersRepo.latestForRole(this.db, pos.id, "Q")?.brokerOrderId ?? null;
+    this.closeOpenRow(pos, "eod", pnl, qId);
+    positionsRepo.setEodState(this.db, positionId, "done");
+    auditRepo.append(this.db, "order", JSON.stringify({ positionId, symbol: pos.symbol, pnl, orderId: qId }), "SQUAREOFF", "squareoff_closed");
+    return true;
+  }
+
   async flattenOrphan(o: { symbol: string; side: PositionSide; qty: number; product: Product; mode: PositionMode; instrument?: InstrumentKey }): Promise<OrderId | null> {
     const id = positionsRepo.insertOrphan(this.db, { ...o, at: this.now() });
     const spec = this.policy.flatten({ symbol: o.symbol, qty: o.qty, product: o.product, positionSide: o.side, mode: o.mode });

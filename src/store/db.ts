@@ -104,6 +104,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "last_entry_time", def: "TEXT NOT NULL DEFAULT '14:55'" },
   { table: "settings", column: "square_off_time", def: "TEXT NOT NULL DEFAULT '15:00'" },
   { table: "settings", column: "fut_square_off_time", def: "TEXT NOT NULL DEFAULT '15:10'" },
+  { table: "positions", column: "eod_state", def: "TEXT" },
+  { table: "positions", column: "eod_attempts", def: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**

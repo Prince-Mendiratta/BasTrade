@@ -55,7 +55,8 @@ import { runWithTrace } from "../observability/traceContext.ts";
 import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
-import { istDate, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
+import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
+import { squareOffWindow } from "./eodTimes.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -396,7 +397,11 @@ export class PositionSupervisor {
 
   private async openRows(s: Snapshot): Promise<void> {
     const settings = settingsRepo.get(this.db);
-    const afterClose = istHHMM(this.now()) >= settings.tradingEnd;
+    const hhmm = istHHMM(this.now());
+    // R3b — a flat MIS row after OUR square-off time (or tradingEnd, if earlier) was squared off
+    // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd).
+    const afterClose = (p: PositionRecord): boolean =>
+      hhmm >= (p.product === "MIS" ? minHHMM(squareOffWindow(p.instrument?.kind === "FUT" ? "FUT" : "EQ", settings).at, settings.tradingEnd) : settings.tradingEnd);
     const ids = this.db
       .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
       .all(s.lane)
@@ -423,6 +428,23 @@ export class PositionSupervisor {
         }
         if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
 
+        // R3b — our end-of-day square-off executed while nobody listened: record it (books 'eod').
+        for (const q of ordersRepo.listForPosition(this.db, id)) {
+          if (q.role !== "Q" || !q.brokerOrderId) continue;
+          const o = s.byId.get(q.brokerOrderId);
+          if (!o) continue;
+          const filled = o.status === "complete" ? (o.filledQty ?? q.qty) : (o.filledQty ?? 0);
+          if (filled > q.filledQty || (o.status !== "open" && q.state === "placed")) {
+            await this.mgr.recordSquareOffFill(id, q.id, filled, o.avgPrice ?? null, o.status !== "open");
+            this.touched.add(id);
+          }
+        }
+        if (positionsRepo.getById(this.db, id)!.status !== "open") {
+          this.report.booked += 1;
+          this.traced(id, { kind: "missed_squareoff_booked" });
+          continue;
+        }
+
         if (s.net === null) {
           this.alertOnce(`positions_unreadable_skip:${s.lane}:${this.today()}`, "P1", "positions_unreadable_skip", { lane: s.lane });
           continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
@@ -441,6 +463,9 @@ export class PositionSupervisor {
         if (attributable >= expected) {
           // R05 — the broker holds it: never close; fit / re-arm whatever protection needs it.
           if (positionsRepo.getFlatSeen(this.db, id)) positionsRepo.setFlatSeen(this.db, id, null);
+          // R3b — being squared off (its legs cancelled on purpose, its exit working or about to be
+          // sent): the watchdog owns it. No re-arm, no naked deadline — it pages its own P1s.
+          if (this.mgr.isSquaringOff(id)) continue;
           if (!this.canAct(s)) {
             // H3 — read-only outside the trading window; a naked hold still re-pages.
             const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");
@@ -533,7 +558,7 @@ export class PositionSupervisor {
           continue;
         }
         const exitPrice = exitTrade ?? this.untrackedExitVwap(s, now);
-        const reason = afterClose ? "eod" : "manual";
+        const reason = afterClose(pos) ? "eod" : "manual";
         // Outside the trading window nothing is sent: a row whose legs are all gone may still be
         // closed (a book entry only); one with working legs waits for the window.
         if (!this.canAct(s) && legsWorking) continue;
@@ -1005,7 +1030,7 @@ export class PositionSupervisor {
     const pos = positionsRepo.getById(this.db, intent.positionId);
     if (!pos || (pos.status !== "pending" && pos.status !== "open")) return false;
     if (intent.state === "intent" || intent.state === "unknown") return true; // being resolved
-    if (intent.role === "F") return true; // H2 — our working exit
+    if (intent.role === "F" || intent.role === "Q") return true; // H2 — our working exit (R3b: the square-off too)
     return [this.entryOrderId(pos.id), pos.slOrderId, pos.targetOrderId].includes(o.orderId);
   }
 
