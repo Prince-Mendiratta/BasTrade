@@ -61,6 +61,48 @@ bun run dev              # http://localhost:8080/health
 bun test                 # unit + integration + e2e (built TDD)
 ```
 
+Every `bun test` run preloads `tests/setup/networkGuard.ts` (registered in `bunfig.toml`). It
+makes `fetch`, the global `WebSocket` and the `ws` client throw `Network blocked in tests: <url>`
+for any of these:
+
+- production (`bastrade.princem.si`, `20.219.30.202`);
+- Angel One (`*.angelone.in`, `*.angelbroking.com`);
+- the VM's local services: :8080, :80 and :443 on any local address, and :3000 and :8787 on any
+  host.
+
+Tests run their own servers on OS-picked loopback ports, which stay allowed. The guard also covers
+`fetch.preconnect`, `node:http`/`node:https` `request`/`get` and `Bun.connect`. What remains uncovered
+is listed in the header of `tests/setup/networkGuard.ts`.
+
+**Always run `bun test` from the repo root.** Bun reads `bunfig.toml` from the current directory
+only. `tests/` and each test directory have their own `bunfig.toml` preloading the guard as a
+backstop, and a test fails if one is missing. Run from anywhere else, no guard is installed.
+
+### TradingView alerts and the emulator
+
+The exact text to paste into the TradingView alert dialog lives in
+`contracts/tv-alert.buy.json` (Condition 3) and `contracts/tv-alert.sell.json` (Condition 4).
+`tests/contract/alertContract.test.ts` checks it against `parseSignal` and `decide()`. The trader's
+setup guide is `docs/specs/tradingview-alert-setup.md`. Note that the Pine script's own built-in
+messages are plain text and are rejected as `invalid_json`.
+
+`scripts/tv-emulate.ts` sends the same alert TradingView would. It checks for a 200 within 3 s,
+prints the `x-trace-id`, and with `--follow` prints the trace timeline:
+
+```bash
+read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET   # or --secret-file; never inline / on argv
+bun scripts/tv-emulate.ts --one --symbol RELIANCE --action BUY --price 1245.25 [--follow]
+bun scripts/tv-emulate.ts --duplicate | --bad-secret | --text-plain   --symbol … --price …
+bun scripts/tv-emulate.ts --csv <List-of-Trades.csv> --symbol KALYANKJIL --speed 60 [--dry-run]
+```
+
+The default target is `http://127.0.0.1:8799/webhook`. The emulator only sends to a target whose
+`/health` reports `service: "bastrade"` and `instance: "dev"` or `"test"`. The server sets
+`instance` from `BASTRADE_INSTANCE`, and an unset value reports `"prod"`. The emulator also refuses
+any address that reaches production: the public host, the static IP, or any local address on
+:8080/:80/:443. It never follows redirects. `--i-know-this-is-prod` overrides the production checks.
+The full options are in the setup guide.
+
 ## Hosting
 
 Runs on **Azure, Central India**, static IP `20.219.30.202` (register it in the SmartAPI portal — order

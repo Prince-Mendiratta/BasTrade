@@ -8,6 +8,7 @@ import {
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
+import { RouteErrorComponent } from "@/components/root-error";
 import { getQueryClient } from "@/lib/query-client";
 import { themeInitScript } from "@/lib/theme";
 import appCss from "@/styles/app.css?url";
@@ -45,6 +46,12 @@ export const Route = createRootRoute({
     ],
   }),
   component: RootComponent,
+  // L5 — if the root itself fails, still render a full document with the error screen.
+  errorComponent: (props) => (
+    <RootDocument>
+      <RouteErrorComponent {...props} />
+    </RootDocument>
+  ),
 });
 
 function RootComponent() {

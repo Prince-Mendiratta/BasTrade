@@ -27,8 +27,78 @@ export function parseHolidays(raw: string | undefined): string[] {
     });
 }
 
+/** Which BasTrade deployment this is; reported on /health so tools can refuse production. */
+export type Instance = "prod" | "dev" | "test";
+
+/**
+ * Parse BASTRADE_INSTANCE. FAIL-SAFE: unset, blank or unknown → "prod", so a deployment that
+ * forgot to set it is always treated as production by test tooling (scripts/tv-emulate.ts).
+ */
+export function instanceFromEnv(raw: string | undefined): Instance {
+  const v = (raw ?? "").trim().toLowerCase();
+  return v === "dev" || v === "test" ? v : "prod";
+}
+
+/** T0b — recorder settings (opt-in). See docs/runbooks/live-canary.md and recorders.ts. */
+export interface RecorderConfig {
+  /** RECORDER_ENABLED=1 turns on the tick recorder AND the raw webhook/order-update recorder. */
+  enabled: boolean;
+  /** Recordings root; daily files go in <dir>/<IST YYYY-MM-DD>/. */
+  dir: string;
+  /** IST weekday window "HH:MM-HH:MM" the tick recorder connects in. */
+  window: string;
+  /** Tick subscription mode for equity + futures: ltp (1), quote (2, +volume), snap (3, +OI). */
+  mode: "ltp" | "quote" | "snap";
+  /** Index-futures underlyings to record (near + next contracts each). */
+  futUnderlyings: string[];
+  /** Contracts per underlying, nearest expiry first. */
+  futContracts: number;
+  /** Extra "exchangeType:token" pairs, comma separated. */
+  extraTokens: string;
+  flushIntervalMs: number;
+  bufferMax: number;
+  /** Raw webhook/order-update files are kept this many days (≥ 1). */
+  rawRetentionDays: number;
+  /** Tick files are kept this many days (≥ 1; default 180 — the root disk is shared with the DB). */
+  tickRetentionDays: number;
+  /** Free-disk floor (GB): below it every recorder stops writing (the trading DB shares the disk). */
+  minFreeGb: number;
+  /** Daily byte cap for webhooks.ndjson. */
+  webhookMaxBytesPerDay: number;
+}
+
+const RECORDER_MODES = new Set(["ltp", "quote", "snap"]);
+
+/** Parse the recorder settings from an env map (pure; tested). */
+export function recorderConfigFromEnv(env: Record<string, string | undefined>): RecorderConfig {
+  const mode = (env.RECORDER_MODE ?? "snap").trim().toLowerCase();
+  const underlyings = (env.RECORDER_FUT_UNDERLYINGS ?? "NIFTY")
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.length > 0);
+  return {
+    enabled: env.RECORDER_ENABLED === "1" || env.RECORDER_ENABLED?.toLowerCase() === "true",
+    dir: env.RECORDER_DIR?.trim() || "./data/recordings",
+    window: env.RECORDER_WINDOW_IST?.trim() || "09:00-15:45",
+    mode: (RECORDER_MODES.has(mode) ? mode : "snap") as RecorderConfig["mode"],
+    futUnderlyings: underlyings,
+    futContracts: numberFromEnv(env.RECORDER_FUT_CONTRACTS, 2, 0),
+    extraTokens: env.RECORDER_EXTRA_TOKENS?.trim() ?? "",
+    flushIntervalMs: numberFromEnv(env.RECORDER_FLUSH_INTERVAL_MS, 1000, 50),
+    bufferMax: numberFromEnv(env.RECORDER_BUFFER_MAX, 50_000, 100),
+    rawRetentionDays: numberFromEnv(env.RECORDING_RETENTION_DAYS, 30, 1),
+    tickRetentionDays: numberFromEnv(env.TICK_RECORDING_RETENTION_DAYS, 180, 1),
+    minFreeGb: numberFromEnv(env.RECORDER_MIN_FREE_GB, 10, 1),
+    webhookMaxBytesPerDay: Math.round(numberFromEnv(env.RECORDER_WEBHOOK_MAX_MB_PER_DAY, 20, 1) * 1024 * 1024),
+  };
+}
+
 export const config = {
+  /** v2 Wave 2 T0 — deployment identity on /health (default "prod"; see instanceFromEnv). */
+  instance: instanceFromEnv(process.env.BASTRADE_INSTANCE),
   port: Number(process.env.PORT ?? 8080),
+  // Bind address. Loopback by default: Caddy is the only public entry point (TLS, routing).
+  host: process.env.BIND_HOST ?? "127.0.0.1",
   dbPath: process.env.DB_PATH ?? "./data/bastrade.db",
   webhookSecret: process.env.WEBHOOK_SECRET ?? "",
   dashboardPassword: process.env.DASHBOARD_PASSWORD ?? "",
@@ -91,4 +161,6 @@ export const config = {
   feedTickSampleEvery: numberFromEnv(process.env.FEED_TICK_SAMPLE_EVERY, 100, 0),
   /** NTP sync/offset check cadence (ms). Default hourly. */
   clockCheckIntervalMs: numberFromEnv(process.env.CLOCK_CHECK_INTERVAL_MS, 3_600_000, 60_000),
+  // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
+  recorder: recorderConfigFromEnv(process.env),
 } as const;

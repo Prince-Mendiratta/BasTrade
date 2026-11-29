@@ -21,6 +21,7 @@ const ACTIVE: CoreActivePosition[] = [
     slPrice: 2871.5,
     targetPrice: 2958.5,
     product: "MIS",
+    side: "LONG",
     openedAt: "2026-06-14T03:55:00.000Z",
   },
 ];
@@ -31,6 +32,7 @@ const CLOSED: CoreClosedPosition[] = [
     symbol: "INFY",
     qty: 5,
     product: "CNC",
+    side: "LONG",
     entryPrice: 1500,
     exitReason: "target",
     pnl: 250,
@@ -42,6 +44,7 @@ const CLOSED: CoreClosedPosition[] = [
     symbol: "TATAMOTORS",
     qty: 8,
     product: "MIS",
+    side: "LONG",
     entryPrice: 980,
     exitReason: "stop_loss",
     pnl: -120,

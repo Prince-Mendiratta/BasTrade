@@ -25,6 +25,11 @@ export interface MetricsSnapshot {
   realized_pnl_today: number;
   /** Gauge: ISO timestamp of the last successful reconcileOnce, or null if never. */
   last_reconcile_at: string | null;
+  /**
+   * T0b — recorder stats (ticks, raw webhook/order-update), present only when a recorder is
+   * registered (RECORDER_ENABLED). Each value is that recorder's stats() at snapshot time.
+   */
+  recorders?: Record<string, unknown>;
 }
 
 export class Metrics {
@@ -36,6 +41,7 @@ export class Metrics {
   private openPositions = 0;
   private realizedPnl = 0;
   private lastReconcileAt: string | null = null;
+  private readonly recorders = new Map<string, () => unknown>();
 
   constructor(now: Date = new Date()) {
     this.bootAt = now.toISOString();
@@ -63,10 +69,17 @@ export class Metrics {
     this.lastReconcileAt = at.toISOString();
   }
 
+  /** T0b — expose a recorder's live stats under `recorders.<name>` in every snapshot. */
+  registerRecorder(name: string, stats: () => unknown): void {
+    this.recorders.set(name, stats);
+  }
+
   snapshot(): MetricsSnapshot {
     const byReason: Record<string, number> = {};
     for (const [k, v] of this.byReason) byReason[k] = v;
+    const recorders = this.recorderStats();
     return {
+      ...(recorders ? { recorders } : {}),
       boot_at: this.bootAt,
       webhooks_total: this.webhooks,
       webhooks_by_reason: byReason,
@@ -76,6 +89,19 @@ export class Metrics {
       realized_pnl_today: this.realizedPnl,
       last_reconcile_at: this.lastReconcileAt,
     };
+  }
+
+  private recorderStats(): Record<string, unknown> | undefined {
+    if (this.recorders.size === 0) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const [name, fn] of this.recorders) {
+      try {
+        out[name] = fn();
+      } catch (e) {
+        out[name] = { error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+    return out;
   }
 }
 

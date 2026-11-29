@@ -52,7 +52,7 @@ import {
 } from "./auth.ts";
 import { handleDashboardApi } from "./dashboard.ts";
 import { serveStatic } from "./static.ts";
-import { config } from "../config.ts";
+import { config, type Instance } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { getTracer, TraceRecorder, type Trace } from "../observability/trace.ts";
@@ -124,6 +124,11 @@ export interface AppDeps {
    * (`live_blocked_echo_unverified`, P1 once a day). Omitted → no gate.
    */
   ordertagEcho?: { required: boolean; verified: boolean };
+  /**
+   * v2 Wave 2 T0 — deployment identity reported on /health (`instance`). Defaults to
+   * config.instance (BASTRADE_INSTANCE, fail-safe "prod"). Test tooling refuses "prod".
+   */
+  instance?: Instance;
 }
 
 export interface App {
@@ -192,7 +197,7 @@ function normaliseAction(raw: unknown): unknown {
 }
 
 /** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
-function parseSignal(body: unknown, strategyId: string | null): Signal {
+export function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
   return {
     secret: typeof b.secret === "string" ? b.secret : "",
@@ -310,6 +315,7 @@ export function createApp(deps: AppDeps): App {
     sessionSecret: config.sessionSecret,
   };
   const tracer = deps.tracer ?? getTracer();
+  const instance: Instance = deps.instance ?? config.instance;
   const orderManager = new OrderManager(broker, db, now, undefined, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
   });
@@ -654,7 +660,7 @@ export function createApp(deps: AppDeps): App {
 
     // ── Public routes (no cookie): /health and the webhook (own shared secret) ──
     if (pathname === "/health") {
-      return Response.json({ ok: true, service: "bastrade", ts: Date.now() });
+      return Response.json({ ok: true, service: "bastrade", instance, ts: Date.now() });
     }
 
     if (pathname === "/webhook" && req.method === "POST") {

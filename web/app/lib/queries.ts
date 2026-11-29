@@ -19,6 +19,10 @@ import {
   getSettings,
   getSystemReport,
   getStrategyReport,
+  getRecentTraces,
+  getTrace,
+  getLatencyMetrics,
+  getCoreHealth,
 } from "@/server/core-fns";
 import type { ReportFilters } from "@/server/core-data";
 
@@ -122,4 +126,64 @@ export function useSystemReport(filters: ReportFilters) {
 
 export function useStrategyReport(filters: ReportFilters) {
   return useQuery(strategyReportQueryOptions(filters));
+}
+
+// ── latency / traces (v2 Batch D) ────────────────────────────────────────────
+/** New alerts land every few seconds at most; 10 s keeps the list current. */
+const TRACES_REFETCH_MS = 10_000;
+/** Percentiles over hours/days move slowly. */
+const METRICS_REFETCH_MS = 30_000;
+
+export function recentTracesQueryOptions(limit = 50) {
+  return queryOptions({
+    queryKey: ["traces", "recent", limit] as const,
+    queryFn: () => getRecentTraces({ data: { limit } }),
+    staleTime: LIVE_STALE_MS,
+    refetchInterval: TRACES_REFETCH_MS,
+  });
+}
+
+/** One alert's timeline. Idle until an id is chosen. */
+export function traceQueryOptions(traceId: string | null) {
+  return queryOptions({
+    queryKey: ["traces", "one", traceId] as const,
+    queryFn: () => getTrace({ data: { id: traceId ?? "" } }),
+    enabled: traceId !== null && traceId.length > 0,
+    // Fills / exits keep appending to a trace; refresh it while it's open.
+    staleTime: LIVE_STALE_MS,
+    refetchInterval: TRACES_REFETCH_MS,
+  });
+}
+
+export function latencyMetricsQueryOptions(windowSec: number) {
+  return queryOptions({
+    queryKey: ["metrics", "latency", windowSec] as const,
+    queryFn: () => getLatencyMetrics({ data: { windowSec } }),
+    staleTime: 10_000,
+    refetchInterval: METRICS_REFETCH_MS,
+  });
+}
+
+export function coreHealthQueryOptions() {
+  return queryOptions({
+    queryKey: ["health"] as const,
+    queryFn: () => getCoreHealth(),
+    staleTime: 60_000,
+  });
+}
+
+export function useRecentTraces(limit = 50) {
+  return useQuery(recentTracesQueryOptions(limit));
+}
+
+export function useTrace(traceId: string | null) {
+  return useQuery(traceQueryOptions(traceId));
+}
+
+export function useLatencyMetrics(windowSec: number) {
+  return useQuery(latencyMetricsQueryOptions(windowSec));
+}
+
+export function useCoreHealth() {
+  return useQuery(coreHealthQueryOptions());
 }

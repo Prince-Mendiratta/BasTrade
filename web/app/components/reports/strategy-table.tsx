@@ -1,4 +1,4 @@
-// The Strategy report table: one row per (symbol × strategy × mode) group, with
+// The Strategy report table: one row per (symbol × strategy × mode × side) group, with
 // trades, win-rate, gross/net P&L, and max drawdown — plus a CSV download button.
 // Presentational: takes the rows and a download callback. 1:1 with the core's
 // StrategySummaryRow (src/store/repositories.ts).
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { SideBadge } from "@/components/side-badge";
 import {
   Empty,
   EmptyDescription,
@@ -103,6 +104,7 @@ export function StrategyTable({
                   <TableHead>Symbol</TableHead>
                   <TableHead>Strategy</TableHead>
                   <TableHead>Mode</TableHead>
+                  <TableHead>Side</TableHead>
                   <TableHead className="text-right">Trades</TableHead>
                   <TableHead className="text-right">Win-rate</TableHead>
                   <TableHead className="text-right">Gross P&amp;L</TableHead>
@@ -112,7 +114,7 @@ export function StrategyTable({
               </TableHeader>
               <TableBody>
                 {rows.map((r) => (
-                  <TableRow key={`${r.symbol}|${r.strategyId ?? "default"}|${r.mode}`}>
+                  <TableRow key={`${r.symbol}|${r.strategyId ?? "default"}|${r.mode}|${r.side}`}>
                     <TableCell className="font-medium">{r.symbol}</TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {r.strategyId ?? "default"}
@@ -127,6 +129,9 @@ export function StrategyTable({
                       >
                         {r.mode}
                       </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <SideBadge side={r.side} />
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       {formatNumber(r.trades)}
@@ -146,7 +151,7 @@ export function StrategyTable({
               </TableBody>
               <TableFooter>
                 <TableRow>
-                  <TableCell colSpan={3} className="font-medium">
+                  <TableCell colSpan={4} className="font-medium">
                     Total
                   </TableCell>
                   <TableCell className="text-right tabular-nums">

@@ -37,14 +37,15 @@ function tone(n: number): PnlTone {
   return n > 0 ? "profit" : "loss";
 }
 
-/** "RELIANCE · ema-cross · live"; the null-strategy bucket renders as "default". */
+/** "RELIANCE · ema-cross · live · long"; the null-strategy bucket renders as "default". */
 export function groupLabel(r: CoreStrategyRow): string {
-  return `${r.symbol} · ${r.strategyId ?? "default"} · ${r.mode}`;
+  return `${r.symbol} · ${r.strategyId ?? "default"} · ${r.mode} · ${r.side === "SHORT" ? "short" : "long"}`;
 }
 
-/** "RELIANCE·ema-cross" — compact, for an x-axis tick. */
+/** "RELIANCE·ema-cross" (long) / "RELIANCE·ema-cross·short" — compact, for an x-axis tick. */
 export function groupShort(r: CoreStrategyRow): string {
-  return `${r.symbol}·${r.strategyId ?? "default"}`;
+  const base = `${r.symbol}·${r.strategyId ?? "default"}`;
+  return r.side === "SHORT" ? `${base}·short` : base;
 }
 
 /** Net P&L per group (signed), with a tone flag for colour. */

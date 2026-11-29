@@ -76,3 +76,79 @@ export function parseLtpTick(buf: Buffer): LtpTick | null {
     sequenceNumber: raw.sequence_number,
   };
 }
+
+// ── T0b: mode-aware parser for the tick RECORDER (never used by the trading feed) ─────────
+//
+// The trading LtpFeed keeps using parseLtpTick above, unchanged. The recorder subscribes in
+// Quote / SnapQuote mode too and must know each frame's exchange, so it uses this parser.
+// Offsets follow the official SDKs (smartWebSocketV2): LTP is an int64 at 43 (51-byte frame);
+// a 47-byte frame (int32 LTP — the shape our feed tests build) is accepted as well, because
+// little-endian int32 and int64 agree on the low bytes for any real price.
+
+/** Subscription modes (SmartAPI WebSocket 2.0). Depth (4) has a different layout: unsupported. */
+export const MODE_QUOTE = 2;
+export const MODE_SNAP_QUOTE = 3;
+
+const QUOTE_FRAME_BYTES = 123;
+const SNAP_OI_END = 139;
+
+export interface MarketTick {
+  /** 1 LTP, 2 Quote, 3 SnapQuote. */
+  mode: number;
+  /** 1 nse_cm, 2 nse_fo, 3 bse_cm, 4 bse_fo, 5 mcx_fo, ... */
+  exchangeType: number;
+  token: string;
+  sequenceNumber: number;
+  /** Exchange timestamp, ms. */
+  exchangeTimestamp: number;
+  /** Last traded price, rupees. */
+  ltp: number;
+  /** Quote / SnapQuote only. */
+  lastTradedQty?: number;
+  /** Average traded price, rupees. Quote / SnapQuote only. */
+  avgTradedPrice?: number;
+  /** Volume traded today. Quote / SnapQuote only. */
+  volume?: number;
+  /** Open interest. SnapQuote only. */
+  openInterest?: number;
+}
+
+/** Stream key — tokens are unique only WITHIN an exchange, so always key by both. */
+export function instrumentKey(exchangeType: number, token: string): string {
+  return `${exchangeType}:${token}`;
+}
+
+function readToken(buf: Buffer): string {
+  let end = 2;
+  while (end < 27 && buf[end] !== 0) end += 1;
+  return buf.toString("ascii", 2, end);
+}
+
+/**
+ * Parse any LTP / Quote / SnapQuote frame, keeping the exchange type. Returns null for frames
+ * too short to carry an LTP and for unsupported modes. Quote fields are filled only when the
+ * frame is long enough to carry them (a truncated frame yields the base fields).
+ */
+export function parseMarketTick(buf: Buffer): MarketTick | null {
+  if (buf.length < LTP_FRAME_BYTES) return null;
+  const mode = buf.readInt8(0);
+  if (mode !== MODE_LTP && mode !== MODE_QUOTE && mode !== MODE_SNAP_QUOTE) return null;
+  const ltpPaise = buf.length >= 51 ? Number(buf.readBigInt64LE(43)) : buf.readInt32LE(43);
+  const tick: MarketTick = {
+    mode,
+    exchangeType: buf.readInt8(1),
+    token: readToken(buf),
+    sequenceNumber: Number(buf.readBigInt64LE(27)),
+    exchangeTimestamp: Number(buf.readBigInt64LE(35)),
+    ltp: ltpPaise / 100,
+  };
+  if (mode !== MODE_LTP && buf.length >= QUOTE_FRAME_BYTES) {
+    tick.lastTradedQty = Number(buf.readBigInt64LE(51));
+    tick.avgTradedPrice = Number(buf.readBigInt64LE(59)) / 100;
+    tick.volume = Number(buf.readBigInt64LE(67));
+  }
+  if (mode === MODE_SNAP_QUOTE && buf.length >= SNAP_OI_END) {
+    tick.openInterest = Number(buf.readBigInt64LE(131));
+  }
+  return tick;
+}

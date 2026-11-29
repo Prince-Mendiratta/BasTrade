@@ -4,12 +4,14 @@ import { toast } from "sonner";
 import { SymbolsTable } from "@/components/symbols/symbols-table";
 import { SymbolEditDialog } from "@/components/symbols/symbol-edit-dialog";
 import { ModeChangeModal } from "@/components/symbols/mode-change-modal";
+import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, TableSkeleton } from "@/components/screen-state";
 import { useSymbols } from "@/lib/queries";
 import {
   useToggleSymbolEnabled,
   useSaveSymbol,
   useChangeSymbolMode,
+  useChangeSymbolSides,
 } from "@/lib/mutations";
 import { CoreClientError } from "@/lib/core-client-error";
 import type { CoreSymbol } from "@/server/core-data";
@@ -19,8 +21,28 @@ export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
 });
 
+/** The core's 400 when short is on and the product is (or would become) CNC. */
+const SHORT_NEEDS_MIS_RE = /allowShort requires product MIS/i;
+
+/** Short is on AND possible (MIS) — the symbol can open real shorts once live. */
+function shortsEffective(s: CoreSymbol | undefined): boolean {
+  return s !== undefined && s.allowShort && s.product === "MIS";
+}
+
 /** Turn any thrown mutation error into the message the operator should see. */
-function errorMessage(err: unknown, fallback: string): string {
+function errorMessage(
+  err: unknown,
+  fallback: string,
+  context: "edit" | "sides" | "other" = "other",
+): string {
+  if (err instanceof CoreClientError) {
+    const raw = (err.body as { error?: string } | undefined)?.error ?? err.message;
+    if (SHORT_NEEDS_MIS_RE.test(raw)) {
+      return context === "edit"
+        ? "Turn Short off first — shorts are intraday (MIS) only."
+        : "Shorts are intraday (MIS) only — change this symbol's product to MIS first.";
+    }
+  }
   // The core's open-position mode-flip block (409 { reason: "open_position" }).
   if (err instanceof CoreClientError) {
     const body = err.body as { reason?: string; error?: string } | undefined;
@@ -38,6 +60,10 @@ function SymbolsPage() {
   const toggle = useToggleSymbolEnabled();
   const save = useSaveSymbol();
   const changeMode = useChangeSymbolMode();
+  const changeSides = useChangeSymbolSides();
+
+  // Turning shorts ON for a LIVE symbol asks first (real money, new behaviour).
+  const [confirmShort, setConfirmShort] = useState<string | null>(null);
 
   // Edit-dialog state.
   const [editing, setEditing] = useState<CoreSymbol | null>(null);
@@ -65,6 +91,37 @@ function SymbolsPage() {
     );
   }
 
+  function saveSides(symbol: string, sides: { allowLong?: boolean; allowShort?: boolean }) {
+    const [which, on] =
+      sides.allowShort !== undefined
+        ? (["short", sides.allowShort] as const)
+        : (["long", sides.allowLong === true] as const);
+    changeSides.mutate(
+      { symbol, ...sides },
+      {
+        onSuccess: () => {
+          toast.success(`${symbol}: ${which} entries ${on ? "on" : "off"}.`);
+          setConfirmShort(null);
+        },
+        onError: (e) => {
+          toast.error(errorMessage(e, "Could not change the sides.", "sides"));
+          setConfirmShort(null);
+        },
+      },
+    );
+  }
+
+  function handleChangeSides(
+    symbol: CoreSymbol,
+    sides: { allowLong?: boolean; allowShort?: boolean },
+  ) {
+    if (sides.allowShort === true && !symbol.paperMode) {
+      setConfirmShort(symbol.symbol);
+      return;
+    }
+    saveSides(symbol.symbol, sides);
+  }
+
   function handleEdit(symbol: CoreSymbol) {
     setEditError(null);
     setEditing(symbol);
@@ -77,7 +134,7 @@ function SymbolsPage() {
         toast.success(`${cfg.symbol} updated.`);
         setEditing(null);
       },
-      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.")),
+      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit")),
     });
   }
 
@@ -109,7 +166,14 @@ function SymbolsPage() {
           onToggleEnabled={handleToggle}
           onEdit={handleEdit}
           onChangeMode={handleRequestMode}
-          busySymbol={toggle.isPending ? toggle.variables?.symbol : null}
+          onChangeSides={handleChangeSides}
+          busySymbol={
+            toggle.isPending
+              ? toggle.variables?.symbol
+              : changeSides.isPending
+                ? changeSides.variables?.symbol
+                : null
+          }
         />
       ) : (
         <TableSkeleton rows={5} />
@@ -131,11 +195,32 @@ function SymbolsPage() {
         />
       ) : null}
 
+      {confirmShort ? (
+        <ConfirmModal
+          open
+          title={`Allow shorts on ${confirmShort}?`}
+          message={
+            <>
+              {confirmShort} trades real money. From the next alert, a SELL signal will open a
+              short (intraday only — bought back by the square-off). Its stop-loss sits above the
+              entry and its target below.
+            </>
+          }
+          confirmLabel="Allow shorts"
+          pending={changeSides.isPending}
+          onConfirm={() => saveSides(confirmShort, { allowShort: true })}
+          onOpenChange={(open) => {
+            if (!open) setConfirmShort(null);
+          }}
+        />
+      ) : null}
+
       {pendingMode ? (
         <ModeChangeModal
           open={pendingMode !== null}
           symbol={pendingMode.symbol}
           targetMode={pendingMode.mode}
+          shortsOn={shortsEffective(symbols.data?.find((x) => x.symbol === pendingMode.symbol))}
           pending={changeMode.isPending}
           error={modeError}
           onConfirm={handleConfirmMode}

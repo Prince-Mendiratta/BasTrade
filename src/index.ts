@@ -24,14 +24,33 @@ import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.t
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
 import { startObservabilityMaintenance } from "./observability/maintenance.ts";
+import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContracts.ts";
+import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
 
+// T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
+// dropped as soon as the resolver is built.
+let futuresRows: FuturesMasterRow[] = [];
 const resolver = await loadInstrumentResolver({
   url: config.angel.instrumentMasterUrl,
   cachePath: config.angel.instrumentMasterCachePath,
+  ...(config.recorder.enabled
+    ? {
+        onRows: (rows) => {
+          futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
+        },
+      }
+    : {}),
 });
+
+// T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
+const rawRecorder = createRawRecorder(
+  config.recorder,
+  () => [config.webhookSecret],
+  () => config.webhookSecret,
+);
 
 const wired = wireApp({
   dbPath: config.dbPath,
@@ -54,6 +73,20 @@ const wired = wireApp({
     maxBuffer: config.traceBufferMax,
     feedTickSampleEvery: config.feedTickSampleEvery,
   },
+  ...(rawRecorder ? { rawRecorder } : {}),
+});
+
+// T0b — the tick recorder opens its OWN market-data socket (never the trading feed's), only on
+// weekdays inside RECORDER_WINDOW_IST and only once today's session exists.
+const recorders = startRecorders({
+  cfg: config.recorder,
+  db: wired.db,
+  apiKey: config.angel.apiKey,
+  clientCode: config.angel.clientCode,
+  wsUrl: config.angel.wsUrl,
+  resolver,
+  futuresRows: () => futuresRows,
+  raw: rawRecorder,
 });
 
 // v2 Batch A — clock health (boot + hourly) and trace retention (boot + daily). Fire-and-
@@ -127,9 +160,10 @@ if (poller) {
 
 const server = Bun.serve({
   port: config.port,
+  hostname: config.host,
   fetch: wired.app.fetch,
 });
-log.info("boot_listening", { port: server.port });
+log.info("boot_listening", { host: config.host, port: server.port });
 
 // Periodic reconciler — long-tail safety net for silent drifts (broker-side cancels,
 // RMS auto-square-off, missed push messages). Interval env-overridable via
@@ -157,6 +191,14 @@ wired.setReconnectHandler(() => reconcilerLoop.kick());
 // Graceful-ish shutdown: stop the order-update client + reconciler loop, then exit.
 // Bun.serve auto-cleans.
 function shutdown(): void {
+  // T0b — best-effort final flush of the recorders; never delays exit by more than ~1 s.
+  if (recorders) {
+    void Promise.race([recorders.stop(), new Promise((r) => setTimeout(r, 1000))]).finally(finishShutdown);
+    return;
+  }
+  finishShutdown();
+}
+function finishShutdown(): void {
   poller?.stop();
   wired.shutdownOrderUpdates();
   reconcilerLoop.stop();

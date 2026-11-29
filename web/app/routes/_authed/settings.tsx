@@ -4,7 +4,8 @@ import { toast } from "sonner";
 import { SettingsView } from "@/components/settings/settings-view";
 import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
-import { useSettings } from "@/lib/queries";
+import { useSettings, useSymbols } from "@/lib/queries";
+import { shortsLiveLine } from "@/components/symbols/mode-change-modal";
 import { useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
 import type { SettingsPatchInput } from "@/server/core-mutations";
 
@@ -18,6 +19,11 @@ function msg(err: unknown, fallback: string): string {
 
 function SettingsPage() {
   const settings = useSettings();
+  // M2 — going live globally must name the symbols that would short with real money.
+  const symbols = useSymbols();
+  const liveShorts = (symbols.data ?? [])
+    .filter((s) => !s.paperMode && s.allowShort && s.product === "MIS")
+    .map((s) => s.symbol);
 
   const saveSettings = useSaveSettings();
   const toggleKill = useToggleKillSwitch();
@@ -130,7 +136,17 @@ function SettingsPage() {
         }
         message={
           confirm?.kind === "globalPaper"
-            ? "Turning global paper mode OFF arms LIVE trading. Any symbol not flagged paper will route the next entry signal to your REAL broker account."
+            ? (
+                <>
+                  Turning global paper mode OFF arms LIVE trading. Any symbol not flagged paper will
+                  route the next entry signal to your REAL broker account.
+                  {liveShorts.length > 0 ? (
+                    <span className="mt-2 block font-medium text-foreground">
+                      {shortsLiveLine(liveShorts)}
+                    </span>
+                  ) : null}
+                </>
+              )
             : "Disarming the kill switch blocks all new entries until it is re-armed. Open positions are unaffected."
         }
         confirmLabel={confirm?.kind === "globalPaper" ? "Go live" : "Disarm"}

@@ -10,6 +10,7 @@ import { render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { CoreStrategyRow, CoreSystemReport, CoreSymbol } from "@/server/core-data";
+import { summariseBySide } from "@/server/core-data";
 
 const useSymbols = vi.fn();
 const useStrategyReport = vi.fn();
@@ -46,6 +47,8 @@ const SYMBOLS: CoreSymbol[] = [
     bandUpperPct: 5,
     paperMode: false,
     paperSlippageTicks: 1,
+    allowLong: true,
+    allowShort: false,
   },
 ];
 
@@ -54,6 +57,7 @@ const STRATEGY_ROWS: CoreStrategyRow[] = [
     symbol: "RELIANCE",
     strategyId: "ema-cross",
     mode: "live",
+    side: "LONG",
     trades: 10,
     wins: 6,
     losses: 4,
@@ -95,7 +99,10 @@ beforeEach(() => {
   // async download from a prior test can't bleed its downloadCsv call forward.
   vi.clearAllMocks();
   useSymbols.mockReturnValue({ data: SYMBOLS });
-  useStrategyReport.mockReturnValue({ data: STRATEGY_ROWS, isError: false });
+  useStrategyReport.mockReturnValue({
+    data: { rows: STRATEGY_ROWS, bySide: summariseBySide(STRATEGY_ROWS) },
+    isError: false,
+  });
   useSystemReport.mockReturnValue({ data: SYSTEM_REPORT, isError: false });
   getReportCsv.mockResolvedValue("metric,value\r\n");
 });
@@ -148,5 +155,23 @@ describe("ReportsPage", () => {
     expect(screen.getByText(/could not export the csv/i)).toBeInTheDocument();
     // The download itself never happened.
     expect(downloadCsv).not.toHaveBeenCalled();
+  });
+
+  it("shows the Long / Short / All split above the strategy table", () => {
+    renderPage();
+    expect(screen.getByRole("group", { name: /long trades/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /short trades/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /all trades/i })).toBeInTheDocument();
+  });
+
+  it("a Side filter re-fetches and is carried into the CSV export", async () => {
+    renderPage();
+    await userEvent.click(screen.getByRole("radio", { name: /^short$/i }));
+    expect(useStrategyReport).toHaveBeenCalledWith({ side: "SHORT" });
+    await userEvent.click(screen.getByRole("button", { name: /csv/i }));
+    expect(getReportCsv).toHaveBeenCalledWith({
+      data: { kind: "strategy", filters: { side: "SHORT" } },
+    });
+    await waitFor(() => expect(downloadCsv).toHaveBeenCalled());
   });
 });

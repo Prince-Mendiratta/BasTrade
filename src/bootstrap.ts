@@ -32,7 +32,8 @@ import type { InstrumentResolver } from "./broker/instruments.ts";
 import type { LtpSource, TickHandler, TickSource } from "./broker/types.ts";
 import type { AngelSession } from "./store/repositories.ts";
 import { angelSessionRepo } from "./store/repositories.ts";
-import { TraceRecorder } from "./observability/trace.ts";
+import { TraceRecorder, nowUs } from "./observability/trace.ts";
+import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -85,6 +86,12 @@ export interface WireConfig {
     maxBuffer?: number;
     feedTickSampleEvery?: number;
   };
+  /**
+   * T0b — optional redacted raw recorder (RECORDER_ENABLED). When set, POST /webhook bodies and
+   * every raw WSOrderUpdates message are recorded (buffer push only; written off the hot path),
+   * with the session tokens, API key, client code and webhook secret scrubbed.
+   */
+  rawRecorder?: RawRecorder;
 }
 
 export interface WiredApp {
@@ -176,6 +183,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     tokens: () => angelSessionRepo.get(db) ?? null,
   });
   tracer.start();
+  /** T0b — optional raw webhook/order-update recorder (see WireConfig.rawRecorder). */
+  const rawRecorder = cfg.rawRecorder;
 
   // SmartApiRest: jwt is read from the persisted session row on every call (lazy). Before
   // POST /api/session it returns "" — every authed call then fails with a typed BrokerError,
@@ -292,6 +301,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
       feedToken: session.feedToken,
       ...(cfg.orderUpdates.url !== undefined ? { url: cfg.orderUpdates.url } : {}),
       onReconnect: () => reconnectHandler(),
+      // T0b — tap raw messages for the recorder (a buffer push; the update path is unchanged).
+      ...(rawRecorder
+        ? {
+            onEvent: (e: { type: string; raw?: string }) => {
+              if (e.type === "message" && e.raw !== undefined) rawRecorder.recordOrderUpdate(e.raw, nowUs());
+            },
+          }
+        : {}),
     });
     await client.start();
     activeOrderUpdates = client;
@@ -311,7 +328,27 @@ export function wireApp(cfg: WireConfig): WiredApp {
   const pushClientEnabled =
     cfg.orderUpdates !== undefined && cfg.orderUpdates.useOrderPoller !== true;
 
-  const app = createApp({
+  // T0b — the raw recorder scrubs these values (read at flush time, off the hot path).
+  rawRecorder?.addSecrets(() => {
+    const session = angelSessionRepo.get(db);
+    let webhookSecret: string | undefined;
+    try {
+      webhookSecret = settingsRepo.get(db).webhookSecret;
+    } catch {
+      webhookSecret = undefined;
+    }
+    return [session?.jwtToken, session?.feedToken, cfg.angel.apiKey, cfg.angel.clientCode, cfg.angel.mpin, webhookSecret];
+  });
+  // T0b review R3 — webhook bodies are stored only when they carry the configured secret.
+  rawRecorder?.addWebhookSecret(() => {
+    try {
+      return settingsRepo.get(db).webhookSecret;
+    } catch {
+      return null;
+    }
+  });
+
+  const coreApp = createApp({
     // createApp consumes a Broker port; the RoutingBroker satisfies it (per-symbol
     // dispatch is transparent to webhook + OrderManager).
     broker,
@@ -336,6 +373,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // a restart. Only wired when the poller fallback is NOT active.
     ...(pushClientEnabled ? { startOrderUpdates } : {}),
   });
+  const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
 
   return {
     app,

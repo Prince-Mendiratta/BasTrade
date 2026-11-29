@@ -33,6 +33,11 @@ import { cn } from "@/lib/utils";
 export const CROSS_LANE_LOCKOUT_NOTE =
   "Any stop-loss lockouts for this symbol from earlier today continue to apply across both modes for the rest of today.";
 
+/** M2 — the shorts warning shown before any real-money switch. */
+export function shortsLiveLine(symbols: readonly string[]): string {
+  return `Shorts are ON for ${symbols.join(", ")}: SELL alerts will open intraday shorts with real money.`;
+}
+
 export function ModeChangeModal({
   open,
   symbol,
@@ -41,10 +46,13 @@ export function ModeChangeModal({
   error,
   onConfirm,
   onOpenChange,
+  shortsOn = false,
 }: {
   open: boolean;
   symbol: string;
   targetMode: "paper" | "live";
+  /** The symbol's Short switch is on (MIS) — going live means real-money shorts. */
+  shortsOn?: boolean;
   pending: boolean;
   error: string | null;
   onConfirm: () => void;
@@ -75,6 +83,12 @@ export function ModeChangeModal({
             )}
           </AlertDialogDescription>
         </AlertDialogHeader>
+
+        {isLive && shortsOn ? (
+          <p className="rounded-md border border-loss/40 bg-loss/5 p-3 text-sm font-medium text-foreground">
+            {shortsLiveLine([symbol])}
+          </p>
+        ) : null}
 
         {/* The cross-lane lockout note — preserved verbatim, always shown. */}
         <p className="rounded-md border border-dashed bg-muted/40 p-3 text-xs text-muted-foreground">

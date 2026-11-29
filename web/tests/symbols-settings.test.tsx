@@ -28,6 +28,8 @@ const SYMBOLS: CoreSymbol[] = [
     bandUpperPct: 5,
     paperMode: true,
     paperSlippageTicks: 1,
+    allowLong: true,
+    allowShort: false,
   },
   {
     symbol: "INFY",
@@ -40,6 +42,8 @@ const SYMBOLS: CoreSymbol[] = [
     bandUpperPct: 6,
     paperMode: false,
     paperSlippageTicks: 2,
+    allowLong: true,
+    allowShort: false,
   },
 ];
 
