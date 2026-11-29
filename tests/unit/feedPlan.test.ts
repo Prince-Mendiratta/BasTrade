@@ -37,7 +37,7 @@ describe("F3 feed plan", () => {
   it("bandRef spot adds the NSE index (exchangeType 1); an underlying with no known index token is a problem, not a guess", () => {
     const p = planFeedSubscriptions({ equities: [], futures: [{ symbol: "NIFTY", underlying: "NIFTY", bandRef: "spot" }, { symbol: "FIN1!", underlying: "FINNIFTY", bandRef: "spot" }], held: [], today, resolver });
     expect(p.subscriptions).toContainEqual({ symbol: "NSE:99926000", token: "99926000", exchangeType: 1 });
-    expect(p.problems.join("\n")).toMatch(/FINNIFTY.*index token/);
+    expect(p.problems.join("\n")).toMatch(/index token known for FINNIFTY/);
   });
 
   it("inside the roll window the active contract is the NEXT month; chart_contract keeps the near one (what NIFTY1! shows)", () => {

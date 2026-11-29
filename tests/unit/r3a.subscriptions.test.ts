@@ -42,7 +42,9 @@ describe("feedSubscriptions (M2)", () => {
     positionsRepo.insertPending(db, { symbol: "TCS", qty: 1, product: "MIS", entryOrderId: "E3", slPct: 1, targetPct: 2 });
     expect(feedSubscriptions(db, RESOLVER)).toEqual([
       { symbol: "RELIANCE", token: "2885", exchangeType: 1 },
-      { symbol: "NIFTY", token: "2885", exchangeType: 2 },
+      // F3 — a futures contract is labelled by its instrument key (one alert symbol maps to several
+      // contracts: active, next, held after a roll); equity rows keep their symbol label.
+      { symbol: "NFO:2885", token: "2885", exchangeType: 2 },
       { symbol: "TCS", token: "11536", exchangeType: 1 },
     ]);
   });

@@ -43,7 +43,8 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
-import { nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { istDate as istDateOf, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -662,6 +663,7 @@ export function enabledSubscriptions(
 ): readonly FeedSubscription[] {
   const out: FeedSubscription[] = [];
   for (const cfg of symbolsRepo.listEnabled(db)) {
+    if (cfg.kind === "FUT") continue; // F3 — a futures symbol is planned by feedSubscriptions
     try {
       const inst = resolver.resolve(cfg.symbol);
       out.push({ symbol: cfg.symbol, token: inst.symboltoken });
@@ -672,43 +674,53 @@ export function enabledSubscriptions(
   return out;
 }
 
-/** SmartAPI WebSocket exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm). */
-const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3 };
-
 /**
  * R3a review M2 — what the trading LTP feed subscribes: every enabled symbol, PLUS every symbol with
  * an open or pending position (by the position's stored contract — token + exchange — or, for a
  * pre-F1 row with no snapshot, by resolving its symbol). Disabling a symbol must not drop the price
  * of a position it still holds (paper SL / target / EOD fills, the supervisor's orphan-protect).
  * Deduplicated by exchangeType:token, enabled symbols first.
+ *
+ * Wave 2 F3 — futures (src/broker/feedPlan.ts): an enabled FUT symbol subscribes its active and next
+ * contracts and its band reference; a held NFO contract is subscribed by its snapshot. Those carry
+ * the key label "NFO:<token>" (or "NSE:<index token>"); equity labels are unchanged. FUT symbol
+ * configs come from the store once it persists `kind` (F4) — until then only held contracts appear.
  */
-export function feedSubscriptions(db: Database, resolver: InstrumentResolver): readonly FeedSubscription[] {
-  const out: FeedSubscription[] = [];
-  const seen = new Set<string>();
-  const add = (s: FeedSubscription): void => {
-    const key = `${s.exchangeType ?? 1}:${s.token}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(s);
-  };
-  for (const s of enabledSubscriptions(db, resolver)) add({ ...s, exchangeType: s.exchangeType ?? 1 });
+export function feedSubscriptions(db: Database, resolver: InstrumentResolver, now: Date = new Date()): readonly FeedSubscription[] {
+  const equities = enabledSubscriptions(db, resolver);
+  const futures = symbolsRepo
+    .listEnabled(db)
+    .filter((c) => c.kind === "FUT")
+    .map((c) => {
+      const f: FutFeedConfig = { symbol: c.symbol, underlying: c.underlying ?? c.symbol };
+      if (c.rollDaysBeforeExpiry !== undefined) f.rollDays = c.rollDaysBeforeExpiry;
+      if (c.bandRef !== undefined) f.bandRef = c.bandRef;
+      return f;
+    });
   const rows = db
     .query<{ symbol: string; inst_exchange: string | null; inst_token: string | null }, []>(
       "SELECT symbol, inst_exchange, inst_token FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
     )
     .all();
+  const held: HeldInstrument[] = [];
   for (const r of rows) {
     if (r.inst_token && r.inst_exchange && EXCHANGE_TYPE[r.inst_exchange] !== undefined) {
-      add({ symbol: r.symbol, token: r.inst_token, exchangeType: EXCHANGE_TYPE[r.inst_exchange] });
+      held.push({ symbol: r.symbol, exchange: r.inst_exchange, token: r.inst_token });
       continue;
     }
     try {
-      add({ symbol: r.symbol, token: resolver.resolve(r.symbol).symboltoken, exchangeType: 1 });
+      held.push({ symbol: r.symbol, exchange: "NSE", token: resolver.resolve(r.symbol).symboltoken });
     } catch {
       /* not in the master: nothing to subscribe (the supervisor alarms on the position itself) */
     }
   }
-  return out;
+  return planFeedSubscriptions({
+    equities: equities.map((e) => ({ symbol: e.symbol, token: e.token })),
+    futures,
+    held,
+    today: istDateOf(now),
+    resolver,
+  }).subscriptions;
 }
 
 export type { AngelSession };

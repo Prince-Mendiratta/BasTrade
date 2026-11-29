@@ -139,6 +139,12 @@ export interface SymbolConfig {
   targetPoints?: number;
   /** Band reference. Absent = "traded" for EQ; REQUIRED for FUT (the signal chart is undecided). */
   bandRef?: BandRef;
+  /**
+   * Wave 2 F3 — FUT: trading days before expiry from which NEW entries trade the next contract
+   * (resolveFuture's rollDays; 07 §3.1 roll_days_before_expiry). Absent = 0. The engine ignores it;
+   * the feed plan and (F4) the caller that builds the snapshot read it.
+   */
+  rollDaysBeforeExpiry?: number;
 }
 
 /** Global settings. */
