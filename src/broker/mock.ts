@@ -111,6 +111,11 @@ export class MockBroker implements Broker {
   private bookReads = 0;
   private netPositions: BrokerPosition[] | null = null;
   private fillsBeforeAck = new Map<OrderPurpose, FillBeforeAck>();
+  private holdings: BrokerPosition[] | null = null;
+  private externalTrades: BrokerTrade[] = [];
+  private failingPositionReads = 0;
+  /** R1b — the cumulative filled quantity of partially filled (still OPEN) orders. */
+  private partialFills = new Map<OrderId, number>();
   private failNextModifyError: Error | null = null;
 
   // ── Broker interface implementation ───────────────────────────────────────
@@ -240,7 +245,7 @@ export class MockBroker implements Broker {
     return { orderId: r.orderId, price: limitPrice };
   }
 
-  async cancelOrder(orderId: OrderId): Promise<void> {
+  async cancelOrder(orderId: OrderId, _opts?: { variety?: "NORMAL" | "STOPLOSS" }): Promise<void> {
     const order = this.findOrder(orderId);
     if (order.status !== "OPEN") {
       throw new Error(
@@ -273,6 +278,10 @@ export class MockBroker implements Broker {
   }
 
   async listOpenPositions(): Promise<BrokerPosition[]> {
+    if (this.failingPositionReads > 0) {
+      this.failingPositionReads -= 1;
+      throw new BrokerError("NETWORK", "MockBroker: positions unavailable");
+    }
     if (this.netPositions !== null) return this.netPositions.map((p) => ({ ...p }));
     return this.orders
       .filter((o) => o.purpose === "entry" && o.status === "OPEN")
@@ -317,14 +326,15 @@ export class MockBroker implements Broker {
       if (o.ordertag !== undefined) out.ordertag = o.ordertag;
       if (o.triggerPrice !== undefined) out.triggerPrice = o.triggerPrice;
       if (o.limitPrice !== undefined) out.limitPrice = o.limitPrice;
-      out.filledQty = o.status === "FILLED" ? o.qty : 0;
+      out.filledQty = o.status === "FILLED" ? o.qty : (this.partialFills.get(o.id) ?? 0);
+      if (o.status === "OPEN" && (this.partialFills.get(o.id) ?? 0) > 0 && o.fillPrice !== undefined) out.avgPrice = o.fillPrice;
       return out;
     });
   }
 
   /** R1a — the trade book: every FILLED order as one execution (tag echoed). */
   async listTrades(): Promise<BrokerTrade[]> {
-    return this.orders
+    return [...this.orders
       .filter((o) => o.status === "FILLED")
       .map((o) => {
         const t: BrokerTrade = { orderId: o.id, symbol: o.symbol, side: o.side, qty: o.qty };
@@ -332,7 +342,12 @@ export class MockBroker implements Broker {
         if (o.instrument !== undefined) t.instrument = { ...o.instrument };
         if (o.ordertag !== undefined) t.ordertag = o.ordertag;
         return t;
-      });
+      }), ...this.externalTrades.map((t) => ({ ...t }))];
+  }
+
+  /** R1b — delivery holdings (null → no holdings API, like a broker that lacks one). */
+  async listHoldings(): Promise<BrokerPosition[]> {
+    return (this.holdings ?? []).map((h) => ({ ...h }));
   }
 
   // ── Test-only hooks ───────────────────────────────────────────────────────
@@ -401,6 +416,48 @@ export class MockBroker implements Broker {
   /** R1b — make the next modifyOrder reject (one-shot). */
   failNextModify(error: Error = new BrokerError("AB4009", "MockBroker: modify rejected")): void {
     this.failNextModifyError = error;
+  }
+
+  /**
+   * R1b — the exchange fills an order but NO update is pushed (a feed gap / downtime). With `qty`
+   * below the order quantity it is a partial fill and the order stays OPEN.
+   */
+  fillSilently(orderId: OrderId, price: number, qty?: number): void {
+    const o = this.findOrder(orderId);
+    o.fillPrice = price;
+    if (qty !== undefined && qty < o.qty) this.partialFills.set(orderId, qty);
+    else o.status = "FILLED";
+  }
+
+  /** R1b — force an order's status (an RMS / operator cancel at the broker GUI, …), silently. */
+  setOrderStatus(orderId: OrderId, status: OrderStatus): void {
+    this.findOrder(orderId).status = status;
+  }
+
+  /** R1b — an order placed by someone else (the operator, the canary): working, untouched by us. */
+  addExternalOrder(o: { id: string; symbol: string; side: OrderSide; qty: number; kind: OrderKind; ordertag?: string; product?: Product }): void {
+    const purpose: OrderPurpose = o.kind.startsWith("STOPLOSS") ? "stop" : o.kind === "LIMIT" ? "target" : "entry";
+    const order: MockOrder = {
+      id: o.id, type: o.kind.startsWith("STOPLOSS") ? "STOP_LOSS" : o.kind === "LIMIT" ? "TARGET" : o.side === "BUY" ? "MARKET_BUY" : "MARKET_SELL",
+      symbol: o.symbol, qty: o.qty, product: o.product ?? "MIS", status: "OPEN", purpose, side: o.side, kind: o.kind,
+    };
+    if (o.ordertag !== undefined) order.ordertag = o.ordertag;
+    this.orders.push(order);
+  }
+
+  /** R1b — an execution we did not place (a manual square-off, an RMS exit). */
+  addExternalTrade(t: BrokerTrade): void {
+    this.externalTrades.push({ ...t });
+  }
+
+  /** R1b — the delivery holdings book. */
+  setHoldings(holdings: BrokerPosition[] | null): void {
+    this.holdings = holdings === null ? null : holdings.map((h) => ({ ...h }));
+  }
+
+  /** R1b — the next `n` net-position reads throw. */
+  failNextPositionReads(n: number): void {
+    this.failingPositionReads = n;
   }
 
   /** The next `n` order-book reads return an empty book (eventual consistency). */

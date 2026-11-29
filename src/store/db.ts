@@ -83,6 +83,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "paper_orders", column: "ordertag", def: "TEXT" },
   // Wave 2 R1b — the entry order's requested quantity (qty = held quantity after partial fills).
   { table: "positions", column: "entry_qty", def: "INTEGER" },
+  // Wave 2 R1b — a protect_failed row that can no longer be settled automatically ('stale').
+  { table: "positions", column: "settle_state", def: "TEXT" },
 ];
 
 /**

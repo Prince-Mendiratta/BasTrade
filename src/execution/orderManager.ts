@@ -52,14 +52,14 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrderStatus, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
-import type { ContractSnapshot, OrderIntent } from "../engine/types.ts";
+import type { ContractSnapshot, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
 import { UnknownOrderResolver, type Resolution } from "./orderResolver.ts";
-import type { PositionMode, PositionRecord } from "../store/repositories.ts";
+import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
   dayStateRepo,
@@ -851,6 +851,222 @@ export class OrderManager {
       }
     })();
     mark("position.opened", { positionId, side: pos.side, mode, entryPrice: fillPrice, slOrderId, targetOrderId });
+  }
+
+  // ── R1b — the PositionSupervisor's levers (each serialised on the position lock) ─────────
+
+  /** Adopt an entry order the supervisor found by tag (a crash lost its REST response). */
+  adoptEntryOrder(positionId: number, intentId: number, orderId: OrderId): void {
+    this.adoptEntry(positionId, intentId, orderId);
+  }
+
+  /** The entry is proven never to have reached the broker: intent + position 'failed', audited. */
+  failEntry(positionId: number, intentId: number, why: string): void {
+    const at = this.now();
+    this.db.transaction(() => {
+      ordersRepo.markFailed(this.db, intentId, why, at, "absent");
+      positionsRepo.markEntryFailed(this.db, positionId, at);
+    })();
+    auditRepo.append(this.db, "error", JSON.stringify({ positionId, intentId, why }), null, "entry_unknown_absent");
+  }
+
+  /** A protective leg filled while nobody was listening (R06): book it exactly as a live fill. */
+  async bookProtectiveFill(positionId: number, orderId: OrderId, avgPrice: number): Promise<boolean> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open" || (pos.slOrderId !== orderId && pos.targetOrderId !== orderId)) return false;
+      await this.onProtectiveFilled(pos, orderId, avgPrice);
+      return true;
+    });
+  }
+
+  /**
+   * Re-arm a missing stop and/or target on an OPEN position the broker still holds — adopting a
+   * tagged working order of this position first. A stop that cannot be re-armed → flatten (never
+   * naked); a target that cannot → audit only. Returns how many legs are now (re)armed.
+   */
+  async rearm(positionId: number, legs: { stop: boolean; target: boolean }): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      const res = { rearmed: 0, flattened: false, held: null as string | null };
+      if (!pos || pos.status !== "open" || pos.entryPrice === null) return res;
+      const leg = { symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
+      const levels =
+        pos.slPct !== null && pos.targetPct !== null ? protectiveLevels(pos.side, pos.entryPrice, pos.slPct, pos.targetPct) : null;
+      if (legs.stop) {
+        const level = pos.slPrice ?? levels?.slLevel;
+        let out: FollowUpOutcome;
+        try {
+          if (level === undefined) throw new Error("no stop level");
+          out = await this.adoptOrPlace(pos, withInstrument(this.policy.stop({ ...leg, level }), pos.instrument), "protect.sl.sent");
+        } catch (e) {
+          if (e instanceof SimulatedCrash) throw e;
+          out = { kind: "failed", error: e };
+        }
+        if (out.kind === "placed") {
+          const price = heldStopPrice(out.placed, level!);
+          const intentId = out.intentId;
+          const orderId = out.placed.orderId;
+          this.db.transaction(() => {
+            ordersRepo.markPlaced(this.db, intentId, orderId, this.now());
+            positionsRepo.setLegs(this.db, pos.id, { slOrderId: orderId, slPrice: price });
+          })();
+          mark("protect.sl.rearmed", { positionId: pos.id, orderId });
+          res.rearmed += 1;
+        } else if (out.kind === "unresolved" && out.reason === "evidence") {
+          res.held = errMsg(out.error);
+          return res;
+        } else {
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id }), null, `rearm_stop_failed: ${errMsg(out.error)}`);
+          await this.flattenOpenPosition(pos, "rearm_failed");
+          res.flattened = true;
+          return res;
+        }
+      }
+      if (legs.target) {
+        const level = pos.targetPrice ?? levels?.targetLevel;
+        try {
+          if (level === undefined) throw new Error("no target level");
+          const out = await this.adoptOrPlace(pos, withInstrument(this.policy.target({ ...leg, level }), pos.instrument), "protect.target.sent");
+          if (out.kind !== "placed") throw out.error;
+          const price = heldTargetPrice(out.placed, level);
+          const intentId = out.intentId;
+          const orderId = out.placed.orderId;
+          this.db.transaction(() => {
+            ordersRepo.markPlaced(this.db, intentId, orderId, this.now());
+            positionsRepo.setLegs(this.db, pos.id, { targetOrderId: orderId, targetPrice: price });
+          })();
+          res.rearmed += 1;
+        } catch (e) {
+          if (e instanceof SimulatedCrash) throw e;
+          auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id }), null, `rearm_target_failed: ${errMsg(e)}`);
+        }
+      }
+      return res;
+    });
+  }
+
+  /**
+   * The broker no longer holds an OPEN position (a manual / RMS exit). Cancel its still-working
+   * legs, close the row, release its capital and book the P&L when the exit price is known.
+   */
+  async bookExternalExit(
+    positionId: number,
+    exit: { price: number | null; reason: "manual" | "eod"; cancel: readonly OrderId[] },
+  ): Promise<boolean> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open") return false;
+      for (const id of exit.cancel) {
+        try {
+          await this.broker.cancelOrder(id);
+        } catch (e) {
+          mark("oco.cancel.error", { orderId: id, message: errMsg(e) });
+        }
+      }
+      const pnl = exit.price !== null && pos.entryPrice !== null ? realizedPnl(pos.side, pos.entryPrice, exit.price, pos.qty) : null;
+      this.closeOpenRow(pos, exit.reason, pnl, null);
+      return true;
+    });
+  }
+
+  /** Flatten a position nobody owns (orphan policy "flatten"): a tagged exit on an 'orphan' row. */
+  async flattenOrphan(o: { symbol: string; side: PositionSide; qty: number; product: Product; mode: PositionMode; instrument?: InstrumentKey }): Promise<OrderId | null> {
+    const id = positionsRepo.insertOrphan(this.db, { ...o, at: this.now() });
+    const spec = this.policy.flatten({ symbol: o.symbol, qty: o.qty, product: o.product, positionSide: o.side, mode: o.mode });
+    if (o.instrument) spec.instrument = { ...o.instrument };
+    const out = await this.placeFollowUp(id, spec, "flatten.sent", false, { why: "orphan_position" });
+    if (out.kind !== "placed") {
+      auditRepo.append(this.db, "error", JSON.stringify({ ...o, positionId: id }), null, `orphan_flatten_failed: ${errMsg(out.error)}`);
+      return null;
+    }
+    ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
+    positionsRepo.setFlattenOrder(this.db, id, out.placed.orderId);
+    return out.placed.orderId;
+  }
+
+  /**
+   * Take a position nobody owns under protection (orphan policy "protect"): a row that "filled" at
+   * the current LTP, protected at the symbol's SL% / target% exactly like an entry fill.
+   */
+  async protectOrphan(
+    o: { symbol: string; side: PositionSide; qty: number; product: Product; mode: PositionMode },
+    ltp: number,
+    pcts: { slPct: number; targetPct: number },
+  ): Promise<number> {
+    const id = positionsRepo.insertPending(this.db, {
+      symbol: o.symbol,
+      qty: o.qty,
+      product: o.product,
+      entryOrderId: null,
+      slPct: pcts.slPct,
+      targetPct: pcts.targetPct,
+      mode: o.mode,
+      side: o.side,
+      traceId: null,
+      instrument: this.equitySnapshotFor(o.symbol),
+    });
+    auditRepo.append(this.db, "order", JSON.stringify({ ...o, positionId: id, ltp }), "ADOPT", "orphan_position_protected");
+    await this.processEntryFill(id, ltp, o.qty);
+    return id;
+  }
+
+  /**
+   * An OPEN position whose stop cannot be re-armed: cancel its working target, flatten the whole
+   * quantity (tagged), close the row protect_failed (settled later from the flatten's fill) and
+   * release its capital. Call under the position lock.
+   */
+  private async flattenOpenPosition(pos: PositionRecord, why: string): Promise<void> {
+    if (pos.targetOrderId) {
+      try {
+        await this.broker.cancelOrder(pos.targetOrderId);
+      } catch (e) {
+        mark("oco.cancel.error", { orderId: pos.targetOrderId, message: errMsg(e) });
+      }
+    }
+    let flattenOrderId: OrderId | null = null;
+    try {
+      const spec = withInstrument(
+        this.policy.flatten({ symbol: pos.symbol, qty: pos.qty, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+        pos.instrument,
+      );
+      const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why });
+      if (out.kind !== "placed") throw out.error;
+      ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
+      flattenOrderId = out.placed.orderId;
+    } catch (e) {
+      if (e instanceof SimulatedCrash) throw e;
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, why }), null, `flatten_sell_failed: ${errMsg(e)}`);
+    }
+    this.closeOpenRow(pos, "protect_failed", null, flattenOrderId);
+  }
+
+  /** Close an OPEN row (any exit we did not see as a leg fill): capital, P&L + halt when known. */
+  private closeOpenRow(pos: PositionRecord, reason: ExitReason, pnl: number | null, flattenOrderId: OrderId | null): void {
+    const today = this.today();
+    const cost = (pos.entryPrice ?? 0) * pos.qty;
+    const maxDailyLoss = settingsRepo.get(this.db).maxDailyLoss;
+    const closedAt = this.now();
+    this.db.transaction(() => {
+      positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
+      const day = dayStateRepo.ensureToday(this.db, today);
+      if (pos.mode === "paper") {
+        const p = day.paperRealizedPnl + (pnl ?? 0);
+        dayStateRepo.update(this.db, today, {
+          paperDeployedCapital: Math.max(0, day.paperDeployedCapital - cost),
+          paperRealizedPnl: p,
+          paperHalted: day.paperHalted || (pnl !== null && maxDailyLoss > 0 && p <= -maxDailyLoss),
+        });
+      } else {
+        const p = day.realizedPnl + (pnl ?? 0);
+        dayStateRepo.update(this.db, today, {
+          deployedCapital: Math.max(0, day.deployedCapital - cost),
+          realizedPnl: p,
+          halted: day.halted || (pnl !== null && maxDailyLoss > 0 && p <= -maxDailyLoss),
+        });
+      }
+    })();
+    mark("position.closed", { positionId: pos.id, side: pos.side, mode: pos.mode, exitReason: reason, pnl });
   }
 
   /**

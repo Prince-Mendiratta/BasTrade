@@ -492,7 +492,10 @@ export type ExitReason =
   | "unfilled"
   // Wave 2 R1a — status 'failed': the entry never reached the broker (definite rejection, or
   // proven absent after an ambiguous outcome). Not an active, open or closed position.
-  | "entry_failed";
+  | "entry_failed"
+  // Wave 2 R1b — status 'orphan': a position the broker held that no row explained, flattened
+  // by the orphan policy (the row exists to give its flatten order a tag).
+  | "orphan";
 
 function toOpenPosition(row: PositionRow): OpenPosition {
   // An `open` row must have these set (insertOpen always writes them). A null here means
@@ -696,6 +699,44 @@ export const positionsRepo = {
       .query("UPDATE positions SET qty = ?, entry_price = ? WHERE id = ? AND status = 'open' AND qty < ?")
       .run(qty, entryPrice, id, qty);
     return changes === 1;
+  },
+
+  /** Wave 2 R1b — point an OPEN row at its (re-armed) legs. */
+  setLegs(
+    db: Database,
+    id: number,
+    legs: { slOrderId?: string; slPrice?: number; targetOrderId?: string; targetPrice?: number },
+  ): void {
+    db.query(
+      `UPDATE positions SET sl_order_id = COALESCE(?, sl_order_id), sl_price = COALESCE(?, sl_price),
+              target_order_id = COALESCE(?, target_order_id), target_price = COALESCE(?, target_price)
+        WHERE id = ? AND status = 'open'`,
+    ).run(legs.slOrderId ?? null, legs.slPrice ?? null, legs.targetOrderId ?? null, legs.targetPrice ?? null, id);
+  },
+
+  /** Wave 2 R1b — close an OPEN row for an exit we did not see as a leg fill. */
+  closeOpen(db: Database, id: number, reason: ExitReason, pnl: number | null, closedAt: Date, flattenOrderId: string | null): void {
+    db.query(
+      `UPDATE positions SET status = 'closed', exit_reason = ?, pnl = ?, closed_at = ?,
+              flatten_order_id = COALESCE(?, flatten_order_id)
+        WHERE id = ? AND status = 'open'`,
+    ).run(reason, pnl, closedAt.toISOString(), flattenOrderId, id);
+  },
+
+  /** Wave 2 R1b — a row for an orphan position being flattened (gives its order a tag). */
+  insertOrphan(
+    db: Database,
+    o: { symbol: string; side: PositionSide; qty: number; product: Product; mode: PositionMode; at: Date },
+  ): number {
+    db.query(
+      `INSERT INTO positions (symbol, qty, product, status, exit_reason, mode, side, opened_at, closed_at, entry_qty)
+       VALUES (?, ?, ?, 'orphan', 'orphan', ?, ?, ?, ?, ?)`,
+    ).run(o.symbol, o.qty, o.product, o.mode, o.side, o.at.toISOString(), o.at.toISOString(), o.qty);
+    return db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get()!.id;
+  },
+
+  setFlattenOrder(db: Database, id: number, flattenOrderId: string): void {
+    db.query("UPDATE positions SET flatten_order_id = ? WHERE id = ?").run(flattenOrderId, id);
   },
 
   /** Find a position by id (any status). */

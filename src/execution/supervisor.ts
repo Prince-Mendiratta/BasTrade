@@ -1,0 +1,680 @@
+// PositionSupervisor (Wave 2 R1b; audit 05 §4.3) — replaces the startup reconciler.
+//
+// One component converges what the DB believes (positions + their order intents) with what the
+// broker shows (order book, trade book, net positions, holdings). It is side-aware and lane-
+// scoped (it reads ONLY the lanes it supervises — "live" by default; paper fills are in-process).
+// It runs at boot, on every order-update / feed reconnect, and every 15 s in market hours
+// (SupervisorLoop). Every rule is idempotent, so a pass can be repeated at any time.
+//
+//   DB state                         broker shows                      action
+//   ───────────────────────────────  ────────────────────────────────  ───────────────────────────────
+//   pending, entry intent left        tag in the book / trade book      adopt the order id, continue ↓
+//     in flight by a crash            tag absent (intent > grace old)   entry failed (nothing re-sent)
+//   pending                           entry complete / partly filled    the fill handler (R01)
+//   pending                           entry cancelled/rejected, 0 fill  close `unfilled`
+//   open                              a leg complete                    book that exit, cancel sibling (R06)
+//   open                              broker HOLDS it, a leg missing    re-arm it (adopt a tagged order
+//                                                                       first); a stop that cannot be
+//                                                                       re-armed → flatten + P1
+//   open                              broker flat                       cancel working legs, close
+//                                                                       (manual / eod), P&L from the
+//                                                                       trade book when it is there
+//   open                              positions unreadable              NOTHING is closed or re-armed
+//   protect_failed, pnl NULL          the flatten's fill                settle (trade book, then book)
+//   protect_failed from an earlier    flatten not in today's book       audit once, mark stale
+//     day
+//   (none)                            a working order with OUR tag      cancel it (a stale leg), P1
+//   (none)                            a working order, no / foreign tag alert only (manual) — BTCANARY*
+//                                                                       (the live canary) is ignored
+//   (none)                            net quantity nobody explains      orphan policy: alert (default) /
+//                                                                       protect / flatten
+//
+// The supervisor never closes a row while the broker still shows the position (R05), and treats
+// a DELIVERY sale as a CNC exit, never as a short.
+
+import type { Database } from "bun:sqlite";
+import type { Broker, BrokerOrder, BrokerPosition, BrokerTrade } from "../broker/types.ts";
+import { exitOrderSide, realizedPnl } from "../engine/side.ts";
+import type { PositionSide, Product } from "../engine/types.ts";
+import {
+  auditRepo,
+  dayStateRepo,
+  ordersRepo,
+  positionsRepo,
+  settingsRepo,
+  symbolsRepo,
+  type ExitReason,
+  type OrderIntentRecord,
+  type PositionMode,
+  type PositionRecord,
+} from "../store/repositories.ts";
+import { getLogger } from "../observability/logger.ts";
+import { getTracer, type TraceAttrs, type TraceRecorder } from "../observability/trace.ts";
+import { runWithTrace } from "../observability/traceContext.ts";
+import type { OrderManager } from "./orderManager.ts";
+import { parseOrdertag } from "./ordertag.ts";
+
+export interface SupervisorAlert {
+  /** P1 = act now (money at risk); P2 = look today. */
+  level: "P1" | "P2";
+  code: string;
+  payload: Record<string, unknown>;
+}
+
+export type OrphanPositionAction = "alert" | "protect" | "flatten";
+
+export interface OrphanPosition {
+  symbol: string;
+  side: PositionSide;
+  /** The quantity no row explains. */
+  qty: number;
+  product: Product;
+  mode: PositionMode;
+  instrument?: { exchange: "NSE" | "BSE" | "NFO"; token: string };
+}
+
+export interface SupervisorDeps {
+  db: Database;
+  /** Reads are lane-scoped (`listOrders(lane)` …); a RoutingBroker in production. */
+  broker: Broker;
+  /** The order manager whose levers re-arm, book and flatten (same locks as the live handlers). */
+  orderManager: OrderManager;
+  now: () => Date;
+  /** Lanes to supervise. Default: live only (paper has no external broker state). */
+  lanes?: readonly PositionMode[];
+  /** What to do with an orphan position. Default: alert only, until the trader decides. */
+  orphanPolicy?: (o: OrphanPosition) => OrphanPositionAction;
+  /** Alert sink (R4 wires Telegram). Default: an audit row + a log line. */
+  alert?: (a: SupervisorAlert) => void;
+  /** An entry intent younger than this is still in flight (its placeEntry is running). */
+  inFlightGraceMs?: number;
+  tracer?: TraceRecorder;
+}
+
+export interface SupervisorReport {
+  promoted: number;
+  rearmed: number;
+  booked: number;
+  closed: number;
+  adopted: number;
+  failedEntries: number;
+  settled: number;
+  orphanOrdersCancelled: number;
+  orphanPositions: number;
+  flattened: number;
+  alerts: number;
+}
+
+const CANARY_TAG_PREFIX = "BTCANARY";
+const DEFAULT_GRACE_MS = 30_000;
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+interface Snapshot {
+  lane: PositionMode;
+  book: BrokerOrder[];
+  byId: Map<string, BrokerOrder>;
+  byTag: Map<string, BrokerOrder>;
+  trades: BrokerTrade[];
+  /** null = the net-position book could not be read: nothing may be closed or re-armed. */
+  net: BrokerPosition[] | null;
+  /** null = no holdings API (CNC from earlier days cannot be proven gone). */
+  holdings: BrokerPosition[] | null;
+}
+
+export class PositionSupervisor {
+  private readonly db: Database;
+  private readonly broker: Broker;
+  private readonly mgr: OrderManager;
+  private readonly now: () => Date;
+  private readonly lanes: readonly PositionMode[];
+  private readonly orphanPolicy: (o: OrphanPosition) => OrphanPositionAction;
+  private readonly alertSink: (a: SupervisorAlert) => void;
+  private readonly graceMs: number;
+  private readonly tracer: TraceRecorder;
+  private report!: SupervisorReport;
+
+  constructor(deps: SupervisorDeps) {
+    this.db = deps.db;
+    this.broker = deps.broker;
+    this.mgr = deps.orderManager;
+    this.now = deps.now;
+    this.lanes = deps.lanes ?? ["live"];
+    this.orphanPolicy = deps.orphanPolicy ?? (() => "alert");
+    this.alertSink = deps.alert ?? defaultAlert(deps.db);
+    this.graceMs = deps.inFlightGraceMs ?? DEFAULT_GRACE_MS;
+    this.tracer = deps.tracer ?? getTracer();
+  }
+
+  /** One convergence pass over every supervised lane. Throws only if the order book is unreadable. */
+  async runOnce(): Promise<SupervisorReport> {
+    this.report = {
+      promoted: 0, rearmed: 0, booked: 0, closed: 0, adopted: 0, failedEntries: 0,
+      settled: 0, orphanOrdersCancelled: 0, orphanPositions: 0, flattened: 0, alerts: 0,
+    };
+    for (const lane of this.lanes) {
+      const snap = await this.snapshot(lane);
+      await this.leftoverEntryIntents(snap);
+      await this.pendingRows(snap);
+      await this.openRows(snap);
+      this.settleProtectFailed(snap);
+      await this.orphanOrders(snap);
+      await this.orphanPositions(snap);
+    }
+    return this.report;
+  }
+
+  // ── snapshot ────────────────────────────────────────────────────────────────────
+
+  private async snapshot(lane: PositionMode): Promise<Snapshot> {
+    // The order book is the one read the pass cannot do without — let it throw (the loop logs).
+    const book = await this.broker.listOrders(lane);
+    const byId = new Map<string, BrokerOrder>();
+    const byTag = new Map<string, BrokerOrder>();
+    for (const o of book) {
+      byId.set(o.orderId, o);
+      if (o.ordertag) byTag.set(o.ordertag, o);
+    }
+    let trades: BrokerTrade[] = [];
+    try {
+      trades = this.broker.listTrades ? await this.broker.listTrades(lane) : [];
+    } catch (e) {
+      this.alert("P2", "tradebook_unreadable", { lane, message: errMsg(e) });
+    }
+    let net: BrokerPosition[] | null = null;
+    try {
+      net = await this.broker.listOpenPositions(lane);
+    } catch (e) {
+      this.alert("P1", "positions_unreadable", { lane, message: errMsg(e) });
+    }
+    let holdings: BrokerPosition[] | null = null;
+    try {
+      holdings = this.broker.listHoldings ? await this.broker.listHoldings(lane) : null;
+    } catch (e) {
+      this.alert("P2", "holdings_unreadable", { lane, message: errMsg(e) });
+    }
+    return { lane, book, byId, byTag, trades, net, holdings };
+  }
+
+  // ── leftover entry intents (a crash between the intent commit and the REST response) ──
+
+  private async leftoverEntryIntents(s: Snapshot): Promise<void> {
+    const rows = this.db
+      .query<{ id: number }, [string]>(
+        "SELECT id FROM positions WHERE status = 'pending' AND entry_order_id IS NULL AND mode = ? ORDER BY id",
+      )
+      .all(s.lane);
+    for (const { id } of rows) {
+      const intent = ordersRepo.latestForRole(this.db, id, "E");
+      if (!intent || (intent.state !== "intent" && intent.state !== "unknown")) continue;
+      if (this.now().getTime() - Date.parse(intent.updatedAt) < this.graceMs) continue; // still in flight
+      const inBook = s.byTag.get(intent.ordertag);
+      const inTrades = s.trades.find((t) => t.ordertag === intent.ordertag);
+      const orderId = inBook?.orderId ?? inTrades?.orderId;
+      if (orderId !== undefined) {
+        this.mgr.adoptEntryOrder(id, intent.id, orderId);
+        this.report.adopted += 1;
+        this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
+        continue; // the pending rule below handles its fill
+      }
+      if (s.net === null) continue; // cannot rule out an executed entry
+      const pos = positionsRepo.getById(this.db, id)!;
+      const held = heldQty(s, pos.symbol, pos.side, null);
+      const explained = this.openQty(s.lane, pos.symbol, pos.side, id);
+      if (held > explained) {
+        this.alert("P1", "entry_unknown_evidence", { positionId: id, ordertag: intent.ordertag, held, explained });
+        continue;
+      }
+      this.mgr.failEntry(id, intent.id, "absent after restart");
+      this.report.failedEntries += 1;
+      this.traced(id, { kind: "entry_failed", ordertag: intent.ordertag });
+    }
+  }
+
+  // ── pending rows ────────────────────────────────────────────────────────────────
+
+  private async pendingRows(s: Snapshot): Promise<void> {
+    const rows = this.db
+      .query<{ id: number }, [string]>(
+        "SELECT id FROM positions WHERE status = 'pending' AND entry_order_id IS NOT NULL AND mode = ? ORDER BY id",
+      )
+      .all(s.lane);
+    for (const { id } of rows) {
+      const pos = positionsRepo.getById(this.db, id);
+      if (!pos || pos.status !== "pending") continue;
+      const entryId = this.entryOrderId(id)!;
+      const o = s.byId.get(entryId);
+      const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
+      if (o && filled > 0) {
+        // R01 — filled while nobody was listening: the same idempotent fill handler.
+        const status = o.status === "complete" ? "FILLED" : o.status === "open" ? "OPEN" : "CANCELLED";
+        await this.mgr.processEntryFill(id, o.avgPrice, filled, status);
+        if (positionsRepo.getById(this.db, id)!.status === "open") {
+          this.report.promoted += 1;
+          this.traced(id, { kind: "missed_entry_fill_protected", orderId: entryId, filled });
+        }
+        continue;
+      }
+      if (o && o.status === "open") continue; // still working: the fill may yet arrive
+      // Cancelled/rejected with nothing filled → unfilled. Vanished → manual (as before), unless
+      // the broker shows quantity nobody explains (then it is not ours to close).
+      if (!o && s.net !== null && heldQty(s, pos.symbol, pos.side, null) > this.openQty(s.lane, pos.symbol, pos.side, id)) {
+        this.alert("P1", "pending_entry_missing_but_held", { positionId: id, entryOrderId: entryId });
+        continue;
+      }
+      const exitReason: ExitReason = o ? "unfilled" : "manual";
+      this.db
+        .query("UPDATE positions SET status='closed', exit_reason=?, pnl=NULL, closed_at=? WHERE id=? AND status='pending'")
+        .run(exitReason, this.now().toISOString(), id);
+      this.report.closed += 1;
+      this.traced(id, { kind: "pending_gone_from_broker", exitReason }, () =>
+        auditRepo.append(
+          this.db,
+          "order",
+          JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason }),
+          "RECONCILE",
+          `pending_gone_from_broker:${exitReason}`,
+        ),
+      );
+    }
+  }
+
+  // ── open rows ───────────────────────────────────────────────────────────────────
+
+  private async openRows(s: Snapshot): Promise<void> {
+    const settings = settingsRepo.get(this.db);
+    const afterClose = istHHMM(this.now()) >= settings.tradingEnd;
+    const ids = this.db
+      .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
+      .all(s.lane)
+      .map((r) => r.id);
+    let positionsAlerted = false;
+    for (const id of ids) {
+      const pos = positionsRepo.getById(this.db, id);
+      if (!pos || pos.status !== "open") continue;
+      const sl = pos.slOrderId ? s.byId.get(pos.slOrderId) : undefined;
+      const tg = pos.targetOrderId ? s.byId.get(pos.targetOrderId) : undefined;
+
+      // R06 — a leg executed while we were not listening: book it like the live fill would.
+      for (const leg of [sl, tg]) {
+        if (leg && leg.status === "complete" && leg.avgPrice !== undefined) {
+          if (await this.mgr.bookProtectiveFill(id, leg.orderId, leg.avgPrice)) {
+            this.report.booked += 1;
+            this.traced(id, { kind: "missed_exit_booked", orderId: leg.orderId });
+          }
+          break;
+        }
+      }
+      if (positionsRepo.getById(this.db, id)!.status !== "open") continue;
+
+      if (s.net === null) {
+        if (!positionsAlerted) this.alert("P1", "positions_unreadable_skip", { lane: s.lane });
+        positionsAlerted = true;
+        continue; // never close or re-arm blind (a re-armed stop on a flat account opens a position)
+      }
+      const held = heldQty(s, pos.symbol, pos.side, pos);
+      const attributable = held - this.openQty(s.lane, pos.symbol, pos.side, id);
+
+      if (attributable >= pos.qty) {
+        // R05 — the broker holds it: never close; re-arm whatever protection is missing.
+        const needStop = !sl || sl.status !== "open";
+        const needTarget = !tg || tg.status !== "open";
+        if (needStop || needTarget) {
+          const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget });
+          this.report.rearmed += r.rearmed;
+          if (r.flattened) {
+            this.report.flattened += 1;
+            this.alert("P1", "rearm_failed", { positionId: id, symbol: pos.symbol });
+          } else if (r.held) this.alert("P1", "rearm_held", { positionId: id, reason: r.held });
+          if (r.rearmed > 0) this.traced(id, { kind: "protection_rearmed", legs: r.rearmed });
+        }
+        continue;
+      }
+      if (attributable > 0) {
+        this.alert("P1", "position_partially_exited_externally", { positionId: id, held: attributable, qty: pos.qty });
+        continue;
+      }
+      // Flat at the broker: a manual / RMS exit. Cancel what still works, close, book from trades.
+      const cancel = [sl, tg].filter((o): o is BrokerOrder => !!o && o.status === "open").map((o) => o.orderId);
+      const price = this.exitPriceFromTrades(s, pos);
+      const reason = afterClose ? "eod" : "manual";
+      if (await this.mgr.bookExternalExit(id, { price, reason, cancel })) {
+        this.report.closed += 1;
+        this.traced(id, { kind: "open_gone_from_broker", exitReason: reason }, () =>
+          auditRepo.append(
+            this.db,
+            "order",
+            JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, exitReason: reason, exitPrice: price }),
+            "RECONCILE",
+            `open_gone_from_broker:${reason}`,
+          ),
+        );
+      }
+    }
+  }
+
+  /** The VWAP of untracked exit-side trades that add up to the position's quantity, else null. */
+  private exitPriceFromTrades(s: Snapshot, pos: PositionRecord): number | null {
+    const side = exitOrderSide(pos.side);
+    const tracked = this.trackedOrderIds();
+    const cands = s.trades.filter(
+      (t) => t.symbol === pos.symbol && t.side === side && !tracked.has(t.orderId) && t.price !== undefined && !isOurTag(t.ordertag),
+    );
+    const qty = cands.reduce((n, t) => n + t.qty, 0);
+    if (qty !== pos.qty || qty === 0) return null;
+    return cands.reduce((v, t) => v + t.qty * t.price!, 0) / qty;
+  }
+
+  // ── protect_failed settlement ───────────────────────────────────────────────────
+
+  private settleProtectFailed(s: Snapshot): void {
+    const rows = this.db
+      .query<{ id: number }, [string]>(
+        `SELECT id FROM positions WHERE status='closed' AND exit_reason='protect_failed' AND pnl IS NULL
+           AND (settle_state IS NULL OR settle_state != 'stale') AND mode = ? ORDER BY id`,
+      )
+      .all(s.lane);
+    if (rows.length === 0) return;
+    const settings = settingsRepo.get(this.db);
+    const today = this.today();
+    const tracked = this.trackedOrderIds();
+    for (const { id } of rows) {
+      const pos = positionsRepo.getById(this.db, id)!;
+      if (pos.entryPrice === null) {
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: id, symbol: pos.symbol }), null, "protect_failed_unsettled:no_entry_price");
+        continue;
+      }
+      const exitSide = exitOrderSide(pos.side);
+      let price: number | undefined;
+      if (pos.flattenOrderId) {
+        const own = s.byId.get(pos.flattenOrderId);
+        if (own && own.status === "complete" && own.avgPrice) price = own.avgPrice;
+        const trade = s.trades.filter((t) => t.orderId === pos.flattenOrderId && t.price !== undefined);
+        if (price === undefined && trade.length > 0) price = vwap(trade);
+      } else {
+        // The flatten failed to place. Trade book first: our own tagged flatten (adopted late),
+        // then an untracked exit-side execution of the same quantity — usually the operator's
+        // manual square-off (it could be an unrelated manual trade: see the runbook).
+        const f = ordersRepo.latestForRole(this.db, id, "F");
+        const tagged = f ? s.trades.filter((t) => t.ordertag === f.ordertag && t.price !== undefined) : [];
+        const manual = s.trades.filter(
+          (t) => t.symbol === pos.symbol && t.side === exitSide && t.qty === pos.qty && !tracked.has(t.orderId) && !isOurTag(t.ordertag) && t.price !== undefined,
+        );
+        const legacy = s.book.find(
+          (o) => o.side === exitSide && !tracked.has(o.orderId) && o.symbol === pos.symbol && o.qty === pos.qty && o.status === "complete" && !!o.avgPrice,
+        );
+        price = tagged.length > 0 ? vwap(tagged) : manual.length > 0 ? manual[0]!.price : legacy?.avgPrice;
+      }
+      if (price === undefined) {
+        const closedDay = pos.closedAt ? istDate(new Date(pos.closedAt)) : today;
+        if (closedDay < istDate(this.now())) {
+          // R1b — its flatten is in an earlier day's book: we will never see it. Say so ONCE.
+          this.db.query("UPDATE positions SET settle_state = 'stale' WHERE id = ?").run(id);
+          auditRepo.append(
+            this.db,
+            "error",
+            JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, flattenOrderId: pos.flattenOrderId, closedAt: pos.closedAt }),
+            null,
+            "protect_failed_unsettled:stale_previous_day",
+          );
+          this.alert("P2", "protect_failed_unsettled_stale", { positionId: id });
+          continue;
+        }
+        auditRepo.append(
+          this.db,
+          "error",
+          JSON.stringify({ positionId: id, symbol: pos.symbol, qty: pos.qty, flattenOrderId: pos.flattenOrderId }),
+          null,
+          pos.flattenOrderId ? "protect_failed_unsettled:flatten_not_filled" : "protect_failed_unsettled:no_matching_sell",
+        );
+        continue;
+      }
+      const pnl = realizedPnl(pos.side, pos.entryPrice, price, pos.qty);
+      const exitFill = price;
+      this.db.transaction(() => {
+        this.db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, id);
+        const day = dayStateRepo.ensureToday(this.db, today);
+        const newRealizedPnl = day.realizedPnl + pnl;
+        const halted = day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
+        dayStateRepo.update(this.db, today, { realizedPnl: newRealizedPnl, halted });
+      })();
+      this.report.settled += 1;
+      this.traced(id, { kind: "protect_failed_settled", pnl }, () =>
+        auditRepo.append(
+          this.db,
+          "order",
+          JSON.stringify({ positionId: id, symbol: pos.symbol, pnl, exitFill }),
+          "RECONCILE",
+          "protect_failed_settled",
+        ),
+      );
+    }
+  }
+
+  // ── orphan orders ───────────────────────────────────────────────────────────────
+
+  private async orphanOrders(s: Snapshot): Promise<void> {
+    for (const o of s.book) {
+      if (o.status !== "open") continue;
+      const tag = o.ordertag ?? "";
+      if (tag.startsWith(CANARY_TAG_PREFIX)) continue; // the live canary's own orders
+      if (isOurTag(tag)) {
+        const intent = ordersRepo.getByOrdertag(this.db, tag);
+        if (intent && this.isLive(intent, o)) continue;
+        // Ours and stale (a superseded leg, a closed position's sibling, a lost DB row): cancel.
+        const variety = intent?.kind.startsWith("STOPLOSS") || o.triggerPrice !== undefined ? "STOPLOSS" : "NORMAL";
+        try {
+          await this.broker.cancelOrder(o.orderId, { variety });
+          this.report.orphanOrdersCancelled += 1;
+          auditRepo.append(
+            this.db,
+            "order",
+            JSON.stringify({ orderId: o.orderId, ordertag: tag, symbol: o.symbol, positionId: intent?.positionId ?? null }),
+            "CANCEL",
+            "orphan_order_cancelled",
+          );
+          this.alert("P1", "orphan_order_cancelled", { orderId: o.orderId, ordertag: tag, symbol: o.symbol });
+        } catch (e) {
+          this.alert("P1", "orphan_order_cancel_failed", { orderId: o.orderId, ordertag: tag, message: errMsg(e) });
+        }
+        continue;
+      }
+      // Not ours: a manual order. Alert once per order, never touch it.
+      this.alertOnce(`manual_order:${o.orderId}`, "P2", "manual_order", { orderId: o.orderId, symbol: o.symbol, side: o.side, qty: o.qty });
+    }
+  }
+
+  /** Is this working, tagged order a leg we still own? */
+  private isLive(intent: OrderIntentRecord, o: BrokerOrder): boolean {
+    if (intent.positionId === null) return false;
+    const pos = positionsRepo.getById(this.db, intent.positionId);
+    if (!pos || (pos.status !== "pending" && pos.status !== "open")) return false;
+    if (intent.state === "intent" || intent.state === "unknown") return true; // being resolved
+    return [this.entryOrderId(pos.id), pos.slOrderId, pos.targetOrderId].includes(o.orderId);
+  }
+
+  // ── orphan positions ────────────────────────────────────────────────────────────
+
+  private async orphanPositions(s: Snapshot): Promise<void> {
+    if (s.net === null) return;
+    const groups = new Map<string, OrphanPosition>();
+    for (const p of s.net) {
+      if (p.holdingSale) continue; // a CNC exit, never an orphan
+      const side: PositionSide = p.side ?? "LONG";
+      const key = `${p.symbol}|${side}`;
+      const g = groups.get(key);
+      if (g) g.qty += p.qty;
+      else {
+        const o: OrphanPosition = { symbol: p.symbol, side, qty: p.qty, product: p.product, mode: s.lane };
+        if (p.instrument) o.instrument = p.instrument;
+        groups.set(key, o);
+      }
+    }
+    for (const g of groups.values()) {
+      const explained = this.explainedQty(s.lane, g.symbol, g.side);
+      const excess = g.qty - explained;
+      if (excess <= 0) continue;
+      const orphan: OrphanPosition = { ...g, qty: excess };
+      this.report.orphanPositions += 1;
+      this.alertOnce(`orphan_position:${g.symbol}:${g.side}:${this.today()}`, "P1", "orphan_position", { ...orphan });
+      const action = this.orphanPolicy(orphan);
+      if (action === "alert") continue;
+      if (this.orphanHandledToday(g.symbol, g.side)) continue; // never act twice on the same one
+      if (action === "flatten") {
+        await this.mgr.flattenOrphan(orphan);
+        this.report.flattened += 1;
+        continue;
+      }
+      let ltp: number;
+      try {
+        ltp = this.broker.getLtp(g.symbol);
+      } catch {
+        this.alert("P1", "orphan_protect_no_ltp", { ...orphan });
+        continue;
+      }
+      const cfg = symbolsRepo.get(this.db, g.symbol);
+      await this.mgr.protectOrphan(orphan, ltp, { slPct: cfg?.slPct ?? 1, targetPct: cfg?.targetPct ?? 2 });
+    }
+  }
+
+  /** A flatten for this orphan was already sent today (its 'orphan' row exists). */
+  private orphanHandledToday(symbol: string, side: PositionSide): boolean {
+    const startUtc = new Date(Date.parse(`${istDate(this.now())}T00:00:00Z`) - IST_OFFSET_MS).toISOString();
+    return (
+      this.db
+        .query<{ id: number }, [string, string, string]>(
+          "SELECT id FROM positions WHERE status = 'orphan' AND symbol = ? AND side = ? AND opened_at >= ? LIMIT 1",
+        )
+        .get(symbol, side, startUtc) !== null
+    );
+  }
+
+  // ── helpers ─────────────────────────────────────────────────────────────────────
+
+  /** Quantity our OPEN rows hold on symbol + side in the lane, excluding one row. */
+  private openQty(lane: PositionMode, symbol: string, side: PositionSide, excludeId: number): number {
+    return (
+      this.db
+        .query<{ n: number | null }, [string, string, string, number]>(
+          "SELECT SUM(qty) AS n FROM positions WHERE status = 'open' AND symbol = ? AND side = ? AND mode = ? AND id != ?",
+        )
+        .get(symbol, side, lane, excludeId)?.n ?? 0
+    );
+  }
+
+  /** Quantity our books can explain (open + pending entries, which may be filling). */
+  private explainedQty(lane: PositionMode, symbol: string, side: PositionSide): number {
+    return (
+      this.db
+        .query<{ n: number | null }, [string, string, string]>(
+          "SELECT SUM(qty) AS n FROM positions WHERE status IN ('open', 'pending') AND symbol = ? AND side = ? AND mode = ?",
+        )
+        .get(symbol, side, lane)?.n ?? 0
+    );
+  }
+
+  private entryOrderId(positionId: number): string | null {
+    return (
+      this.db.query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?").get(positionId)?.e ??
+      null
+    );
+  }
+
+  /** Every broker order id our books know (positions legs + intents). */
+  private trackedOrderIds(): Set<string> {
+    const ids = new Set<string>();
+    const rows = this.db
+      .query<{ e: string | null; s: string | null; t: string | null; f: string | null }, []>(
+        "SELECT entry_order_id AS e, sl_order_id AS s, target_order_id AS t, flatten_order_id AS f FROM positions",
+      )
+      .all();
+    for (const r of rows) for (const id of [r.e, r.s, r.t, r.f]) if (id) ids.add(id);
+    for (const r of this.db.query<{ b: string }, []>("SELECT broker_order_id AS b FROM orders WHERE broker_order_id IS NOT NULL").all()) {
+      ids.add(r.b);
+    }
+    return ids;
+  }
+
+  private alert(level: SupervisorAlert["level"], code: string, payload: Record<string, unknown>): void {
+    this.report.alerts += 1;
+    try {
+      this.alertSink({ level, code, payload });
+    } catch {
+      /* an alert sink must not stop convergence */
+    }
+  }
+
+  /** Alert once ever for `key` (persisted as an audit row, so it survives restarts). */
+  private alertOnce(key: string, level: SupervisorAlert["level"], code: string, payload: Record<string, unknown>): void {
+    const seen = this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(`seen:${key}`);
+    if (seen) return;
+    auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", `seen:${key}`);
+    this.alert(level, code, payload);
+  }
+
+  /** Mark the repair on the position's trace (if any) and run `audit` inside it. */
+  private traced(positionId: number, attrs: TraceAttrs, audit?: () => void): void {
+    const pos = positionsRepo.getById(this.db, positionId);
+    const traceId = pos?.traceId ?? null;
+    if (!traceId) {
+      audit?.();
+      return;
+    }
+    try {
+      const t = this.tracer.resume(traceId);
+      t.mark("reconcile.repair", { positionId, ...attrs });
+      if (audit) runWithTrace(t, audit);
+    } catch {
+      audit?.();
+    }
+  }
+
+  private today(): string {
+    return this.now().toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Quantity the broker holds for symbol + side: the day's net positions, plus — for a CNC long —
+ * delivery holdings minus today's holdings sales. `pos` (a CNC row from an earlier day with no
+ * holdings API) → Infinity: it cannot be proven gone, so it is never closed.
+ */
+function heldQty(s: Snapshot, symbol: string, side: PositionSide, pos: PositionRecord | null): number {
+  const net = (s.net ?? [])
+    .filter((p) => p.symbol === symbol && !p.holdingSale && (p.side ?? "LONG") === side)
+    .reduce((n, p) => n + p.qty, 0);
+  if (side !== "LONG" || pos === null || pos.product !== "CNC") return net;
+  if (s.holdings === null) return Number.POSITIVE_INFINITY;
+  const held = s.holdings.filter((h) => h.symbol === symbol).reduce((n, h) => n + h.qty, 0);
+  const sold = (s.net ?? []).filter((p) => p.symbol === symbol && p.holdingSale).reduce((n, p) => n + p.qty, 0);
+  return net + held - sold;
+}
+
+function isOurTag(tag: string | undefined): boolean {
+  return !!tag && !tag.startsWith(CANARY_TAG_PREFIX) && parseOrdertag(tag) !== null;
+}
+
+function vwap(trades: readonly BrokerTrade[]): number {
+  const q = trades.reduce((n, t) => n + t.qty, 0);
+  return trades.reduce((v, t) => v + t.qty * (t.price ?? 0), 0) / q;
+}
+
+function istDate(d: Date): string {
+  return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** Current wall-clock time in IST as "HH:MM" — IST is UTC+5:30, no DST. */
+export function istHHMM(now: Date): string {
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  return `${String(ist.getUTCHours()).padStart(2, "0")}:${String(ist.getUTCMinutes()).padStart(2, "0")}`;
+}
+
+function defaultAlert(db: Database): (a: SupervisorAlert) => void {
+  return (a) => {
+    getLogger().warn("supervisor_alert", { level: a.level, code: a.code, ...a.payload });
+    auditRepo.append(db, "error", JSON.stringify(a.payload), a.level, `alert:${a.level}:${a.code}`);
+  };
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}

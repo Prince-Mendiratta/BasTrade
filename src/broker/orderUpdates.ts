@@ -66,6 +66,8 @@ export interface WSOrderUpdatesDeps {
   staleTimeoutMs?: number;
   /** Test hook: called whenever a connection/error/state event happens. */
   onEvent?: (event: WSOrderUpdatesEvent) => void;
+  /** Wave 2 R1b — called on every successful RE-connect (updates may have been missed). */
+  onReconnect?: () => void;
 }
 
 export type WSOrderUpdatesEvent =
@@ -94,6 +96,7 @@ export class WSOrderUpdates {
 
   private ws: WebSocket | null = null;
   private stopped = false;
+  private openedOnce = false;
   private backoff: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,6 +160,14 @@ export class WSOrderUpdates {
       // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
       this.backoff = this.reconnectDelayMs;
       this.onEvent({ type: "open" });
+      if (this.openedOnce) {
+        try {
+          this.deps.onReconnect?.();
+        } catch {
+          /* a hook must not break the feed */
+        }
+      }
+      this.openedOnce = true;
       this.resetStaleTimer();
       if (this.firstOpen) {
         this.firstOpen.resolve();

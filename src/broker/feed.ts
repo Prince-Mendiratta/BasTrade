@@ -54,6 +54,8 @@ export interface LtpFeedDeps {
   tracer?: TraceRecorder;
   /** v2 Batch A — record feed.tick_lag for every Nth tick (default 100; 0 disables). */
   tickSampleEvery?: number;
+  /** Wave 2 R1b — called on every successful RE-connect (not the first): the supervisor re-checks. */
+  onReconnect?: () => void;
 }
 
 interface CachedTick {
@@ -77,6 +79,8 @@ export class LtpFeed implements LtpSource, TickSource {
   private ws: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** R1b — has a connection ever opened (so the next open is a REconnect)? */
+  private openedOnce = false;
   private closed = false;
   /** Injectable clock (ms) for deterministic staleness tests. */
   private now: () => number;
@@ -126,6 +130,14 @@ export class LtpFeed implements LtpSource, TickSource {
       ws.on("open", () => {
         this.subscribe();
         this.startPing();
+        if (this.openedOnce) {
+          try {
+            this.deps.onReconnect?.();
+          } catch {
+            /* a hook must not break the feed */
+          }
+        }
+        this.openedOnce = true;
         if (!settled) {
           settled = true;
           resolve();

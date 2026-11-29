@@ -169,6 +169,11 @@ export interface BrokerPosition {
   side?: PositionSide;
   /** Wave 2 F1 — the contract, when the broker reports exchange + token. */
   instrument?: InstrumentKey;
+  /**
+   * Wave 2 R1b — a DELIVERY row with a negative net: today's sale of HOLDINGS (a CNC long being
+   * exited), NOT a short. `qty` is the quantity sold; `side` is absent.
+   */
+  holdingSale?: true;
 }
 
 /**
@@ -317,7 +322,7 @@ export interface Broker {
    * Cancel an open order by its id.
    * Resolves when the cancellation request has been acknowledged.
    */
-  cancelOrder(orderId: OrderId): Promise<void>;
+  cancelOrder(orderId: OrderId, opts?: { variety?: "NORMAL" | "STOPLOSS" }): Promise<void>;
 
   /**
    * Return the last traded price for `symbol` from the warm in-memory feed.
@@ -361,6 +366,12 @@ export interface Broker {
    * so the position is never covered by two stops at once. Rejects if the order is not working.
    */
   modifyOrder?(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder>;
+
+  /**
+   * Wave 2 R1b (OPTIONAL) — delivery holdings (settled + T1), as CNC LONG positions. A CNC
+   * position bought on an earlier day lives here, not in the day's net positions.
+   */
+  listHoldings?(mode?: "paper" | "live"): Promise<BrokerPosition[]>;
 
   /**
    * Subscribe to order-state changes (fills, cancels, rejects). Returns an unsubscribe fn.

@@ -119,6 +119,8 @@ export interface WiredApp {
    * shutdown (final flush) and runs retention/clock maintenance against it.
    */
   tracer: TraceRecorder;
+  /** Wave 2 R1b — called on every LTP / order-update feed REconnect (point it at the supervisor's kick). */
+  setReconnectHandler: (fn: () => void) => void;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -197,6 +199,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
   });
 
   const broker = new RoutingBroker({ db, paper, live });
+  // R1b — a feed reconnect may have hidden fills: the caller (index.ts) points this at the
+  // supervisor loop's kick().
+  let reconnectHandler: () => void = () => {};
 
   async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
     const session = angelSessionRepo.get(db);
@@ -212,6 +217,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       subscriptions,
       tracer,
       ...(cfg.trace?.feedTickSampleEvery !== undefined ? { tickSampleEvery: cfg.trace.feedTickSampleEvery } : {}),
+      onReconnect: () => reconnectHandler(),
     });
     await feed.connect();
     live.setLtpSource(feed);
@@ -249,6 +255,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       clientCode: cfg.angel.clientCode,
       feedToken: session.feedToken,
       ...(cfg.orderUpdates.url !== undefined ? { url: cfg.orderUpdates.url } : {}),
+      onReconnect: () => reconnectHandler(),
     });
     await client.start();
     activeOrderUpdates = client;
@@ -312,10 +319,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
       // means "not logged in yet today" — skip quietly. A TODAY session that fails (a real
       // mid-day expiry, AG8001) still throws and is logged as an error by the caller.
       if (!isTodayIst(session.generatedAt, now())) return "skipped_stale_session";
-      await reconcile({ broker: live, db, now, tracer });
+      // R1b — the PositionSupervisor: lane-scoped reads (live) through the routing broker, and
+      // the app's own order manager, so its repairs share the live handlers' per-position locks
+      // and route by each position's mode.
+      await reconcile({ broker, db, now, tracer, orderManager: app.orderManager });
       return "ok";
     },
     tracer,
+    setReconnectHandler: (fn: () => void) => {
+      reconnectHandler = fn;
+    },
   };
 }
 

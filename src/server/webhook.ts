@@ -110,6 +110,8 @@ export interface AppDeps {
 
 export interface App {
   fetch: (req: Request) => Promise<Response>;
+  /** Wave 2 R1b — the app's order manager (the supervisor shares its per-position locks). */
+  orderManager: OrderManager;
 }
 
 /**
@@ -556,5 +558,5 @@ export function createApp(deps: AppDeps): App {
     return new Response("Not found", { status: 404 });
   }
 
-  return { fetch };
+  return { fetch, orderManager };
 }

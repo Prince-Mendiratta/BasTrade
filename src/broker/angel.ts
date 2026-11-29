@@ -39,7 +39,7 @@ import { BrokerError, type SmartApiRest } from "./smartApiRest.ts";
 import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
-import { positionsRepo } from "../store/repositories.ts";
+import { auditRepo, ordersRepo, positionsRepo } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 
 // SmartAPI REST endpoints (research §2/§10).
@@ -49,6 +49,7 @@ const GET_POSITION = "/rest/secure/angelbroking/order/v1/getPosition";
 const GET_ORDER_BOOK = "/rest/secure/angelbroking/order/v1/getOrderBook";
 const GET_TRADE_BOOK = "/rest/secure/angelbroking/order/v1/getTradeBook";
 const MODIFY_ORDER = "/rest/secure/angelbroking/order/v1/modifyOrder";
+const GET_HOLDING = "/rest/secure/angelbroking/portfolio/v1/getHolding";
 
 /** SmartAPI producttype for each of our products. */
 export type SmartApiProductType = "INTRADAY" | "DELIVERY" | "CARRYFORWARD";
@@ -123,6 +124,16 @@ interface OrderBookRow {
   ordertag?: string;
   triggerprice?: string | number;
   price?: string | number;
+}
+
+/** SmartAPI getHolding row (portfolio) — the fields the supervisor consumes. Unverified live. */
+interface HoldingRow {
+  tradingsymbol: string;
+  symbolname?: string;
+  symboltoken?: string;
+  exchange?: string;
+  quantity?: number | string;
+  t1quantity?: number | string;
 }
 
 /** SmartAPI getTradeBook row — only the fields the unknown-order cross-check consumes. */
@@ -309,15 +320,21 @@ export class AngelBroker implements Broker {
     return { orderId: r.orderId, price: r.limitPrice! };
   }
 
-  async cancelOrder(orderId: OrderId): Promise<void> {
+  async cancelOrder(orderId: OrderId, opts: { variety?: "NORMAL" | "STOPLOSS" } = {}): Promise<void> {
     // variety MUST match the live order (research §2). Source of truth = the persisted
     // positions row (Task H.1): the in-memory map this used to consult was lost on restart.
     // findVarietyForOrderId returns STOPLOSS iff the id appears as `sl_order_id` on any row;
     // everything else (entry, target, unknown) defaults to NORMAL — the variety those orders
     // were placed with. An unknown id is logged: that means the cancel target was placed by
     // a different process and our DB has nothing to say about it, which is a soft anomaly.
-    const variety = positionsRepo.findVarietyForOrderId(this.db, orderId);
-    if (variety === "NORMAL") {
+    // R1b — an explicit variety (the supervisor knows it from the order book) wins; else the
+    // positions row, then the order's own intent (a stale re-placed stop is in orders only).
+    let variety = opts.variety ?? positionsRepo.findVarietyForOrderId(this.db, orderId);
+    if (variety === "NORMAL" && opts.variety === undefined) {
+      const intent = ordersRepo.getByBrokerOrderId(this.db, orderId);
+      if (intent && intent.kind.startsWith("STOPLOSS")) variety = "STOPLOSS";
+    }
+    if (variety === "NORMAL" && opts.variety === undefined && !ordersRepo.getByBrokerOrderId(this.db, orderId)) {
       const known = this.db
         .query<{ id: number }, [string, string, string]>(
           "SELECT id FROM positions WHERE entry_order_id = ? OR sl_order_id = ? OR target_order_id = ? LIMIT 1",
@@ -353,18 +370,64 @@ export class AngelBroker implements Broker {
       const net = Number(r.netqty);
       // A flat (0) or unparseable row is not a position.
       if (!Number.isFinite(net) || net === 0) continue;
+      let product: Product;
+      try {
+        product = toProduct(r.producttype);
+      } catch {
+        // R1b — a product we do not trade (MARGIN, BO, …): skip it and alert once, rather than
+        // let the (total) mapping throw and abort the supervisor's whole pass.
+        this.noteUnmappedProduct(r);
+        continue;
+      }
       const pos: BrokerPosition = {
         symbol: r.symbolname ?? r.tradingsymbol,
         qty: Math.abs(net),
-        product: toProduct(r.producttype),
+        product,
       };
       // Batch B — a negative netqty is a net SHORT (intraday). Longs keep the v1 shape.
-      if (net < 0) pos.side = "SHORT";
+      // R1b — except on DELIVERY: that is a sale of holdings (a CNC exit), never a short.
+      if (net < 0) {
+        if (product === "CNC") pos.holdingSale = true;
+        else pos.side = "SHORT";
+      }
       const instrument = rowKey(r);
       if (instrument) pos.instrument = instrument;
       out.push(pos);
     }
     return out;
+  }
+
+  /** R1b — delivery holdings (settled + T1) as CNC LONG positions (getHolding). */
+  async listHoldings(): Promise<BrokerPosition[]> {
+    const rows = await this.rest.post<HoldingRow[] | null>(GET_HOLDING, {});
+    if (!rows) return [];
+    const out: BrokerPosition[] = [];
+    for (const r of rows) {
+      const qty = Number(r.quantity ?? 0) + Number(r.t1quantity ?? 0);
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      const h: BrokerPosition = { symbol: r.symbolname ?? r.tradingsymbol.replace(/-EQ$/, ""), qty, product: "CNC" };
+      const instrument = rowKey(r);
+      if (instrument) h.instrument = instrument;
+      out.push(h);
+    }
+    return out;
+  }
+
+  /** Rows already alerted as unmappable (one audit row per row per process). */
+  private readonly unmappedSeen = new Set<string>();
+
+  private noteUnmappedProduct(r: PositionRow): void {
+    const key = `${r.exchange ?? ""}:${r.symboltoken ?? r.tradingsymbol}:${r.producttype}`;
+    if (this.unmappedSeen.has(key)) return;
+    this.unmappedSeen.add(key);
+    getLogger().warn("broker_position_unmapped_product", { tradingsymbol: r.tradingsymbol, producttype: r.producttype });
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ tradingsymbol: r.tradingsymbol, producttype: r.producttype, netqty: r.netqty }),
+      null,
+      `broker_position_unmapped_product:${r.producttype}`,
+    );
   }
 
   /**

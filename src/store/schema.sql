@@ -89,7 +89,10 @@ CREATE TABLE IF NOT EXISTS positions (
   inst_tick_size     REAL,                          -- RUPEES (the scrip master stores paise)
   -- Wave 2 R1b: the quantity the ENTRY ORDER asked for. `qty` is what is actually held once the
   -- position opens (a partial fill opens with the filled part and grows). NULL on old rows = qty.
-  entry_qty          INTEGER
+  entry_qty          INTEGER,
+  -- Wave 2 R1b: 'stale' = a protect_failed row the supervisor can no longer settle (its flatten is
+  -- in a previous day's order book): audited once and then left for the operator, not re-logged.
+  settle_state       TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
