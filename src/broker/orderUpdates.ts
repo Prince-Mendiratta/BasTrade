@@ -272,6 +272,7 @@ export class WSOrderUpdates {
       this.backoff.reset();
       this.state = "open";
       this.downSince = null;
+      this.lastError = null;
       this.rejections = 0;
       this.authSuspect = false;
       this.lastInboundAt = Date.now();

@@ -145,7 +145,7 @@ describe("FeedManager — no-tick watchdog", () => {
   });
 
   it("ticking → no reconnect; outside market hours → no reconnect and no alert", async () => {
-    const m = make();
+    const m = make({ noTickReconnectMs: 400, staleAlertMs: 1_000 });
     await m.ensureLtp();
     for (let i = 0; i < 5; i++) {
       ltpMock.emitLtp("2885", 250_000);
@@ -154,7 +154,7 @@ describe("FeedManager — no-tick watchdog", () => {
     }
     expect(ltpMock.connections.length).toBe(1);
     market = false;
-    await Bun.sleep(200);
+    await Bun.sleep(450);
     m.watchdogTick();
     await Bun.sleep(20);
     expect(ltpMock.connections.length).toBe(1);

@@ -25,6 +25,7 @@ import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
 import { RejectTally } from "./rejectTally.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo } from "../store/repositories.ts";
+import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
 import { handleReportsApi } from "./reports.ts";
@@ -66,6 +67,8 @@ export interface AppDeps {
   sessionRest?: SmartApiRest;
   totpProvider?: () => string;
   sessionCredentials?: { clientCode: string; mpin: string };
+  /** Wave 2 R3a — the SessionManager's mint (POST /api/session goes through it when present). */
+  sessionMint?: () => Promise<AngelSession>;
   /**
    * Dashboard auth (Task 1.9). The password the operator logs in with + the HMAC key that
    * signs the session cookie. Defaults to config (env) so production wires it automatically;
@@ -550,6 +553,7 @@ export function createApp(deps: AppDeps): App {
           rest: deps.sessionRest,
           totpProvider: deps.totpProvider,
           credentials: deps.sessionCredentials,
+          ...(deps.sessionMint ? { mint: deps.sessionMint } : {}),
           connectLtpFeed: deps.connectLtpFeed,
           enabledSubscriptions: deps.enabledSubscriptions,
           startOrderUpdates: deps.startOrderUpdates,

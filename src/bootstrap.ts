@@ -20,9 +20,17 @@ import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
 import { PaperBroker } from "./broker/paper.ts";
 import { RoutingBroker } from "./broker/routing.ts";
-import { LtpFeed, type FeedSubscription } from "./broker/feed.ts";
-import { WSOrderUpdates } from "./broker/orderUpdates.ts";
+import type { LtpFeed, FeedSubscription } from "./broker/feed.ts";
+import type { WSOrderUpdates } from "./broker/orderUpdates.ts";
 import { totp } from "./broker/totp.ts";
+import { generateSession } from "./broker/session.ts";
+import { SessionManager, type SessionManagerDeps } from "./broker/sessionManager.ts";
+import { FeedManager, type FeedManagerDeps } from "./broker/feedManager.ts";
+import { isSessionAuthError } from "./broker/authErrors.ts";
+import { auditRepo } from "./store/repositories.ts";
+import { getLogger } from "./observability/logger.ts";
+import { getMetrics } from "./observability/metrics.ts";
+import { weekdayTradingDay } from "./util/istClock.ts";
 import { reconcile } from "./execution/reconciler.ts";
 import { bumpTagSequence, makeTradingWindow } from "./execution/supervisor.ts";
 import type { LiveReadiness } from "./server/webhook.ts";
@@ -102,6 +110,25 @@ export interface WireConfig {
   rest?: { orderTimeoutMs?: number; readTimeoutMs?: number; readMinIntervalMs?: number };
   /** TEST-ONLY — crash points for the drills (see AppDeps.faults). */
   faults?: (point: string) => void;
+  // ── Wave 2 R3a — session + feeds ────────────────────────────────────────────────────
+  /** SessionManager options (auto-mint default OFF; re-mint on, 60 s cooldown, 3/day). */
+  session?: Pick<SessionManagerDeps, "autoMint" | "remint" | "retry" | "noSessionAlertAt" | "dayEndAt">;
+  /** IST date → exchange open (default Mon–Fri minus NSE_HOLIDAYS). */
+  isTradingDay?: (isoDate: string) => boolean;
+  /** FeedManager options. */
+  feeds?: Pick<
+    FeedManagerDeps,
+    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen"
+  > & {
+    /**
+     * Live entries also need a fresh tick for their symbol (within liveFreshTickMs, default 10 s) and
+     * the order-update stream (or the poller). Production on (index.ts); default off for tests.
+     */
+    liveReadiness?: boolean;
+    liveFreshTickMs?: number;
+  };
+  /** P1 sink for the managers (default: an `alert:P1:<kind>` audit row + an error log line). */
+  alert?: (kind: string, payload: Record<string, unknown>) => void;
 }
 
 export interface WiredApp {
@@ -149,9 +176,13 @@ export interface WiredApp {
   /** Wave 2 R1b — called on every LTP / order-update feed REconnect (point it at the supervisor's kick). */
   setReconnectHandler: (fn: () => void) => void;
   /** R1 re-verify addendum — live-entry readiness (session today + tag sequence verified); never throws. */
-  ensureLiveEntriesReady: () => Promise<LiveReadiness>;
+  ensureLiveEntriesReady: (symbol?: string) => Promise<LiveReadiness>;
   /** Wave 2 R2 — close every LTP feed this app connected (the SIGTERM drain). Idempotent. */
   shutdownLtpFeeds: () => void;
+  /** Wave 2 R3a — the session owner (validity, re-mint, optional auto-mint). index.ts starts its timer. */
+  sessionManager: SessionManager;
+  /** Wave 2 R3a — the sockets owner (LTP + order updates). index.ts starts its watchdog. */
+  feedManager: FeedManager;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -201,10 +232,26 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // SmartApiRest: jwt is read from the persisted session row on every call (lazy). Before
   // POST /api/session it returns "" — every authed call then fails with a typed BrokerError,
   // which is exactly the safety we want (you cannot trade without a session).
+  // R3a — the JWT comes from the SessionManager: TODAY's session only ("" otherwise — a dead token is
+  // never sent). A session error on an authed call is reported to it (single-flight re-mint; a
+  // retry-safe read / cancel is re-sent once with the new JWT).
+  const log = getLogger();
+  const alert =
+    cfg.alert ??
+    ((kind: string, payload: Record<string, unknown>): void => {
+      log.error(kind, payload);
+      try {
+        auditRepo.append(db, "error", JSON.stringify(payload), "P1", `alert:P1:${kind}`);
+      } catch {
+        /* the log line stands */
+      }
+    });
+  let sessionManagerRef: SessionManager | null = null;
   const rest = new SmartApiRest({
     baseUrl: cfg.angel.restBaseUrl,
     apiKey: cfg.angel.apiKey,
-    getJwt: () => angelSessionRepo.get(db)?.jwtToken ?? "",
+    getJwt: () => sessionManagerRef?.jwt() ?? "",
+    onAuthError: (info) => sessionManagerRef?.reportAuthError(info) ?? Promise.resolve(false),
     ...(cfg.rest ?? {}),
   });
 
@@ -243,12 +290,19 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // R1 re-verify addendum — run EAGERLY on POST /api/session success and on the supervisor's
   // passes (so the first live alert does not pay the two rate-limited reads); never throws.
   let tagSequenceVerified = false;
-  async function ensureLiveEntriesReady(): Promise<LiveReadiness> {
+  const liveFreshTickMs = cfg.feeds?.liveFreshTickMs ?? 10_000;
+  async function ensureLiveEntriesReady(symbol?: string): Promise<LiveReadiness> {
     const session = angelSessionRepo.get(db);
     if (!session) return { ready: false, reason: "no_session" }; // no live orders possible yet
     // A session row from an earlier IST day: its JWT is dead — live orders would be rejected.
     // (Earlier day only: a generatedAt AHEAD of the injected clock — wall-clock stamp vs a test clock — is not stale.)
     if (isEarlierIstDay(session.generatedAt, now())) return { ready: false, reason: "session_stale" };
+    // R3a — the feeds: the fills must be heard (order-update socket open, or the poller) and the price
+    // must be fresh (a tick for THIS symbol within liveFreshTickMs). In-memory checks only.
+    if (cfg.feeds?.liveReadiness) {
+      if (!feedManager.orderStreamReady()) return { ready: false, reason: "order_stream_down" };
+      if (symbol !== undefined && !feedManager.isLtpHealthy(symbol, liveFreshTickMs)) return { ready: false, reason: "ltp_unhealthy" };
+    }
     if (tagSequenceVerified) return { ready: true };
     try {
       await bumpTagSequence(db, broker, now, "live");
@@ -261,36 +315,92 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // The supervisor obeys this window (read-only outside it): Mon–Fri 09:15–15:30 IST minus NSE_HOLIDAYS.
   const inTradingWindow = cfg.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
 
-  /** R2 — every feed connected, so the drain can close them (R16: the feed was never closed). */
-  const ltpFeeds = new Set<LtpFeed>();
+  // R3a — the FeedManager is the ONE owner of the trading LTP feed and the order-update socket. A
+  // second login hot-swaps their tokens (the old code built a new LtpFeed and left the old one
+  // reconnecting with dead tokens — R09-C).
+  const feedManager: FeedManager = new FeedManager({
+    ltpUrl: cfg.angel.wsUrl,
+    ...(cfg.orderUpdates?.url !== undefined ? { orderUpdateUrl: cfg.orderUpdates.url } : {}),
+    apiKey: cfg.angel.apiKey,
+    clientCode: cfg.angel.clientCode,
+    session: () => sessionManager.current(),
+    subscriptions: () => enabledSubscriptions(db, cfg.resolver),
+    // WSOrderUpdates is a LIVE-only feed: drive the LIVE broker's emitOrderUpdate (its subscribers
+    // include the RoutingBroker's fan-out).
+    orderUpdateBroker: live,
+    onLtpSource: (feed) => {
+      live.setLtpSource(feed);
+      // PaperBroker also rides the SAME WebSocket feed — paper does not subscribe its own.
+      paper.setLtpSource(feed);
+    },
+    onReconnect: () => reconnectHandler(),
+    onAuthSuspect: (stream, why) => void probeSession(stream, why),
+    alert,
+    marketOpen: cfg.feeds?.marketOpen ?? (() => inTradingWindow(now())),
+    ...(cfg.orderUpdates?.useOrderPoller === true ? { usePoller: true } : {}),
+    tracer,
+    ...(cfg.trace?.feedTickSampleEvery !== undefined
+      ? { feedOptions: { tickSampleEvery: cfg.trace.feedTickSampleEvery, ...(cfg.feeds?.feedOptions ?? {}) } }
+      : cfg.feeds?.feedOptions
+        ? { feedOptions: cfg.feeds.feedOptions }
+        : {}),
+    ...(cfg.feeds?.orderUpdateOptions ? { orderUpdateOptions: cfg.feeds.orderUpdateOptions } : {}),
+    ...(cfg.feeds?.noTickReconnectMs !== undefined ? { noTickReconnectMs: cfg.feeds.noTickReconnectMs } : {}),
+    ...(cfg.feeds?.staleAlertMs !== undefined ? { staleAlertMs: cfg.feeds.staleAlertMs } : {}),
+    ...(cfg.feeds?.orderDownAlertMs !== undefined ? { orderDownAlertMs: cfg.feeds.orderDownAlertMs } : {}),
+    ...(cfg.feeds?.watchdogIntervalMs !== undefined ? { watchdogIntervalMs: cfg.feeds.watchdogIntervalMs } : {}),
+    ...(cfg.feeds?.subscriptionPollMs !== undefined ? { subscriptionPollMs: cfg.feeds.subscriptionPollMs } : {}),
+    // T0b — tap raw messages for the recorder (a buffer push; the update path is unchanged).
+    ...(rawRecorder
+      ? {
+          onOrderUpdateEvent: (e: { type: string; raw?: string }) => {
+            if (e.type === "message" && e.raw !== undefined) rawRecorder.recordOrderUpdate(e.raw, nowUs());
+          },
+        }
+      : {}),
+  });
 
-  async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
-    const session = angelSessionRepo.get(db);
-    if (!session) {
-      throw new Error("connectLtpFeed: no angel_session — POST /api/session first.");
-    }
-    const feed = new LtpFeed({
-      url: cfg.angel.wsUrl,
-      jwtToken: session.jwtToken,
-      apiKey: cfg.angel.apiKey,
-      clientCode: cfg.angel.clientCode,
-      feedToken: session.feedToken,
-      subscriptions,
-      tracer,
-      ...(cfg.trace?.feedTickSampleEvery !== undefined ? { tickSampleEvery: cfg.trace.feedTickSampleEvery } : {}),
-      onReconnect: () => reconnectHandler(),
+  // R3a — the SessionManager: today-only validity, single-flight re-mint, the optional auto-mint.
+  // Every new session is hot-swapped into the feeds. It never confirms capital.
+  const sessionManager: SessionManager = new SessionManager({
+    db,
+    now,
+    login: () => generateSession(rest, cfg.angel.clientCode, cfg.angel.mpin, totp(cfg.angel.totpSecret)),
+    onSession: (session) => feedManager.applySession(session),
+    alert,
+    isTradingDay: cfg.isTradingDay ?? weekdayTradingDay(config.nseHolidays),
+    ...(cfg.session ?? {}),
+  });
+  sessionManagerRef = sessionManager;
+
+  /**
+   * R3a — a socket's handshake keeps being rejected. Verify the session with ONE authed REST read:
+   * a session error there goes through the SessionManager (re-mint → both sockets swap). If the read
+   * succeeds the JWT is fine and the socket problem is something else: P1, no re-mint. Single-flight.
+   */
+  let probing: Promise<void> | null = null;
+  function probeSession(stream: string, why: string): Promise<void> {
+    if (probing) return probing;
+    probing = (async () => {
+      if (!sessionManager.isValidToday()) return; // nothing to verify; the morning login is owed
+      try {
+        await live.listOrders();
+        alert("feed_handshake_rejected", { stream, why, session: "ok" });
+      } catch (e) {
+        if (!isSessionAuthError(e)) alert("feed_handshake_rejected", { stream, why, session: "unverified" });
+      }
+    })().finally(() => {
+      probing = null;
     });
-    await feed.connect();
-    ltpFeeds.add(feed);
-    live.setLtpSource(feed);
-    // PaperBroker also rides the SAME WebSocket feed — paper does not subscribe its own.
-    paper.setLtpSource(feed);
-    return feed;
+    return probing;
   }
 
-  // Track the active push client so shutdown can stop it. A subsequent startOrderUpdates()
-  // (e.g. operator triggers a second /api/session of the day) stops the previous one first.
-  let activeOrderUpdates: WSOrderUpdates | null = null;
+  async function connectLtpFeed(subscriptions: readonly FeedSubscription[]): Promise<LtpFeed> {
+    if (!sessionManager.current()) {
+      throw new Error("connectLtpFeed: no angel_session valid today — POST /api/session first.");
+    }
+    return feedManager.ensureLtp(subscriptions);
+  }
 
   async function startOrderUpdates(): Promise<WSOrderUpdates> {
     if (!cfg.orderUpdates) {
@@ -299,45 +409,27 @@ export function wireApp(cfg: WireConfig): WiredApp {
     if (cfg.orderUpdates.useOrderPoller) {
       throw new Error("startOrderUpdates: poller fallback is active (useOrderPoller=true)");
     }
-    const session = angelSessionRepo.get(db);
-    if (!session) {
-      throw new Error("startOrderUpdates: no angel_session — POST /api/session first.");
+    if (!sessionManager.current()) {
+      throw new Error("startOrderUpdates: no angel_session valid today — POST /api/session first.");
     }
-    if (activeOrderUpdates) {
-      activeOrderUpdates.stop();
-      activeOrderUpdates = null;
-    }
-    const client = new WSOrderUpdates({
-      // WSOrderUpdates is a LIVE-only feed (push messages from Angel's order book).
-      // Drive the LIVE broker's emitOrderUpdate so its subscribers (which include the
-      // RoutingBroker's onOrderUpdate fan-out) see fills.
-      broker: live,
-      jwtToken: session.jwtToken,
-      apiKey: cfg.angel.apiKey,
-      clientCode: cfg.angel.clientCode,
-      feedToken: session.feedToken,
-      ...(cfg.orderUpdates.url !== undefined ? { url: cfg.orderUpdates.url } : {}),
-      onReconnect: () => reconnectHandler(),
-      // T0b — tap raw messages for the recorder (a buffer push; the update path is unchanged).
-      ...(rawRecorder
-        ? {
-            onEvent: (e: { type: string; raw?: string }) => {
-              if (e.type === "message" && e.raw !== undefined) rawRecorder.recordOrderUpdate(e.raw, nowUs());
-            },
-          }
-        : {}),
-    });
-    await client.start();
-    activeOrderUpdates = client;
-    return client;
+    return feedManager.ensureOrderUpdates();
   }
 
   function shutdownOrderUpdates(): void {
-    if (activeOrderUpdates) {
-      activeOrderUpdates.stop();
-      activeOrderUpdates = null;
-    }
+    feedManager.stopOrderUpdates();
   }
+
+  // R3a — /api/metrics `health`: the session, the sockets, and the live-readiness inputs.
+  getMetrics().registerHealth("session", () => sessionManager.status());
+  getMetrics().registerHealth("feeds", () => ({
+    ...feedManager.health(),
+    liveReadiness: {
+      required: cfg.feeds?.liveReadiness === true,
+      sessionValidToday: sessionManager.isValidToday(),
+      orderStreamReady: feedManager.orderStreamReady(),
+      freshTickMs: liveFreshTickMs,
+    },
+  }));
 
   // Whether to offer the auto-start to the session route. Tied to the env-toggle: when the
   // poller fallback is active, the route MUST NOT start the push client (a single source of
@@ -374,6 +466,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     sessionRest: rest,
     totpProvider: () => totp(cfg.angel.totpSecret),
     sessionCredentials: { clientCode: cfg.angel.clientCode, mpin: cfg.angel.mpin },
+    // R3a — the manual login is single-flight with any automatic re-mint and hot-swaps the feeds.
+    sessionMint: () => sessionManager.mint("manual"),
     auth: cfg.auth,
     tracer,
     // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.
@@ -442,16 +536,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },
-    shutdownLtpFeeds: () => {
-      for (const f of ltpFeeds) {
-        try {
-          f.close();
-        } catch {
-          /* closing is best-effort */
-        }
-      }
-      ltpFeeds.clear();
-    },
+    shutdownLtpFeeds: () => feedManager.stopLtp(),
+    sessionManager,
+    feedManager,
   };
 }
 

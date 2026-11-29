@@ -73,7 +73,7 @@ describe("R3a wiring — one owner of the session and the sockets", () => {
   });
 
   it("a REST session error mid-day → ONE re-mint, the retry-safe read succeeds, both sockets swap tokens", async () => {
-    await build();
+    await build({ session: { remint: { cooldownMs: 0 } } });
     api.checkAuth = true;
     ltp.authorize = (h) => h["authorization"] === api.currentJwt;
     ord.authorize = (h) => h["authorization"] === `Bearer ${api.currentJwt}`;

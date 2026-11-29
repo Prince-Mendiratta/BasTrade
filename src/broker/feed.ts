@@ -358,6 +358,7 @@ export class LtpFeed implements LtpSource, TickSource {
         if (this.ws !== ws) return;
         this.state = "open";
         this.openSince = this.now();
+        this.lastError = null;
         this.rejections = 0;
         this.authSuspect = false;
         this.backoff.reset();

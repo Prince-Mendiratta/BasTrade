@@ -44,6 +44,7 @@ export class MockAngelWs {
   private port = 0;
 
   start(): string {
+    if (this.server) return `ws://127.0.0.1:${this.port}`;
     this.server = Bun.serve<Conn>({
       port: this.port,
       fetch: (req, server) => {

@@ -128,6 +128,18 @@ export class FeedManager {
     this.orders?.stop();
   }
 
+  /** Close the order-update socket (a later ensureOrderUpdates creates a fresh one). */
+  stopOrderUpdates(): void {
+    this.orders?.stop();
+    this.orders = null;
+  }
+
+  /** Close the LTP feed (the drain). The brokers keep the closed feed: its prices go stale → fail-safe. */
+  stopLtp(): void {
+    this.ltp?.close();
+    this.ltp = null;
+  }
+
   /** The LTP feed (created + connected on first use; afterwards re-subscribed / re-authed). */
   async ensureLtp(subscriptions?: readonly FeedSubscription[]): Promise<LtpFeed> {
     if (this.stopped) throw new Error("FeedManager: stopped");
@@ -141,6 +153,9 @@ export class FeedManager {
     if (this.ltp) {
       this.ltp.setSubscriptions(subs);
       if (session) this.ltp.updateAuth(session);
+      // Not connected and the last attempt failed: report it (the feed keeps retrying in the background).
+      const h = this.ltp.health();
+      if (h.state !== "open" && h.state !== "connecting" && h.lastError) throw new Error(`LTP feed not connected: ${h.lastError}`);
       return this.ltp;
     }
     if (!session) throw new Error("FeedManager: no session valid today — log in first.");
@@ -176,6 +191,8 @@ export class FeedManager {
     const session = this.deps.session();
     if (this.orders) {
       if (session) this.orders.updateAuth(session);
+      const h = this.orders.health();
+      if (h.state !== "open" && h.state !== "connecting" && h.lastError) throw new Error(`order-update socket not connected: ${h.lastError}`);
       return this.orders;
     }
     if (!session) throw new Error("FeedManager: no session valid today — log in first.");
