@@ -68,7 +68,12 @@ export class CoreProcess {
 
   private async pump(s: ReadableStream<Uint8Array>): Promise<void> {
     const dec = new TextDecoder();
-    for await (const chunk of s) appendFileSync(this.logFile, dec.decode(chunk));
+    const reader = s.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      appendFileSync(this.logFile, dec.decode(value));
+    }
   }
 
   /** Poll GET /health until the worker has started (`ready`). */
