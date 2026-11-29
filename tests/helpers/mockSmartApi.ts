@@ -155,13 +155,17 @@ export class MockSmartApi {
     return this.orders.filter((o) => o.status === "open");
   }
 
-  /** Net quantity per (symbol, product) from executions: + bought, − sold. */
-  net(): Map<string, { symbol: string; token: string; product: string; qty: number }> {
-    const m = new Map<string, { symbol: string; token: string; product: string; qty: number }>();
+  /**
+   * Net quantity per (symbol, product) from executions: + bought, − sold. F3 — NFO rows are netted
+   * per CONTRACT (exchange + token: the underlying name is shared across expiries) and carry the
+   * exchange + tradingsymbol so getPosition reports them as Angel does.
+   */
+  net(): Map<string, { symbol: string; token: string; product: string; qty: number; exchange: string; tradingsymbol: string }> {
+    const m = new Map<string, { symbol: string; token: string; product: string; qty: number; exchange: string; tradingsymbol: string }>();
     for (const t of this.trades) {
       const o = this.get(t.orderid);
-      const key = `${t.symbolname}|${t.producttype}`;
-      const cur = m.get(key) ?? { symbol: t.symbolname, token: o.symboltoken, product: t.producttype, qty: 0 };
+      const key = o.exchange === "NFO" ? `NFO:${o.symboltoken}|${t.producttype}` : `${t.symbolname}|${t.producttype}`;
+      const cur = m.get(key) ?? { symbol: t.symbolname, token: o.symboltoken, product: t.producttype, qty: 0, exchange: o.exchange, tradingsymbol: o.tradingsymbol };
       cur.qty += t.transactiontype === "BUY" ? t.fillsize : -t.fillsize;
       m.set(key, cur);
     }
@@ -233,10 +237,11 @@ export class MockSmartApi {
         return ok(this.trades.map((t) => ({ ...t, fillsize: String(t.fillsize), fillprice: String(t.fillprice) })));
       case "getPosition":
         return ok(
-          [...this.net().values()].map((n) => ({
-            tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE",
-            netqty: String(n.qty), producttype: n.product,
-          })),
+          [...this.net().values()].map((n) =>
+            n.exchange === "NFO"
+              ? { tradingsymbol: n.tradingsymbol, symbolname: n.symbol, symboltoken: n.token, exchange: "NFO", netqty: String(n.qty), producttype: n.product }
+              : { tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE", netqty: String(n.qty), producttype: n.product },
+          ),
         );
       case "getHolding":
         return ok([]);
@@ -253,7 +258,8 @@ export class MockSmartApi {
       orderid: `A${String(++this.seq).padStart(6, "0")}`,
       ordertag: typeof body.ordertag === "string" ? body.ordertag : undefined,
       tradingsymbol: String(body.tradingsymbol),
-      symbolname: String(body.tradingsymbol).replace(/-EQ$/, ""),
+      // F3 — Angel's symbolname for an NFO contract is its UNDERLYING ("NIFTY29DEC26FUT" → "NIFTY").
+      symbolname: body.exchange === "NFO" ? String(body.tradingsymbol).replace(/\d{2}[A-Z]{3}\d{2}FUT$/, "") : String(body.tradingsymbol).replace(/-EQ$/, ""),
       symboltoken: String(body.symboltoken),
       exchange: String(body.exchange),
       transactiontype: body.transactiontype === "SELL" ? "SELL" : "BUY",
