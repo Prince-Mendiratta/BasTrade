@@ -19,7 +19,7 @@
 // Wave 2 F2 — index futures (symbolConfig.kind = "FUT"). An EQ symbol with none of the F2 fields
 // decides byte-identically (pinned by tests/unit/decide.futures.golden.test.ts). FUT additions:
 //   4c futures_not_configured (also: an unknown kind) · 4d invalid_exit_config ·
-//   4e contract_unresolved  (after 4)
+//   4d' band_ref_invalid (EQ with a non-traded bandRef) · 4e contract_unresolved  (after 4)
 //   4a short_requires_mis → EQ only (a FUT short is allowed under MIS and NRML)
 //   5 lockout and 9 one-position → FUT: matched by the symbol OR its underlying (EQ: symbol, as before)
 //   8 outside_hours → FUT ends at the earlier of tradingEnd and futLastEntry
@@ -108,6 +108,13 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   const exit: ExitSpec | null = exitSpecOf(symbolConfig, isFut);
   if (exit === null) {
     return { type: "SKIP", reason: "invalid_exit_config" };
+  }
+
+  // 4d'. Equity has no band reference but its own traded LTP: a spot / chart_contract (or unknown)
+  //      bandRef on an EQ symbol is refused, so the band can never skip the price that sizes the
+  //      trade. Absent or "traded" is unchanged. (FUT validates bandRef at 4c.)
+  if (!isFut && symbolConfig.bandRef !== undefined && symbolConfig.bandRef !== "traded") {
+    return { type: "SKIP", reason: "band_ref_invalid" };
   }
 
   // 4e. A FUT entry needs the caller's resolved contract snapshot (never resolved here).

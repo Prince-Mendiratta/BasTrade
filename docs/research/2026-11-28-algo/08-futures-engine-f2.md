@@ -74,7 +74,7 @@ Spec: `07-futures-code-impact.md` §3.2, §3.4, §4 F2; facts from `06-futures.m
 | | `futMarginMaxAgeS?` | Absent = 600 s. If set, > 0 |
 | | `futMaxBasisPct?` | Absent = 2 (NSE's LPP band). If set, > 0. Non-traded band reference only (§3, step 12) |
 | `EngineSettings` (new) | `Settings & FuturesRiskSettings` | The type of `decide()`'s `settings` parameter |
-| `SkipReason` | 10 new values | See §3 |
+| `SkipReason` | 11 new values | See §3 |
 
 **`side.ts`: `protectiveLevels(side, fill, exit, tickSize?)`.**
 - It is an overload; the legacy `(side, fill, slPct, targetPct)` form is unchanged.
@@ -100,6 +100,7 @@ An earlier gate shadows every later one. Steps marked F2 are new or changed.
 | 4 | `symbol_not_allowed` | unchanged |
 | 4c | **`futures_not_configured`** (F2) | An unknown `kind` (anything but absent, `EQ` or `FUT`; it never falls into the EQ path). FUT: the risk settings or the symbol's futures fields are incomplete (§5) |
 | 4d | **`invalid_exit_config`** (F2) | Unknown exit mode. FUT pct: slPct or targetPct not > 0. FUT points: slPoints or targetPoints not > 0. EQ in points mode (refused until the order manager reads `exit`) |
+| 4d' | **`band_ref_invalid`** (F2) | EQ only: a `bandRef` other than absent or `traded` (closes the EQ basis gap) |
 | 4e | **`contract_unresolved`** (F2) | FUT only, if any of these hold: no `market.instrument`; `kind ≠ FUT`; exchange ≠ NFO; an empty token; the underlying ≠ the config's underlying; lotSize not a positive integer; tick not > 0; expiry missing, not `YYYY-MM-DD`, or not a real calendar date (`Date.UTC` round-trip: `2026-13-45`, `2027-02-29`); expiry before today (IST) |
 | 4a | `short_requires_mis` | **EQ only** (F2). A FUT short is allowed under MIS and NRML |
 | 4b | `side_not_allowed` | unchanged (`allowShort` absent = off, for FUT too) |
@@ -222,7 +223,7 @@ Until it does, every FUT alert skips as `contract_unresolved` (the safe state).
 - **L6 — lockout:** a FUT stop-out must also record the **underlying** in `day_lockout` (e.g. `NIFTY`, not only `NIFTY1!` or the contract's tradingsymbol). The engine checks both keys for FUT, but an EQ symbol matches by symbol only, and a lockout stored under a contract tradingsymbol would not lock the next contract after a roll.
 - **M4 — notional:** open-position notional is taken **at entry** (`qty × entryPrice`), not marked to market. Notional is qty × price on either side, so any position whose price has risen since entry is under-counted against the leverage cap, long or short (a fall over-counts). If MTM is wanted, F4 passes a current notional per position (a new optional field) and the gate uses it.
 - **Tick sanity:** with a spot or chart-contract band reference, the only check on the traded LTP is the basis bound (`futMaxBasisPct`, default 2%). F4 should also refuse a stale traded tick (tick age), as the equity feed does.
-- **EQ with a non-traded band reference** has no basis bound. It is unused today (the dashboard does not offer it); restrict EQ to `traded` when the column lands.
+- **EQ with a non-traded band reference** is refused (`band_ref_invalid`, step 4d'), so equity can never skip the check on the price that sizes it.
 
 **Dashboard (F6):** `web/app/lib/latency.ts` needs trader-facing labels for the 10 new reasons.
 
