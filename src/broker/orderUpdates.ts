@@ -105,6 +105,8 @@ export interface WSOrderUpdatesHealth {
   /** Last inbound frame of any kind (ms epoch), or null. */
   lastInboundAt: number | null;
   lastError: string | null;
+  /** Since when the socket has not been open (ms epoch), or null while open. */
+  downSince: number | null;
 }
 
 const HANDSHAKE_REJECTED_RE = /Expected 101 status code|Unexpected server response: \d+/i;
@@ -148,6 +150,7 @@ export class WSOrderUpdates {
   private lastMessageAt: number | null = null;
   private lastInboundAt: number | null = null;
   private lastError: string | null = null;
+  private downSince: number | null = Date.now();
 
   constructor(private readonly deps: WSOrderUpdatesDeps) {
     this.url = deps.url ?? DEFAULT_URL;
@@ -215,6 +218,7 @@ export class WSOrderUpdates {
       lastMessageAt: this.lastMessageAt,
       lastInboundAt: this.lastInboundAt,
       lastError: this.lastError,
+      downSince: this.state === "open" ? null : this.downSince,
     };
   }
 
@@ -238,6 +242,7 @@ export class WSOrderUpdates {
   private detach(): void {
     const ws = this.ws;
     this.ws = null;
+    this.downSince ??= Date.now();
     if (!ws) return;
     ws.removeAllListeners();
     ws.on("error", () => {}); // a late error on a detached socket must not be unhandled
@@ -266,6 +271,7 @@ export class WSOrderUpdates {
       // Reset backoff on a successful handshake — a transient blip should not poison the next drop.
       this.backoff.reset();
       this.state = "open";
+      this.downSince = null;
       this.rejections = 0;
       this.authSuspect = false;
       this.lastInboundAt = Date.now();
@@ -340,6 +346,7 @@ export class WSOrderUpdates {
       this.clearStaleTimer();
       this.stopPing();
       this.ws = null;
+      this.downSince ??= Date.now();
       this.onEvent({ type: "close" });
       if (!this.stopped) this.scheduleReconnect();
     });

@@ -1,0 +1,354 @@
+// Wave 2 R3a — FeedManager (audit 05 R09-C, R17, R18, §4.4). The ONE owner of the trading LTP feed
+// and the order-update socket (the tick recorder keeps its own, separate socket).
+//
+//   • ensureLtp / ensureOrderUpdates create each client once; later calls re-subscribe / re-auth the
+//     SAME client (a second Generate Session used to leave the old feed reconnecting with dead tokens).
+//   • applySession(session) — the SessionManager's hot-swap: both sockets re-auth with the new
+//     tokens (or come up, after the morning auto-mint). In-flight REST orders are untouched (each
+//     call carries the JWT it was sent with); the order-update re-open fires onReconnect → the
+//     supervisor catches up on anything that happened during the swap.
+//   • canConnect: with no session valid today neither socket dials Angel (no dead-token loops).
+//   • pollSubscriptions (every subscriptionPollMs): the enabled symbols are re-read and the live feed
+//     (un)subscribes the diff — a symbol enabled mid-day is priced without a restart.
+//   • watchdogTick (every watchdogIntervalMs), during market hours only:
+//       – no tick on ANY subscribed token for noTickReconnectMs (default 15 s) → force a reconnect
+//         + P1 ltp_no_ticks (once per episode; at most one forced reconnect per window);
+//       – an enabled symbol with no tick for staleAlertMs (default 30 s) → P1 ltp_symbol_stale
+//         (once per episode per symbol; a tick ends the episode);
+//       – the order-update socket not open for orderDownAlertMs (default 60 s) → P1 order_updates_down.
+//   • onReconnect(stream) on every RE-connect of either socket (bootstrap: the supervisor's kick()).
+//   • onAuthSuspect(stream) when a socket's handshake keeps being rejected (bootstrap verifies the
+//     session with one REST read; a session error there re-mints through the SessionManager).
+//   • health() feeds /api/metrics; isLtpHealthy / orderStreamReady feed the live-entry readiness.
+
+import { LtpFeed, type FeedSubscription, type LtpFeedDeps, type LtpFeedHealth } from "./feed.ts";
+import { WSOrderUpdates, type OrderUpdateEmitter, type WSOrderUpdatesDeps, type WSOrderUpdatesHealth } from "./orderUpdates.ts";
+import type { AngelSession } from "../store/repositories.ts";
+import type { TraceRecorder } from "../observability/trace.ts";
+import { getLogger } from "../observability/logger.ts";
+
+export type FeedStream = "ltp" | "orders";
+
+type FeedTuning = Partial<
+  Pick<LtpFeedDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "livenessTimeoutMs" | "maxStalenessMs" | "tickSampleEvery" | "authSuspectAfter">
+>;
+type OrderTuning = Partial<
+  Pick<WSOrderUpdatesDeps, "reconnectDelayMs" | "maxReconnectDelayMs" | "random" | "pingIntervalMs" | "staleTimeoutMs" | "authSuspectAfter">
+>;
+
+export interface FeedManagerDeps {
+  ltpUrl: string;
+  orderUpdateUrl?: string;
+  apiKey: string;
+  clientCode: string;
+  /** Today's session (SessionManager.current), or null. */
+  session: () => AngelSession | null;
+  /** The enabled symbols' subscriptions (re-read by pollSubscriptions). */
+  subscriptions: () => readonly FeedSubscription[];
+  /** Where order updates go (the LIVE broker's emitOrderUpdate). */
+  orderUpdateBroker: OrderUpdateEmitter;
+  /** The first LTP feed was created: point the brokers' LtpSource at it. */
+  onLtpSource?: (feed: LtpFeed) => void;
+  onReconnect?: (stream: FeedStream) => void;
+  onAuthSuspect?: (stream: FeedStream, why: string) => void;
+  /** P1 sink. */
+  alert?: (kind: string, payload: Record<string, unknown>) => void;
+  /** Market hours (the watchdog is idle outside them). */
+  marketOpen?: () => boolean;
+  /** ANGEL_USE_ORDER_POLLER=1: no order-update socket (the REST poller is the order stream). */
+  usePoller?: boolean;
+  /** Defaults: 15 s / 30 s / 60 s, watchdog every 1 s, subscription poll every 5 s (0 = no timer). */
+  noTickReconnectMs?: number;
+  staleAlertMs?: number;
+  orderDownAlertMs?: number;
+  watchdogIntervalMs?: number;
+  subscriptionPollMs?: number;
+  tracer?: TraceRecorder;
+  /** T0b — raw order-update messages (the recorder tap). */
+  onOrderUpdateEvent?: WSOrderUpdatesDeps["onEvent"];
+  /** Test / tuning overrides passed through to the clients. */
+  feedOptions?: FeedTuning;
+  orderUpdateOptions?: OrderTuning;
+}
+
+export interface FeedManagerHealth {
+  ltp: (LtpFeedHealth | { state: "none" }) & {
+    subscriptions: number;
+    reconnects: number;
+    symbols: Record<string, { tickAgeMs: number | null; stale: boolean }>;
+  };
+  orderUpdates: WSOrderUpdatesHealth | { state: "none" | "poller" };
+  noTickReconnects: number;
+}
+
+export class FeedManager {
+  private ltp: LtpFeed | null = null;
+  private ltpConnecting: Promise<LtpFeed> | null = null;
+  private orders: WSOrderUpdates | null = null;
+  private ordersStarting: Promise<WSOrderUpdates> | null = null;
+  private stopped = false;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly noTickMs: number;
+  private readonly staleAlertMs: number;
+  private readonly orderDownMs: number;
+  private noTickReconnects = 0;
+  private noTickEpisode = false;
+  private lastForcedAt = 0;
+  private readonly staleSymbols = new Set<string>();
+  private ordersDownAlerted = false;
+
+  constructor(private readonly deps: FeedManagerDeps) {
+    this.noTickMs = deps.noTickReconnectMs ?? 15_000;
+    this.staleAlertMs = deps.staleAlertMs ?? 30_000;
+    this.orderDownMs = deps.orderDownAlertMs ?? 60_000;
+  }
+
+  /** Start the watchdog + subscription-poll timers (unref'd). */
+  start(): void {
+    const wd = this.deps.watchdogIntervalMs ?? 1_000;
+    const poll = this.deps.subscriptionPollMs ?? 5_000;
+    if (wd > 0 && !this.watchdogTimer) {
+      this.watchdogTimer = setInterval(() => this.watchdogTick(), wd);
+      (this.watchdogTimer as { unref?: () => void }).unref?.();
+    }
+    if (poll > 0 && !this.pollTimer) {
+      this.pollTimer = setInterval(() => this.pollSubscriptions(), poll);
+      (this.pollTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.watchdogTimer = null;
+    this.pollTimer = null;
+    this.ltp?.close();
+    this.orders?.stop();
+  }
+
+  /** The LTP feed (created + connected on first use; afterwards re-subscribed / re-authed). */
+  async ensureLtp(subscriptions?: readonly FeedSubscription[]): Promise<LtpFeed> {
+    if (this.stopped) throw new Error("FeedManager: stopped");
+    const subs = subscriptions ?? this.deps.subscriptions();
+    if (this.ltpConnecting) {
+      const f = await this.ltpConnecting;
+      f.setSubscriptions(subs);
+      return f;
+    }
+    const session = this.deps.session();
+    if (this.ltp) {
+      this.ltp.setSubscriptions(subs);
+      if (session) this.ltp.updateAuth(session);
+      return this.ltp;
+    }
+    if (!session) throw new Error("FeedManager: no session valid today — log in first.");
+    const feed = new LtpFeed({
+      url: this.deps.ltpUrl,
+      jwtToken: session.jwtToken,
+      apiKey: this.deps.apiKey,
+      clientCode: this.deps.clientCode,
+      feedToken: session.feedToken,
+      subscriptions: subs,
+      ...(this.deps.tracer ? { tracer: this.deps.tracer } : {}),
+      ...(this.deps.feedOptions ?? {}),
+      canConnect: () => this.deps.session() !== null,
+      onReconnect: () => this.reconnected("ltp"),
+      onAuthSuspect: (why) => this.suspect("ltp", why),
+    });
+    this.ltp = feed;
+    this.deps.onLtpSource?.(feed);
+    const p = feed.connect().then(() => feed);
+    this.ltpConnecting = p;
+    try {
+      return await p;
+    } finally {
+      this.ltpConnecting = null;
+    }
+  }
+
+  /** The order-update socket (created on first use; afterwards re-authed). Throws in poller mode. */
+  async ensureOrderUpdates(): Promise<WSOrderUpdates> {
+    if (this.deps.usePoller) throw new Error("FeedManager: poller fallback is active (no order-update socket)");
+    if (this.stopped) throw new Error("FeedManager: stopped");
+    if (this.ordersStarting) return this.ordersStarting;
+    const session = this.deps.session();
+    if (this.orders) {
+      if (session) this.orders.updateAuth(session);
+      return this.orders;
+    }
+    if (!session) throw new Error("FeedManager: no session valid today — log in first.");
+    const client = new WSOrderUpdates({
+      broker: this.deps.orderUpdateBroker,
+      jwtToken: session.jwtToken,
+      apiKey: this.deps.apiKey,
+      clientCode: this.deps.clientCode,
+      feedToken: session.feedToken,
+      ...(this.deps.orderUpdateUrl !== undefined ? { url: this.deps.orderUpdateUrl } : {}),
+      ...(this.deps.orderUpdateOptions ?? {}),
+      ...(this.deps.onOrderUpdateEvent ? { onEvent: this.deps.onOrderUpdateEvent } : {}),
+      canConnect: () => this.deps.session() !== null,
+      onReconnect: () => this.reconnected("orders"),
+      onAuthSuspect: (why) => this.suspect("orders", why),
+    });
+    this.orders = client;
+    const p = client.start().then(() => client);
+    this.ordersStarting = p;
+    try {
+      return await p;
+    } finally {
+      this.ordersStarting = null;
+    }
+  }
+
+  /** A new session: re-auth (or bring up) both sockets. Never throws. */
+  async applySession(session: AngelSession): Promise<void> {
+    if (this.stopped) return;
+    const log = getLogger();
+    try {
+      if (this.ltp) this.ltp.updateAuth(session);
+      else await this.ensureLtp();
+    } catch (e) {
+      log.warn("feed_apply_session_failed", { stream: "ltp", message: e instanceof Error ? e.message : String(e) });
+    }
+    if (this.deps.usePoller) return;
+    try {
+      if (this.orders) this.orders.updateAuth(session);
+      else await this.ensureOrderUpdates();
+    } catch (e) {
+      log.warn("feed_apply_session_failed", { stream: "orders", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  /** Re-read the enabled symbols and (un)subscribe the diff on the live feed. Never throws. */
+  pollSubscriptions(): void {
+    if (!this.ltp || this.stopped) return;
+    try {
+      const next = this.deps.subscriptions();
+      const cur = this.ltp.subscriptions();
+      const sig = (l: readonly FeedSubscription[]) => l.map((s) => `${s.symbol}@${s.exchangeType ?? 1}:${s.token}`).join(",");
+      if (sig(next) !== sig(cur)) this.ltp.setSubscriptions(next);
+    } catch (e) {
+      getLogger().warn("feed_subscription_poll_failed", { message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  /** One watchdog step (market hours only). */
+  watchdogTick(): void {
+    if (this.stopped) return;
+    const now = Date.now();
+    if (this.deps.marketOpen && !this.deps.marketOpen()) {
+      this.noTickEpisode = false;
+      this.staleSymbols.clear();
+      this.ordersDownAlerted = false;
+      return;
+    }
+    const feed = this.ltp;
+    if (feed) {
+      const h = feed.health();
+      const subs = feed.subscriptions();
+      if (h.state === "open" && h.openSince !== null && subs.length > 0) {
+        const lastAny = Math.max(h.openSince, h.lastTickAt ?? 0);
+        if (now - lastAny > this.noTickMs && now - this.lastForcedAt > this.noTickMs) {
+          this.noTickReconnects += 1;
+          this.lastForcedAt = now;
+          if (!this.noTickEpisode) {
+            this.noTickEpisode = true;
+            this.alert("ltp_no_ticks", { ms: now - lastAny, subscriptions: subs.length });
+          }
+          getLogger().warn("ltp_no_ticks_reconnect", { ms: now - lastAny });
+          feed.reconnectNow("no_ticks");
+        } else if (h.lastTickAt !== null && now - h.lastTickAt <= this.noTickMs) {
+          this.noTickEpisode = false;
+        }
+        for (const s of subs) {
+          const last = Math.max(feed.lastTickAt(s.symbol) ?? 0, h.openSince);
+          if (now - last > this.staleAlertMs) {
+            if (!this.staleSymbols.has(s.symbol)) {
+              this.staleSymbols.add(s.symbol);
+              this.alert("ltp_symbol_stale", { symbol: s.symbol, ms: now - last });
+            }
+          } else {
+            this.staleSymbols.delete(s.symbol);
+          }
+        }
+      }
+    }
+    if (this.orders && !this.deps.usePoller) {
+      const oh = this.orders.health();
+      if (oh.downSince === null) {
+        this.ordersDownAlerted = false;
+      } else if (!this.ordersDownAlerted && now - oh.downSince > this.orderDownMs) {
+        this.ordersDownAlerted = true;
+        this.alert("order_updates_down", { ms: now - oh.downSince, state: oh.state });
+      }
+    }
+  }
+
+  /** A fresh tick for `symbol` within `maxAgeMs` on an existing feed. */
+  isLtpHealthy(symbol: string, maxAgeMs: number): boolean {
+    const t = this.ltp?.lastTickAt(symbol);
+    return t !== undefined && Date.now() - t <= maxAgeMs;
+  }
+
+  /** The order-update stream is connected (or the REST poller is the stream). */
+  orderStreamReady(): boolean {
+    if (this.deps.usePoller) return true;
+    return this.orders?.health().state === "open";
+  }
+
+  /** The current LTP feed, if any. */
+  ltpFeed(): LtpFeed | null {
+    return this.ltp;
+  }
+
+  health(): FeedManagerHealth {
+    const now = Date.now();
+    const symbols: Record<string, { tickAgeMs: number | null; stale: boolean }> = {};
+    let ltp: FeedManagerHealth["ltp"];
+    if (this.ltp) {
+      const h = this.ltp.health();
+      for (const s of this.ltp.subscriptions()) {
+        const t = this.ltp.lastTickAt(s.symbol);
+        symbols[s.symbol] = { tickAgeMs: t === undefined ? null : now - t, stale: this.staleSymbols.has(s.symbol) };
+      }
+      ltp = { ...h, symbols };
+    } else {
+      ltp = { state: "none", subscriptions: 0, reconnects: 0, symbols };
+    }
+    const orderUpdates: FeedManagerHealth["orderUpdates"] = this.deps.usePoller
+      ? { state: "poller" }
+      : this.orders
+        ? this.orders.health()
+        : { state: "none" };
+    return { ltp, orderUpdates, noTickReconnects: this.noTickReconnects };
+  }
+
+  // ── internals ───────────────────────────────────────────────────────────────
+
+  private reconnected(stream: FeedStream): void {
+    try {
+      this.deps.onReconnect?.(stream);
+    } catch {
+      /* a hook must not break the feed */
+    }
+  }
+
+  private suspect(stream: FeedStream, why: string): void {
+    getLogger().warn("feed_auth_suspect", { stream, why });
+    try {
+      this.deps.onAuthSuspect?.(stream, why);
+    } catch {
+      /* a hook must not break the feed */
+    }
+  }
+
+  private alert(kind: string, payload: Record<string, unknown>): void {
+    try {
+      this.deps.alert?.(kind, payload);
+    } catch {
+      /* never break the watchdog */
+    }
+  }
+}

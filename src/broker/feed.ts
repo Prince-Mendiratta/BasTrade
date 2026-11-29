@@ -122,6 +122,8 @@ export interface LtpFeedHealth {
   subscriptions: number;
   lastError: string | null;
   lastReconnectReason: string | null;
+  /** When the current socket opened (ms epoch), or null while not open. */
+  openSince: number | null;
 }
 
 export class LtpFeed implements LtpSource, TickSource {
@@ -157,6 +159,7 @@ export class LtpFeed implements LtpSource, TickSource {
   private lastInboundAt: number | null = null;
   private lastError: string | null = null;
   private lastReconnectReason: string | null = null;
+  private openSince: number | null = null;
   /** Injectable clock (ms) for deterministic staleness tests. */
   private now: () => number;
   private readonly tracer: TraceRecorder;
@@ -299,6 +302,7 @@ export class LtpFeed implements LtpSource, TickSource {
       subscriptions: this.subs.length,
       lastError: this.lastError,
       lastReconnectReason: this.lastReconnectReason,
+      openSince: this.state === "open" ? this.openSince : null,
     };
   }
 
@@ -353,6 +357,7 @@ export class LtpFeed implements LtpSource, TickSource {
       ws.on("open", () => {
         if (this.ws !== ws) return;
         this.state = "open";
+        this.openSince = this.now();
         this.rejections = 0;
         this.authSuspect = false;
         this.backoff.reset();
