@@ -3,15 +3,19 @@
 //
 // Renders the checked-in alert template (contracts/tv-alert.{buy,sell}.json) EXACTLY the way
 // TradingView does and POSTs it to a BasTrade webhook, then checks what TradingView itself
-// would check: HTTP 200 within 3 s. It prints the latency, the decision and the `x-trace-id`,
+// would check: HTTP 200 within 3 s. It prints the latency, the response and the `x-trace-id`,
 // and with --follow fetches the alert's trace timeline from the core API.
+//
+// Wave 2 R2 — the core answers 200 {accepted, id} once the alert is durably in its inbox; the
+// decision (PLACE / SKIP + reason) is made afterwards by the core's worker. --follow waits for the
+// worker's `inbox.done` mark on the trace and reports that decision (the --csv summary needs it).
 //
 // Usage (see docs/specs/tradingview-alert-setup.md → "Testing without TradingView"):
 //
 //   read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET     # or --secret-file <path>
 //   bun scripts/tv-emulate.ts --one --symbol RELIANCE --action BUY --price 1245.25
 //   … --duplicate   --symbol … --action … --price …   same body twice → 2nd is SKIP duplicate
-//   … --bad-secret  --symbol … --action … --price …   wrong secret   → SKIP bad_secret
+//   … --bad-secret  --symbol … --action … --price …   wrong secret   → 401 unauthorized
 //   … --text-plain  --symbol … --action … --price …   script.pine's plain-text message → 400 invalid_json
 //   … --csv <List-of-Trades.csv> --symbol KALYANKJIL [--speed 60|max] [--sides both|long|short]
 //
@@ -410,6 +414,8 @@ export interface SendResult {
   json: unknown;
   ok: boolean;
   timeline?: unknown;
+  /** R2 — the worker's decision, read from the trace's inbox.done mark (--follow only). */
+  outcome?: { decision: string | null; reason: string | null; state: string | null };
 }
 
 export interface PlannedSend {
@@ -424,6 +430,8 @@ export interface CsvSummary {
   placed: number;
   skipped: Record<string, number>;
   errors: number;
+  /** R2 — accepted, but the decision is unknown (no --follow, or the worker had not decided yet). */
+  undecided?: number;
 }
 
 export interface EmulatorReport {
@@ -439,7 +447,10 @@ export interface EmulatorReport {
 
 /** What a mode expects back from the server. */
 type Expect = (status: number, json: Record<string, unknown>) => string | null;
+/** R2 — 200 "accepted" (or a pre-R2 core's 200 with a decision). */
 const expect200: Expect = (status) => (status === 200 ? null : `expected HTTP 200, got ${status}`);
+const expectUnauthorized: Expect = (status, json) =>
+  status === 401 && json.error === "unauthorized" ? null : `expected 401 unauthorized, got ${status} ${JSON.stringify(json)}`;
 const expectSkip =
   (reason: string): Expect =>
   (status, json) =>
@@ -450,6 +461,9 @@ const expectInvalidJson: Expect = (status, json) =>
   status === 400 && json.error === "invalid_json" ? null : `expected 400 invalid_json, got ${status} ${JSON.stringify(json)}`;
 
 const JSON_CT = "application/json; charset=utf-8";
+/** --follow: how often / how many times to re-read a trace until the worker has decided. */
+const FOLLOW_POLL_MS = 100;
+const FOLLOW_POLLS = 50;
 const TEXT_CT = "text/plain; charset=utf-8";
 
 function readSecret(opts: EmulatorOptions, env: Record<string, string | undefined>): string {
@@ -551,7 +565,7 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
         contentType: JSON_CT,
         body: () => render(opts.action, opts.price, t, wrong),
         printable: () => render(opts.action, opts.price, t, "***wrong***"),
-        check: expectSkip("bad_secret"),
+        check: expectUnauthorized,
       });
       break;
     }
@@ -660,23 +674,44 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
         }
         cookie = set.split(";")[0];
       }
-      const res = await doFetch(`${origin}/api/traces/${encodeURIComponent(traceId)}`, {
-        headers: { cookie: cookie ?? "" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (isRedirect(res.status)) {
-        fail(`--follow: GET /api/traces/${traceId} redirected (HTTP ${res.status}); redirect NOT followed`);
-        return;
-      }
-      if (res.status !== 200) {
-        fail(`--follow: GET /api/traces/${traceId} → HTTP ${res.status}`);
-        return;
-      }
-      const tl = (await res.json()) as {
+      type Timeline = {
         traceId?: string;
         events?: { stage: string; sinceStartUs: number; durUs: number | null; attrs: unknown }[];
       };
+      // R2 — an accepted alert is decided by the core's worker shortly after the 200: poll the
+      // trace (bounded) until its inbox.done mark is there.
+      const accepted = (result.json as Record<string, unknown> | null)?.accepted === true;
+      let tl: Timeline = {};
+      for (let attempt = 0; ; attempt += 1) {
+        const res = await doFetch(`${origin}/api/traces/${encodeURIComponent(traceId)}`, {
+          headers: { cookie: cookie ?? "" },
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (isRedirect(res.status)) {
+          fail(`--follow: GET /api/traces/${traceId} redirected (HTTP ${res.status}); redirect NOT followed`);
+          return;
+        }
+        if (res.status !== 200) {
+          fail(`--follow: GET /api/traces/${traceId} → HTTP ${res.status}`);
+          return;
+        }
+        tl = (await res.json()) as Timeline;
+        if (!accepted || (tl.events ?? []).some((e) => e.stage === "inbox.done") || attempt >= FOLLOW_POLLS) break;
+        await new Promise((r) => setTimeout(r, FOLLOW_POLL_MS));
+      }
+      const done = (tl.events ?? []).find((e) => e.stage === "inbox.done");
+      if (done) {
+        const a = (done.attrs ?? {}) as Record<string, unknown>;
+        result.outcome = {
+          decision: typeof a.decision === "string" ? a.decision : null,
+          reason: typeof a.reason === "string" ? a.reason : null,
+          state: typeof a.state === "string" ? a.state : null,
+        };
+        log(`  decided: ${result.outcome.state ?? "?"} ${result.outcome.decision ?? ""} ${result.outcome.reason ?? ""}`.trimEnd());
+      } else if (accepted) {
+        log("  decided: not yet (still in the core's inbox)");
+      }
       result.timeline = tl;
       if (tl.traceId !== traceId) fail(`--follow: trace id mismatch (${tl.traceId} ≠ ${traceId})`);
       log(`  trace ${traceId}:`);
@@ -750,14 +785,20 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
   // ── 6. CSV summary (M3): a replay that placed nothing must not look clean ──
   if (opts.mode === "csv") {
     const summary: CsvSummary = { placed: 0, skipped: {}, errors: 0 };
+    let undecided = 0;
     for (const s of report.sends) {
       const j = (s.json ?? {}) as Record<string, unknown>;
-      if (s.status === 200 && j.decision === "PLACE") summary.placed += 1;
-      else if (s.status === 200 && j.decision === "SKIP") {
-        const reason = typeof j.reason === "string" ? j.reason : "unknown";
+      // R2 — the decision comes from the trace (--follow); a pre-R2 core put it in the body.
+      const d = s.outcome ?? (typeof j.decision === "string" ? { decision: j.decision, reason: typeof j.reason === "string" ? j.reason : null, state: null } : null);
+      if (s.status !== 200) summary.errors += 1;
+      else if (d?.decision === "PLACE" && d.state !== "failed") summary.placed += 1;
+      else if (d?.decision === "SKIP") {
+        const reason = d.reason ?? "unknown";
         summary.skipped[reason] = (summary.skipped[reason] ?? 0) + 1;
-      } else summary.errors += 1;
+      } else if (d === null && j.accepted === true) undecided += 1;
+      else summary.errors += 1;
     }
+    if (undecided > 0) summary.undecided = undecided;
     summary.errors += steps.length - report.sends.length; // requests that never got a response
     report.summary = summary;
     const skips = Object.entries(summary.skipped);
@@ -765,7 +806,12 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
     log(
       `[tv-emulate] summary: PLACE ${summary.placed} · SKIP ${skipTotal}${skips.length ? ` (${skips.map(([r, n]) => `${r} ${n}`).join(", ")})` : ""} · errors ${summary.errors} · of ${steps.length}`,
     );
-    if (summary.placed === 0) {
+    if (undecided > 0) {
+      const w = `${undecided} alert(s) were accepted but their decision is unknown — re-run with --follow to read it from the trace`;
+      report.warnings.push(w);
+      log(`[tv-emulate] ${w}`);
+    }
+    if (summary.placed === 0 && undecided === 0) {
       const w = `WARNING: none of the ${steps.length} alerts was placed — check the symbol config, trading hours, capital and kill switch`;
       report.warnings.push(w);
       log(`[tv-emulate] ${w}`);

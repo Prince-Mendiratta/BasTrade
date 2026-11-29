@@ -1,0 +1,642 @@
+// Wave 2 R2 — the serial "decide + reserve" alert worker (audit 05 §4.1, findings R08 + R12).
+//
+// The webhook only authenticates an alert and commits it to `alert_inbox` (one transaction), then
+// answers 200 "accepted". THIS worker turns inbox rows into decisions and entries:
+//
+//   received ──(stale?)──────────────────────────────► stale        (SKIP 'stale', no order)
+//      │ ──(not ready: live lane / cold LTP at boot)──► received     (held, retried, still subject
+//      │                                                              to staleness)
+//      │ ──decide() SKIP──────────────────────────────► done         (decision SKIP + reason)
+//      └──decide() PLACE──► [ONE commit: pending position + entry intent + capital charge +
+//                            inbox 'processing'] ──► broker call ──► done (ack) | failed
+//                                                               └──► processing (ambiguous: the
+//                                                                    R1 resolver / supervisor
+//                                                                    settles it by ordertag)
+//
+// SERIAL: one row at a time, in arrival (id) order. The decide + reserve step is synchronous from
+// the inputs read to the commit, so no other alert can interleave: the next row sees this entry
+// as a pending position (one-per-symbol, max-open) and its capital charge (the capital cap). The
+// broker call itself runs OUTSIDE that step, so a slow Angel round trip does not hold up the
+// other symbols' alerts (it is tracked, so the SIGTERM drain waits for it).
+//
+// CRASH SAFETY: a row is either still 'received' (nothing was reserved: re-deciding it is safe) or
+// 'processing' with its position + write-ahead entry intent committed. A 'processing' row is
+// NEVER re-decided or re-placed: it is settled from its position, whose entry R1 resolves by
+// ordertag (boot supervisor pass). See resolveProcessing().
+//
+// The engine stays pure: this module assembles decide()'s inputs (as the webhook used to).
+
+import type { Database } from "bun:sqlite";
+import type { Broker } from "../broker/types.ts";
+import { decide } from "../engine/decide.ts";
+import type { DayState, MarketContext, Signal } from "../engine/types.ts";
+import {
+  OrderManager,
+  OrderOutcomeUnknownError,
+  SimulatedCrash,
+  type EntryReservation,
+} from "./orderManager.ts";
+import {
+  angelSessionRepo,
+  auditRepo,
+  dayStateRepo,
+  inboxRepo,
+  lockoutRepo,
+  positionsRepo,
+  settingsRepo,
+  symbolsRepo,
+  type InboxRecord,
+  type PositionMode,
+} from "../store/repositories.ts";
+import { getLogger } from "../observability/logger.ts";
+import { getMetrics } from "../observability/metrics.ts";
+import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
+import { runWithTrace } from "../observability/traceContext.ts";
+import { guardTrace, resumeTraceSafe } from "../observability/traceGuard.ts";
+
+/**
+ * R1 re-verify addendum — the live-entry readiness answer: true / false (legacy), or the reason
+ * live entries are refused ("no_session" / "session_stale" / "tag_sequence_unverified").
+ */
+export type LiveReadiness = boolean | { ready: true } | { ready: false; reason: string };
+
+/** Default staleness bound (seconds): MAX_ALERT_AGE_S. The trader's decision (runbook). */
+export const DEFAULT_MAX_ALERT_AGE_S = 60;
+/** How often a held row is retried. */
+export const DEFAULT_HOLD_RETRY_MS = 1000;
+
+/** A firedAt further than this from our clock is not a delivery lag (wrong clock): ignored. */
+const FIRED_AT_PLAUSIBLE_MS = 3_600_000;
+
+export interface AlertWorkerDeps {
+  db: Database;
+  broker: Broker;
+  orderManager: OrderManager;
+  now: () => Date;
+  tracer: TraceRecorder;
+  /** R1 — live entries wait for today's session + the verified tag sequence (held, not refused). */
+  ensureLiveEntriesReady?: () => Promise<LiveReadiness>;
+  /** R1 re-verify N1(a) — while required and not verified, LIVE entries are skipped. */
+  ordertagEcho?: { required: boolean; verified: boolean };
+  /** MAX_ALERT_AGE_S: a row older than this (since receipt, or since TradingView fired it) is stale. */
+  maxAlertAgeS?: number;
+  /** Retry cadence for held rows (ms). */
+  holdRetryMs?: number;
+  /**
+   * For this long after start(), an alert that would be skipped ONLY because the LTP is still cold
+   * (the feeds are coming up after a restart) is held and retried instead. 0 disables.
+   */
+  ltpWarmupMs?: number;
+  /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
+  fault?: (point: string) => void;
+}
+
+/** What processing one row ended in (for the pass loop). */
+type RowOutcome = "finished" | "held" | "reserved";
+
+/** The P1 audit rows (once per IST day per kind), as the webhook wrote them before R2. */
+function p1Once(db: Database, now: Date, kind: string, payload: Record<string, unknown>): void {
+  const seen = `seen:${kind}:${istDateOf(now)}`;
+  if (db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+  auditRepo.append(db, "decision", null, "SEEN", seen);
+  auditRepo.append(db, "error", JSON.stringify(payload), "P1", `alert:P1:${kind}`);
+}
+
+function istDateOf(d: Date): string {
+  return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function firedAtMs(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  if (/^\d{13}$/.test(raw)) return Number(raw);
+  const t = Date.parse(raw);
+  return Number.isFinite(t) ? t : undefined;
+}
+
+function isClosedDb(e: unknown): boolean {
+  return /closed database/i.test(errMsg(e));
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** The inbox row was no longer 'received' at reserve time: the whole reservation is rolled back. */
+class InboxRowTaken extends Error {
+  constructor(readonly id: number) {
+    super(`inbox row ${id} is no longer 'received'`);
+  }
+}
+
+export class AlertWorker {
+  private readonly db: Database;
+  private readonly maxAgeMs: number;
+  private readonly holdRetryMs: number;
+  private readonly ltpWarmupMs: number;
+  private started = false;
+  private stopping = false;
+  private crashed = false;
+  private startedAtMono = 0;
+  /** A pass is scheduled (macrotask) but not started yet. */
+  private scheduled = false;
+  private again = false;
+  private pass: Promise<void> | null = null;
+  /** In-flight entry sends (the drain waits for them). */
+  private readonly sends = new Set<Promise<void>>();
+  /** Inbox ids whose send is in flight in THIS process (not resolved from the DB meanwhile). */
+  private readonly inFlightIds = new Set<number>();
+  /** Held row id → monotonic ms before which it is not retried. */
+  private readonly heldUntil = new Map<number, number>();
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * A "not ready" answer seen earlier in THIS pass: later live rows of the pass are held with it
+   * without asking again (each ask may cost two rate-limited broker reads). Reset every pass.
+   */
+  private passNotReady: string | null = null;
+
+  constructor(private readonly deps: AlertWorkerDeps) {
+    this.db = deps.db;
+    this.maxAgeMs = Math.max(1, deps.maxAlertAgeS ?? DEFAULT_MAX_ALERT_AGE_S) * 1000;
+    this.holdRetryMs = Math.max(10, deps.holdRetryMs ?? DEFAULT_HOLD_RETRY_MS);
+    this.ltpWarmupMs = Math.max(0, deps.ltpWarmupMs ?? 0);
+  }
+
+  /** Whether start() has run (the listen-first boot starts the worker only after recovery). */
+  isStarted(): boolean {
+    return this.started;
+  }
+
+  /** Begin processing: settle crashed 'processing' rows, then replay every 'received' row. */
+  start(): void {
+    if (this.started || this.stopping) return;
+    this.started = true;
+    this.startedAtMono = performance.now();
+    this.notify();
+  }
+
+  /** A new row was committed (or something changed): schedule a pass on a LATER macrotask. */
+  notify(): void {
+    if (!this.started || this.stopping || this.scheduled) return;
+    this.scheduled = true;
+    // Never on the webhook's stack: the 200 goes out before any decide work starts.
+    setImmediate(() => {
+      this.scheduled = false;
+      this.kick();
+    });
+  }
+
+  /** Resolves once nothing is scheduled, running or in flight (held rows waiting do not count). */
+  async idle(): Promise<void> {
+    for (;;) {
+      if (this.scheduled) {
+        await new Promise<void>((r) => setImmediate(r));
+        continue;
+      }
+      if (this.pass) {
+        await this.pass;
+        continue;
+      }
+      if (this.sends.size > 0) {
+        await Promise.allSettled([...this.sends]);
+        continue;
+      }
+      return;
+    }
+  }
+
+  /** In-flight entry sends right now (observability / drain). */
+  inFlight(): number {
+    return this.sends.size;
+  }
+
+  /**
+   * The SIGTERM drain: pick no new rows, let the current row and every in-flight entry send finish
+   * (bounded by `timeoutMs`). Rows still 'received' stay in the inbox for the next boot's replay.
+   * Returns true when everything finished in time.
+   */
+  async stop(timeoutMs: number): Promise<boolean> {
+    this.stopping = true;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<false>((r) => {
+      timer = setTimeout(() => r(false), Math.max(0, timeoutMs));
+    });
+    const drained = (async () => {
+      for (;;) {
+        if (this.pass) {
+          await this.pass;
+          continue;
+        }
+        if (this.sends.size > 0) {
+          await Promise.allSettled([...this.sends]);
+          continue;
+        }
+        return true as const;
+      }
+    })();
+    const ok = await Promise.race([drained, timeout]);
+    if (timer) clearTimeout(timer);
+    return ok;
+  }
+
+  private kick(): void {
+    if (!this.started || this.stopping) return;
+    this.again = true;
+    if (this.pass) return;
+    this.pass = (async () => {
+      try {
+        while (this.again && !this.stopping) {
+          this.again = false;
+          await this.runPass();
+        }
+      } finally {
+        this.pass = null;
+      }
+    })();
+  }
+
+  private crash(): void {
+    // A SimulatedCrash (drills): the process is "dead" — stop touching the DB entirely.
+    this.crashed = true;
+    this.stopping = true;
+  }
+
+  private async runPass(): Promise<void> {
+    try {
+      this.resolveProcessing();
+    } catch (e) {
+      if (isClosedDb(e)) {
+        this.stopping = true;
+        return;
+      }
+      getLogger().error("inbox_resolve_error", { message: errMsg(e) });
+    }
+    let rows: InboxRecord[];
+    try {
+      rows = inboxRepo.listByState(this.db, ["received"]);
+    } catch (e) {
+      if (isClosedDb(e)) {
+        // The DB was closed under us (shutdown / a test teardown): nothing more to do, ever.
+        this.stopping = true;
+        return;
+      }
+      getLogger().error("inbox_read_error", { message: errMsg(e) });
+      this.scheduleRetry();
+      return;
+    }
+    this.passNotReady = null;
+    const blocked = new Set<string>(); // symbols with an earlier row still waiting (keep arrival order)
+    let held = 0;
+    for (const row of rows) {
+      if (this.stopping) return;
+      const until = this.heldUntil.get(row.id);
+      if (blocked.has(row.symbol) || (until !== undefined && performance.now() < until)) {
+        blocked.add(row.symbol);
+        held += 1;
+        continue;
+      }
+      let outcome: RowOutcome;
+      try {
+        outcome = await this.processRow(row);
+      } catch (e) {
+        if (e instanceof SimulatedCrash) {
+          this.crash();
+          return;
+        }
+        if (e instanceof InboxRowTaken) {
+          getLogger().warn("inbox_row_taken", { id: row.id });
+          continue;
+        }
+        // Unexpected (e.g. the DB is failing): keep the row 'received' and retry it later; the
+        // staleness rule bounds how long a broken row can keep being retried.
+        getLogger().error("inbox_process_error", { id: row.id, message: errMsg(e) });
+        outcome = "held";
+      }
+      if (this.crashed) return;
+      if (outcome === "held") {
+        this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+        blocked.add(row.symbol);
+        held += 1;
+      } else {
+        this.heldUntil.delete(row.id);
+      }
+    }
+    if (held > 0) this.scheduleRetry();
+  }
+
+  private scheduleRetry(): void {
+    if (this.retryTimer || this.stopping) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.notify();
+    }, this.holdRetryMs);
+    (this.retryTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Settle 'processing' rows from their positions (never by re-deciding or re-placing):
+   *   position failed (entry proven not at the broker)   → failed
+   *   position has its entry order id (adopted / acked)  → done
+   *   still pending without an entry id                  → stays processing (R1's resolver and the
+   *                                                        supervisor settle the entry by ordertag)
+   */
+  private resolveProcessing(): void {
+    const at = this.deps.now();
+    for (const row of inboxRepo.listByState(this.db, ["processing"])) {
+      if (this.inFlightIds.has(row.id)) continue;
+      const pos =
+        (row.positionId !== null ? positionsRepo.getById(this.db, row.positionId) : undefined) ??
+        positionsRepo.getByInboxId(this.db, row.id);
+      if (!pos) {
+        inboxRepo.finish(this.db, row.id, { state: "failed", decision: "PLACE", reason: "reservation_missing", at });
+        auditRepo.append(this.db, "error", JSON.stringify({ inboxId: row.id }), null, "inbox_reservation_missing");
+        continue;
+      }
+      const entryOrderId = this.db
+        .query<{ e: string | null }, [number]>("SELECT entry_order_id AS e FROM positions WHERE id = ?")
+        .get(pos.id)?.e ?? null;
+      if (pos.status === "failed") {
+        inboxRepo.finish(this.db, row.id, { state: "failed", decision: "PLACE", reason: "entry_failed", at, mode: pos.mode });
+      } else if (entryOrderId !== null) {
+        inboxRepo.finish(this.db, row.id, { state: "done", decision: "PLACE", reason: null, at, entryOrderId, mode: pos.mode });
+      } else if (row.reason !== "entry_unresolved") {
+        inboxRepo.note(this.db, row.id, "entry_unresolved", at);
+      }
+    }
+  }
+
+  private async processRow(row: InboxRecord): Promise<RowOutcome> {
+    const trace = guardTrace(resumeTraceSafe(this.deps.tracer, row.traceId));
+    return runWithTrace(trace, () => this.processRowTraced(row, trace));
+  }
+
+  private async processRowTraced(row: InboxRecord, trace: Trace): Promise<RowOutcome> {
+    const { db, broker, now } = this.deps;
+    const log = getLogger();
+    const metrics = getMetrics();
+    const nowDate = now();
+    const ageMs = nowDate.getTime() - Date.parse(row.receivedAt);
+    trace.mark("inbox.picked", { id: row.id, ageMs: Number.isFinite(ageMs) ? ageMs : null, attempts: row.attempts, held: row.heldReason });
+    const sinceReceiptMs = (): number | null => (row.receivedUs !== null ? (nowUs() - row.receivedUs) / 1000 : null);
+
+    // ── staleness (the trader's MAX_ALERT_AGE_S) ─────────────────────────────────────────
+    const fired = firedAtMs(row.firedAt);
+    const firedAge = fired !== undefined ? nowDate.getTime() - fired : undefined;
+    const firedStale = firedAge !== undefined && Math.abs(firedAge) <= FIRED_AT_PLAUSIBLE_MS && firedAge > this.maxAgeMs;
+    if (!Number.isFinite(ageMs) || ageMs > this.maxAgeMs || firedStale) {
+      const payload = JSON.stringify({
+        inboxId: row.id,
+        symbol: row.symbol,
+        ageS: Number.isFinite(ageMs) ? Math.round(ageMs / 1000) : null,
+        firedAgeS: firedAge !== undefined ? Math.round(firedAge / 1000) : null,
+        maxAgeS: this.maxAgeMs / 1000,
+        heldReason: row.heldReason,
+      });
+      db.transaction(() => {
+        inboxRepo.finish(db, row.id, { state: "stale", decision: "SKIP", reason: "stale", at: nowDate });
+        auditRepo.append(db, "decision", payload, "SKIP", "stale");
+        auditRepo.append(db, "error", payload, "P2", "alert:P2:alert_stale");
+      })();
+      trace.setOutcome("SKIP", "stale");
+      trace.mark("inbox.done", { id: row.id, state: "stale", decision: "SKIP", reason: "stale" });
+      metrics.incWebhook("stale");
+      log.warn("inbox_stale", { id: row.id, symbol: row.symbol });
+      return "finished";
+    }
+
+    const skip = (reason: string, mode: PositionMode | null = null): RowOutcome => {
+      db.transaction(() => {
+        inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason, at: nowDate, mode });
+        auditRepo.append(db, "decision", row.body, "SKIP", reason, sinceReceiptMs());
+      })();
+      trace.setOutcome("SKIP", reason);
+      trace.mark("inbox.done", { id: row.id, state: "done", decision: "SKIP", reason });
+      metrics.incWebhook(reason);
+      log.info("webhook_decision", { symbol: row.symbol, reason });
+      return "finished";
+    };
+    const hold = (reason: string): RowOutcome => {
+      // The first hold is audited; the retries are not (no audit spam while waiting).
+      if (row.heldReason !== reason) auditRepo.append(db, "decision", row.body, "HOLD", reason);
+      inboxRepo.hold(db, row.id, reason, nowDate);
+      trace.mark("inbox.held", { id: row.id, reason });
+      return "held";
+    };
+
+    // ── session gate (as before R2: no session row at all → SKIP no_session, P1 once a day) ──
+    const hasSession = angelSessionRepo.get(db) !== undefined;
+    trace.mark("session.gate", { ok: hasSession });
+    if (!hasSession) {
+      try {
+        p1Once(db, nowDate, "live_refused_session_stale", { symbol: row.symbol, reason: "no_session" });
+      } catch {
+        /* an alert write must not change the outcome */
+      }
+      return skip("no_session");
+    }
+
+    /** Assemble the engine inputs and decide — synchronous from the first read to the return. */
+    const evaluate = () => {
+      const settings = settingsRepo.get(db);
+      const symbolConfig = symbolsRepo.get(db, row.symbol);
+      let ltp: number;
+      try {
+        ltp = broker.getLtp(row.symbol);
+      } catch {
+        // Cold feed / unknown symbol: never fabricate a price (decide() fails safe on NaN).
+        ltp = NaN;
+      }
+      const at = now();
+      const market: MarketContext = { ltp, now: at };
+      const today = at.toISOString().slice(0, 10);
+      // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
+      const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
+      // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.
+      const mode: PositionMode = settings.globalPaperMode || symbolConfig?.paperMode === true ? "paper" : "live";
+      // R2 — deployed capital is DERIVED from the lane's pending + open positions (their capital
+      // charge), not the day_state counter, which restarts at 0 each day (a CNC position carried
+      // overnight would drop out) and never counted entries that have not filled yet.
+      const deployed = positionsRepo.deployedCapital(db, mode);
+      const day: DayState =
+        mode === "paper"
+          ? {
+              ...persistedDay,
+              realizedPnl: persistedDay.paperRealizedPnl,
+              deployedCapital: deployed,
+              tradesCount: persistedDay.paperTradesCount,
+              halted: persistedDay.paperHalted,
+              stoppedOutToday: lockoutRepo.listSymbols(db, today),
+            }
+          : { ...persistedDay, deployedCapital: deployed, stoppedOutToday: lockoutRepo.listSymbols(db, today) };
+      const effectiveSettings = mode === "paper" ? { ...settings, totalCapital: settings.paperTotalCapital } : settings;
+      // The secret was verified (constant time) at intake, before the row existed; the stored body
+      // is redacted, so the verified secret is supplied here.
+      const signal: Signal = {
+        secret: settings.webhookSecret,
+        symbol: row.symbol,
+        price: row.price,
+        barTime: row.barTime,
+        action: row.action as Signal["action"],
+        strategyId: row.strategyId,
+        firedAt: row.firedAt,
+      };
+      // Active positions (open AND pending, incl. entries reserved by earlier rows of this worker).
+      const openPositions = positionsRepo.getActive(db);
+      const ltpAgeUs = broker.getLtpAgeUs?.(row.symbol);
+      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed });
+      if (ltpAgeUs !== undefined) trace.measure("ltp.tick_age", ltpAgeUs, { symbol: row.symbol });
+      trace.mark("decide.start");
+      const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);
+      trace.mark("decide.end", { decision: decision.type, reason: decision.type === "SKIP" ? decision.reason : null });
+      return { decision, ltp, mode };
+    };
+
+    try {
+      settingsRepo.get(db);
+    } catch (e) {
+      // A missing settings row (misconfiguration): not a trading skip — the row fails loudly.
+      trace.setOutcome("ERROR", "settings_missing");
+      db.transaction(() => {
+        inboxRepo.finish(db, row.id, { state: "failed", decision: null, reason: "settings_missing", at: nowDate });
+        auditRepo.append(db, "error", null, null, "settings_missing", sinceReceiptMs());
+      })();
+      trace.mark("inbox.done", { id: row.id, state: "failed", reason: "settings_missing" });
+      metrics.incError();
+      log.error("webhook_settings_missing", { message: errMsg(e) });
+      return "finished";
+    }
+    const ev = evaluate();
+
+    if (ev.decision.type === "SKIP") {
+      // Right after a restart the LTP feed may still be connecting: an alert that fails ONLY on the
+      // cold price waits (bounded by the warm-up window and the staleness rule) instead of being lost.
+      if (
+        ev.decision.reason === "outside_price_band" &&
+        !Number.isFinite(ev.ltp) &&
+        performance.now() - this.startedAtMono < this.ltpWarmupMs
+      ) {
+        return hold("ltp_cold");
+      }
+      return skip(ev.decision.reason, ev.mode);
+    }
+
+    let order = ev.decision.order;
+    const isLive = (order.mode ?? "live") === "live";
+    // R1 re-verify N1(a) — LIVE entries wait for a VERIFIED ordertag echo (the canary flips it).
+    if (this.deps.ordertagEcho?.required && !this.deps.ordertagEcho.verified && isLive) {
+      try {
+        p1Once(db, nowDate, "live_blocked_echo_unverified", { symbol: row.symbol });
+      } catch {
+        /* an alert write must not change the outcome */
+      }
+      log.warn("webhook_decision", { symbol: row.symbol, reason: "live_blocked_echo_unverified" });
+      return skip("live_blocked_echo_unverified", "live");
+    }
+
+    // R1 — live readiness (today's session + the tag sequence past every tag the broker saw today).
+    // Not ready → the row is HELD (and retried) rather than refused: R2's answer to R1's boot 503.
+    let ltp = ev.ltp;
+    if (isLive && this.deps.ensureLiveEntriesReady) {
+      let reason: string | null = this.passNotReady;
+      if (reason === null) {
+        try {
+          const r = await this.deps.ensureLiveEntriesReady();
+          reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
+        } catch {
+          reason = "tag_sequence_unverified";
+        }
+      }
+      if (reason !== null) {
+        this.passNotReady = reason;
+        if (reason === "session_stale" || reason === "no_session") {
+          try {
+            p1Once(db, nowDate, "live_refused_session_stale", { symbol: row.symbol, reason });
+          } catch {
+            /* an alert write must not change the outcome */
+          }
+        }
+        log.warn("webhook_place_held", { symbol: row.symbol, reason });
+        return hold(reason);
+      }
+      if (this.stopping) return "held";
+      // The await let other work run (fills, exits, the dashboard): re-decide on fresh inputs, so
+      // the decision and the reservation below are again one synchronous step.
+      const again = evaluate();
+      if (again.decision.type === "SKIP") return skip(again.decision.reason, again.mode);
+      order = again.decision.order;
+      ltp = again.ltp;
+    }
+
+    // ── decide + reserve: ONE commit (pending row + entry intent + capital charge + inbox) ──
+    const at = now();
+    // An unexpected DB failure throws out of here with nothing committed: the row stays 'received'.
+    const reservation: EntryReservation = db.transaction(() => {
+      const r = this.deps.orderManager.reserveEntry(order, { capitalCharge: order.qty * ltp, inboxId: row.id });
+      // Defensive: the row must still be 'received' (one worker per DB); otherwise roll it ALL back.
+      if (!inboxRepo.markProcessing(db, row.id, { positionId: r.positionId, mode: order.mode ?? "live", at })) {
+        throw new InboxRowTaken(row.id);
+      }
+      auditRepo.append(db, "decision", row.body, "PLACE", null);
+      return r;
+    })();
+    this.deps.fault?.("inbox.after_reserve");
+
+    this.inFlightIds.add(row.id);
+    const send = this.send(row, reservation, sinceReceiptMs, trace).finally(() => {
+      this.inFlightIds.delete(row.id);
+      this.sends.delete(send);
+    });
+    this.sends.add(send);
+    return "reserved";
+  }
+
+  /** The broker half of a reserved entry (outside the serial decide + reserve step). */
+  private async send(row: InboxRecord, r: EntryReservation, sinceReceiptMs: () => number | null, trace: Trace): Promise<void> {
+    const { db, now } = this.deps;
+    const log = getLogger();
+    const metrics = getMetrics();
+    try {
+      const { entryOrderId } = await this.deps.orderManager.sendEntry(r);
+      if (this.crashed) return;
+      db.transaction(() => {
+        inboxRepo.finish(db, row.id, { state: "done", decision: "PLACE", reason: null, at: now(), entryOrderId });
+        auditRepo.append(db, "order", JSON.stringify({ inboxId: row.id, symbol: r.spec.symbol, qty: r.spec.qty, side: r.spec.side, mode: r.spec.mode ?? null, entryOrderId }), "PLACE", null, sinceReceiptMs());
+      })();
+      trace.setOutcome("PLACE", null);
+      trace.mark("inbox.done", { id: row.id, state: "done", decision: "PLACE", entryOrderId });
+      metrics.incWebhook("placed");
+      metrics.incOrderPlaced();
+      log.info("webhook_decision", { symbol: row.symbol, reason: "placed", entryOrderId });
+    } catch (e) {
+      if (e instanceof SimulatedCrash || this.crashed) {
+        this.crash();
+        return;
+      }
+      const message = errMsg(e);
+      try {
+        if (e instanceof OrderOutcomeUnknownError) {
+          // Held pending by R1 (never re-sent); the supervisor settles it by ordertag.
+          inboxRepo.note(db, row.id, "entry_unresolved", now());
+          auditRepo.append(db, "error", JSON.stringify({ inboxId: row.id, ordertag: r.ordertag }), null, `place_unresolved: ${message}`, sinceReceiptMs());
+          trace.setOutcome("ERROR", "entry_unresolved");
+          trace.mark("inbox.unresolved", { id: row.id, ordertag: r.ordertag });
+        } else {
+          db.transaction(() => {
+            inboxRepo.finish(db, row.id, { state: "failed", decision: "PLACE", reason: "place_failed", at: now() });
+            // The broker's text stays in OUR audit log only; it is never returned to a caller.
+            auditRepo.append(db, "error", null, null, `place_failed: ${message}`, sinceReceiptMs());
+          })();
+          trace.setOutcome("ERROR", "place_failed");
+          trace.mark("inbox.done", { id: row.id, state: "failed", reason: "place_failed" });
+        }
+      } catch (e2) {
+        log.error("inbox_finish_error", { id: row.id, message: errMsg(e2) });
+      }
+      metrics.incError();
+      log.error("webhook_place_failed", { symbol: row.symbol, message });
+    }
+  }
+}

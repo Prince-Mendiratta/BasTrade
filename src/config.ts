@@ -161,6 +161,23 @@ export const config = {
   feedTickSampleEvery: numberFromEnv(process.env.FEED_TICK_SAMPLE_EVERY, 100, 0),
   /** NTP sync/offset check cadence (ms). Default hourly. */
   clockCheckIntervalMs: numberFromEnv(process.env.CLOCK_CHECK_INTERVAL_MS, 3_600_000, 60_000),
+  // ── Wave 2 R2 — durable alert intake ────────────────────────────────────────────────
+  /**
+   * MAX_ALERT_AGE_S — an inbox alert older than this when the worker reaches it (since receipt, or
+   * since TradingView fired it) is marked stale and NOT traded. Default 60 s. THE TRADER'S
+   * DECISION (docs/deploy/README.md): it bounds how late a held / replayed-after-restart alert
+   * may still place an entry.
+   */
+  maxAlertAgeS: numberFromEnv(process.env.MAX_ALERT_AGE_S, 60, 1),
+  /** POST /webhook body-size cap (bytes). TradingView alert messages are well under 1 KB. */
+  webhookMaxBodyBytes: numberFromEnv(process.env.WEBHOOK_MAX_BODY_BYTES, 16 * 1024, 1024),
+  /** SIGTERM drain bound (ms): in-flight entries / fills get this long before the DB is closed. */
+  shutdownDrainMs: numberFromEnv(process.env.SHUTDOWN_DRAIN_MS, 20_000, 1000),
+  /**
+   * After a (re)start, an alert that fails ONLY because the LTP feed is still cold is held this
+   * long (ms) instead of skipped outside_price_band. Still bounded by MAX_ALERT_AGE_S.
+   */
+  ltpWarmupMs: numberFromEnv(process.env.LTP_WARMUP_MS, 15_000, 0),
   // ── v2 T0b — recorders (opt-in) ───────────────────────────────────────────────────
   recorder: recorderConfigFromEnv(process.env),
 } as const;
