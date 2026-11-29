@@ -72,10 +72,11 @@ export class CanaryRefused extends Error {
   }
 }
 
-/** SIGINT / abort signal. */
+/** The run was aborted (SIGINT / SIGTERM / SIGHUP, or an AbortSignal with any reason). */
 export class CanaryAborted extends Error {
-  constructor() {
-    super("aborted (SIGINT)");
+  constructor(reason: unknown) {
+    const why = typeof reason === "string" && reason.length > 0 ? reason : reason instanceof Error ? reason.message : "abort signal";
+    super(`aborted (${why})`);
     this.name = "CanaryAborted";
   }
 }
@@ -406,7 +407,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   };
 
   const checkAbort = (): void => {
-    if (deps.signal?.aborted) throw new CanaryAborted();
+    if (deps.signal?.aborted) throw new CanaryAborted(deps.signal.reason);
   };
 
   /** One REST call, labelled in the report (the capturing fetch records the envelope). */
@@ -751,7 +752,24 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
 
   async function finalCheck(): Promise<void> {
     try {
-      const rows = ours(await orderBook("orderbook_final"));
+      let rows = ours(await orderBook("orderbook_final"));
+      // M1 — the place call threw (Angel may still have accepted it): no orderId and nothing of
+      // ours visible. Give the book one more settle and re-read; if still nothing, we cannot know
+      // whether an order exists, so say UNKNOWN loudly (exit 3), never a plain "error".
+      if (report.orderId === null && rows.length === 0) {
+        await sleep(Math.max(settleMs, opts.dryRun ? 0 : MIN_LIVE_SETTLE_MS));
+        rows = ours(await orderBook("orderbook_final_reread"));
+        if (rows.length === 0) {
+          report.outcome.status = "open_order_remaining";
+          report.outcome.openCanaryOrdersRemaining = -1;
+          log(
+            `[canary] !!! the place call failed and no ${tag} order is visible in the order book — Angel may still have accepted it. ` +
+              `UNKNOWN: check the Angel One order book for ${tag} NOW and cancel it if present.`,
+          );
+          return;
+        }
+      }
+      if (report.orderId === null && rows[0]?.orderid) report.orderId = String(rows[0].orderid);
       const ourRow = report.orderId !== null ? rows.find((r) => r.orderid === report.orderId) : undefined;
       report.orderBookEntries.final = ourRow ?? rows[0] ?? null;
       for (const r of rows) if (isFilled(r)) markFilled(r, "during the canary");
@@ -761,12 +779,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       const toCancel = new Map<string, string>();
       for (const r of rows) if (!TERMINAL.has(statusOf(r))) toCancel.set(String(r.orderid), String(r.variety ?? "NORMAL"));
       if (report.orderId !== null && !ourRow) toCancel.set(report.orderId, "NORMAL");
-      if (toCancel.size === 0) {
-        if (report.orderId === null && rows.length === 0) {
-          report.outcome.warnings.push(`the place outcome was ambiguous and no ${tag} order is in the book; check the Angel One order book`);
-        }
-        return;
-      }
+      if (toCancel.size === 0) return;
       for (const [orderid, variety] of toCancel) {
         try {
           await step("cleanup_cancel", CANARY_PATHS.cancel, { variety, orderid });

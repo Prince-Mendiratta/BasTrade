@@ -361,7 +361,8 @@ export class RawRecorder {
     }
     const day = istDateOfUs(e.recvTsUs);
     const used = this.dayBytes.get(day) ?? 0;
-    if (used + line.length + 1 > this.maxWebhookBytesPerDay) {
+    const lineBytes = Buffer.byteLength(line) + 1; // N3 — UTF-8 bytes on disk, incl. the newline
+    if (used + lineBytes > this.maxWebhookBytesPerDay) {
       this.capDropped += 1;
       return null;
     }
@@ -369,7 +370,7 @@ export class RawRecorder {
       const oldest = [...this.dayBytes.keys()].sort()[0]!;
       this.dayBytes.delete(oldest);
     }
-    this.dayBytes.set(day, used + line.length + 1);
+    this.dayBytes.set(day, used + lineBytes);
     if (omit) this.bodiesOmitted += 1;
     return line;
   }

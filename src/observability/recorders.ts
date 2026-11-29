@@ -168,6 +168,8 @@ export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null
     writer,
     window,
     now,
+    // N4 — no market-data socket at all while the disk floor is breached.
+    canConnect: () => disk.ok(),
   });
 
   const metrics = getMetrics();
@@ -209,6 +211,7 @@ export function startRecorders(deps: StartRecordersDeps): RecordersHandle | null
   scheduleMaintain();
   const ready = (async () => {
     await disk.start();
+    ticks.check(); // the guard starts closed; re-evaluate now that the first disk check is done
     if (!isInRecordingWindow(now(), window)) await maintain();
   })();
   log.info("recorders_started", {

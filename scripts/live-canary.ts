@@ -65,7 +65,7 @@ function installAbortSignals(ac: AbortController): void {
       count += 1;
       if (count === 1) {
         safeErr(`[canary] ${sig} — cancelling the canary order and verifying the order book… (send it again to force-quit)`);
-        ac.abort();
+        ac.abort(sig); // N1 — the report and log name the actual signal
       } else {
         safeErr(`[canary] ${sig} again — forced exit. CHECK THE ANGEL ONE ORDER BOOK for a BTCANARY order NOW.`);
         process.exit(130);

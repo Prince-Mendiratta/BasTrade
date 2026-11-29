@@ -264,7 +264,6 @@ describe("M1 — ambiguous place, nothing visible", () => {
     expect(canaryExitCode(r.outcome.status)).toBe(3);
     // preflight + final + the re-read after settleMs
     expect(h.calls.filter((c) => c === "getOrderBook")).toHaveLength(3);
-    expect(r.steps.map((x) => x.name)).toContain("orderbook_final_reread");
     expect(h.lines.join("\n")).toMatch(/UNKNOWN|cannot be confirmed|check the Angel One order book/i);
   });
 

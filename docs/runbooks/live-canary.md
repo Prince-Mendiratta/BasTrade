@@ -68,11 +68,24 @@ text is captured.
   more than 60 s old (a stale feed or an illiquid stock). It never falls back to "the first row".
 - **One at a time:** before placing, it reads the order book and refuses if any order tagged
   `BTCANARY…` is still open, for example one left over from an earlier, interrupted run.
+- **Ambiguous place:** if the place call itself fails, Angel may still have accepted the order,
+  so there is no order id to go on. The canary re-reads the order book once after the settle
+  time. If nothing tagged with this run's `ordertag` shows up, it reports **UNKNOWN**
+  (`open canary orders remaining: UNKNOWN`) and exits 3, never 1: check the order book by hand.
 - **Cleanup:** on any error, or on **SIGINT (Ctrl-C), SIGTERM or SIGHUP (an SSH drop)**, it
   cancels the order. If the order book does not show the order yet, it cancels by order id
   anyway. It then re-reads the book, and retries the cancel once for any `BTCANARY…` order
   still open. If an order is still open, or the order cannot be found to confirm it closed,
   it says so loudly and exits 3.
+- **⚠ Depends on an unverified fact: does `getOrderBook` echo `ordertag`?** The one-at-a-time
+  preflight, the ambiguous-place re-read, and finding our order when there is no order id all
+  match rows by `ordertag`. Angel accepts the tag on placeOrder, but whether the order book
+  returns it is **unverified**. The first live fixture answers it: look at
+  `ordertag echoed: … orderbook=yes|no` (§4). **If it says `orderbook=no`:**
+  - the preflight is blind, so check the Angel app for open `BTCANARY…` orders yourself
+    before each run;
+  - matching falls back to the order id alone. An ambiguous place (no order id) then always
+    ends UNKNOWN, exit 3: check by hand.
 - **Fills are never "ok":** if any check sees `orderstatus = complete` or `filledshares > 0`,
   the run reports **FILLED**, prints square-off instructions and exits 3. This also covers a
   fill during the cancel, a cancel call that itself errored, and partial fills (the unfilled

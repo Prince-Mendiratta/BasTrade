@@ -204,6 +204,11 @@ export interface TickRecorderDeps {
    * accepts and immediately closes drive a reconnect every 1–2 s all day.
    */
   stableAfterMs?: number;
+  /**
+   * N4 — gate for opening (and keeping) the socket, e.g. the free-disk floor. While it returns
+   * false the recorder stays idle with idleReason "disk_low". Default: always true.
+   */
+  canConnect?: () => boolean;
   rand?: () => number;
 }
 
@@ -215,6 +220,7 @@ export type TickRecorderIdleReason =
   | "stale_session"
   | "outside_window"
   | "no_streams"
+  | "disk_low"
   | null;
 
 export interface StreamStats {
@@ -318,6 +324,13 @@ export class TickRecorder {
     if (!this.started || this.stopped) return;
     const now = this.now();
     if (!isInRecordingWindow(now, this.deps.window)) return this.disconnect("outside_window");
+    let canConnect = true;
+    try {
+      canConnect = this.deps.canConnect?.() ?? true;
+    } catch {
+      canConnect = false;
+    }
+    if (!canConnect) return this.disconnect("disk_low");
     let session: AngelSession | undefined;
     try {
       session = this.deps.getSession();
