@@ -1,165 +1,211 @@
 # 07 — Futures support: code impact audit and design proposal
 
-**Date:** 28 Nov 2026 · **Audited:** `.worktrees/v2` at `c225683` (`feat/v2`: long + short, the order-type policy seam, the explainer) · **Status:** read-only audit plus a draft design for Prince and the trader. Nothing here is built.
+**Date:** 28 Nov 2026, revised 29 Nov 2026 for Prince's decisions · **Audited:** `.worktrees/v2` at `c225683` (`feat/v2`: long + short, the order-type policy seam, the explainer) · **Status:** read-only audit plus a draft design. Nothing here is built.
 
-**Question:** what would it take to trade **futures** (NIFTY 50 index futures first, possibly stock futures) with a **fixed number of lots per symbol**, alongside today's NSE cash-equity trading?
+**Question:** what would it take to trade **index futures** (NIFTY first, possibly BANKNIFTY and others) with a **fixed number of lots per symbol**, alongside today's NSE cash-equity trading?
 
-**How to read this.** Section 2 lists every equity-only assumption found in the code, with file:line references. Sections 3–4 propose a design and a build order. Section 5 lists the decisions that belong to the trader and to Prince. Facts marked **UNVERIFIED** come from general market knowledge, not from a source checked during this audit. They must be confirmed (Angel support, a live canary, or the scrip master) before any code relies on them.
+**Prince's decisions (29 Nov 2026), which this revision designs around:**
+
+1. **Index futures only.** No stock futures, so no physical settlement and no ban-period logic. The model stays extensible to stock futures later.
+2. **Holding is chosen per symbol.** Each symbol is either intraday (`INTRADAY`, squared off every day) or carry-forward (`CARRYFORWARD` / NRML, held across days until its stop or target).
+   - Carry-forward is **in scope**, with:
+     - overnight protection;
+     - re-arming protection at the open;
+     - **automatic rollover before expiry**, on a configurable rollover day.
+   - A position's contract stays fixed until it is rolled.
+   - Margin and leverage risk on carried positions is in scope.
+3. **Stop-loss and target can be set in % or in points**, chosen per symbol.
+4. **Signal chart (spot NIFTY or the `NIFTY1!` futures chart): not yet decided.** The design supports both, recommends one, and handles the basis in the price-band guard through a per-symbol reference setting.
+5. Sizing is a fixed number of lots per symbol.
+
+**How to read this:**
+- §2 lists every equity-only assumption in the code, with file:line references.
+- §3 is the design.
+- §4 is the build order.
+- §5 lists the decisions still open.
+- §6 lists the risks.
+
+Facts marked **UNVERIFIED** come from general market knowledge, not from a source checked during this audit. Confirm them (through Angel support, a live canary or the scrip master) before any code relies on them. They are collected at the end.
 
 ---
 
 ## 1. Executive summary
 
-1. **Futures are not a config change. The code assumes "one alert symbol = one NSE `-EQ` instrument" all the way down.**
-   - The resolver keeps only NSE `-EQ` rows and resolves by bare name (`instruments.ts:47,53,63`).
-   - The feed subscribes only to exchangeType 1 (`feed.ts:29,194`).
-   - The broker re-resolves the instrument from the symbol **at every order** (`angel.ts:138`).
+1. **Futures are not a config change.** The code assumes "one alert symbol = one NSE `-EQ` instrument" at every layer:
+   - The resolver keeps only NSE `-EQ` rows and looks them up by bare name (`instruments.ts:47,53,63`).
+   - The price feed subscribes only to exchangeType 1, NSE cash (`feed.ts:29,194`).
+   - The broker re-resolves the instrument from the symbol **on every order** (`angel.ts:138`).
 2. **The most dangerous gap is contract identity.**
    - Stop, target and flatten orders are resolved from `spec.symbol` when they are placed, not from the position.
-   - Once "NIFTY" means a new contract (after a rollover or a scrip-master refresh), a position's protection would go to the *wrong contract*. That leaves the real position naked and opens a new one.
-   - Fix: every position stores a **contract snapshot** (exchange, token, tradingsymbol, expiry, lot size). Every follow-up order uses that snapshot.
-3. **Quantity can stay in units** (lots × lotSize) everywhere below the engine. NSE futures P&L is points × units, so `realizedPnl` (`side.ts:48`), paper fills and costs stay correct. The engine works out `qty = lots × lotSize` from a lot-size snapshot passed in as data, which keeps it pure.
+   - After a rollover or a scrip-master refresh, "NIFTY" points at a different contract. The position's protection then goes to the wrong contract: the real position is left unprotected and a second, unintended position is opened.
+   - With carry-forward and automatic rollover in scope, this becomes a certainty rather than an edge case.
+   - **Fix:** every position stores a **contract snapshot** (exchange, token, tradingsymbol, expiry, lot size), and every follow-up order uses it.
+3. **Keep quantity in units** (lots × lot size) everywhere below the engine.
+   - NSE futures P&L is points × units, so `realizedPnl` (`side.ts:48`), paper fills and costs stay correct.
+   - The engine works out `qty = lots × lotSize` from a lot-size snapshot passed in as data, so it stays pure.
 4. **The capital gate is wrong for futures in both directions.**
-   - It charges notional (qty × LTP) against total capital (`decide.ts:133-135`). One NIFTY lot is roughly ₹15–20 lakh notional (UNVERIFIED: lot size × ~26,000), so it would block every trade on any normal capital figure.
-   - Margin alone would let 8–10× leverage through.
-   - Proposal: three engine gates, all pure and all testable in a backtest: a margin budget, a **notional / leverage cap**, and a **₹ risk-at-stop** limit per trade and per day. Margin per lot comes from an Angel API or a cached number, refreshed off the hot path.
-5. **The daily-loss halt only counts realised losses** (`orderManager.ts:361-363`). On NIFTY, a 1% stop is about 250–260 points. At current lot sizes that is roughly ₹16–20k per lot per stop (UNVERIFIED lot size), before slippage. A risk-at-stop gate ("realised loss + every open position's loss at its stop + this trade's loss at its stop ≤ daily max loss") is the futures-safe version.
-6. **Exits need a points option.** Percentages work mathematically, but traders think of NIFTY in points. Add `exitMode: pct | points` per symbol. The stop/target maths lives in one pure helper (`side.ts:35`), so this is a small change.
-7. **Spot chart vs futures chart matters.**
-   - If the alert comes from the spot NIFTY chart, the price-band guard compares spot to futures LTP (`decide.ts:125-129`), and the backtest fills at the spot price (`replay.ts:270`). Both are wrong by the basis.
-   - Recommendation: the trader alerts from the **futures chart** (`NIFTY1!`). Otherwise the band must reference the underlying index LTP.
-8. **Recommend v1 futures = index futures, intraday only (MIS → `INTRADAY`).**
-   - Intraday removes rollover of *open* positions, overnight gap risk, re-arming day-validity stops each morning, multi-day margin accounting, and physical settlement.
-   - Rollover then only means picking which contract a *new entry* goes to.
-   - Carry-forward (`CARRYFORWARD`) and stock futures are a separate, larger batch.
-9. **"Symbol" should mean the underlying** for lockout, one-position-per-symbol and the max-open cap. The contract is a property of each position. A stop-out on NIFTY futures locks NIFTY for the day, whichever contract it was. (Trader decision: whether a stock-futures stop also locks that stock's cash trading.)
-10. **Backtesting futures has a data problem.**
-    - SmartAPI candles for **expired** contracts are probably not available (UNVERIFIED), so history is limited to live contracts.
-    - Start recording NFO 1-minute candles and ticks now (extend the T0 recorder).
-    - For older history, label any spot-plus-basis approximation clearly.
-11. **Sequencing.**
-    - Land a small **instrument-identity seam (F1) just before, or as task 0 of, R1**, so R1's `orders` intent table and PositionSupervisor are keyed by instrument from day one.
-    - Pure engine work (F2), backtest (F5) and dashboard (F6) can run in parallel with R2/R3.
-    - The broker, feed and live wiring (F3/F4) come **after R3**, because they depend on R3's FeedManager, daily scrip-master refresh, square-off watchdog and IST date helper.
-12. **Effort:**
-    - Intraday index futures: about **6 batches, about 22–26 tasks**, roughly twice the size of Wave 1's shorts work.
-    - Carry-forward and stock futures: **1–2 more batches**, the largest single piece being overnight protection.
-    - No futures symbol goes Live before the same go-live gate as equity (R1–R3 merged, drills passed), followed by a futures paper period and a 1-lot canary.
+   - It charges notional value (qty × LTP) against total capital (`decide.ts:133-135`). One NIFTY lot is roughly ₹15–20 lakh notional (UNVERIFIED: lot size × ~26,000), so the gate would block every trade.
+   - Checking margin alone would let 8–10× leverage through.
+   - **Proposal:** three pure engine gates:
+     - a margin budget, using margin per lot cached off the hot path;
+     - a notional / leverage cap;
+     - a ₹ loss-at-stop limit per trade and per day. For carried positions this includes an **overnight gap allowance**.
+5. **Carried positions break today's daily accounting.** This already affects CNC (delivery) positions, but nothing exercises it yet.
+   - Each new day's `day_state` row starts with `deployed_capital = 0` (`repositories.ts:938-941`).
+   - A position carried into day 2 therefore disappears from the capital check.
+   - Its eventual exit subtracts its cost from a row that never counted it.
+   - **Fix:** work out deployed capital and margin from the **open positions themselves** (a persisted `capital_charge` per position), not from a per-day counter. R2's "decide + reserve" worker should be built on the same rule.
+6. **Overnight protection is the hardest new piece.**
+   - Stop and target orders are DAY orders (`angel.ts:150`), so they lapse at the close. GTT is documented only for NSE/BSE delivery (`01-regulation.md:243`), so probably not for futures (UNVERIFIED).
+   - A carried position is therefore **unprotected from the close to the next open**.
+   - **Design:**
+     - mark protection as lapsed after the close;
+     - at the open, check the first price and run a pure **re-arm plan**: if the price already gapped through the stop, flatten (a stop-loss exit with the lockout); if it gapped through the target, take profit; otherwise place the stop first, then the target;
+     - a software-stop backstop covers the time until the stop is placed.
+   - This makes the **08:45 automatic session login mandatory**, which turns that pending decision of Prince's into a requirement for carry-forward.
+7. **Automatic rollover is a two-leg, system-initiated trade.**
+   - A RollManager (part of the R1 supervisor's loop) runs once per position per day inside a configurable time window, from `roll_days_before_expiry` trading days before expiry.
+   - **Close first, then open:** cancel the old protection → exit the old contract → enter the same side and lots in the next contract → protect.
+   - The system is briefly **flat, never doubled and never unprotected**.
+   - The new stop and target are shifted by the price gap between the two contracts, so the position keeps the same distance to its stop and target.
+   - A pure `decideRoll()` check (margin, leverage, spread sanity) keeps the engine pure.
+   - An expiry-day safety net flattens anything still open on an expiring contract.
+8. **Points-based exits are a small change.** All the stop/target maths is in one pure helper (`side.ts:35`). Add `exitMode: pct | points` per symbol. On NIFTY, 1% ≈ 250–260 points ≈ ₹16–20k per lot (UNVERIFIED lot size).
+9. **Recommendation: alert from the futures chart (`NIFTY1!`), not spot.**
+   - KK v9's breakout needs `volume > avg × mult` (`script.pine:59-60,166,190`). The NIFTY spot index carries no traded volume on TradingView (UNVERIFIED but standard). On spot, the strategy would probably never fire unless the volume filter is changed.
+   - The basis is handled by a per-symbol `band_ref`:
+     - `chart_contract`: the contract `NIFTY1!` shows, which TradingView rolls at expiry;
+     - `spot`: the NIFTY index;
+     - `traded`: the contract we hold.
+   - Plain `traded` is wrong between our roll day and expiry: by then we trade next month, while `NIFTY1!` still shows the expiring month.
+10. **"Symbol" means the underlying** for the lockout, one-position-per-symbol and the max-open cap. The contract is a property of each position, and a rolled position counts as the same position.
+11. **Sequencing against the R1–R3 resilience work (from the wave-2 plan):**
+    - **F1 (contract identity):** a small change, just before R1 or as its task 0, so R1's orders table and supervisor are keyed by contract from day one.
+    - **F2 (engine), F5 (backtest), F6 (dashboard):** can run alongside R2 and R3.
+    - **F3 (broker, feed, paper) and F4 (live wiring):** after R3.
+    - **F7 (carry-forward) and F8 (rollover):** after R1, R3 and F4. They build on R1's supervisor and orders table, and on R3's session auto-login, FeedManager, IST date helper and CNC-overnight machinery.
+12. **Effort:** about **8 batches, 30–35 tasks**. Intraday futures (F1–F6) are about 22–26 tasks. Carry-forward plus rollover (F7–F8) add two large batches. **Milestones:**
+    - **M1:** intraday futures on paper, after F4.
+    - **M2:** carry-forward and rollover on paper, after F8.
+
+    Live trading follows the equity go-live rules: R1–R3 merged, the drills passing, a futures paper period, then a 1-lot canary. Carry-forward goes live only after **at least one paper rollover cycle**.
 
 ---
 
 ## 2. Assumption inventory
 
-Effort: **S** = under half a day with tests, **M** = 1–2 days, **L** = 3+ days or cross-cutting.
+Effort: **S** = under half a day with tests, **M** = 1–2 days, **L** = 3+ days or cross-cutting. Rows marked "stock FUT" are out of scope now; they are kept so the model stays extensible.
 
 ### 2.1 Instrument identity
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Exchange enum | `src/broker/instruments.ts:9` | `Exchange = "NSE" \| "BSE"` | Add `"NFO"` (and `"BFO"` if BSE derivatives are ever wanted) | S |
-| Instrument shape | `src/broker/instruments.ts:11-19` | tradingsymbol, token, tickSize, exchange only | Add `kind` (EQ/FUT), `underlying`, `expiry`, `lotSize`, `instrumentType` (FUTIDX/FUTSTK); freeze qty from config (not in the master, UNVERIFIED) | S |
-| Scrip-master row | `src/broker/instruments.ts:30-36` | Reads token, symbol, name, exch_seg, tick_size | Also read `expiry`, `lotsize`, `instrumenttype` (fields present in OpenAPIScripMaster.json NFO rows; confirm names on a real file) | S |
-| Resolver filter | `src/broker/instruments.ts:47,52-53` | Default `["NSE"]`; keeps only rows ending `-EQ` | Build a second index for NFO rows with instrumenttype FUTIDX/FUTSTK, keyed by underlying → contracts sorted by expiry | M |
-| Resolve by name | `src/broker/instruments.ts:54,63-66` | One map, bare name → one instrument, first match wins | Split into `resolveEquity(symbol)`, `resolveFuture(underlying, date, rollRule)` and `byKey(exchange, token)`. `byKey` is how every follow-up order finds its contract | M |
-| Loader | `src/broker/instrumentMaster.ts:28,54` | 12 h cache; `exchanges ?? ["NSE"]` | Pass NFO. New month contracts appear and expired tokens vanish, so the daily refresh (R3) is a hard dependency. Positions must not need the master to find their own contract (snapshot) | S |
-| Tick default | `src/broker/tick.ts:10`; `src/bootstrap.ts:165-169` | `DEFAULT_TICK = 0.05`; paper falls back to 0.05 when a symbol is not in the master | Derivatives must take the tick from the contract snapshot and **fail closed** if it is missing. Never default | S |
-| Feed exchange | `src/broker/feed.ts:29,194` | `NSE_CM = 1`; a single `tokenList` entry with exchangeType 1 | Group subscriptions by exchangeType (NFO = 2 in SmartAPI WebSocket 2.0; UNVERIFIED constant, confirm). NSE index LTP (for a spot-referenced band) stays on 1 | S |
-| Feed token map | `src/broker/feed.ts:64,84,207`; `src/broker/wsTick.ts:72-73` | `tokenToSymbol` keyed by token only; the parsed tick drops `exchange_type` | Tokens are unique only *within* an exchange, so key by `exchangeType:token` and return `exchange_type` from `parseLtpTick`. Without this an NSE token and an NFO token with the same number collide | S |
-| LTP cache key | `src/broker/feed.ts:66,155-164`; `src/broker/types.ts:169-171` | LTP cached and read by alert symbol | Cache by instrument key. Keep a separate "underlying → active contract" map for the webhook. During a contract roll both contracts must be subscribed | M |
-| Static subscriptions | `src/broker/feed.ts:82`; `src/bootstrap.ts:291-302` | Subscriptions are fixed when the feed is built; `enabledSubscriptions` resolves symbol → token once | Subscribe to the active contract **plus every contract with an open position**, re-subscribing when the active contract changes. This belongs to R3's FeedManager | M |
-| Candle exchange | `src/broker/candles.ts:44,120-127` | Resolves by symbol; comment says equity uses NSE/BSE | Resolve the contract that was active **on that date** (roll rule), then call with `exchange: "NFO"` | M |
+| Exchange enum | `src/broker/instruments.ts:9` | `"NSE" \| "BSE"` | Add `"NFO"` | S |
+| Instrument shape | `src/broker/instruments.ts:11-19` | tradingsymbol, token, tickSize, exchange | Add `kind` (EQ/FUT), `underlying`, `expiry`, `lotSize`, `instrumentType` (FUTIDX now, FUTSTK later). Freeze qty from config | S |
+| Scrip-master row | `src/broker/instruments.ts:30-36` | token, symbol, name, exch_seg, tick_size | Also `expiry`, `lotsize`, `instrumenttype` (confirm the names on a real file) | S |
+| Resolver filter | `src/broker/instruments.ts:47,52-53` | Default `["NSE"]`; only `-EQ` rows | Add an NFO FUTIDX index: underlying → contracts sorted by expiry. Reject FUTSTK until stock futures are in scope | M |
+| Resolve by name | `src/broker/instruments.ts:54,63-66` | Bare name → one instrument | `resolveEquity`, `resolveFuture(underlying, date, rollDays)`, `nextContract(key)`, `byKey(exchange, token)` | M |
+| Loader | `src/broker/instrumentMaster.ts:28,54` | 12 h cache; NSE only | Add NFO. The daily refresh (R3) becomes a hard dependency. Positions never need the master to find their own contract | S |
+| Tick default | `src/broker/tick.ts:10`; `src/bootstrap.ts:165-169` | 0.05 default and fallback | Use the snapshot tick; **fail closed** for derivatives | S |
+| Feed exchange | `src/broker/feed.ts:29,194` | exchangeType 1 only | Group by exchangeType (NFO = 2, UNVERIFIED). The spot index stays on 1 | S |
+| Feed token map | `src/broker/feed.ts:64,84,207`; `src/broker/wsTick.ts:72-73` | Keyed by token; the tick drops `exchange_type` | Key by `exchangeType:token`. Tokens repeat across exchanges | S |
+| LTP cache key | `src/broker/feed.ts:66,155-164`; `src/broker/types.ts:169-171` | By alert symbol | By instrument key, plus `activeContract(underlying)` and a reference-instrument lookup | M |
+| Static subscriptions | `src/broker/feed.ts:82`; `src/bootstrap.ts:291-302` | Fixed when the feed is built | Subscribe to the active contract + the next contract (from the roll window) + every contract with an open position + each band reference instrument. Re-subscribe on changes (R3 FeedManager) | M |
+| Candle exchange | `src/broker/candles.ts:44,120-127` | By symbol; NSE/BSE | By contract for that date; `exchange: "NFO"` | M |
 
 ### 2.2 Product and order construction
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Product enum | `src/engine/types.ts:5` | `"MIS" \| "CNC"` | Add `"NRML"` (carry-forward). Futures use MIS or NRML; CNC is equity only | S |
-| Product → SmartAPI | `src/broker/angel.ts:51-53` | MIS → INTRADAY, anything else → DELIVERY | MIS → INTRADAY, CNC → DELIVERY, NRML → CARRYFORWARD. An unknown product must throw, not fall through to DELIVERY | S |
-| SmartAPI → product | `src/broker/angel.ts:56-58` | DELIVERY/CNC → CNC, **anything else → MIS** | CARRYFORWARD → NRML. Today a carry-forward futures position would be read back as MIS, and the supervisor would treat it as intraday | S |
-| Placement resolves by symbol | `src/broker/angel.ts:138,156-158` | `resolver.resolve(spec.symbol)` on every order | **Critical.** `OrderSpec` must carry the instrument key. Stop, target and flatten use the position's snapshot, never the current active contract | M |
-| Broker position / order symbol | `src/broker/angel.ts:237,261` | `symbolname ?? tradingsymbol` | For NFO, `symbolname` is the underlying. It is ambiguous across contracts and versus the cash stock. Key broker positions and orders by `exchange + token` (or tradingsymbol) | M |
-| Qty validation | `src/broker/orderSpec.ts:26-27` | Positive integer | Adapter-level check: `qty % lotSize === 0` and `qty ≤ freezeQty`, both from the snapshot. The exchange rejects odd lots, and an order above the freeze limit is rejected unless sliced (UNVERIFIED freeze values) | S |
-| Order-type policy | `src/execution/orderPolicy.ts:38-48,83-142` | Keyed by purpose and side only | Add `kind` (and tick and band hints) to the request, so a futures policy can differ. MARKET and SL-M status on NFO via SmartAPI is UNVERIFIED. The research gives exchange bands of about 0.5% (index futures) and about 1% (stock futures) (`01-regulation.md:201`), which bounds a marketable-LIMIT buffer. Still policy-only: the manager does not change | M |
-| Short rule | `src/engine/decide.ts:70-72`; `src/server/dashboard.ts:52,84,269` | Shorts require MIS (cash shorts cannot be carried) | For FUT, shorting is ordinary. MIS or NRML both work if carry-forward is chosen, so the rule applies to EQ only. The dashboard validator must match | S |
-| Dashboard product list | `src/server/dashboard.ts:41,68-70` | `PRODUCTS = ["MIS","CNC"]`; qty is a positive integer number of shares | Validate per kind: EQ {MIS, CNC} with qty; FUT {MIS, NRML} with lots | S |
+| Product enum | `src/engine/types.ts:5` | `"MIS" \| "CNC"` | Add `"NRML"`. FUT: MIS = intraday, NRML = carry-forward | S |
+| Product → SmartAPI | `src/broker/angel.ts:51-53` | MIS → INTRADAY, else DELIVERY | Total mapping: NRML → CARRYFORWARD. Throw on an unknown value | S |
+| SmartAPI → product | `src/broker/angel.ts:56-58` | Anything else → MIS | CARRYFORWARD → NRML. Today a carried position reads back as intraday | S |
+| Placement resolves by symbol | `src/broker/angel.ts:138,156-158` | `resolver.resolve(spec.symbol)` per order | **Critical.** `OrderSpec.instrument` comes from the position for every follow-up order | M |
+| DAY validity | `src/broker/angel.ts:150` | `duration: "DAY"` | Unchanged, but carry-forward must track lapsed protection (§3.5). AMO for next-day stops is UNVERIFIED on NFO | S |
+| Broker position / order symbol | `src/broker/angel.ts:237,261` | `symbolname ?? tradingsymbol` | For NFO, `symbolname` is the underlying, which is ambiguous across contracts. Key by exchange + token | M |
+| Qty validation | `src/broker/orderSpec.ts:26-27` | Positive integer | `qty % lotSize === 0`, `qty ≤ freezeQty` (adapter, from the snapshot) | S |
+| Order-type policy | `src/execution/orderPolicy.ts:38-48,83-142` | Keyed by purpose and side | Add `kind` and a `roll_exit` / `roll_entry` purpose. The index futures band is about 0.5% (`01-regulation.md:201`), which bounds a marketable-LIMIT buffer. MARKET / SL-M on NFO is UNVERIFIED | M |
+| Short rule | `src/engine/decide.ts:70-72`; `src/server/dashboard.ts:52,84,269` | Shorts require MIS | EQ only. FUT shorts are allowed under MIS or NRML | S |
+| Dashboard product list | `src/server/dashboard.ts:41,68-70` | MIS/CNC, qty in shares | Per kind: EQ {MIS, CNC} with qty; FUT {MIS, NRML} with lots | S |
 
 ### 2.3 Quantity, capital, P&L, costs
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Symbol config qty | `src/engine/types.ts:34`; `src/store/schema.sql:7` | `qty` = fixed shares | Add `lots` for FUT. Keep `qty` meaning *units* everywhere downstream | S |
-| Sizing | `src/engine/decide.ts:158` | `qty: symbolConfig.qty` | FUT: `qty = lots × snapshot.lotSize`. Lot sizes are revised by NSE periodically, so never hard-code them. Snapshot the lot size onto the position | S |
-| Capital gate | `src/engine/decide.ts:131-135` | qty × LTP ≤ totalCapital − deployed | Kind-aware: EQ unchanged. FUT uses margin budget + notional cap + risk-at-stop (§3.4) | M |
-| Deploy on fill | `src/execution/orderManager.ts:281,286` | deployed += qty × fill (notional) | Add the **persisted `capital_charge`** computed at entry (notional for EQ, margin for FUT) | S |
-| Release on exit | `src/execution/orderManager.ts:324,356,365`; `src/execution/reconciler.ts:158` | Release entry × qty | Release the same persisted `capital_charge`. Otherwise margin drift between entry and exit leaks capital | S |
-| Daily-loss halt | `src/execution/orderManager.ts:352-368` | Realised P&L ≤ −maxDailyLoss halts *after* the fact | Keep it, and add the pre-trade risk-at-stop gate. A single futures stop can be most of the daily limit | S |
-| P&L | `src/engine/side.ts:48`; `src/backtest/replay.ts:197` | (exit − entry) × qty | Correct for NSE futures when qty = units (multiplier 1 per unit). Document it, and add a `multiplier` parameter defaulting to 1 only if a non-unit contract is ever traded | S |
-| Day state | `src/engine/types.ts:84-99`; `src/store/schema.sql:82-95` | `deployedCapital` is notional, per date | Add margin-in-use and open risk-at-stop (derived from open positions, not stored). Carry-forward positions span dates. CNC already has this latent issue | M |
-| Morning capital | `src/server/capital.ts:7-10` | One total-capital figure, used as the notional deployment cap | Also confirm a futures margin budget (or a fraction of capital), each morning, as with equity (trader decision) | S |
-| Costs | `src/backtest/costs.ts:1-120` | Angel equity-intraday schedule only | Add a futures schedule: brokerage (flat per order at Angel, UNVERIFIED), STT on the sell leg, NSE futures transaction charge, stamp duty on the buy leg, SEBI fee, GST. All rates UNVERIFIED for 2026: take them from Angel's charges page. `tradeCost` gains `kind` | M |
-| Exposure in reports | `src/store/repositories.ts:775`; `src/server/reports.ts:278,295` | `exposureRupees = entry × qty` | Keep notional, but label it. Add lots, margin and points columns for FUT | S |
+| Symbol config qty | `src/engine/types.ts:34`; `src/store/schema.sql:7` | Shares | Add `lots` (FUT); `qty` means units downstream | S |
+| Sizing | `src/engine/decide.ts:158` | `symbolConfig.qty` | `lots × snapshot.lotSize`; the lot size is snapshotted onto the position | S |
+| Capital gate | `src/engine/decide.ts:131-135` | Notional ≤ capital − deployed | EQ unchanged; FUT §3.4 | M |
+| **Day rollover of deployed capital** | `src/store/repositories.ts:938-941`; `src/execution/orderManager.ts:275,345` | A new date's row starts `deployed = 0`; open and close adjust that day's row | **Carried positions vanish from the cap on day 2, and the exit drives deployed negative** (latent today for CNC). Work out deployed and margin from open rows' `capital_charge` | M |
+| Deploy / release | `src/execution/orderManager.ts:281,286,324,356,365`; `src/execution/reconciler.ts:158` | entry × qty | A persisted `capital_charge` (notional for EQ, margin for FUT), recomputed for carried FUT each morning | S |
+| Daily-loss halt | `src/execution/orderManager.ts:352-368` | Realised, after the fact | Keep it. Add the pre-trade risk gate. For carried positions, decide whether marked-to-market (MTM) losses count (§5) | S |
+| P&L | `src/engine/side.ts:48`; `src/backtest/replay.ts:197` | (exit − entry) × qty | Correct with qty in units (multiplier 1). A roll books the old leg's P&L | S |
+| Day state | `src/engine/types.ts:84-99`; `src/store/schema.sql:82-95` | Per-day notional | Margin in use and open risk come from open rows; the day keeps only realised P&L and the trade count | M |
+| Morning capital | `src/server/capital.ts:7-10` | One figure | Plus the futures margin budget. Carried positions' margin is refreshed at confirmation time | S |
+| Costs | `src/backtest/costs.ts:1-120` | Equity intraday only | Futures schedule (rates UNVERIFIED for 2026); `tradeCost(kind, …)`. A roll costs two extra orders | M |
+| Exposure in reports | `src/store/repositories.ts:775`; `src/server/reports.ts:278,295` | entry × qty | Add lots, margin, points, days held, rolls | S |
 
 ### 2.4 Prices and exits
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| % only exits | `src/engine/side.ts:35-46`; `src/engine/types.ts:35-36,127-128` | `slPct` / `targetPct` | Add `exitMode: "pct" \| "points"` with `slPoints` / `targetPoints`. 1% of NIFTY is about 250–260 points | S |
-| Persisted exit spec | `src/store/schema.sql:51-52`; `src/execution/orderManager.ts:196-209` | `sl_pct` / `target_pct` on the pending row, used to derive levels after restart | Also persist `exit_mode`, `sl_points` and `target_points` so a restart derives the same levels | S |
-| Tick rounding | `src/broker/angel.ts:139-144` | The resolver's tick for the symbol | The snapshot's tick for the contract. Directed rounding is already side-aware (Batch B) | S |
-| Band guard basis | `src/engine/decide.ts:121-129` | `signal.price` vs LTP of the traded instrument | If the alert comes from the spot chart, compare `signal.price` with the **underlying index LTP** (`bandRef: "underlying"`). A futures chart needs no change. Defaults (`band_lower_pct = 0`) would reject any futures-at-discount tick against a spot price | S |
-| Paper slippage | `src/broker/paper.ts:269-271` | `tickSizeFor(symbol)` × ticks | Tick by instrument key | S |
-| Hours | `src/engine/decide.ts:98-104`; `src/store/schema.sql:31-32` | One window for everything | NFO trades 09:15–15:30 (no closing auction). Angel's intraday F&O auto-square time is UNVERIFIED. Add a per-kind last-entry time and square-off time, plus an expiry-day cut-off | S |
+| % only exits | `src/engine/side.ts:35-46`; `src/engine/types.ts:35-36,127-128` | `slPct` / `targetPct` | `exitMode: pct \| points`, plus `slPoints` / `targetPoints` | S |
+| Persisted exit spec | `src/store/schema.sql:51-52`; `src/execution/orderManager.ts:196-209` | sl_pct / target_pct | Also `exit_mode`, `sl_points`, `target_points`. Carried positions persist the **absolute levels** for re-arming | S |
+| Tick rounding | `src/broker/angel.ts:139-144` | Resolver tick by symbol | Snapshot tick | S |
+| Band guard basis | `src/engine/decide.ts:121-129` | `signal.price` vs the traded LTP | Compare against the per-symbol reference LTP (`band_ref`, §3.8); fail closed if it is missing | S |
+| Paper slippage | `src/broker/paper.ts:269-271` | Tick by symbol | Tick by instrument key | S |
+| Hours | `src/engine/decide.ts:98-104`; `src/store/schema.sql:31-32` | One window | Per-kind last-entry and square-off times, an expiry-day cut-off, a roll window | S |
 
-### 2.5 Exits over time: square-off, carry, expiry
-
-| Area | file:line | Current assumption | Change for futures | Effort |
-|---|---|---|---|---|
-| Paper EOD | `src/broker/paper.ts:331-354` | Squares only `product === "MIS"` at `trading_end` | Intraday futures (MIS) are included automatically. NRML is excluded like CNC, so a carry-forward policy is needed | S |
-| Live EOD | (none: Angel's MIS auto-square at 15:10; R3 adds our watchdog) | Relies on the broker | R3's watchdog must cover FUT MIS with its own time. There is no closing auction on NFO, but Angel's cut-off still applies (UNVERIFIED) | S (inside R3) |
-| Day-validity stops | `src/broker/angel.ts:150` (`duration: "DAY"`) | Stops expire at close; MIS never needs them overnight | NRML positions are **naked overnight** and need a 09:15 re-arm. GTT is documented for NSE/BSE DELIVERY/MARGIN only (`01-regulation.md:243`), so probably not NFO (UNVERIFIED) | L (carry only) |
-| Expiry / rollover | (absent) | No expiry concept | Pick the contract at entry with a roll rule. Intraday: nothing to roll. Carry: square off by the roll cut-off, plus a hard guard against holding into expiry | M / L |
-| Physical settlement | (absent) | n/a | Stock futures held at expiry are physically settled, and margins rise in expiry week (UNVERIFIED schedule). Force-close at E−N. Does not apply to index futures (cash settled) | M (stock FUT only) |
-| F&O ban list | (absent) | n/a | A stock in the F&O ban period accepts no fresh positions. Add a gate fed by NSE's daily ban list (stock futures only) | S |
-| Date helper | `src/execution/orderManager.ts:449-451`; `src/server/webhook.ts:275` | `toISOString().slice(0,10)`, a **UTC** date | Already on R3's list (IST date helper). Multi-day carry and roll-day arithmetic make it a hard prerequisite, along with an NSE holiday calendar for "trading days to expiry" | S (R3) |
-
-### 2.6 Identity of "the symbol" in rules and records
+### 2.5 Exits over time
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Alert symbol lookup | `src/server/webhook.ts:259` | `symbolsRepo.get(signal.symbol)`; the alert ticker is the config key | Keep the alert ticker as the config key (for example `NIFTY1!` from the futures chart, `NIFTY` from spot) with `kind = FUT, underlying = NIFTY` | S |
-| Idempotency key | `src/server/webhook.ts:229`; `src/backtest/replay.ts:228` | `symbol:action:barTime` | Unchanged. The alert ticker is still the right dedup identity | none |
-| LTP for the decision | `src/server/webhook.ts:265-271` | `broker.getLtp(signal.symbol)` | LTP of the active contract (and the underlying, when the band uses spot), plus the instrument snapshot for `decide()` | S |
-| One position per symbol | `src/engine/decide.ts:107`; `src/store/repositories.ts:573,588` | Matched by config symbol | Match by **underlying**, so `NIFTY` and `NIFTY1!`, or two contracts, cannot double up | S |
-| Lockout | `src/engine/decide.ts:83`; `src/store/schema.sql:98-102`; `src/execution/orderManager.ts:381-383` | `(date, symbol)` | Store and read the **underlying**. For EQ the underlying equals the symbol, so existing rows need no migration | S |
-| Max-open cap | `src/engine/decide.ts:112` | Counts all open rows | Unchanged count, but the trader may want a separate futures cap (decision) | S |
-| Routing lane | `src/broker/routing.ts:59-61,150,211-212` | Paper or live mode and the mode guard by symbol | Unchanged (per config symbol). `getLtp` moves to instrument key | S |
-| Reconcile match | `src/execution/reconciler.ts:282-287` | Matches a broker order by `symbol` + `qty` | Match by instrument key. R1's supervisor replaces this, so build it keyed correctly | M (inside R1) |
-| Paper order book | `src/store/schema.sql:130-144`; `src/broker/paper.ts:126-139,256-262` | Keyed by symbol; product comment says MIS/CNC | Add `exchange` + `token`; fill by instrument key | S |
-| Positions table | `src/store/schema.sql:43-73`; `src/store/repositories.ts:463-465,556-563` | No contract, lots or lot-size fields | Add the snapshot columns (§3.1) | M |
-| Migrations | `src/store/db.ts:24-65` | Additive column list | Add a row per new column, as before | S |
+| Paper EOD | `src/broker/paper.ts:331-354` | Squares only MIS | FUT MIS is covered. NRML is excluded (correct), but see the next row | S |
+| **Paper DAY expiry** | `src/broker/paper.ts:126-139`; `src/store/schema.sql:139` | Paper orders stay `open` forever | To mirror live, NRML protective paper orders must **lapse at the close**, and paper must re-arm and roll like live. Otherwise paper hides the overnight gap risk | M |
+| Live EOD | (R3 watchdog) | Broker auto-square of MIS | The watchdog covers FUT MIS and **skips NRML**. Angel's F&O intraday cut-off is UNVERIFIED | S (in R3) |
+| Order updates at close | `src/execution/orderManager.ts:147`; `src/broker/orderUpdates.ts` (`toWireStatus`) | Only FILLED is acted on | Lapsed DAY orders surface as cancelled or expired (wording UNVERIFIED). The supervisor marks protection `lapsed` from the order book rather than trusting a message | S |
+| Expiry / rollover | (absent) | No expiry | Entry contract by the roll rule; RollManager; expiry-day safety net (§3.6) | L |
+| Physical settlement, ban list | (absent) | n/a | Stock FUT only, so out of scope. Leave hooks (`instrumentType`, a gate slot) | none now |
+| Date helper | `src/execution/orderManager.ts:449-451`; `src/server/webhook.ts:275` | UTC date | R3's IST helper is a hard prerequisite, plus an NSE holiday calendar for "trading days to expiry" | S (R3) |
+| Session before open | `src/server/session.ts` (manual `POST /api/session`) | The trader clicks to log in | Re-arming at 09:15 needs a session. **R3's 08:45 auto-mint becomes mandatory for carry-forward** | S (R3) |
+
+### 2.6 Identity of "the symbol"
+
+| Area | file:line | Current assumption | Change for futures | Effort |
+|---|---|---|---|---|
+| Alert symbol lookup | `src/server/webhook.ts:259` | Alert ticker = config key | Unchanged key (for example `NIFTY1!` or `NIFTY`), with `kind = FUT`, `underlying = NIFTY` | S |
+| Idempotency key | `src/server/webhook.ts:229`; `src/backtest/replay.ts:228` | `symbol:action:barTime` | Unchanged | none |
+| LTP for the decision | `src/server/webhook.ts:265-271` | `getLtp(signal.symbol)` | Active-contract LTP, reference LTP, and the snapshot | S |
+| One position per symbol | `src/engine/decide.ts:107`; `src/store/repositories.ts:573,588` | By config symbol | By underlying. Roll lineage (`rolled_from_id`) counts as one position | S |
+| Lockout | `src/engine/decide.ts:83`; `src/store/schema.sql:98-102`; `src/execution/orderManager.ts:381-383` | `(date, symbol)` | Store the underlying. A roll exit never locks out | S |
+| Max-open cap | `src/engine/decide.ts:112` | Counts open rows | A roll is net zero (the old leg is excluded while the new one opens) | S |
+| Routing lane | `src/broker/routing.ts:59-61,150,211-212` | By symbol | Unchanged per symbol. The roll's new leg inherits the old position's lane, never a fresh lookup | S |
+| Reconcile match | `src/execution/reconciler.ts:282-287` | symbol + qty | By instrument key (inside R1's supervisor) | M (R1) |
+| Paper order book | `src/store/schema.sql:130-144`; `src/broker/paper.ts:126-139,256-262` | By symbol | Add `exchange` + `token`, and `validity` / `trade_date` | S |
+| Positions table | `src/store/schema.sql:43-73`; `src/store/repositories.ts:463-465,556-563` | No contract fields | Snapshot + carry + roll columns (§3.1) | M |
+| Migrations | `src/store/db.ts:24-65` | Additive list | Add the rows | S |
 
 ### 2.7 Backtest
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Ingest qty | `src/backtest/ingest.ts:31,241-247` | `Quantity / Qty / Contracts / Size (qty)` = shares | For a TradingView futures export, "contracts" may mean lots or units depending on the symbol's point value (UNVERIFIED: check one real `NIFTY1!` export). The strategy-baseline P&L uses TradingView's point value | M |
-| One symbol per file | `src/backtest/ingest.ts:60-61` | The export has no symbol column | Unchanged, but the symbol is now an underlying with a contract per date | S |
-| Fill price | `src/backtest/replay.ts:270` | `fill = bs.price` (the signal price) | With a spot-chart alert, fill from the **traded contract's** candle at signal time. With a futures-chart alert (`NIFTY1!`, a continuous series), TradingView's roll can differ from ours | M |
-| Capital in replay | `src/backtest/replay.ts:198,283` | Notional | Same `capital_charge` logic as live: margin from a per-date estimate | S |
-| Candles per symbol | `src/backtest/replay.ts:248`; `src/backtest/multiday.ts:100-109` | One candle series per symbol per day | One per **contract** per day, chosen by the roll rule | M |
-| EOD in replay | `src/backtest/replay.ts:130,381-399` | One `tradingEnd` | Per-kind square-off time | S |
-| Runner | `scripts/backtest-run.ts:157,228-232,250,321,86` | `--qty` shares, `product: "MIS"`, NSE resolver, `fetchDayCandles(symbol)`, equity costs | `--kind fut --lots N`, NFO resolver, contract-per-date candles, futures costs, and a report stating lots, lot size, points/% and margin (the "trader results include config" rule) | M |
-| Data availability | `src/broker/candles.ts:29` | Any date works for equity | SmartAPI history for **expired** NFO contracts is probably unavailable (UNVERIFIED). Backtests then cover only live contracts (about 1–3 months) unless we record our own data | L (data, not code) |
+| Ingest qty | `src/backtest/ingest.ts:31,241-247` | Shares | For a `NIFTY1!` export, contracts may mean lots or units (UNVERIFIED; check one real export) | M |
+| Fill price | `src/backtest/replay.ts:270` | `fill = signal.price` | Fill from the **traded contract's** candle at signal time; compare the band against the reference candles | M |
+| Capital | `src/backtest/replay.ts:198,283` | Notional | `capital_charge` (margin estimate per date) | S |
+| Candles | `src/backtest/replay.ts:248`; `src/backtest/multiday.ts:100-109` | Per symbol per day | Per contract per day, plus the reference instrument | M |
+| **Independent days** | `src/backtest/multiday.ts:116-131` | Fresh replay state per day; days without signals are skipped | Carry-forward needs **one continuous replay**: positions survive the close, re-arm at the open (gap logic), roll on the roll day, and need candles on days without signals | L |
+| EOD | `src/backtest/replay.ts:130,381-399` | One `tradingEnd` | Per-symbol holding: MIS squares off; NRML lapses and re-arms | S |
+| Runner | `scripts/backtest-run.ts:86,157,228-232,250,321` | `--qty`, MIS, NSE, equity costs | `--kind fut --lots --holding mis\|nrml --exit pct\|points --roll-days --band-ref`; the report states the full config | M |
+| Data | `src/broker/candles.ts:29` | Any date | Expired NFO contracts are probably unavailable (UNVERIFIED). Rolls need **both** contracts' history | L (data) |
 
 ### 2.8 Dashboard
 
 | Area | file:line | Current assumption | Change for futures | Effort |
 |---|---|---|---|---|
-| Types | `web/app/server/core-data.ts:67-68,92-96,104-105` | `product: "MIS" \| "CNC"`, `qty` | Add kind, underlying, lots, lotSize, contract, expiry, exit mode, points | S |
-| Symbol edit | `web/app/components/symbols/symbol-edit-dialog.tsx:57-59,133` | "Quantity (shares)", integer | FUT: "Lots", with the lot size, units and approximate notional, margin and ₹ at stop shown live. Points or % exits | M |
-| Symbols table | `web/app/components/symbols/symbols-table.tsx:127-130` | Product badge, qty | Kind badge, lots × lot size, current contract and expiry | S |
-| Positions | `web/app/components/positions/positions-view.tsx:132,144,191,203` | qty, product | Contract, lots, points P&L and ₹ P&L, margin | S |
-| Legacy UI | `src/dashboard/app.js:222,322,346,353` | qty columns | Either retire it or add read-only kind/lots columns. Do not maintain two editors | S |
+| Types | `web/app/server/core-data.ts:67-68,92-96,104-105` | MIS/CNC, qty | Kind, underlying, lots, lotSize, contract, expiry, holding, exit mode, protection state, roll lineage | S |
+| Symbol edit | `web/app/components/symbols/symbol-edit-dialog.tsx:57-59,133` | "Quantity (shares)" | FUT: lots (with units, notional, margin, ₹ at stop and overnight gap ₹), holding, exit mode, roll days, band reference | M |
+| Symbols table | `web/app/components/symbols/symbols-table.tsx:127-130` | Product, qty | Kind, holding, lots × lot size, current contract and expiry, next roll date | S |
+| Positions | `web/app/components/positions/positions-view.tsx:132,144,191,203` | qty, product | Contract, lots, days held, protection state (armed / lapsed / re-arming), points and ₹ P&L, roll history | M |
+| Legacy UI | `src/dashboard/app.js:222,322,346,353` | qty columns | Retire it, or make it read-only | S |
 
 ---
 
@@ -167,318 +213,465 @@ Effort: **S** = under half a day with tests, **M** = 1–2 days, **L** = 3+ days
 
 ### 3.1 Data model
 
-**Instrument key.** `InstrumentKey = { exchange: "NSE" | "NFO"; token: string }`, stringified as `"NFO:12345"`. Every follow-up order, every feed entry and every paper order uses this key, never a bare symbol.
+**Instrument key:** `{ exchange: "NSE" | "NFO"; token: string }`, written as `"NFO:12345"`. Every follow-up order, feed entry and paper order uses the key, never a bare symbol.
 
-**Contract snapshot** (taken at entry and stored on the position):
-- `kind` (`EQ` | `FUT`)
-- `underlying`
-- `exchange`, `symboltoken`, `tradingsymbol`
-- `expiry` (for FUT)
-- `lot_size`, `lots`
-- `tick_size`
-- `capital_charge` (₹ reserved at entry: notional for EQ, margin for FUT)
-
-**`symbols` (new columns, all additive with defaults that keep today's behaviour):**
+**`symbols`: new columns.** All are additive, and the defaults keep today's behaviour.
 
 | Column | Default | Meaning |
 |---|---|---|
 | `kind` | `'EQ'` | `EQ` or `FUT` |
-| `underlying` | NULL (= symbol) | e.g. `NIFTY` for alert symbol `NIFTY1!` |
-| `lots` | NULL | FUT only, positive integer; `qty` stays for EQ |
+| `underlying` | NULL (= symbol) | e.g. `NIFTY` for the alert symbol `NIFTY1!` |
+| `lots` | NULL | FUT only; a positive integer |
+| `product` | (existing) | EQ: MIS/CNC. FUT: **MIS = intraday, NRML = carry-forward** (the per-symbol holding choice) |
 | `exit_mode` | `'pct'` | `pct` or `points` |
 | `sl_points`, `target_points` | NULL | Used when `exit_mode = 'points'` |
-| `band_ref` | `'traded'` | `traded` (compare to the traded instrument) or `underlying` (spot index LTP) |
-| `roll_days` | NULL | FUT: trading days before expiry at which new entries move to the next month |
-| `product` | (existing) | EQ: MIS/CNC. FUT: MIS/NRML |
+| `band_ref` | `'traded'` | `traded`, `chart_contract` or `spot` (§3.8) |
+| `roll_days_before_expiry` | NULL | FUT NRML: trading days before expiry when positions roll and new entries move to the next month. Also applies to MIS entry selection |
 
-**`positions`:** the snapshot columns above, plus `exit_mode`, `sl_points` and `target_points` (restart-safe, like `sl_pct` today).
+**`positions`: new columns.**
+- **Snapshot:** `kind`, `underlying`, `exchange`, `symboltoken`, `tradingsymbol`, `expiry`, `lot_size`, `lots`, `tick_size`, `capital_charge`.
+- **Exits:** `exit_mode`, `sl_points`, `target_points`.
+- **Carry:** `protection_state` (`armed` | `lapsed` | `rearming` | `unprotected_alerted`) and `protection_date` (the IST trading day the current stop and target belong to).
+- **Roll:** `rolled_from_id` (NULL for an alert entry), `entry_reason` (`alert` | `roll`), `roll_group_id` (shared along a chain of rolls, so Reports can show one logical trade).
+- **New exit reasons:** `roll`, `expiry`, `gap_stop`, `gap_target`.
 
-**`paper_orders`:** `exchange`, `symboltoken`.
+**`paper_orders`:** `exchange`, `symboltoken`, `validity` (`DAY`), `trade_date`.
 
-**`day_lockout`:** the column stays `symbol`, but it stores the **underlying**. For EQ that is the same value, so no data migration is needed.
+**`day_lockout`:** stores the underlying. No migration is needed, because for EQ the underlying equals the symbol.
 
 **`settings`:**
-- `fut_leverage_cap` (max total futures notional as a multiple of confirmed capital)
-- `max_risk_per_trade` (₹ at stop)
-- `risk_budget_mode` (off / on: "open risk at stops counts against the daily max loss")
-- `fut_last_entry`, `fut_squareoff` (HH:MM)
+- `fut_leverage_cap`;
+- `max_risk_per_trade`;
+- `risk_budget_mode`;
+- `overnight_gap_allowance_pct` (or points);
+- `carry_margin_buffer_pct`;
+- `fut_last_entry`, `fut_squareoff`;
+- `roll_window_start`, `roll_window_end`;
+- `expiry_cutoff`;
+- `rearm_delay_s`.
 
-**`day_state`:** `fut_margin_budget_confirmed` (₹), if the trader wants a separate morning figure.
+**Capital accounting change:** deployed capital (live and paper) = Σ `capital_charge` of open and pending rows in that lane, plus R2's reservations. `day_state` keeps only per-day realised P&L, trade counts, halts and the capital confirmation.
 
 ### 3.2 Engine (still pure)
 
-Keep the `decide(signal, market, symbolConfig, settings, openPositions, day)` signature. R2's worker calls it, so the signature must not churn. Pass the new data inside the existing arguments:
+The `decide(signal, market, symbolConfig, settings, openPositions, day)` signature stays the same, because R2's worker calls it. The new data rides inside the existing arguments:
 
-- `MarketContext.instrument?` is the snapshot for the contract the resolver picked: `{ key, kind, lotSize, tickSize, expiry, marginPerLot?, underlyingLtp?, inBanList? }`. The webhook (or the replay) builds it. The engine never resolves anything.
-- `SymbolConfig` gains `kind`, `underlying`, `lots`, `exitMode`, `slPoints`, `targetPoints`, `bandRef`.
-- `OpenPosition` gains `underlying`, `kind`, `lotSize`, `capitalCharge`, and `riskAtStop` (₹, derived from entry, stop and qty).
-- `OrderIntent` gains `instrument` (key), `lots`, `lotSize`, `capitalCharge`, and an `exit: { mode, sl, target }` spec. `qty` stays in units.
+- `MarketContext.instrument?`: `{ key, kind, lotSize, tickSize, expiry, marginPerLot?, refLtp?, tradingDaysToExpiry? }`, built by the webhook or the replay.
+- `SymbolConfig`: `kind`, `underlying`, `lots`, `exitMode`, `slPoints`, `targetPoints`, `bandRef`, `rollDaysBeforeExpiry`.
+- `OpenPosition`: `underlying`, `kind`, `product`, `lotSize`, `capitalCharge`, `riskAtStop`, `rolledFromId`.
+- `OrderIntent`: `instrument`, `lots`, `lotSize`, `capitalCharge`, and `exit: { mode, sl, target }`. `qty` stays in units.
 
-**Gate changes, in the existing order:**
+**Changes to the gate sequence:**
 
 | Step | Change |
 |---|---|
-| 4 symbol gate | unchanged |
-| 4a `short_requires_mis` | EQ only. FUT shorts are allowed under MIS (and NRML if carry is chosen) |
-| new 4c `contract_unresolved` | FUT with no snapshot, or a non-positive lot size or tick: fail closed |
-| new 4d `fno_ban` | stock FUT whose snapshot says it is in the ban list |
-| 5 lockout | match `underlying` |
-| 8 hours | per-kind last entry; for FUT also `expiry_cutoff` when the snapshot's expiry is today and past the cut-off (a backstop: the resolver should already have rolled) |
-| 9 one position | match `underlying` |
-| 12 band | when `bandRef = underlying`, compare against `instrument.underlyingLtp` (fail closed if missing) |
-| 13 capital | EQ: unchanged. FUT: three sub-gates, §3.4 |
+| 4a short rule | EQ only |
+| new `contract_unresolved` | FUT with no snapshot, or a non-positive lot size or tick |
+| 5 lockout, 9 one position | Matched by underlying |
+| 8 hours | Per-kind last entry; `expiry_cutoff` backstop |
+| 12 band | Against `refLtp` per `bandRef` |
+| 13 capital | FUT: margin, leverage, risk at stop (§3.4) |
 | 14 PLACE | `qty = lots × lotSize`; carry the snapshot and the exit spec |
 
-`side.ts`: `protectiveLevels(side, fill, exit)` takes `exit = { mode: "pct" | "points", sl, target }`. Points mode: a LONG stop is `fill − sl`, a SHORT stop is `fill + sl`, and the reverse for targets. The pct path stays byte-identical. `realizedPnl` is unchanged.
+**New pure functions,** all unit-tested and shared by the live and backtest adapters:
+- `protectiveLevels(side, fill, exit)`: % or points. The % path stays byte-identical to today's.
+- `rearmPlan(side, openLtp, slPrice, targetPrice)` returns one of `{ kind: "gap_stop" }`, `{ kind: "gap_target" }` or `{ kind: "arm", sl, target }`.
+- `decideRoll(position, nextInstrument, market, settings, day)` returns `ROLL` (with the new levels), `CLOSE` (with a reason) or `WAIT`.
+- `shiftLevels(oldSl, oldTarget, oldExitFill, newEntryFill)` returns the levels moved by the price gap between the old and new contracts.
 
-**Golden rule for the batch:** every existing engine test passes unmodified. An EQ symbol with no new fields set produces a byte-identical decision.
+**Golden rule:** every existing engine test passes unmodified, and an EQ symbol with no new fields decides byte-identically.
 
 ### 3.3 Broker and adapters
 
 - **Resolver:**
-  - Keep `resolve(symbol)` for EQ, for back-compat.
-  - Add `resolveFuture(underlying, onDate, rollDays)`: take the FUT contracts of the underlying with expiry ≥ the date, sorted by expiry. Take the first; if it is within `rollDays` trading days of expiry, take the next.
-  - Add `byKey(key)` for follow-up orders.
-  - The expiry dates come from the master (so holiday shifts are already in them). "Trading days" needs an NSE holiday calendar.
+  - `resolveFuture(underlying, onDate, rollDays)`: the nearest contract with expiry ≥ the date, or the next one if it is within `rollDays` trading days of expiry.
+  - `nextContract(key)` and `byKey(key)`.
+  - Expiry dates come from the master, so exchange holiday shifts are included. Counting trading days needs an NSE holiday calendar.
 - **`OrderSpec.instrument`:**
-  - Entry: the intent's key.
-  - Stop, target and flatten: the **position's** key.
-  - `AngelBroker.placeOrder` uses `byKey`. It falls back to `resolve(symbol)` only for legacy EQ specs with no key.
-  - Adapter checks: lot multiple, freeze qty and tick from the snapshot.
-- **Products:** a total mapping MIS ↔ INTRADAY, CNC ↔ DELIVERY, NRML ↔ CARRYFORWARD. An unknown value throws.
-- **Broker views:** `BrokerPosition` and `BrokerOrder` gain `instrument` (exchange + token or tradingsymbol). The supervisor (R1) and the reconciler match on it.
-- **Feed:**
-  - Subscriptions carry `exchangeType`.
-  - The subscribe frame groups `tokenList` by exchange.
-  - The cache is keyed by `exchangeType:token`.
-  - An `activeContract(underlying)` map answers the webhook.
-  - Optionally subscribe to the underlying index (spot band), on NSE with exchangeType 1 (the index token is UNVERIFIED; take it from the master's index rows).
-  - Re-subscribing when the active contract rolls is the FeedManager's job (R3).
-- **Paper:**
-  - Orders are keyed by instrument.
-  - The tick comes from the snapshot.
-  - Paper rejects a qty that is not a lot multiple, as the exchange would.
-  - The EOD sweep already covers MIS. NRML is excluded like CNC.
-- **Order policy:** add `kind` to the request. Two policies can coexist: `CURRENT_ORDER_POLICY` becomes a function of `kind` (still one module). For futures, the recommended shape (pending the canary) is the same as the equity recommendation: a marketable LIMIT entry with a buffer inside the exchange band (index about 0.5%, stock about 1%), an SL-LIMIT stop, and the repricing watchdog.
+  - For an entry: the intent's key.
+  - For a stop, target or flatten: the position's key.
+  - For a roll exit: the old key. For a roll entry: the next key.
+  - The adapter validates lot multiples, the freeze quantity and the tick.
+- **Products:** a total mapping (MIS ↔ INTRADAY, CNC ↔ DELIVERY, NRML ↔ CARRYFORWARD).
+- **Broker views:** `BrokerPosition` and `BrokerOrder` carry the instrument, and R1's supervisor matches on it.
+  - A CARRYFORWARD row appearing at boot is a carried position, not an orphan.
+  - The negative-netqty-means-SHORT logic stays (futures shorts are legitimate).
+- **Feed:** subscriptions are keyed by `exchangeType:token`. The feed also needs:
+  - the active contract;
+  - the next contract (from the start of the roll window);
+  - the contract of every open position;
+  - each band reference instrument.
 
-### 3.4 Risk gates for leverage
+  R3's FeedManager re-subscribes on any change.
+- **Paper broker:**
+  - orders keyed by instrument key, ticks from the snapshot, lot validation;
+  - NRML protective orders **lapse at the close** (status `lapsed`), so paper exercises re-arming and rolling exactly like live;
+  - FUT MIS orders are included in the EOD sweep.
+- **Order policy:** requests carry `kind`.
+  - New purposes: `roll_exit` (a marketable LIMIT within the index band) and `roll_entry` (the same).
+  - The recommended futures shape, pending the canary: a LIMIT entry, an SL-LIMIT stop and the repricing watchdog.
+  - The policy stays the only place order types are chosen.
 
-Recommendation: **all three of the following, in the engine**, so backtest and live agree. Broker-side margin rejection stays as the final backstop.
+### 3.4 Risk gates for leverage, including carried positions
 
-1. **Margin budget** (`insufficient_margin`):
+All three gates live in the engine. The broker's own margin rejection is the final backstop.
+
+1. **Margin budget (`insufficient_margin`).**
    - Rule: `lots × marginPerLot × (1 + buffer) ≤ futuresMarginBudget − Σ capitalCharge(open FUT)`.
-   - `marginPerLot` comes from Angel's margin-calculator API, or from the RMS limits endpoint (both UNVERIFIED: endpoint and fields to be pinned by the canary). It is **fetched off the hot path** at session start and every few minutes, cached, and handed in as data.
-   - If the cached value is older than N minutes, fail closed. In the backtest, use a fixed % of notional per date.
-2. **Leverage / notional cap** (`notional_cap`):
-   - Rule: `Σ notional(open FUT) + lots × lotSize × LTP ≤ futLeverageCap × confirmedCapital`.
-   - Needs no API and is deterministic. This is the trader's main dial.
-3. **Risk at stop** (`risk_per_trade` and `risk_budget`):
-   - Per trade: `lots × lotSize × stopDistance ≤ maxRiskPerTrade`.
-   - Per day, if enabled: `max(0, −realizedPnl) + Σ riskAtStop(open) + thisTradeRisk ≤ maxDailyLoss`.
-   - This turns the after-the-fact halt into a pre-trade bound. Gaps and SL-LIMIT non-fills can still exceed it, and the risk section says so.
+   - `buffer` is `carry_margin_buffer_pct` for NRML. Overnight exchange margin revisions can rise, and the broker squares off on a shortfall.
+   - `marginPerLot` comes from Angel's margin-calculator or RMS endpoint (UNVERIFIED paths). It is cached and refreshed **off the hot path**: at session start, every few minutes, and at the morning re-arm for carried positions. Stale data fails closed.
+   - **Morning check:** recompute each carried position's `capital_charge`. If margin in use exceeds the budget, block new entries and alert. Never auto-close for margin.
+2. **Leverage cap (`notional_cap`).**
+   - Rule: `Σ notional(open FUT) + new notional ≤ fut_leverage_cap × confirmed capital`.
+   - Deterministic and backtestable. This is the trader's main dial.
+3. **Risk at stop (`risk_per_trade` and `risk_budget`).**
+   - Per-trade risk: `lots × lotSize × stopDistance`.
+   - For NRML, the per-trade risk becomes `max(stopDistance, overnightGapAllowance) × units`, because the stop does not exist overnight.
+   - Per-trade check: risk ≤ `max_risk_per_trade`.
+   - Daily budget (if enabled): `max(0, −realizedToday) + Σ riskAtStop(open) + thisRisk ≤ maxDailyLoss`.
 
-The existing daily-loss halt stays exactly as it is (realised, per lane). Paper uses its own budget, as it does today.
+The existing realised-loss halt is unchanged. Whether a carried position's day-over-day MTM loss counts toward the halt is a trader decision (§5).
 
-### 3.5 Contract resolution and rollover
+### 3.5 Carry-forward: overnight protection and re-arming at the open
 
-- **Selection:** at decision time the webhook calls `resolveFuture(underlying, todayIST, rollDays)`. That gives the snapshot for `decide()`. The position stores the snapshot, and its contract **never changes after entry**.
-- **Intraday (recommended for v1):**
-  - Positions close the same day, so rollover only changes which contract *new* entries use.
-  - On roll day the feed subscribes to the next month. The previous contract stays subscribed while any position on it is open.
-- **Carry-forward (only if the trader wants it):**
-  - Day-validity stops are re-armed at 09:15. This shares machinery with CNC overnight protection (R3 item 5). If GTT is unavailable for NFO, the position is unprotected overnight and at the open gap.
-  - **No automatic roll of an open position in v1.** A position still open at the roll cut-off is closed by the system at the cut-off (a system exit, like EOD).
-  - Auto-roll (close the old contract, open the next) is a new behaviour: the system would *open* a position without an alert. That is a trader decision, and not recommended for v1.
-  - Stock futures: a hard force-close at E−N trading days, against physical settlement.
-  - Daily MTM: the broker settles futures MTM daily. Our books keep P&L as realised on close. The daily-loss halt for carried positions should consider the day's MTM change (trader decision).
+**A carried position's day (IST):**
 
-### 3.6 Backtest
+| Time | What happens | Owner |
+|---|---|---|
+| During market hours | Stop and target are armed (DAY orders, `protection_date = today`) | order manager |
+| Close (15:30) to about 15:35 | The broker lapses the DAY orders. The supervisor reads the order book and checks the stop did not fill in the closing minutes. It then sets `protection_state = lapsed` and records the lapse. If the book shows the stop or target **filled**, the normal exit path books it | supervisor (R1) |
+| Overnight | Unprotected at the exchange. Optionally place AMO stops (UNVERIFIED on NFO), a later improvement | none |
+| 08:45 | Session auto-mint (R3, **mandatory for carry-forward**). Feed connects. Margin is refreshed and `capital_charge` recomputed | R3 SessionManager |
+| 09:00–09:15 | Check the broker still shows each carried position (CARRYFORWARD netqty on the same contract and side). A mismatch means an alert and no arming. If F&O has a pre-open call auction, do not place stops in it (UNVERIFIED) | supervisor |
+| 09:15 + `rearm_delay_s` | The first fresh tick, then `rearmPlan(...)` | re-arm job |
 
-- **Ingest:** a `--kind fut` mode. The qty column is interpreted as lots or units per a flag, verified once against a real `NIFTY1!` export. The baseline P&L uses TradingView's own values.
-- **Candles:** per (contract, date), chosen by the same `resolveFuture` rule, from `getCandleData` with `exchange: "NFO"`. If expired contracts are unavailable:
-  - (a) Start recording NFO 1-minute candles and ticks now, as an extension of T0's recorder. This is the long-term answer.
-  - (b) For older history, replay on spot-index candles with a stated basis assumption, and label the report as "approximate (spot + basis)".
-- **Fill:** from the traded contract's candle at the signal time, not from `signal.price`, when the signal comes from the spot chart. Keep `fill = signal.price` when the signal comes from the futures chart. Report how far TradingView's continuous-contract roll differs from ours.
-- **Costs:** `tradeCost(kind, side, entry, exit, qty)`, with a futures schedule whose rates are taken from Angel's page at build time and dated in the code comment.
-- **Report:** lots, lot size, units, points per trade, ₹/point, margin used, the largest risk at stop, and the exact config (memory rule).
+**`rearmPlan` outcomes:**
+- **The price gapped through the stop:** flatten now through the policy. Exit reason `gap_stop`, which counts as a stop-loss for the lockout.
+- **The price gapped through the target:** exit now with a marketable limit. Exit reason `gap_target`, no lockout.
+- **Otherwise:** place the stop first, then the target. This is the same C1 rule as today: if the stop cannot be placed, flatten. Then `protection_state = armed` with today's date.
 
-### 3.7 Dashboard
+Placing a stop that is already through the market would be rejected by the exchange, or would trigger immediately, so the gap check must come first.
+
+**Guarantees:**
+- The re-arm runs once per position per day, recorded in R1's orders table with new ordertags (the old day's order ids are dead).
+- After a restart it catches up as soon as the server is up.
+- **A software stop covers the gaps:** from 09:15 until the stop is acknowledged, and whenever an SL-LIMIT has triggered but not filled, the supervisor watches the LTP and flattens if the stop level is crossed.
+- If the session is missing at 09:15, alert loudly and keep trying. The position stays unprotected until a session exists, which is why auto-mint is mandatory.
+
+**Multi-day records:**
+- Each position is one row across days.
+- P&L is booked on the exit date.
+- Reports show days held.
+- Capital and margin come from open rows (§3.1), so day boundaries no longer leak.
+
+### 3.6 Automatic rollover
+
+**Rule:**
+- A position on contract C rolls once C is within `roll_days_before_expiry` trading days of its expiry, inside `[roll_window_start, roll_window_end]`.
+- From the same day, new entries resolve to the next contract.
+- The window avoids the open and the close (default proposal: 10:00–14:30).
+
+**RollManager:** a supervisor job that runs once per position per day and catches up after a restart. For each eligible position:
+
+1. **Check** with `decideRoll()`:
+   - both contracts have fresh LTPs;
+   - the gap between the two contracts' prices is within `max_roll_spread_pct` (a sanity check against bad ticks);
+   - the margin and leverage gates pass for the next contract (its margin may be higher);
+   - the kill-switch and halt policy (§5) allows it.
+
+   The result is `ROLL`, `CLOSE` (exit only, for example when disarmed or when margin is short) or `WAIT` (stale data; retry next tick).
+2. **Cancel the old stop and target.** Then confirm through the order book that neither filled. If one filled, the normal exit already happened, so abort the roll.
+3. **Leg A, exit the old contract:**
+   - The order is the policy's `roll_exit`, tagged role `R`.
+   - On fill: close the old row with exit reason `roll` (no lockout), book its P&L, release its charge.
+   - If it does not fill within the timeout, the repricing watchdog takes over. After N attempts, re-arm the old protection, alert, and retry on the next tick.
+   - A hard deadline applies (the expiry safety net below).
+4. **Leg B, enter the next contract:**
+   - Same side, same **lots**, NRML, the same lane and strategy, tagged role `N`.
+   - New row: `entry_reason = roll`, `rolled_from_id` and `roll_group_id` set.
+   - If the lot size differs between months (NSE revisions), the lots stay fixed, so the units change. Log it and show it.
+5. **Protect leg B** with `shiftLevels`: the new stop = the old stop + (leg B fill − leg A fill), and the same for the target. This keeps the same points to the stop and target in economic terms.
+   - Alternatives for the trader (§5): recompute from leg B's fill using the symbol's %/points, which resets the distances; or keep the absolute levels (not recommended, because the price gap between contracts distorts them).
+   - The stop goes first, and if it cannot be placed, flatten (C1).
+6. **If leg B fails or does not fill:** the system is **flat**, which is safe but no longer in the trade. Alert. Retry once inside the window only if the trader opts in (§5).
+
+**Why close first:**
+- Opening the next contract first keeps exposure continuous, but it briefly doubles both risk and margin, and a failed exit leaves two positions.
+- Closing first is never doubled and never unprotected. Its worst case is a missed move while flat.
+- A broker calendar-spread order would do both legs at once. SmartAPI support for it is UNVERIFIED, so it is a possible later improvement.
+
+**Expiry-day safety net:** at `expiry_cutoff` on expiry day (for example 15:00), any position still on an expiring contract is flattened with exit reason `expiry`. Index futures would otherwise cash-settle at the final settlement price, which our books do not model. This also catches intraday MIS entries made on expiry day if `roll_days` is 0.
+
+**Rules interplay:**
+- A roll is not a new trade for the max-open cap or the one-position rule (lineage).
+- It never triggers the lockout.
+- It counts two extra orders in costs and the order rate.
+- The leg A P&L counts toward the realised P&L for the day.
+
+**Drills to add (to the K-drill list):**
+- a restart between leg A and leg B;
+- a stop filling during the cancel step;
+- the leg B entry being rejected;
+- a lot-size change at the roll;
+- the next contract missing from the master or the feed;
+- a gap through the stop at the open;
+- no session at 09:15;
+- an overnight margin increase that breaches the budget.
+
+### 3.7 Backtest
+
+- **Ingest:** a `--kind fut` mode. The meaning of the qty column is checked once against a real `NIFTY1!` export.
+- **Continuous replay for NRML:**
+  - Replace the independent-day loop (`multiday.ts:116-131`) with one replay that carries positions across days.
+  - At each close, protection lapses. At each open, `rearmPlan` runs on the first candle, so gaps are simulated.
+  - Positions roll on the roll day at the window-start candle, using `decideRoll` and `shiftLevels`.
+  - Candles are needed on days without signals.
+- **Prices:**
+  - Fill from the traded contract's candles at the signal time.
+  - Run the band check against the reference instrument's candles.
+  - The roll legs use both contracts' candles at the roll time.
+- **Data:**
+  - Rolls need both contracts' history. Expired NFO contracts are probably not available through SmartAPI (UNVERIFIED).
+  - Start recording NFO candles and ticks now (the T0 recorder).
+  - For older history, the report must say "approximate", for example spot + basis.
+- **Costs:** a futures schedule with dated rates; a roll adds two orders.
+- **Report:** lots, units, points, ₹/point, margin, the largest risk at stop, overnight gaps taken, rolls, days held, and the **exact config** (per the "results include config" rule).
+
+### 3.8 Signal chart and the basis in the band guard
+
+**Recommendation: the futures chart, `NIFTY1!`.**
+- The trader's KK v9 indicator requires `volume > avg × mult` for its breakout and breakdown (`script.pine:59-60,166,190`). The NIFTY spot index carries no traded volume on TradingView (UNVERIFIED but standard).
+- On spot, the BUY and SELL conditions would probably never fire, unless the volume filter is removed. Removing it changes the strategy the trader validated.
+- The futures chart also matches what we trade, except for the roll window below.
+
+**Basis handling (per-symbol `band_ref`):**
+
+| `band_ref` | Compare `signal.price` against | Use when |
+|---|---|---|
+| `chart_contract` (**recommended with `NIFTY1!`**) | The contract `NIFTY1!` currently shows: the nearest expiry until TradingView rolls at expiry | Alerts come from `NIFTY1!` (with the default roll-on-expiry, no back-adjustment) |
+| `spot` | The NIFTY index LTP (NSE, exchangeType 1; token from the master's index rows, UNVERIFIED) | Alerts come from the spot chart |
+| `traded` | The contract we would trade | Only when our roll day equals TradingView's (`roll_days = 0`) |
+
+Why not just `traded`:
+- From our roll day until expiry, we trade next month while `NIFTY1!` still shows the expiring month.
+- The price gap between the two contracts (tens to 100+ points, UNVERIFIED) would make the band reject good alerts, or accept bad ones.
+
+Wiring:
+- The feed subscribes to the reference instrument.
+- The webhook passes `refLtp`.
+- The engine fails closed if `refLtp` is missing.
+- Stops and targets are always computed from our actual fill on the traded contract.
+
+### 3.9 Dashboard
 
 - **Symbols:**
-  - Choose the kind when creating a symbol.
-  - For FUT: underlying, lots, product (Intraday / Carry-forward), exit mode (% or points), roll days, and band reference.
-  - Read-only: current contract, expiry, lot size, units, approximate notional, cached margin per lot, and ₹ lost at stop. Show "1 lot at 1% stop ≈ ₹X" next to the lots field.
-- **Positions:** contract (e.g. `NIFTY DEC FUT`), lots × lot size, points and ₹ P&L, capital charge.
-- **Reports:** a kind filter; lots and margin columns.
+  - The kind is chosen at creation.
+  - For FUT: underlying, lots, holding (Intraday / Carry-forward), exit mode with % or points, roll days, and band reference.
+  - Read-only fields: current and next contract, expiry, next roll date, lot size and units, approximate notional, margin per lot, "1 lot: ₹X at stop, ₹Y on an overnight gap of Z".
+- **Positions:**
+  - contract, lots, days held;
+  - a protection-state badge (armed / lapsed overnight / re-arming / unprotected);
+  - points and ₹ P&L;
+  - roll history (the lineage chain).
+- **Reports:** a kind filter; logical trades grouped by `roll_group_id`; costs including rolls.
 - **Settings and Setup:**
-  - Leverage cap, max risk per trade, the risk-budget toggle, futures last-entry and square-off times.
-  - The morning confirmation includes the futures margin budget, if the trader chooses one.
+  - Leverage cap, risk per trade, risk budget, overnight gap allowance, margin buffer, futures times, roll window, expiry cut-off.
+  - The morning confirmation includes the futures margin budget.
 
 ---
 
 ## 4. Phased build plan
 
-House rules apply: TDD, test then fix commits, hermetic tests, one implementer plus one consolidated reviewer per batch. Batches that touch `orderManager.ts`, `webhook.ts` or `angel.ts` run in sequence with R1–R3.
+House rules apply: TDD, separate test and fix commits, hermetic tests, one implementer plus one consolidated reviewer per batch. Batches that touch `orderManager.ts`, `webhook.ts` or `angel.ts` run in sequence with R1–R3.
 
-### F0 — Facts and decisions (no product code; start now, parallel with T0/R1)
+### F0 — Facts and recording (no product code; start now, in parallel with T0 and R1)
 
-1. The trader's decisions in §5, collected with a one-page explainer that shows ₹-per-lot examples.
-2. Angel facts, asked through the existing 15-question channel plus new questions:
-   - Is the F&O segment active on the account?
-   - Is NFO `quantity` in units?
-   - MARKET and SL-M behaviour on NFO.
-   - The margin API endpoint and fields.
-   - The intraday F&O auto-square time.
-   - Freeze quantities.
-   - Is historical data available for expired contracts?
-   - GTT on NFO.
-3. Extend the T0 live canary with an **NFO far-LIMIT, 1 lot** place, modify and cancel (₹0). It pins the NFO payload and order-update fields. Running it is Prince's action.
-4. Extend the T0 recorder to record ticks for the active NIFTY futures contract every market day.
+1. Angel questions, added to the existing 15:
+   - F&O segment activation;
+   - NFO quantity units;
+   - MARKET / SL-M / SL-LIMIT on NFO, and market protection;
+   - the margin-calculator and RMS endpoints;
+   - the F&O intraday cut-off;
+   - freeze quantities;
+   - history for expired contracts;
+   - GTT and AMO on NFO and CARRYFORWARD;
+   - how DAY orders lapse (the status string);
+   - F&O pre-open;
+   - calendar-spread orders.
+2. An NFO **1-lot far-LIMIT** canary (place, modify, cancel; ₹0), which pins the payloads and order-update fields. Running it is Prince's action. If possible, also a CARRYFORWARD far-LIMIT left to lapse at the close, to see how expiry is reported.
+3. Extend the T0 recorder to the current and next NIFTY contracts and the NIFTY index.
+4. A one-page explainer for the trader, with ₹ per lot at the stop and on an overnight gap.
 
-**Done when:** answers are written into this doc's open-facts list, the canary has run once, and the recorder is capturing NFO.
+**Done when:** the answers are recorded in this doc, the canary has run, and the recorder is capturing NFO.
 
-### F1 — Instrument identity seam (no behaviour change; land just before, or as task 0 of, R1)
+### F1 — Instrument identity seam (no behaviour change; task 0 of R1, or just before it)
 
-1. `Instrument` / `ScripMasterRow` fields, the `InstrumentKey` type, and resolver `resolveFuture` and `byKey`, with fixture tests for near/next selection, the roll rule, lot size and tick.
-2. Positions and paper_orders snapshot columns plus migrations. `insertPending` writes the snapshot (EQ: today's values).
-3. `OrderSpec.instrument`, set by the order manager from the intent (entry) or the position (follow-ups). `AngelBroker.placeOrder` uses `byKey`.
-4. Total product mapping (MIS/CNC/NRML ↔ INTRADAY/DELIVERY/CARRYFORWARD) and instrument-keyed `BrokerPosition` / `BrokerOrder`.
-
-**Done when:**
-- the full suite is green with **byte-identical EQ payloads** (snapshot test);
-- a new test proves a follow-up order uses the position's key even after the resolver's active contract changes.
-
-**Why now:** R1's `orders` intent table and supervisor are then keyed by instrument from the start, instead of being retrofitted.
-
-### F2 — Pure engine for futures (parallel with R2/R3; `src/engine/*` only)
-
-1. Type additions (`SymbolConfig`, `MarketContext.instrument`, `OpenPosition`, `OrderIntent`, new `SkipReason`s).
-2. Points exits in `side.ts`.
-3. Kind-aware gates: short rule, `contract_unresolved`, `fno_ban`, expiry cut-off, band reference, underlying-keyed lockout and one-position.
-4. The three leverage gates (§3.4), with sizing `lots × lotSize`.
-
-**Done when:** each new gate has gauntlet tests, and the existing engine tests pass unmodified.
-
-**Coordination:** R2 changes how the webhook *calls* `decide()`, but not its signature, so the two batches only share `types.ts`, and only additively.
-
-### F3 — Broker, feed, paper and policy (after R3)
-
-1. Feed: exchangeType grouping, `exchangeType:token` cache, active-contract map, underlying-index subscription, and re-subscribing on roll through the R3 FeedManager.
-2. AngelBroker NFO: lot and freeze validation, and the payloads pinned by the F0 canary.
-3. PaperBroker: instrument-keyed orders, snapshot tick, lot validation, intraday-futures EOD.
-4. Order policy keyed by `kind`, with the futures LIMIT/SL-L buffers set by the trader's decision.
-
-**Done when:** an e2e run against the mock SmartAPI with an NFO fixture passes: alert `NIFTY1!` → NFO entry of lots × lotSize → stop and target on the **same** contract → close → P&L correct. `angel-sim` (T1) speaks NFO.
-
-### F4 — Live wiring and risk data (after F3; touches `webhook.ts`, so sequence it after R2)
-
-1. The webhook / R2 worker builds the snapshot (active contract, LTP, underlying LTP, cached margin per lot, ban flag).
-2. The margin-per-lot cache refresher (off the hot path, fails closed when stale), plus the daily NSE ban-list fetch for stock futures.
-3. The morning capital confirm gains a futures margin budget. R3's square-off watchdog gains futures last-entry and square-off times, plus the expiry-day cut-off.
+1. The `Instrument` and `ScripMasterRow` fields, `InstrumentKey`, `resolveFuture` / `nextContract` / `byKey`, with fixture tests: near/next selection, the roll rule, lot size, tick.
+2. Snapshot columns on positions and paper_orders, plus migrations.
+3. `OrderSpec.instrument`, taken from the intent or the position. `AngelBroker.placeOrder` uses `byKey`.
+4. A total product mapping (including NRML ↔ CARRYFORWARD), and instrument-keyed `BrokerPosition` / `BrokerOrder`.
 
 **Done when:**
-- a fully simulated futures day in `angel-sim` completes with no human action;
-- the webhook latency budget is unchanged (no REST call on the hot path).
+- the suite is green with byte-identical EQ payloads;
+- a test proves a follow-up order uses the position's contract after the active contract changes.
 
-### F5 — Backtest (parallel with R1–R3 once F2 lands; `src/backtest/*` and `scripts/` only)
+### F2 — Pure engine (in parallel with R2/R3; `src/engine/*` only)
 
-1. Ingest of TradingView futures exports (lots vs units flag, verified on a real file).
-2. Contract-per-date candles with the roll rule; fill from the traded contract when the alert comes from spot.
-3. Futures cost schedule (dated rates) and `tradeCost(kind, …)`.
-4. Report: lots, points, margin, risk at stop, exact config.
+1. Type additions and new skip reasons.
+2. `protectiveLevels` with % or points; `shiftLevels`.
+3. Kind-aware gates: the short rule, `contract_unresolved`, the expiry cut-off, `band_ref`, and the lockout and one-position rule by underlying, with roll lineage.
+4. The leverage gates (§3.4), including the overnight gap allowance.
+5. `rearmPlan` and `decideRoll`.
 
-**Done when:** a 1-month NIFTY futures backtest report exists that states its config and its data source (live contracts, recorded data, or spot + basis).
+**Done when:** each new path has tests, and the existing engine tests pass unmodified.
 
-### F6 — Dashboard (parallel with R2/R3 once F1's API shapes are fixed; `web/` only)
+### F3 — Broker, feed, paper, policy (after R3)
 
-1. Symbol create and edit for FUT, with live ₹-at-stop and margin hints.
-2. Positions and Reports columns; Settings for the leverage and risk dials.
-3. Retire the legacy `src/dashboard` editor, or make it read-only.
+1. Feed: `exchangeType:token`, the active / next / held / reference subscriptions, re-subscribing through the FeedManager.
+2. AngelBroker NFO: lot and freeze validation, and the payloads pinned by F0.
+3. PaperBroker: instrument keys, ticks from the snapshot, lot validation, the FUT MIS EOD sweep, and **DAY lapse for NRML**.
+4. A kind-aware order policy with the `roll_exit` and `roll_entry` purposes.
 
-**Done when:** the Playwright flows cover creating a FUT symbol and seeing a FUT position.
+**Done when:** an end-to-end run against the mock SmartAPI passes: alert `NIFTY1!` → NFO entry of lots × lot size → stop and target on the same contract → close, with the P&L correct.
 
-### F7 — Carry-forward and stock futures (only if the trader chooses them; after R3 and F4)
+### F4 — Live wiring for intraday futures (after F3 and R2)
 
-1. NRML lifecycle: overnight re-arm at 09:15 (shared with CNC overnight protection), multi-day capital charge, and roll cut-off square-off.
-2. Stock futures: physical-settlement force-close at E−N and the ban-list gate wired in.
-3. Daily-MTM handling in the halt (per the trader's decision) and a K-drill for "naked overnight futures".
+1. The webhook / R2 worker builds the snapshot (active contract, LTP, `refLtp`, margin per lot).
+2. The margin cache refresher (off the hot path, fails closed when stale).
+3. The capital rewrite: deployed = Σ `capital_charge` of open rows, aligned with R2's reservations.
+4. The morning futures margin budget; R3's watchdog gains the futures entry and square-off times and the expiry cut-off.
 
-**Done when:** a multi-day simulated run with a roll cut-off and an overnight gap passes the new drills.
+**Done when:**
+- a simulated **intraday** futures day completes in `angel-sim` with no human action;
+- webhook latency is unchanged.
+
+This is **milestone M1:** intraday futures on paper.
+
+### F5 — Backtest (in parallel once F2 lands; `src/backtest/*` and `scripts/`)
+
+1. Futures ingest; per-contract and reference candles; fills from the traded contract.
+2. **A continuous multi-day replay** with lapse, re-arm and gap handling, plus rolls.
+3. The futures cost schedule, including roll legs.
+4. The report: lots, points, margin, gaps, rolls, days held, exact config.
+
+**Done when:** a 1-month NIFTY report exists, with one MIS run and one NRML run that includes a roll, each stating its data source.
+
+### F6 — Dashboard (in parallel once F1's API shapes are fixed; `web/` only)
+
+1. Symbol create and edit for FUT, with the live ₹ hints.
+2. Positions (protection badge, roll history), Reports (grouping by roll group), Settings.
+3. Retire the legacy `src/dashboard` UI, or make it read-only.
+
+**Done when:** Playwright covers creating a FUT symbol and viewing a carried and rolled position.
+
+### F7 — Carry-forward: overnight protection (after R1, R3 and F4)
+
+1. Marking protection as lapsed after the close (from the order book), and the 09:00–09:15 broker-position check.
+2. The re-arm job (`rearmPlan`, stop first, run once per day, catch-up) and the software-stop backstop.
+3. The morning margin refresh and `capital_charge` recompute, with the budget-breach alert.
+4. Drills: a gap through the stop at the open, no session at 09:15, a restart during re-arm, an overnight margin increase.
+
+**Done when:** a 3-day simulated carry in `angel-sim`, including an overnight gap, passes the new drills with the invariants holding.
+
+### F8 — Automatic rollover (after F7)
+
+1. The RollManager (window, run-once, catch-up), `decideRoll`, two-leg close-first execution, ordertag roles `R` and `N`.
+2. Leg B protection via `shiftLevels`, roll lineage on the positions, and Reports grouping.
+3. The expiry-day safety net.
+4. The roll drills (§3.6).
+
+**Done when:**
+- a simulated month-end roll passes in `angel-sim` (both contracts replayed), along with every roll drill;
+- a paper roll has run on a real expiry cycle.
+
+This is **milestone M2:** carry-forward and rollover on paper.
 
 ### Sequence relative to Wave 2
 
 ```
-T0 ─┬─ F0 (facts, canary, NFO recorder) ───────────────────────────────┐
-    └─ F1 (identity seam) → R1 → R2 → R3 → F3 → F4 → T1(+NFO) → futures paper → 1-lot canary
-                            ├─ F2 (engine) ─┘ (parallel with R2/R3)
-                            ├─ F5 (backtest, after F2) (parallel)
-                            └─ F6 (dashboard, after F1 shapes) (parallel)
-                                                   F7 only if carry/stock futures, after F4
+T0 ─┬─ F0 (facts, canary, NFO recorder) ────────────────────────────────────┐
+    └─ F1 → R1 → R2 → R3 → F3 → F4 [M1 intraday paper] → F7 → F8 [M2 carry paper]
+              ├─ F2 (engine; parallel with R2/R3)
+              ├─ F5 (backtest; after F2, parallel)
+              └─ F6 (dashboard; after F1 shapes, parallel)
 ```
 
-**Go-live for futures:** the equity gate (R1–R3 merged, K1–K18 passing), plus at least N days of futures paper trading (the trader sets N), plus a 1-lot live canary with the trader's sign-off.
+**Going live:**
+- **Intraday futures:** the equity gate (R1–R3 merged, K1–K18 passing), then at least N days of paper trading after M1, then a 1-lot live canary with the trader's sign-off.
+- **Carry-forward:** additionally needs M2, **at least one real paper rollover cycle**, and the F7/F8 drills passing.
 
 ---
 
-## 5. Decisions needed
+## 5. Decisions
 
-### The trader (via Prince)
+### Decided by Prince (29 Nov 2026)
 
-1. **Index or stock futures.** Recommend NIFTY index futures only for v1. Stock futures add physical settlement, ban lists and higher margins in expiry week.
-2. **Intraday-only or carry-forward.** Recommend intraday only. Carry-forward means unprotected overnight gaps (day-validity stops) and roll handling.
-3. **Lots per symbol** (for example NIFTY = 1 lot). This should be decided with the ₹-at-stop figure in front of the trader.
-4. **SL/target in points or %**, and the values. On NIFTY, 1% ≈ 250–260 points, about ₹16–20k per lot at current lot sizes (UNVERIFIED lot size).
-5. **The chart used for signals:** the futures chart (`NIFTY1!`, recommended) or the spot NIFTY chart. If spot: the band compares against the spot index, and backtest fills take the futures price.
-6. **The rollover day:** how many trading days before expiry new entries move to next month (for example 1–2 for index futures; at least 5 for stock futures if they are ever used).
-7. **The leverage cap:** maximum total futures notional as a multiple of confirmed capital.
-8. **Max ₹ risk per trade**, and whether open risk at stops counts against the daily max loss (recommended: yes).
-9. **A futures margin budget:** a separate morning-confirmed figure, or a share of total capital.
-10. **Lockout and one-position scope:** per underlying (recommended). Should a stop on stock futures also lock that stock's cash trading?
-11. **A separate max-open cap for futures**, or a shared one.
-12. **Futures last-entry and square-off times** (NFO runs to 15:30; Angel's intraday F&O cut-off is UNVERIFIED).
+- Index futures only (NIFTY; possibly BANKNIFTY and others). Stock futures are out of scope, with the model kept extensible.
+- Holding is chosen per symbol: intraday or carry-forward. Carry-forward includes overnight protection, re-arming at the open, automatic rollover on a configurable day, a contract that stays fixed until rolled, and margin and leverage controls.
+- SL and target in % or points, per symbol.
+- A fixed number of lots per symbol.
+
+### Still needed from the trader (via Prince)
+
+1. **Signal chart:** `NIFTY1!` with `band_ref = chart_contract` (recommended, because KK v9 needs volume), or spot with `band_ref = spot`.
+2. **Per symbol:** holding, lots, % or points, and the SL and target values.
+3. **The rollover day** (trading days before expiry) and the **roll window** (proposed 10:00–14:30).
+4. **Stop and target after a roll:** shift by the price gap between the two contracts (recommended), recompute from the new fill, or keep the absolute levels.
+5. **Rolling while disarmed or halted:** roll anyway, or just close. Recommended: close.
+6. **When the new leg of a roll fails:** stay flat and alert (recommended), or retry once inside the window.
+7. **A gap through the stop at the open:** flatten at once (recommended). Confirm it counts as a stop for the day-lockout.
+8. **The overnight gap allowance** used in the risk budget for carried positions (for example 1.5–2% or N points).
+9. **Whether a carried position's day-over-day MTM loss counts toward the daily max-loss halt**, or only losses realised at exit.
+10. **The leverage cap, max ₹ risk per trade, the risk-budget switch, and the futures margin budget and carry margin buffer.**
+11. **The futures max-open cap:** shared with equity, or separate.
+12. **Futures last-entry and square-off times** for intraday symbols, and the expiry-day cut-off.
 13. **The order-type buffer for futures** (index band about 0.5%) and the repricing schedule.
-14. **Carry only:** whether open positions roll automatically (not recommended) or close at the cut-off, and whether daily MTM counts toward the halt.
-15. **The futures paper period** before a live canary, and sign-off at each ladder step.
+14. **The paper periods:** M1, before intraday goes live; M2 (at least one roll cycle) before carry-forward goes live.
 
-### Prince (tech/ops)
+### Still needed from Prince
 
-1. Whether F1 lands just before R1 or as R1's task 0 (recommended: task 0, so one reviewer sees the seam and the intent table together).
-2. Activating the F&O segment on the trader's Angel account (income proof). Check that the tech-savvy undertaking covers F&O.
-3. Running the NFO canary and sending the new Angel questions (F0).
-4. The source of margin data: Angel's margin API (cached) or a fixed % estimate.
-5. The backtest data strategy: start NFO recording now; accept spot + basis for older history or not.
-6. The NSE holiday calendar source (needed for "trading days to expiry").
-7. Retiring the legacy `src/dashboard` UI rather than extending it.
+1. F1 as task 0 of R1 (recommended), or just before it.
+2. **R3's 08:45 session auto-mint, which is mandatory once any symbol carries forward.**
+3. Activating F&O on the trader's Angel account. Confirm the tech-savvy undertaking covers F&O.
+4. Running the NFO canary (and the CARRYFORWARD lapse observation), and sending the Angel questions.
+5. The margin data source: Angel's API (cached), or a fixed % estimate.
+6. The backtest data plan: start NFO recording now; accept approximate history or not.
+7. The NSE holiday calendar source.
+8. Retiring the legacy `src/dashboard` UI.
 
 ---
 
 ## 6. Risks
 
-1. **Wrong-contract orders.** Without the F1 snapshot, a rollover or master refresh sends a position's stop or flatten to a different contract. The result is a naked real position plus a new unintended one. This is the highest-severity item, and it is why F1 comes first.
-2. **Leverage makes every existing failure mode bigger.** A naked futures position (the R1 findings) costs roughly 10× more than the equity cases those findings assumed. Futures must not go live before R1–R3 and the drills.
-3. **A stop can lose more than planned.** A gap through an SL-M, or an SL-LIMIT that does not fill, can lose far more than the configured points. The risk-at-stop gate assumes the stop fills. The repricing watchdog is essential, not optional.
-4. **Overnight gaps (carry-forward).** DAY stops expire. If GTT is not available on NFO, the position is unprotected from 15:30 to the next open. This is the main reason to stay intraday.
-5. **Expiry and physical settlement.** A stock futures position held into expiry is physically settled, with margin steps-up beforehand (UNVERIFIED schedule). Index futures settle in cash at the expiry settlement price.
-6. **Lot size and token churn.** NSE revises lot sizes, and tokens change every month. Hard-coded values or stale caches lead to rejections or wrong sizing. Always use the snapshot, refresh daily, and fail closed.
-7. **Token collisions across exchanges** in the feed (§2.1) produce silently wrong LTPs, which affect bands, paper fills and limits. This is cheap to fix but easy to miss.
-8. **Market-order rules on F&O.** MARKET and SL-M treatment for algo orders on NFO through Angel is unverified. Assume the LIMIT/SL-LIMIT policy until the canary proves otherwise.
-9. **Partial fills.** Multi-lot orders can fill partially. `mapOrderUpdate` (`src/broker/orderUpdates.ts`) forwards only terminal statuses, so a partly filled, then cancelled entry is invisible today. This also applies to equity under a LIMIT policy. R1's adopt-first fill handler must cover it.
-10. **Freeze quantity.** Orders above the exchange freeze limit are rejected (UNVERIFIED limits). This is unlikely at 1–2 lots, but the adapter must check it.
-11. **The backtest says less than it seems.** It may only cover live contracts, TradingView's continuous-contract roll differs from ours, and spot + basis is an approximation. Reports must state their data source.
-12. **Costs and taxes change.** STT and exchange charges on futures have changed recently and may change again (UNVERIFIED for 2026). Rates live in one dated constant block.
-13. **Regulatory.** F&O needs segment activation. Algo rules (the order-type ban, static IP, the tech-savvy undertaking) apply equally. SEBI's retail F&O measures are aimed mostly at options, but check that nothing new applies to futures before going live.
-14. **Scope creep into options.** Nothing here supports options (strikes, premiums, greeks). The `kind` enum should stay closed (`EQ | FUT`) until options are a separate, explicit decision.
+1. **Wrong-contract orders.** Without F1, a roll or a master refresh sends protection to the wrong contract. This is the highest severity, and it is why F1 comes first.
+2. **Leverage magnifies every existing naked-position finding.** Roughly 10× the cost of the equity cases. Nothing goes live before R1–R3 and the drills.
+3. **Overnight gaps.** Carried positions are unprotected from 15:30 to the re-arm, and a gap can exceed any stop. The risk budget's gap allowance bounds the *planned* loss, not the worst case. This is the main residual risk the trader accepts by choosing carry-forward.
+4. **No session at the open.** Without the auto-mint, carried positions stay unprotected after 09:15. Mitigations: auto-mint, a loud alert, and the software stop once a session exists.
+5. **Failures during a roll.** The cancel step can race a stop fill, leg A may not fill, and leg B may fail. The close-first design keeps every outcome flat or protected, never doubled. But a failed leg B leaves the trader out of a trade they intended to hold.
+6. **A different lot size at the roll.** Fixed lots mean the units, and so the risk, change. Show it, log it, and run the gates on the new contract.
+7. **Expiry handling.** The safety net must run even after a restart. Missing it cash-settles the position outside our books.
+8. **Margin increases overnight.** Exchange revisions can create a shortfall the broker squares off without telling us. The morning check alerts; the supervisor must recognise a broker square-off as an external exit.
+9. **Token collisions across exchanges** in the feed. Cheap to fix, easy to miss.
+10. **Market-order rules on F&O** are unverified. Assume the LIMIT / SL-LIMIT policy until the canary shows otherwise.
+11. **Partial fills.** Multi-lot orders, including roll legs, can fill partly. `mapOrderUpdate` forwards only terminal statuses, and R1's adopt-first fill handler must cover partial fills.
+12. **The backtest says less than it seems.** Expired-contract data gaps, TradingView's roll differing from ours, and approximate history. Every report states its data source.
+13. **The indicator on spot.** If the trader chooses the spot chart, the volume filter will probably suppress every signal. Validate on a spot chart before committing.
+14. **Costs and taxes** on futures have changed recently (UNVERIFIED for 2026). Keep the rates in one dated block.
+15. **Scope creep.** Stock futures (physical settlement, ban lists) and options stay closed until they are separate, explicit decisions. `instrumentType` and `kind` stay closed enums.
 
 ---
 
 ## Open facts to confirm (owner: Prince, via F0)
 
-- NFO `quantity` semantics in SmartAPI (units vs lots); NFO tick sizes from the master
-- WebSocket 2.0 exchangeType for NFO (believed to be 2) and the NIFTY index token on NSE
-- Scrip-master NFO field names: `expiry`, `lotsize`, `instrumenttype`
-- Angel's margin calculator and RMS endpoints: paths, request and response fields
-- MARKET / SL-M / SL-LIMIT acceptance for algo NFO orders, and the market-protection %
-- Angel's intraday F&O auto-square time; freeze quantities for NIFTY
+- NFO `quantity` semantics (units or lots); NFO tick sizes; scrip-master `expiry`, `lotsize`, `instrumenttype` field names
+- The WebSocket exchangeType for NFO (believed to be 2); the NIFTY index token on NSE
+- Angel's margin-calculator and RMS endpoints and fields; how CARRYFORWARD margin compares with INTRADAY
+- MARKET / SL-M / SL-LIMIT acceptance for algo NFO orders; the market-protection %
+- Angel's F&O intraday auto-square time; the NIFTY freeze quantity
+- How a lapsed DAY order is reported (order book status and WebSocket message)
+- GTT and AMO support for NFO / CARRYFORWARD; whether F&O has a pre-open call auction
+- Calendar-spread order support in SmartAPI
 - `getCandleData` for expired NFO contracts
-- GTT support for NFO / CARRYFORWARD
-- The current NIFTY lot size and the current futures charge schedule (STT, exchange transaction charge, stamp duty, brokerage)
+- Whether NIFTY spot shows volume on TradingView (expected: none)
+- `NIFTY1!` roll timing and back-adjustment settings on the trader's chart
+- The current NIFTY lot size and the futures charge schedule (STT, exchange transaction charge, stamp duty, brokerage)
