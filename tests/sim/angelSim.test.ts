@@ -28,7 +28,7 @@ const SPEED = 20;
 let sim: AngelSim;
 let clock: SimClock;
 let paths: ScriptedPaths;
-let urls: Awaited<ReturnType<AngelSim["start"]>>;
+let urls: Awaited<ReturnType<AngelSim["serve"]>>;
 const sockets: WebSocket[] = [];
 
 function newSim(opts: Partial<ConstructorParameters<typeof AngelSim>[0]> = {}) {
@@ -45,7 +45,7 @@ function newSim(opts: Partial<ConstructorParameters<typeof AngelSim>[0]> = {}) {
 
 beforeEach(async () => {
   sim = newSim();
-  urls = await sim.start();
+  urls = await sim.serve();
 });
 afterEach(async () => {
   for (const s of sockets.splice(0)) s.terminate();
@@ -87,7 +87,7 @@ function openWs(url: string, headers: Record<string, string>): Promise<{ ws: Web
     const frames: (Buffer | string)[] = [];
     ws.on("message", (d, isBinary) => frames.push(isBinary ? Buffer.from(d as Buffer) : d.toString()));
     ws.once("open", () => resolve({ ws, frames }));
-    ws.once("error", reject);
+    ws.on("error", reject);
     ws.once("unexpected-response", (_r, res) => reject(new Error(`HTTP ${res.statusCode}`)));
   });
 }
@@ -166,7 +166,7 @@ describe("angel-sim REST + scrip master", () => {
     await sim.stop();
     clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: at("15:29:58"), speed: SPEED }] });
     sim = new AngelSim({ clock, instruments: ROWS, source: paths, date: D, tickWallMs: 5, exchangeLatencyMs: 100 });
-    urls = await sim.start();
+    urls = await sim.serve();
     const s = await login();
     const id = await place(s.jwt, { ordertype: "LIMIT", price: "900" });
     await waitFor(() => sim.get(id).status === "cancelled", 3000, "close");
@@ -198,7 +198,7 @@ describe("angel-sim WebSockets", () => {
     it(`order updates (${shape}): a fill is pushed in a shape mapOrderUpdate understands`, async () => {
       await sim.stop();
       sim = newSim({ orderUpdateShape: shape });
-      urls = await sim.start();
+      urls = await sim.serve();
       const s = await login();
       const { frames } = await openWs(urls.orderUpdates, ouHeaders(s));
       const id = await place(s.jwt, {});
@@ -265,7 +265,7 @@ describe("angel-sim faults (runtime)", () => {
     for (let run = 0; run < 2; run++) {
       await sim.stop();
       sim = newSim({ fill: { seed: 11, slippageJitterTicks: 5 } });
-      urls = await sim.start();
+      urls = await sim.serve();
       const s = await login();
       const ids: string[] = [];
       for (let i = 0; i < 4; i++) ids.push(await place(s.jwt, {}));
