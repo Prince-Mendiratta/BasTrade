@@ -1748,7 +1748,8 @@ export const auditRepo = {
 // ── orders (Wave 2 R1a — write-ahead order intents) ──────────────────────────
 
 /** E entry · S stop · T target · F flatten · Q square-off (mirrors src/execution/ordertag.ts). */
-export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X";
+/** Wave 2 F3 — R roll exit · N roll entry (F8 places them; see src/execution/ordertag.ts). */
+export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X" | "R" | "N";
 /** `done` (R1 review) — the order is no longer working at the broker (filled / cancelled). */
 export type OrderIntentState = "intent" | "placed" | "failed" | "unknown" | "done";
 /** How an `unknown` intent was settled. */

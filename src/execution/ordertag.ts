@@ -7,7 +7,8 @@
 //   B  YYMMDD  R  IIIIII  A
 //   │  │       │  │       └ attempt, 1 base36 char (0–Z): bumped on every re-place of the same leg
 //   │  │       │  └ the position id, 6 base36 chars (zero-padded, up to 36^6 − 1 ≈ 2.2 billion)
-//   │  │       └ role: E entry · S stop-loss · T target · F flatten · Q square-off
+//   │  │       └ role: E entry · S stop-loss · T target · F flatten · Q square-off · X excess
+//   │  │                 · R roll exit · N roll entry (F3 types; the rollover is F8)
 //   │  └ the IST trading date of the placement
 //   └ our prefix (orphan detection, R1b: an order with our prefix and no live intent is ours)
 //
@@ -20,8 +21,9 @@ import type { OrderPurpose } from "../broker/types.ts";
 /**
  * E entry · S stop · T target · F flatten · Q square-off · X excess flatten (R1 review: exits a
  * quantity that is NOT part of the position — a partial entry fill that could not be protected).
+ * Wave 2 F3 — R roll exit (the old contract) · N roll entry (the next contract); used by F8.
  */
-export type OrderRole = "E" | "S" | "T" | "F" | "Q" | "X";
+export type OrderRole = "E" | "S" | "T" | "F" | "Q" | "X" | "R" | "N";
 
 export const ORDERTAG_PREFIX = "B";
 export const ORDERTAG_LENGTH = 15;
@@ -30,7 +32,7 @@ const SEQ_CHARS = 6;
 const SEQ_MAX = 36 ** SEQ_CHARS - 1;
 const ATTEMPT_MAX = 35;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const TAG_RE = /^B(\d{6})([ESTFQX])([0-9A-Z]{6})([0-9A-Z])$/;
+const TAG_RE = /^B(\d{6})([ESTFQXRN])([0-9A-Z]{6})([0-9A-Z])$/;
 
 /** The IST calendar date of `at` as YYMMDD. */
 export function istYYMMDD(at: Date): string {
@@ -84,5 +86,9 @@ export function roleForPurpose(purpose: OrderPurpose): OrderRole {
       return "T";
     case "flatten":
       return "F";
+    case "roll_exit":
+      return "R";
+    case "roll_entry":
+      return "N";
   }
 }

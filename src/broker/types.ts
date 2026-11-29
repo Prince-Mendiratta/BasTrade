@@ -20,6 +20,12 @@ export interface InstrumentRef extends InstrumentKey {
   tradingsymbol?: string;
   /** Rupees. */
   tickSize?: number;
+  /**
+   * Wave 2 F3 — FUT only (absent on equity, so equity specs stay byte-identical): the contract kind
+   * and its units per lot, from the position's snapshot. The adapters validate qty against it.
+   */
+  kind?: "FUT";
+  lotSize?: number;
 }
 
 export interface ReadOpts {
@@ -44,8 +50,12 @@ export type OrderId = string;
 /** Transaction side of a single order (not the position's side). */
 export type OrderSide = "BUY" | "SELL";
 
-/** Why the order exists in a position's lifecycle. */
-export type OrderPurpose = "entry" | "stop" | "target" | "flatten";
+/**
+ * Why the order exists in a position's lifecycle. Wave 2 F3 — `roll_exit` / `roll_entry` are the two
+ * legs of a futures rollover (close the old contract, then open the next one). F3 defines their
+ * specs only; the rollover itself is F8.
+ */
+export type OrderPurpose = "entry" | "stop" | "target" | "flatten" | "roll_exit" | "roll_entry";
 
 /** Exchange order type. Mirrors SmartAPI's `ordertype` enum. */
 export type OrderKind = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";

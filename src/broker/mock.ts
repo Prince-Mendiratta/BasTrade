@@ -586,6 +586,8 @@ function roleType(spec: OrderSpec): OrderType {
       return "TARGET";
     case "entry":
     case "flatten":
+    case "roll_entry":
+    case "roll_exit":
       return spec.side === "BUY" ? "MARKET_BUY" : "MARKET_SELL";
   }
 }

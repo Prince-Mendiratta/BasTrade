@@ -310,7 +310,7 @@ export class OrderOutcomeUnknownError extends Error {
 }
 
 /** Role char → the word used in audit reasons. */
-const ROLE_NAME: Record<OrderRole, string> = { E: "entry", S: "stop", T: "target", F: "flatten", Q: "squareoff", X: "excess" };
+const ROLE_NAME: Record<OrderRole, string> = { E: "entry", S: "stop", T: "target", F: "flatten", Q: "squareoff", X: "excess", R: "roll_exit", N: "roll_entry" };
 
 export class OrderManager {
   private readonly resolver: UnknownOrderResolver;
