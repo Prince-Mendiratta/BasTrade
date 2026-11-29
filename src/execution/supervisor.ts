@@ -467,7 +467,7 @@ export class PositionSupervisor {
           // sent): the watchdog owns it. No re-arm, no naked deadline — it pages its own P1s.
           // R3b review M1 — only while it is protected (a stop, or an exit in flight); a squaring
           // row with neither is naked and is handled below like any other held row.
-          if (this.mgr.squareOffOwnsProtection(id)) continue;
+          if (this.mgr.squareOffOwnsProtection(id, s.byId)) continue;
           if (!this.canAct(s)) {
             // H3 — read-only outside the trading window; a naked hold still re-pages.
             const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");

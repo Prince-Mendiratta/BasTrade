@@ -802,6 +802,11 @@ export const positionsRepo = {
     return { state: r?.s ?? null, attempts: r?.a ?? 0 };
   },
 
+  /** R3b nit N1 — a closed row is no longer being squared off. */
+  markEodDoneIfSquaring(db: Database, id: number): void {
+    db.query("UPDATE positions SET eod_state = 'done' WHERE id = ? AND eod_state = 'squaring'").run(id);
+  },
+
   setEodState(db: Database, id: number, state: string | null, bumpAttempts = false): void {
     db.query(`UPDATE positions SET eod_state = ?${bumpAttempts ? ", eod_attempts = eod_attempts + 1" : ""} WHERE id = ?`).run(state, id);
   },

@@ -208,7 +208,12 @@ export class SquareOffWatchdog {
         return;
       case "cancel_unproven":
         report.failed += 1;
-        this.alert("P1", "squareoff_cancel_unproven", { ...base, orderId: out.orderId });
+        // R3b nit N2 — acked, then the book went unreadable: the leg may be GONE (P1 says so).
+        this.alert("P1", out.possiblyGone ? `squareoff_${out.leg ?? "leg"}_possibly_gone` : "squareoff_cancel_unproven", { ...base, orderId: out.orderId, leg: out.leg ?? null });
+        return;
+      case "book_unreadable":
+        report.failed += 1;
+        this.alert("P1", "squareoff_book_unreadable", base);
         return;
       case "unresolved":
         report.failed += 1;

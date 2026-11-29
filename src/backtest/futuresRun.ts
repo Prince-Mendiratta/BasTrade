@@ -17,7 +17,7 @@ import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
 import { NSE_HOLIDAYS_COMPLETE_UNTIL } from "./futuresCalendar.ts";
 import { nseCalendar } from "../util/calendar.ts";
-import { DEFAULT_FUT_SQUARE_OFF_TIME } from "../execution/eodTimes.ts";
+import { DEFAULT_FUT_SQUARE_OFF_TIME, validateEodOrder } from "../execution/eodTimes.ts";
 import type { BacktestContract } from "./contractResolver.ts";
 
 /** Spot index tokens on NSE for the band reference and the spot + basis fallback (06 §8). */
@@ -212,10 +212,10 @@ export function parseFuturesArgs(m: Map<string, string>, futJson: Partial<Future
     ...fut,
   };
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.futSquareOffTime!)) bad(`--square-off must be HH:MM (got "${settings.futSquareOffTime}")`);
-  // R3b review L5 — no futures entry the square-off would have to undo.
-  if (typeof settings.futLastEntry === "string" && settings.futLastEntry > settings.futSquareOffTime!) {
-    bad(`--last-entry (${settings.futLastEntry}) must not be after --square-off (${settings.futSquareOffTime})`);
-  }
+  // R3b review L5 / nit N3 — the shared end-of-day order checks (no futures entry the square-off
+  // would have to undo).
+  const eodError = validateEodOrder({ futLastEntry: settings.futLastEntry, futSquareOffTime: settings.futSquareOffTime });
+  if (eodError) bad(`${eodError} (--last-entry / --square-off)`);
 
   const rollDays = numArg(m, "roll-days", 3);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");

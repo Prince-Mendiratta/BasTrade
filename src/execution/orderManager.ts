@@ -171,7 +171,9 @@ export type SquareOffOutcome =
   | { kind: "working" }
   | { kind: "placed"; orderId: OrderId; qty: number }
   | { kind: "leg_filled"; exitReason: "stop_loss" | "target" }
-  | { kind: "cancel_unproven"; orderId: OrderId }
+  | { kind: "cancel_unproven"; orderId: OrderId; leg?: "stop" | "target" | "entry" | "leg"; possiblyGone?: boolean }
+  /** R3b nit N2 — the order book could not be read at the start of the round: nothing was done. */
+  | { kind: "book_unreadable" }
   | { kind: "unresolved"; reason: string }
   | { kind: "failed"; message: string }
   | { kind: "gave_up"; rearmed: number };
@@ -1574,6 +1576,14 @@ export class OrderManager {
       const eod = positionsRepo.getEod(this.db, positionId);
       if (eod.state === "gave_up") return { kind: "skipped", why: "gave_up" };
 
+      // 0. R3b nit N2 — one readable order book at the START of the round, or no round at all: an
+      //    outage mid-way could otherwise cancel legs we can no longer confirm.
+      try {
+        await this.broker.listOrders(pos.mode, { timeoutMs: 2000 });
+      } catch {
+        return { kind: "book_unreadable" };
+      }
+
       // 1. Earlier square-off orders of this row (another process, an earlier round).
       const earlier = await this.settleSquareOffs(pos);
       if (earlier === "closed") return { kind: "closed" };
@@ -1603,7 +1613,7 @@ export class OrderManager {
         const o = entryId ? await this.readOrder(pos.mode, entryId) : undefined;
         if (entryId && (!o || o.status === "open")) {
           const gone = await this.cancelProven(entryId, "NORMAL", pos.mode);
-          if (!gone.proven) return { kind: "cancel_unproven", orderId: entryId };
+          if (!gone.proven) return { kind: "cancel_unproven", orderId: entryId, leg: "entry", ...(gone.ackedUnconfirmed ? { possiblyGone: true } : {}) };
           this.markEntryDone(pos.id, "cancelled for the end-of-day square-off");
           auditRepo.append(this.db, "order", JSON.stringify({ positionId, entryOrderId: entryId, filled: gone.filledQty ?? null }), "CANCEL", "squareoff_entry_cancelled");
           if (gone.filledQty !== undefined && gone.filledQty > pos.qty) await this.entryFillEvent(pos.id, gone.avgPrice, gone.filledQty, "CANCELLED");
@@ -1620,7 +1630,7 @@ export class OrderManager {
         if (i.brokerOrderId === pos.slOrderId || i.brokerOrderId === pos.targetOrderId) continue;
         const gone = await this.cancelProven(i.brokerOrderId, i.role === "S" ? "STOPLOSS" : "NORMAL", pos.mode);
         if (gone.filledQty !== undefined && gone.filledQty > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, gone.filledQty, gone.avgPrice ?? null, this.now());
-        if (!gone.proven) return { kind: "cancel_unproven", orderId: i.brokerOrderId };
+        if (!gone.proven) return { kind: "cancel_unproven", orderId: i.brokerOrderId, leg: "leg", ...(gone.ackedUnconfirmed ? { possiblyGone: true } : {}) };
         ordersRepo.markDone(this.db, i.id, this.now(), "cancelled for the end-of-day square-off (non-current leg)");
       }
 
@@ -1644,7 +1654,10 @@ export class OrderManager {
         if (intent && gone.filledQty !== undefined && gone.filledQty > intent.filledQty) {
           ordersRepo.recordLegFill(this.db, intent.id, gone.filledQty, gone.avgPrice ?? null, this.now());
         }
-        if (!gone.proven) return { kind: "cancel_unproven", orderId: legId };
+        // R3b nit N2 — acked but unconfirmable: the leg may already be gone. It stays counted (no
+        // second exit); the next READABLE pass re-checks it first (the supervisor re-arms a stop it
+        // finds terminal; the next round carries on with the exit).
+        if (!gone.proven) return { kind: "cancel_unproven", orderId: legId, leg: kind, ...(gone.ackedUnconfirmed ? { possiblyGone: true } : {}) };
         if (intent) ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled for the end-of-day square-off");
         positionsRepo.clearLeg(this.db, positionId, kind);
       }
@@ -1755,10 +1768,14 @@ export class OrderManager {
    * or a stop pointer. Squaring with neither is NAKED: the supervisor must treat it like any other
    * held row (re-arm, naked deadline).
    */
-  squareOffOwnsProtection(positionId: number): boolean {
+  squareOffOwnsProtection(positionId: number, book?: ReadonlyMap<OrderId, BrokerOrder>): boolean {
     if (!this.isSquaringOff(positionId)) return false;
     const pos = positionsRepo.getById(this.db, positionId);
-    return !!pos?.slOrderId || this.squareOffInFlight(positionId);
+    if (this.squareOffInFlight(positionId)) return true;
+    if (!pos?.slOrderId) return false;
+    // R3b nit N2 — with a snapshot, the stop protects only if the book shows it WORKING (a stop
+    // whose cancel was acked during an outage may be gone: re-checked, re-armed by the caller).
+    return book === undefined || book.get(pos.slOrderId)?.status === "open";
   }
 
   /** A role-Q exit of this row that may still execute (intent / unknown / placed, not fully filled). */
@@ -1937,6 +1954,7 @@ export class OrderManager {
     const closedAt = this.now();
     this.db.transaction(() => {
       positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
+      positionsRepo.markEodDoneIfSquaring(this.db, pos.id); // R3b nit N1
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       // G1b — remember what this close really subtracts (clamped at 0) for a possible re-open.
@@ -2239,7 +2257,7 @@ export class OrderManager {
     orderId: OrderId,
     variety: "NORMAL" | "STOPLOSS",
     lane: PositionMode,
-  ): Promise<{ proven: boolean; filledQty?: number; avgPrice?: number }> {
+  ): Promise<{ proven: boolean; filledQty?: number; avgPrice?: number; ackedUnconfirmed?: boolean }> {
     let acked = false;
     try {
       await this.broker.cancelOrder(orderId, { variety });
@@ -2269,7 +2287,9 @@ export class OrderManager {
     }
     const proven = o !== undefined && o.status !== "open";
     if (acked && !proven) mark("oco.cancel.pending", { orderId, status: o?.status ?? "unreadable" });
-    const out: { proven: boolean; filledQty?: number; avgPrice?: number } = { proven };
+    const out: { proven: boolean; filledQty?: number; avgPrice?: number; ackedUnconfirmed?: boolean } = { proven };
+    // R3b nit N2 — acked, but the book could not be read afterwards: the order may well be gone.
+    if (acked && o === undefined) out.ackedUnconfirmed = true;
     if (o?.filledQty !== undefined) out.filledQty = o.filledQty;
     if (o?.avgPrice !== undefined) out.avgPrice = o.avgPrice;
     return out;
@@ -2424,6 +2444,7 @@ export class OrderManager {
     const mode = pos.mode;
     this.db.transaction(() => {
       positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
+      positionsRepo.markEodDoneIfSquaring(this.db, positionId); // R3b nit N1
       ordersRepo.markExitsDone(this.db, positionId, closedAt); // the legs are no longer working
       const day = dayStateRepo.ensureToday(this.db, today);
       // J.2 — branch on the position's mode so paper and live each maintain their own halt

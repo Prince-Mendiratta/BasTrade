@@ -29,8 +29,7 @@ import {
   ordersRepo,
   angelSessionRepo,
 } from "../store/repositories.ts";
-import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST } from "../execution/eodTimes.ts";
-import { MARKET_OPEN } from "../util/calendar.ts";
+import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -151,8 +150,6 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
     if (v === undefined) continue;
     if (typeof v !== "string" || !HHMM_RE.test(v)) return { error: `${key} must be HH:MM (24h)` };
     if (before !== null && v >= before) return { error: `${key} must be before ${why} (got ${v})` };
-    // R3b review L5 — a square-off inside the trading day (on/after the 09:15 open).
-    if (before !== null && v < MARKET_OPEN) return { error: `${key} must be on/after ${MARKET_OPEN} (got ${v})` };
     partial[key] = v;
   }
   if (raw.webhookSecret !== undefined) {
@@ -406,10 +403,14 @@ export async function handleDashboardApi(
       // R3b — no entry after the square-off: lastEntryTime ≤ squareOffTime, merged with the stored values.
       const lastEntry = parsed.partial.lastEntryTime ?? current.lastEntryTime;
       const squareOff = parsed.partial.squareOffTime ?? current.squareOffTime;
-      // R3b review L5 — strictly BEFORE: an entry at the square-off minute would be squared off at once.
-      if (lastEntry !== undefined && squareOff !== undefined && lastEntry >= squareOff) {
-        return Response.json({ ok: false, error: `lastEntryTime (${lastEntry}) must be before squareOffTime (${squareOff})` }, { status: 400 });
-      }
+      // R3b review L5 / nit N3 — the shared order checks, on the MERGED (stored + requested) values:
+      // last entry strictly before the square-off, square-offs on/after 09:15, and futLastEntry ≤
+      // futSquareOffTime once futLastEntry is a stored setting (F4).
+      const merged = { ...current, ...parsed.partial } as typeof current & { futLastEntry?: string };
+      const orderError = validateEodOrder({
+        lastEntryTime: lastEntry, squareOffTime: squareOff, futLastEntry: merged.futLastEntry, futSquareOffTime: merged.futSquareOffTime,
+      });
+      if (orderError) return Response.json({ ok: false, error: orderError }, { status: 400 });
       if (parsed.partial.globalPaperMode !== undefined && parsed.partial.globalPaperMode !== current.globalPaperMode) {
         const activeLive =
           db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions WHERE status IN ('open','pending') AND mode = 'live'").get()?.n ?? 0;

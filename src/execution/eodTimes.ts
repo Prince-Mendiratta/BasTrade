@@ -63,3 +63,30 @@ function clampBefore(t: string, limit: string): string {
   const min = h * 60 + m - 1;
   return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }
+
+/**
+ * R3b nit N3 — the end-of-day ORDER checks, one place for the dashboard API and the futures CLI.
+ * Each pair is checked only when both are known (futLastEntry is not a stored setting yet — F4 —
+ * so in the API it is checked as soon as it is). Returns an error message, or null when fine.
+ */
+export function validateEodOrder(s: {
+  lastEntryTime?: string | undefined;
+  squareOffTime?: string | undefined;
+  futLastEntry?: string | undefined;
+  futSquareOffTime?: string | undefined;
+}): string | null {
+  for (const k of ["squareOffTime", "futSquareOffTime"] as const) {
+    const v = s[k];
+    if (v !== undefined && v < MARKET_OPEN_HHMM) return `${k} must be on/after ${MARKET_OPEN_HHMM} (got ${v})`;
+  }
+  if (s.lastEntryTime !== undefined && s.squareOffTime !== undefined && s.lastEntryTime >= s.squareOffTime) {
+    return `lastEntryTime (${s.lastEntryTime}) must be before squareOffTime (${s.squareOffTime})`;
+  }
+  if (s.futLastEntry !== undefined && s.futSquareOffTime !== undefined && s.futLastEntry > s.futSquareOffTime) {
+    return `futLastEntry (${s.futLastEntry}) must not be after futSquareOffTime (${s.futSquareOffTime})`;
+  }
+  return null;
+}
+
+/** The normal-market open (mirrors src/util/calendar.ts MARKET_OPEN; kept local so this stays dependency-free). */
+const MARKET_OPEN_HHMM = "09:15";
