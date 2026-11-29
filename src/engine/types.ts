@@ -265,6 +265,7 @@ export type SkipReason =
   | "contract_unresolved" // FUT with no (or an invalid / expired / mismatched) contract snapshot
   | "expiry_cutoff" // the contract expires today and it is past futExpiryCutoff
   | "band_ref_unavailable" // bandRef spot / chart_contract, but that LTP is missing
+  | "band_ref_invalid" // an EQ symbol with a bandRef other than traded (or absent)
   | "margin_unavailable" // marginPerLot missing / stale, or an open FUT has no capitalCharge
   | "insufficient_margin" // margin charge exceeds the remaining futures margin budget
   | "notional_cap" // Σ FUT notional would exceed futLeverageCap × confirmed capital

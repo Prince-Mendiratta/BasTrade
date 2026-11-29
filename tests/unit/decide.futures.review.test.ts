@@ -173,3 +173,32 @@ describe("FUT lockout / one-position still match by underlying", () => {
     expect(reason(runFut({ open: [openFut({ symbol: "NIFTY26JAN27FUT" })] }))).toBe("position_exists");
   });
 });
+
+describe("EQ band reference — only traded (or absent) is valid for equity", () => {
+  const eq = {
+    config: { kind: "EQ" as const, symbol: "RELIANCE", qty: 10, bandRef: undefined },
+    signal: { symbol: "RELIANCE", price: 2500 },
+    market: { ltp: 2500 },
+    instrument: { underlyingLtp: 2500, chartContractLtp: 2500 },
+  };
+  for (const bandRef of ["spot", "chart_contract", "index"] as const) {
+    it(`EQ with bandRef ${bandRef} → band_ref_invalid (even with the reference LTPs present)`, () => {
+      expect(reason(runFut({ ...eq, config: { ...eq.config, bandRef: bandRef as never } }))).toBe("band_ref_invalid");
+    });
+  }
+  it("EQ with bandRef traded or absent places", () => {
+    expect(runFut({ ...eq, config: { ...eq.config, bandRef: "traded" } }).type).toBe("PLACE");
+    expect(runFut(eq).type).toBe("PLACE");
+  });
+  it("runs after invalid_exit_config and before the side switches", () => {
+    expect(reason(runFut({ ...eq, config: { ...eq.config, bandRef: "spot", exitMode: "points" } }))).toBe(
+      "invalid_exit_config",
+    );
+    expect(reason(runFut({ ...eq, config: { ...eq.config, bandRef: "spot", allowLong: false } }))).toBe(
+      "band_ref_invalid",
+    );
+  });
+  it("FUT keeps futures_not_configured for an unknown bandRef", () => {
+    expect(reason(runFut({ config: { bandRef: "index" as never } }))).toBe("futures_not_configured");
+  });
+});
