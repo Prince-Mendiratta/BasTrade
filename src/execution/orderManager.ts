@@ -1378,7 +1378,12 @@ export class OrderManager {
    * broker shows its quantity held again: re-open the row (the close's day-state money math is
    * reversed), keep any leg still working in `book`, and re-arm the rest through the guard.
    */
-  async reopenHeld(positionId: number, book: readonly BrokerOrder[]): Promise<{ reopened: boolean; rearmed: number; held: string | null; flattened: boolean }> {
+  async reopenHeld(
+    positionId: number,
+    book: readonly BrokerOrder[],
+    /** When `book` was read: a leg whose intent was finished AFTER it (e.g. cancelled) is not working. */
+    snapshotAt?: Date,
+  ): Promise<{ reopened: boolean; rearmed: number; held: string | null; flattened: boolean }> {
     const res = { reopened: false, rearmed: 0, held: null as string | null, flattened: false };
     const legs = await this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
@@ -1392,7 +1397,14 @@ export class OrderManager {
       const today = this.today();
       const at = this.now();
       let ok = false;
-      const working = (id: OrderId | null) => !!id && book.some((o) => o.orderId === id && o.status === "open");
+      // R1 last pass (1a) — working = open in the snapshot AND (re-read now, under the lock) not
+      // finished since the snapshot was taken.
+      const working = (id: OrderId | null): boolean => {
+        if (!id || !book.some((o) => o.orderId === id && o.status === "open")) return false;
+        const it = ordersRepo.getByBrokerOrderId(this.db, id);
+        if (it && (it.state === "done" || it.state === "failed") && snapshotAt && Date.parse(it.updatedAt) > snapshotAt.getTime()) return false;
+        return true;
+      };
       this.db.transaction(() => {
         ok = positionsRepo.reopen(this.db, positionId);
         if (!ok) return;
@@ -1472,6 +1484,15 @@ export class OrderManager {
   private async flattenOpenPosition(pos: PositionRecord, why: string): Promise<void> {
     // R1 review 2 (H3) — an unknown stop may be live: find and cancel it BEFORE sending an exit.
     await this.sweepUnknownLegs(pos, ["S", "T"], null);
+    // R1 last pass (3) — and any other working (placed) stop / target of ours that is not a current
+    // leg (a resurrected late arrival): cancelled before the exit too.
+    for (const i of ordersRepo.listForPosition(this.db, pos.id)) {
+      if ((i.role !== "S" && i.role !== "T") || i.state !== "placed" || !i.brokerOrderId) continue;
+      if (i.brokerOrderId === pos.slOrderId || i.brokerOrderId === pos.targetOrderId) continue;
+      const gone = await this.cancelProven(i.brokerOrderId, i.role === "S" ? "STOPLOSS" : "NORMAL", pos.mode);
+      if (gone.filledQty !== undefined && gone.filledQty > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, gone.filledQty, gone.avgPrice ?? null, this.now());
+      if (gone.proven) ordersRepo.markDone(this.db, i.id, this.now(), "cancelled before a flatten (non-current leg)");
+    }
     for (const [id, variety] of [[pos.targetOrderId, "NORMAL"], [pos.slOrderId, "STOPLOSS"]] as const) {
       if (!id) continue;
       const gone = await this.cancelProven(id, variety, pos.mode);

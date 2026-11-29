@@ -106,7 +106,9 @@ describe("1 — re-open vs the surplus cancel", () => {
     const stale = await broker.listOrders("live");
     clock += 1_000;
     await broker.cancelOrder(sl, { variety: "STOPLOSS" }); // cancelled after the snapshot …
-    ordersRepo.markDone(db, ordersRepo.getByBrokerOrderId(db, sl)!.id, new Date(clock), "cancelled as surplus");
+    const sIntent = ordersRepo.getByBrokerOrderId(db, sl)!;
+    ordersRepo.resurrect(db, sIntent.id, sl, new Date(clock)); // what the pass did first (resurrect) …
+    ordersRepo.markDone(db, sIntent.id, new Date(clock), "cancelled as surplus"); // … then lateLeg's cancel
     broker.setNetPositions(HELD);
     const r = await mgr.reopenHeld(id, stale, snapshotAt);
     expect(r.reopened).toBe(true);

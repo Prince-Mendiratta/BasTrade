@@ -1657,10 +1657,13 @@ export const ordersRepo = {
    */
   resurrect(db: Database, id: number, brokerOrderId: string, at: Date): void {
     db.query(
+      // updated_at is NOT bumped: this is bookkeeping from the snapshot itself, not a change the
+      // supervisor's freshness rule must wait out.
       `UPDATE orders SET state = 'placed', broker_order_id = COALESCE(broker_order_id, ?),
-              error = 'resurrected: ' || COALESCE(error, ''), updated_at = ?
+              error = 'resurrected: ' || COALESCE(error, '')
         WHERE id = ? AND state IN ('failed', 'done', 'unknown')`,
-    ).run(brokerOrderId, at.toISOString(), id);
+    ).run(brokerOrderId, id);
+    void at;
   },
 
   /** R1 final (G1b) — a leg marked done at a close is in fact still working: back to 'placed'. */

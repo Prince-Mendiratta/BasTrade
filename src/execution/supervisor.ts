@@ -191,14 +191,17 @@ export class PositionSupervisor {
     this.touched = new Set();
     for (const lane of this.lanes) {
       const snap = await this.snapshot(lane);
+      this.resurrectWorking(snap); // R1 last pass (3): count late working legs from the START
       this.staleIntents(lane);
       await this.leftoverEntryIntents(snap);
       await this.pendingRows(snap);
       await this.openRows(snap);
       this.settleProtectFailed(snap);
       await this.unknownExcess(snap);
-      await this.orphanOrders(snap);
+      // R1 last pass (1b) — re-open a just-closed held row BEFORE the surplus rule could cancel the
+      // stop it still has working (a closed row holds 0 for lateLeg).
       await this.orphanPositions(snap);
+      await this.orphanOrders(snap);
     }
     return this.report;
   }
@@ -732,6 +735,39 @@ export class PositionSupervisor {
     }
   }
 
+  // ── late working legs (R1 last pass 3) ────────────────────────────────────────
+
+  /**
+   * Before anything in the pass acts: every order WORKING in the snapshot that belongs to an
+   * intent we marked failed / done (by tag, or — without an echo — uniquely by shape to one of
+   * today's absent-judged stops / targets) is resurrected to 'placed', so the exit-capacity guard
+   * counts it for every re-arm, deadline flatten and resize in this pass. lateLeg (orphanOrders)
+   * then keeps, adopts or cancels it.
+   */
+  private resurrectWorking(s: Snapshot): void {
+    const cutoff = s.at.getTime() - this.graceMs;
+    for (const o of s.book) {
+      if (o.status !== "open") continue;
+      try {
+        const tag = o.ordertag ?? "";
+        let intent: OrderIntentRecord | null | undefined = null;
+        if (tag && !tag.startsWith(CANARY_TAG_PREFIX) && parseOrdertag(tag)) intent = ordersRepo.getByOrdertag(this.db, tag);
+        else if (!tag) {
+          const m = this.watchListMatch(s, o);
+          intent = m && m.state === "failed" ? m : null;
+        }
+        if (!intent || intent.role === "E" || intent.positionId === null) continue;
+        if (intent.state !== "failed" && intent.state !== "done") continue;
+        if (Date.parse(intent.updatedAt) > cutoff) continue; // C1 — our own just-finished action
+        ordersRepo.resurrect(this.db, intent.id, o.orderId, this.now());
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId: intent.positionId, ordertag: intent.ordertag, orderId: o.orderId, was: intent.state }), "P1", "alert:P1:order_resurrected");
+        this.alert("P1", "order_resurrected", { positionId: intent.positionId, ordertag: intent.ordertag, orderId: o.orderId, was: intent.state, via: tag ? "tag" : "shape" });
+      } catch (e) {
+        this.alert("P1", "resurrect_failed", { orderId: o.orderId, message: errMsg(e) });
+      }
+    }
+  }
+
   // ── unknown excess flattens (R1 final L4) ─────────────────────────────────────
 
   /**
@@ -1036,7 +1072,7 @@ export class PositionSupervisor {
       });
     if (rows.length !== 1) return false;
     const id = rows[0]!.id;
-    const r = await this.mgr.reopenHeld(id, s.book);
+    const r = await this.mgr.reopenHeld(id, s.book, s.at);
     if (!r.reopened) return false;
     this.touched.add(id);
     auditRepo.append(this.db, "error", JSON.stringify({ positionId: id, symbol: g.symbol, qty: excess, rearmed: r.rearmed, held: r.held }), "P1", "alert:P1:row_reopened_held");

@@ -253,6 +253,19 @@ statement. A row whose flatten is in an earlier day's book is audited once
   untracked trade by the trader in that symbol today) is re-opened, the close's day-state money
   math is reversed (exactly what the close subtracted from deployed capital — it clamps at 0), and its protection is re-armed through the guard (P1 `row_reopened_held`). A
   `halted` flag the close may have set is NOT undone automatically.
+- **Manual reset of a halt caused by an erroneous close (operator).** The re-open reverses the
+  close's P&L and deployed capital, but if that P&L had tripped the daily max-loss halt, the day
+  stays halted (no new entries). After checking on Angel that the position really is held and the
+  day's real P&L is above the limit: stop the core (`systemctl stop` the service), take a backup of
+  the DB, then run, with the date the dashboard shows for today:
+  `sqlite3 data/bastrade.db "UPDATE day_state SET halted = 0 WHERE date = 'YYYY-MM-DD';"`
+  (`paper_halted` for the paper lane), and start the core again. There is no dashboard control for
+  this yet (R2). Never do it while the real P&L is at or below the limit.
+- **Order of a pass:** snapshot → resurrect late working legs (counted by the guard from the start)
+  → stale intents → leftover entry intents → pending rows → open rows → protect_failed settlement →
+  unknown excess / non-current legs → orphan POSITIONS (re-open safety net) → orphan ORDERS (the
+  surplus rule). A re-open therefore always sees a still-working stop before the surplus rule
+  could cancel it.
 - **`getPosition` returning `data:null`** is treated as UNREADABLE (P1 `positions_unreadable`,
   paged once per `NAKED_MAX_MS`; the pass changes nothing for open rows) only while an open row is
   EXPECTED in today's day position book — any MIS / NRML row, or a CNC row opened or with an exit
