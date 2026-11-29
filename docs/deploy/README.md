@@ -504,6 +504,11 @@ are not replayed by it.
 
 ## Session, feeds and the scrip master (Wave 2 R3a)
 
+"Trading day" here is the NSE calendar (`src/util/calendar.ts`: the built-in holiday list, plus
+`NSE_HOLIDAYS` added on top) — the same predicate the alert worker uses (`wired.isTradingDay`). The
+R3b square-off's live lane uses the same session picture: it waits briefly while a re-mint is coming,
+and treats a dead or missing session as not ready (P1 `squareoff_no_session`).
+
 Code: `src/broker/sessionManager.ts`, `src/broker/feedManager.ts`, `src/broker/feed.ts`,
 `src/broker/orderUpdates.ts`, `src/broker/scripMasterRefresh.ts`, `src/broker/authErrors.ts`.
 Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure, a full simulated day).
