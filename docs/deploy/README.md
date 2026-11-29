@@ -502,19 +502,37 @@ Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure,
   second feed and leave the old one reconnecting with dead tokens).
 - **Re-mint on a session error.** When an authed call fails with a session error code, ONE login
   runs (concurrent failures share it), the feeds swap tokens, and a retry-safe call (a read or a
-  cancel) is re-sent once. `placeOrder` / `modifyOrder` are never re-sent by this path: an entry that
-  was in flight at that moment fails definitively (`place_failed`, it never reached the exchange);
-  alerts arriving while the re-mint runs or is owed are HELD (`session_reminting`), not sent.
+  cancel) is re-sent once. The REST layer never re-sends `placeOrder` / `modifyOrder`; instead:
+  - **an entry** rejected at the gateway for its token (HTTP 401, AG8001/AG8002/AG8003 — it never
+    reached the exchange) is **re-queued once** (`AUTH_REQUEUE_ENTRY`, default on). In one
+    transaction the position stays `failed`, the same inbox row returns to `received` (held
+    `session_reminting`, `auth_requeued=1`), with an audit row and P2 `entry_auth_requeued`. The
+    worker re-decides it from scratch (fresh price, caps, lockout, band; a new position and
+    ordertag), still bounded by `MAX_ALERT_AGE_S` from the ORIGINAL receipt. A second rejection, or
+    AB1010/AB1011, or an ambiguous outcome, is not re-queued;
+  - **a stop / target / flatten** rejected with a session error is re-placed ONCE (attempt bumped)
+    after waiting up to 10 s for the re-mint — a token blip at fill time no longer flattens the
+    trade. Only if that fails does the old path (flatten) run;
+  - alerts arriving while the re-mint runs or is owed are HELD (`session_reminting`), not sent.
+- **The mint never waits on the sockets.** The persisted session is the mint; the socket hot-swap
+  runs detached. Both sockets have a 10 s handshake timeout. P1 `session_mint_stuck` if one login
+  stays in flight more than 30 s.
+- **Automatic logins are bounded.** At most `SESSION_MINT_MAX_ATTEMPTS_PER_DAY` (default 5)
+  automatic login ATTEMPTS per IST day, auto-mint and re-mint together (P1
+  `session_mint_attempts_exhausted`). A **credential rejection** (AB1000–AB1002, or an invalid
+  TOTP / MPIN / password message) stops them at once: manual only for the day, P1
+  `session_credentials_rejected`. A successful manual Generate Session clears it. (A changed MPIN
+  or TOTP secret would otherwise hammer Angel's login from our registered IP and risk a block.)
   Guards against a loop: a token rejected within `SESSION_REMINT_COOLDOWN_MS` of its mint is not
   re-minted at once (P1 `session_rejected_after_mint`, retried after backoff); at most
   `SESSION_REMINT_MAX_PER_DAY` re-mints (P1 `session_remint_exhausted`); a failed login backs off
   (P1 `session_mint_failed`). A re-mint needs a session minted today: with auto-mint off it never
   creates the day's first session. If Angel ever invalidates our token because someone logged in
   elsewhere with the same API key, the daily cap stops a ping-pong.
-- **Session error codes** (`src/broker/authErrors.ts`): `AG8001` "Invalid Token" is VERIFIED
-  (SmartAPI forum staff; our research). `AG8002` "Token Expired", `AG8003` "Token missing",
-  `AB1010` "AMX Session Expired" and `AB1011` "Client not login" are UNVERIFIED (Angel's code table
-  could not be fetched). Pin them from the first live capture. HTTP 401 counts; HTTP 403 does NOT
+- **Session error codes** (`src/broker/authErrors.ts`): `AG8001` "Invalid Token", `AG8002` "Token
+  Expired", `AG8003` "Token missing", `AB1010` "AMX Session Expired" and `AB1011` "Client not
+  login" are all DOC-VERIFIED (listed exactly in Angel's official exceptions table); LIVE CAPTURE
+  PENDING — pin the live envelopes from the first capture. HTTP 401 counts; HTTP 403 does NOT
   (Angel uses 403 for its rate limit).
 - **A rejected socket handshake** (Bun's client reports only "Expected 101 status code", with no
   HTTP status) twice in a row → one authed REST read checks the session. A session error there
@@ -535,12 +553,16 @@ Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure,
 - A keepalive runs every 10 s on both sockets: the text `ping` plus a protocol ping. **Half-open
   detection:** if nothing comes back for 30 s, the socket is reconnected.
 - **The no-tick watchdog** runs in market hours only:
-  - no tick on any subscribed token for `FEED_NO_TICK_RECONNECT_MS` → reconnect + P1 `ltp_no_ticks`;
+  - no tick on any subscribed token for `FEED_NO_TICK_RECONNECT_MS` → reconnect + P1 `ltp_no_ticks`.
+    Each forced reconnect that brings no tick doubles the gap before the next (cap 5 min), so a
+    small book in a lull does not reconnect, and kick the supervisor, every window;
   - an enabled symbol with no tick for `FEED_STALE_ALERT_MS` → P1 `ltp_symbol_stale` (once per
     episode);
   - the order-update socket down for `ORDER_UPDATES_DOWN_ALERT_MS` → P1 `order_updates_down`.
-- The enabled symbols are re-read every 5 s, and the feed subscribes or unsubscribes the difference
-  live. A symbol enabled mid-day is priced without a restart.
+- The enabled symbols — plus every symbol still holding an open or pending position, by its stored
+  contract — are re-read every 5 s, and the feed subscribes or unsubscribes the difference live. A
+  symbol enabled mid-day is priced without a restart; disabling one never drops a held position's
+  price.
 - The price cache is keyed by `exchangeType:token`, so NSE and NFO tokens cannot collide.
 - Every socket RE-connect kicks the supervisor, which catches up fills missed while it was down
   (K18).
@@ -567,10 +589,13 @@ held rather than skipped `outside_price_band`. Paper is unchanged.
 - It refreshes once per IST trading day at `SCRIP_REFRESH_AT` (08:30), and at boot when the cache
   file is from an earlier IST day. A cache already downloaded today after 08:30 (a mid-morning
   restart) counts as today's run.
+- The daily run and its retries happen only before 09:15 (parsing the real master blocks the event
+  loop for about 190 ms); the boot catch-up may run at any time.
 - The download is bounded, then validated before anything changes:
   - it must be a JSON array;
-  - it must contain equity rows;
-  - it must be at least half the previous row count.
+  - it must contain equity rows, at least 90% of the previous master's equity rows;
+  - it must be at least half the previous row count;
+  - every enabled or held (equity) symbol the master in use resolves must still resolve.
 - If it passes, the file is written atomically (temp file + rename) and the resolver is swapped by
   one reference. A lookup already in flight finishes on the old resolver.
 - **A failure keeps the old master**, in memory and on disk, with P1 `scrip_master_refresh_failed`
