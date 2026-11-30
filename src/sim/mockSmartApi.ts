@@ -85,6 +85,12 @@ export class MockSmartApi {
    * "trigger pending" until then, and a triggered SL-L (a limit on the book) as "open".
    */
   readonly triggered = new Set<string>();
+  /**
+   * F4 — margin/v1/batch: ₹ margin per UNIT by token (totalMarginRequired = Σ qty × it). A token not
+   * set → no total (the client must fail). `marginDown` → HTTP 503.
+   */
+  readonly marginPerUnit = new Map<string, number>();
+  marginDown = false;
 
   start(port = 0): string {
     this.server = Bun.serve({ port, hostname: "127.0.0.1", fetch: (req) => this.handle(req) });
@@ -301,6 +307,18 @@ export class MockSmartApi {
               : { tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE", netqty: String(n.qty), producttype: n.product },
           ),
         );
+      case "batch": {
+        // F4 — the margin calculator (path …/margin/v1/batch).
+        if (this.marginDown) return new Response("margin calculator unavailable", { status: 503 });
+        const positions = (body.positions ?? []) as { token?: unknown; qty?: unknown }[];
+        let total = 0;
+        for (const p of positions) {
+          const per = this.marginPerUnit.get(String(p.token));
+          if (per === undefined) return ok({ totalMarginRequired: null, marginComponents: {} });
+          total += Number(p.qty) * per;
+        }
+        return ok({ totalMarginRequired: total, marginComponents: { spanMargin: total * 0.7, marginBenefit: 0, netPremium: 0 } });
+      }
       case "getHolding":
         return ok([]);
       default:
