@@ -88,19 +88,26 @@ function parseSymbolConfig(
   if (symbol.length === 0) return { error: "symbol required" };
   // Wave 2 F4 — an index future: lots (qty is ignored), MIS only, its own fields (parseFutFields).
   if (raw.kind !== undefined && raw.kind !== "FUT" && raw.kind !== "EQ") return { error: "kind must be FUT (or absent / EQ for equity)" };
-  const isFut = raw.kind === "FUT";
+  const existing = existingFor(symbol);
+  // Wave 2 F6 — an OMITTED kind keeps the stored one (a new symbol: equity). Changing the kind takes
+  // an explicit `kind`: before, an edit without it (the legacy form, an older client) was read as
+  // equity and the upsert cleared every FUT column.
+  const kind = (raw.kind as "FUT" | "EQ" | undefined) ?? existing?.kind ?? "EQ";
+  const isFut = kind === "FUT";
   if (!isFut && !isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
   if (isFut && raw.qty !== undefined && !(typeof raw.qty === "number" && Number.isInteger(raw.qty) && raw.qty >= 0)) {
     return { error: "qty is ignored for futures (lots × the contract's lot size); omit it or send 0" };
   }
   // F3 review HIGH-1 — say WHY a carry-forward future is refused (NRML is refused for every
   // symbol by the product check below; equity never had it).
-  if (raw.kind === "FUT" && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
+  if (isFut && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
   if (isFut && raw.product !== "MIS") return { error: "product must be MIS for futures (intraday; carry-forward is F7)" };
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }
-  const fut = parseFutFields(raw, isFut);
+  // F6 — editing a stored FUT symbol: each FUT field the body omits keeps its stored value.
+  const futSource = isFut && existing?.kind === "FUT" ? { ...storedFutFields(existing), ...definedOnly(raw) } : raw;
+  const fut = parseFutFields(futSource, isFut);
   if ("error" in fut) return fut;
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
     if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
@@ -110,7 +117,6 @@ function parseSymbolConfig(
       return { error: `${key} must be a boolean` };
     }
   }
-  const existing = existingFor(symbol);
   const allowLong = (raw.allowLong as boolean | undefined) ?? existing?.allowLong ?? true;
   const allowShort = (raw.allowShort as boolean | undefined) ?? existing?.allowShort ?? false;
   const product = raw.product as Product;
@@ -120,7 +126,9 @@ function parseSymbolConfig(
       symbol,
       enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
       product,
-      qty: isFut ? ((raw.qty as number | undefined) ?? 0) : (raw.qty as number),
+      // FUT: qty is unused (lots × lot size). An edit that inherited the kind keeps the stored qty
+      // rather than a share count a legacy form sent.
+      qty: isFut ? ((raw.kind === "FUT" ? (raw.qty as number | undefined) : existing?.qty) ?? 0) : (raw.qty as number),
       slPct: raw.slPct as number,
       targetPct: raw.targetPct as number,
       bandLowerPct: raw.bandLowerPct as number,
@@ -136,6 +144,22 @@ function parseSymbolConfig(
       ...fut.fields,
     },
   };
+}
+
+/** Wave 2 F6 — a stored FUT symbol's futures fields, as body keys (absent ones omitted). */
+function storedFutFields(c: SymbolConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of ["underlying", "lots", "bandRef", "exitMode", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const) {
+    if (c[k] !== undefined && c[k] !== null) out[k] = c[k];
+  }
+  return out;
+}
+
+/** The body keys that carry a value (undefined ones dropped, so they cannot mask a stored value). */
+function definedOnly(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) if (v !== undefined) out[k] = v;
+  return out;
 }
 
 /**
@@ -167,6 +191,13 @@ function parseFutFields(raw: Record<string, unknown>, isFut: boolean): { fields:
       const v = raw[k];
       if (!(typeof v === "number" && Number.isFinite(v) && v > 0)) return { error: `${k} must be a positive number of index points` };
       fields[k] = v;
+    }
+  } else {
+    // F6 — pct mode ignores points (exitSpecOf); valid ones are kept so a switch back to points
+    // without re-sending them finds the earlier values.
+    for (const k of ["slPoints", "targetPoints"] as const) {
+      const v = raw[k];
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) fields[k] = v;
     }
   }
   if (raw.rollDaysBeforeExpiry !== undefined) {
