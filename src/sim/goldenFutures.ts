@@ -65,6 +65,13 @@ const NIFTYNXT50 = fut({
   nfo: { underlying: "NIFTYNXT50", lotSize: 25, freezeQty: 601, alertSymbol: "NIFTYNXT501!", marginPerUnit: 8_160 },
 });
 
+/** F07 — a contract angel-sim NEVER quotes a margin for (margin/v1/batch answers no total). */
+const NIFTYFPI = fut({
+  symbol: "NIFTYFPI29DEC26FUT", token: "58899", price: 20_000, tick: 0.1,
+  path: [["09:00:00", 20_000]],
+  nfo: { underlying: "NIFTYFPI", lotSize: 50, freezeQty: 1801, alertSymbol: "NIFTYFPI1!" },
+});
+
 const at = (ctx: ScenarioCtx, sym: SimSymbol) => ctx.w.sim.ltp(sym.symbol) ?? sym.price;
 
 export function futuresScenarios(): Scenario[] {
@@ -170,7 +177,32 @@ export function futuresScenarios(): Scenario[] {
         await w.sleepUntil("10:15:00"); // > futMarginMaxAgeS (7 min) after its last good refresh
         const a = await w.alert("F05 BUY NIFTYNXT501! (margin stale)", { symbol: "NIFTYNXT501!", action: "BUY", price: at(ctx, NIFTYNXT50) });
         await decided(ctx, a, "SKIP", "margin_unavailable");
-        w.sim.marginPerUnit.set(NIFTYNXT50.token, NIFTYNXT50.nfo!.marginPerUnit);
+        w.sim.marginPerUnit.set(NIFTYNXT50.token, NIFTYNXT50.nfo!.marginPerUnit!);
+      },
+    },
+    {
+      id: "F07",
+      golden: "F7 (live, NO margin quote → skip; never the paper fallback)",
+      title: "NIFTYFPI1! (live) whose contract never gets a margin quote → SKIP margin_unavailable; no fallback, no order",
+      symbols: [NIFTYFPI],
+      focus: [["10:38", "10:42"]],
+      // The contract's refresh fails from the 08:45 session on (the episode's one P1). When F05 runs
+      // first the day's fut_margin_unavailable P1 has already fired (once per day), so it is allowed here.
+      requiresP1: [{ kind: "alert:P1:margin_refresh_failed", from: "08:44:00", to: "09:00:00" }],
+      allowsP1: [
+        { kind: "alert:P1:margin_refresh_failed", from: "08:44:00", to: "09:00:00" },
+        { kind: "alert:P1:fut_margin_unavailable", from: "10:39:00", to: "10:42:00" },
+      ],
+      async run(ctx) {
+        const { w } = ctx;
+        await w.sleepUntil("10:40:00");
+        const a = await w.alert("F07 BUY NIFTYFPI1! (live, no margin quote)", { symbol: "NIFTYFPI1!", action: "BUY", price: at(ctx, NIFTYFPI) });
+        await decided(ctx, a, "SKIP", "margin_unavailable");
+        const count = (sql: string) => w.readDb((db) => db.query<{ n: number }, []>(sql).get()!.n);
+        ctx.expect("F07: no fut_margin_fallback row for the live lane (the paper fallback never sizes live)", count("SELECT COUNT(*) AS n FROM audit_log WHERE reason = 'fut_margin_fallback' AND payload LIKE '%\"lane\":\"live\"%'") === 0);
+        ctx.expect("F07: the fallback never even reached the reserve step (no fut_margin_fallback_live_blocked)", count("SELECT COUNT(*) AS n FROM audit_log WHERE reason = 'alert:P1:fut_margin_fallback_live_blocked'") === 0);
+        ctx.expect("F07: no order on the contract", w.sim.orders.every((o) => o.symboltoken !== NIFTYFPI.token), w.sim.orders.filter((o) => o.symboltoken === NIFTYFPI.token));
+        ctx.expect("F07: no position", count("SELECT COUNT(*) AS n FROM positions WHERE symbol = 'NIFTYFPI1!'") === 0);
       },
     },
     {

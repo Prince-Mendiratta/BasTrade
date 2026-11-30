@@ -47,8 +47,8 @@ export interface SimSymbol {
     freezeQty: number;
     alertSymbol: string;
     alsoAlertAs?: string[];
-    /** angel-sim's margin/v1/batch answer, ₹ per unit. */
-    marginPerUnit: number;
+    /** angel-sim's margin/v1/batch answer, ₹ per unit. Absent → angel-sim NEVER quotes this contract. */
+    marginPerUnit?: number;
   };
 }
 
@@ -224,7 +224,7 @@ export class SimWorld {
     if (this.opts.futuresSettings) futuresSettingsRepo.update(db, this.opts.futuresSettings);
     for (const s of this.opts.symbols) {
       if (s.nfo) {
-        this.sim.marginPerUnit.set(s.token, s.nfo.marginPerUnit);
+        if (s.nfo.marginPerUnit !== undefined) this.sim.marginPerUnit.set(s.token, s.nfo.marginPerUnit);
         for (const alertSymbol of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) {
           symbolsRepo.upsert(db, {
             symbol: alertSymbol,
