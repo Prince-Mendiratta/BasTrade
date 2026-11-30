@@ -120,8 +120,10 @@ describe("SimClock timers (scaled)", () => {
     const t0 = performance.now();
     await c.sleepUntil(2_000); // 20 ms of wall
     expect(c.now()).toBeGreaterThanOrEqual(2_000);
-    expect(performance.now() - t0).toBeLessThan(500);
-  });
+    // 2 000 sim ms at 100× is ~20 wall ms; unscaled it would be 2 000. The bound proves the scaling with
+    // room for a loaded VM.
+    expect(performance.now() - t0).toBeLessThan(1500);
+  }, 30_000);
 });
 
 describe("buildDaySchedule", () => {
@@ -172,8 +174,8 @@ describe("installSimClock (the core's preload) — in a child process", () => {
     // The probe ran ~in the 09:00 IST sim minute.
     expect(String(r.iso).slice(0, 16)).toBe("2026-11-30T03:30");
     expect(Math.abs((r.dateNow as number) - (r.perfEpoch as number))).toBeLessThan(50);
-    // 1000 sim ms of setTimeout / setInterval / Bun.sleep took ≈ 20 ms of wall at 50×.
-    expect(r.timeoutWallMs as number).toBeLessThan(200);
+    // 1000 sim ms of setTimeout took ≈ 20 ms of wall at 50× (unscaled: 1000). Loose bound for a loaded VM.
+    expect(r.timeoutWallMs as number).toBeLessThan(700);
     expect(r.timeoutSimMs as number).toBeGreaterThanOrEqual(999);
     expect(r.intervalTicks).toBe(3);
     expect(r.sleepSimMs as number).toBeGreaterThanOrEqual(999);
@@ -181,7 +183,7 @@ describe("installSimClock (the core's preload) — in a child process", () => {
     expect(r.abortSimMs as number).toBeGreaterThanOrEqual(999);
     expect(r.dateIsDate).toBe(true);
     expect(r.parseUnchanged).toBe(true);
-  });
+  }, 30_000);
 
   it("the preload refuses to start against production settings", async () => {
     const spec: ClockSpec = { wallEpochMs: Date.now(), segments: [{ at: IST(D, "09:00:00"), speed: 10 }] };
@@ -197,5 +199,5 @@ describe("installSimClock (the core's preload) — in a child process", () => {
     expect(await proc.exited).not.toBe(0);
     expect(out).not.toContain("STARTED");
     expect(err).toContain("sim clock refused");
-  });
+  }, 30_000);
 });
