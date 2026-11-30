@@ -18,12 +18,23 @@ const ICONS = {
   act_by_hand: Hand,
 } as const;
 
-export function ProtectionBadge({ protection, id, nowMs = Date.now() }: { protection: CoreProtection | null; id?: string; nowMs?: number }) {
+export function ProtectionBadge({
+  protection,
+  id,
+  nowMs = Date.now(),
+  openedAt = null,
+}: {
+  protection: CoreProtection | null;
+  id?: string;
+  nowMs?: number;
+  /** The `since` backstop (a paper row never has naked_since). */
+  openedAt?: string | null;
+}) {
   if (!protection) return <span className="text-muted-foreground">—</span>;
   const base = PROTECTION_LABELS[protection.state];
   // A stop being put back is normal for a moment: amber until it lasts past ~30 s.
   const info =
-    protection.state === "unprotected" && !protectionIsUrgent(protection, nowMs)
+    protection.state === "unprotected" && !protectionIsUrgent(protection, nowMs, openedAt)
       ? { ...base, label: "Putting the stop back", tone: "warn" as const }
       : base;
   const Icon = ICONS[protection.state];

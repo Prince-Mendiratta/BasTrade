@@ -155,8 +155,8 @@ export function PositionsView({
   nowMs?: number;
 }) {
   // Urgent: act by hand, or no stop for > ~30 s. A stop being put back right now is a softer note.
-  const needsYou = active.filter((p) => p.protection !== null && protectionIsUrgent(p.protection, nowMs));
-  const rearming = active.filter((p) => p.protection?.state === "unprotected" && !protectionIsUrgent(p.protection, nowMs));
+  const needsYou = active.filter((p) => p.protection !== null && protectionIsUrgent(p.protection, nowMs, p.openedAt));
+  const rearming = active.filter((p) => p.protection?.state === "unprotected" && !protectionIsUrgent(p.protection, nowMs, p.openedAt));
   const hasFut = active.some((p) => p.kind === "FUT");
   return (
     <div className="flex flex-col gap-6">
@@ -315,7 +315,7 @@ export function PositionsView({
                           )}
                         </TableCell>
                         <TableCell>
-                          <ProtectionBadge protection={p.protection} id={`prot-${p.id ?? i}`} nowMs={nowMs} />
+                          <ProtectionBadge protection={p.protection} id={`prot-${p.id ?? i}`} nowMs={nowMs} openedAt={p.openedAt} />
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {p.kind === "FUT" ? formatInr(p.capitalCharge) : <span className="text-muted-foreground">—</span>}
