@@ -152,3 +152,17 @@ describe("B4 — the worker's futures snapshot", () => {
     await a.worker.stop(1000);
   });
 });
+
+describe("F4 review — defence in depth: a fallback margin can never reserve a LIVE entry", () => {
+  it("a (forced) fallback quote on a live alert → SKIP margin_unavailable + P1 fut_margin_fallback_live_blocked; nothing reserved", async () => {
+    symbolsRepo.upsert(db, { ...FUT, paperMode: false });
+    // A broken cache that hands the live lane a fallback quote (the real one never does: quoteFor).
+    const broken = { quoteFor: () => ({ perLot: 190_000, asOf: clock.getTime(), source: "fallback" as const }), fallbackPct: 15 } as unknown as MarginCache;
+    const a = createApp({ broker, db, now: () => clock, auth: { password: "pw", sessionSecret: "x".repeat(32) }, instruments: nfoResolver(), futures: { margins: broken }, ensureLiveEntriesReady: async () => ({ ready: true as const }) });
+    expect(await alert(settledFetch(a, db))).toMatchObject({ decision: "SKIP", reason: "margin_unavailable" });
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions").get()!.n).toBe(0);
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE reason = 'alert:P1:fut_margin_fallback_live_blocked'").get()!.n).toBe(1);
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE reason = 'fut_margin_fallback'").get()!.n).toBe(0);
+    await a.worker.stop(1000);
+  });
+});
