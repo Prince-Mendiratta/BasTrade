@@ -235,3 +235,17 @@ describe("F3 paper — DAY lapse of NFO orders at the F&O close (NRML protection
     expect(open.sort()).toEqual(["NIFTY1!", "RELIANCE"]);
   });
 });
+
+describe("F3 review LOW-8 — paper marketable fills take the symbol's paper slippage (in ticks)", () => {
+  it("paperSlippageTicks 3 → a marketable NIFTY BUY fills at LTP + 3 × ₹0.10 (capped by its limit)", async () => {
+    const db2 = openDb(":memory:");
+    const t2 = new Ticks();
+    const p2 = new PaperBroker({ db: db2, ltpSource: t2, slippageTicksFor: (s) => (s === "NIFTY1!" ? 3 : 1), tickSizeFor: () => 0.05, now: () => clock, contractFacts: (k) => nfoResolver().byKey(k) });
+    const ups: OrderUpdate[] = [];
+    p2.onOrderUpdate((u) => void ups.push(u));
+    t2.px.set(K, 25_700);
+    await p2.placeOrder({ ...P.entry({ ...req, qty: 65, positionSide: "LONG", quote: () => 25_700 }), instrument: ref() });
+    await t2.emit(K, 25_700);
+    expect(ups[0]!.avgPrice).toBeCloseTo(25_700.3, 9);
+  });
+});

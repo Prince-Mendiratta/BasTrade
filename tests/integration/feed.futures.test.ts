@@ -88,3 +88,14 @@ describe("F3 feed — held futures contracts", () => {
     expect(fm.ltpFeed()!.getLtp("NFO:58875")).toBe(25_590);
   });
 });
+
+describe("F3 review LOW-10 — feed-plan problems are logged, one P2 each", () => {
+  it("an unresolvable FUT symbol is reported once (P2 feed_subscription_problem), not on every 5 s poll", () => {
+    const db = openDb(":memory:");
+    const futures = [{ symbol: "X1!", underlying: "NOPE", bandRef: "traded" as const }];
+    for (let i = 0; i < 3; i++) feedSubscriptions(db, resolver, new Date("2026-12-01T05:00:00Z"), { futures });
+    const rows = db.query<{ reason: string; payload: string }, []>("SELECT reason, payload FROM audit_log WHERE reason LIKE 'alert:P2:feed_subscription_problem%'").all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.payload).toMatch(/NOPE/);
+  });
+});
