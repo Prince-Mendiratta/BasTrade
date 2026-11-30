@@ -64,9 +64,11 @@ describe("B1 — futures settings are stored, NULL = not configured", () => {
   it("the morning futures margin budget lives on today's day_state", () => {
     const d = db();
     dayStateRepo.ensureToday(d, "2026-12-01");
-    expect(dayStateRepo.get(d, "2026-12-01")!.futMarginBudget).toBeNull();
-    dayStateRepo.update(d, "2026-12-01", { futMarginBudget: 500_000 });
-    expect(dayStateRepo.get(d, "2026-12-01")!.futMarginBudget).toBe(500_000);
+    expect(dayStateRepo.futMarginBudget(d, "2026-12-01")).toBeNull();
+    dayStateRepo.setFutMarginBudget(d, "2026-12-01", 500_000);
+    expect(dayStateRepo.futMarginBudget(d, "2026-12-01")).toBe(500_000);
+    expect(dayStateRepo.futMarginBudget(d, "2026-12-02")).toBeNull(); // re-confirmed each morning
+    expect("futMarginBudget" in dayStateRepo.get(d, "2026-12-01")!).toBe(false); // DayState unchanged
   });
 });
 
@@ -162,10 +164,11 @@ describe("B1 — the API validates and stores futures config", () => {
   it("POST /api/capital confirms the futures margin budget with the capital (optional; positive)", async () => {
     const { d, a, call } = await app();
     expect((await call("/api/capital", "POST", { amount: 1_000_000, futMarginBudget: 400_000 })).status).toBe(200);
-    expect(dayStateRepo.get(d, "2026-12-01")).toMatchObject({ capitalConfirmed: true, futMarginBudget: 400_000 });
+    expect(dayStateRepo.get(d, "2026-12-01")).toMatchObject({ capitalConfirmed: true });
+    expect(dayStateRepo.futMarginBudget(d, "2026-12-01")).toBe(400_000);
     expect((await call("/api/capital", "POST", { amount: 1_000_000, futMarginBudget: -1 })).status).toBe(400);
     expect((await call("/api/capital", "POST", { amount: 1_000_000 })).status).toBe(200);
-    expect(dayStateRepo.get(d, "2026-12-01")!.futMarginBudget).toBe(400_000); // omitted → unchanged
+    expect(dayStateRepo.futMarginBudget(d, "2026-12-01")).toBe(400_000); // omitted → unchanged
     await a.worker.stop(1000);
   });
 });
