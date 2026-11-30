@@ -7,7 +7,8 @@
 //       'processing' on an entry R1 has not resolved yet; ≤ 1 position per alert (checkInbox).
 //       R3a review: 'failed' positions (never at the broker) are not counted, except that an alert
 //       may have at most 1 + auth_requeued of them.
-//   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live cost
+//   I4  today's realized P&L = Σ today's closed live P&L; deployed capital = Σ open live EQUITY cost
+//       (F4: a futures row holds its MARGIN — capital_charge, derived from the rows — not a notional)
 //   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
 //   I6  every stop-loss exit has its lockout row
 //   I7  (R1 review 2) no working exit-side order can close more than its position still holds
@@ -32,6 +33,7 @@ interface Row {
   closed_at: string | null;
   inst_exchange: string | null;
   inst_token: string | null;
+  inst_kind: string | null;
 }
 
 /**
@@ -87,7 +89,7 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     .filter((r) => r.status === "closed" && r.pnl !== null && (r.closed_at ?? "").startsWith(today))
     .reduce((s, r) => s + r.pnl!, 0);
   if (Math.abs((day?.realizedPnl ?? 0) - realized) > 1e-6) v.push(`I4: realized ${day?.realizedPnl} vs Σ closed ${realized}`);
-  const deployed = open.reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0); // entry × filled
+  const deployed = open.filter((r) => r.inst_kind !== "FUT").reduce((s, r) => s + r.qty * (r.entry_price ?? 0), 0); // entry × filled
   if (Math.abs((day?.deployedCapital ?? 0) - deployed) > 1e-6) v.push(`I4: deployed ${day?.deployedCapital} vs Σ open ${deployed}`);
 
   // I5

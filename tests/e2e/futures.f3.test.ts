@@ -327,9 +327,9 @@ describe("F3 e2e — LIVE lane against the mock SmartAPI", () => {
     expect(inv()).toEqual([]);
   });
 
-  it("points-mode exits are refused before anything is written or sent (F4 L3 places them from intent.exit)", async () => {
-    const intent: OrderIntent = { ...alert({ lots: 1 }), exit: { mode: "points", sl: 100, target: 200 } };
-    expect(() => mgr.reserveEntry(intent)).toThrow(/points/);
+  it("F4: points-mode exits are placed (tests/integration/futOrderManager.test.ts); an UNKNOWN exit mode is still refused before anything is written or sent", async () => {
+    const intent = { ...alert({ lots: 1 }), exit: { mode: "ticks", sl: 100, target: 200 } } as unknown as OrderIntent;
+    expect(() => mgr.reserveEntry(intent)).toThrow(/exit mode/);
     expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM positions").get()!.n).toBe(0);
     expect(placeBodies()).toHaveLength(0);
   });
