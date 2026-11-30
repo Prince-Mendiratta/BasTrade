@@ -4,10 +4,12 @@ import { AlertCircle } from "lucide-react";
 import type { ReportFilters } from "@/server/core-data";
 import { getReportCsv } from "@/server/core-fns";
 import {
+  useFuturesReport,
   useStrategyReport,
   useSystemReport,
   useSymbols,
 } from "@/lib/queries";
+import { FuturesReport } from "@/components/reports/futures-report";
 import { downloadCsv, reportCsvName } from "@/lib/csv-download";
 import { ReportFilterBar } from "@/components/reports/report-filter-bar";
 import { StrategyTable } from "@/components/reports/strategy-table";
@@ -74,6 +76,7 @@ function ReportsPage() {
         <TabsList>
           <TabsTrigger value="strategy">Strategy</TabsTrigger>
           <TabsTrigger value="system">System</TabsTrigger>
+          <TabsTrigger value="futures">Futures</TabsTrigger>
         </TabsList>
 
         <TabsContent value="strategy" className="flex flex-col gap-6">
@@ -107,7 +110,18 @@ function ReportsPage() {
             <TableSkeleton rows={5} />
           )}
         </TabsContent>
+        <TabsContent value="futures">
+          <FuturesTab filters={filters} />
+        </TabsContent>
       </Tabs>
     </div>
   );
+}
+
+/** Mounted only when the Futures tab is open, so the query runs only then. */
+function FuturesTab({ filters }: { filters: ReportFilters }) {
+  const futures = useFuturesReport(filters);
+  if (futures.isError) return <ScreenError error={futures.error} onRetry={() => futures.refetch()} />;
+  if (!futures.data) return <TableSkeleton rows={4} />;
+  return <FuturesReport report={futures.data} />;
 }
