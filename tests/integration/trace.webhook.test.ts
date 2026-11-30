@@ -192,7 +192,10 @@ describe("trace — one alert end to end", () => {
     const flowAudits = auditRepo.getAll(db);
     expect(flowAudits.length).toBeGreaterThanOrEqual(3);
     expect(flowAudits.every((a) => a.trace_id === traceId)).toBe(true);
-    const logged = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    // F3 review round 3 — the test swaps the GLOBAL logger, so a stray async line from another test
+    // file's leftover timer (it carries no traceId) can land here. Check the flow's OWN lines: every
+    // line that carries a traceId carries THIS one, and the flow did log.
+    const logged = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.traceId !== undefined);
     expect(logged.length).toBeGreaterThan(0);
     expect(logged.every((l) => l.traceId === traceId)).toBe(true);
   });
