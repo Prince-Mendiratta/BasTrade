@@ -1861,6 +1861,45 @@ function toOrderIntentRecord(r: OrderIntentRow): OrderIntentRecord {
   };
 }
 
+/** F3 review HIGH-2 — a position's stop gap-through watch state. */
+export interface StopGapState {
+  seenAt: string | null;
+  reprices: number;
+  state: "flattening" | "done" | null;
+}
+
+/** F3 review HIGH-2 / HIGH-3 — the exit watchdog's persisted state (positions + orders columns). */
+export const exitWatchRepo = {
+  gap(db: Database, positionId: number): StopGapState {
+    const r = db
+      .query<{ s: string | null; n: number | null; st: string | null }, [number]>("SELECT stop_gap_seen_at AS s, stop_reprices AS n, stop_gap_state AS st FROM positions WHERE id = ?")
+      .get(positionId);
+    return { seenAt: r?.s ?? null, reprices: r?.n ?? 0, state: r?.st === "flattening" || r?.st === "done" ? r.st : null };
+  },
+  setGapSeen(db: Database, positionId: number, at: Date | null): void {
+    db.query("UPDATE positions SET stop_gap_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, positionId);
+  },
+  bumpStopReprices(db: Database, positionId: number, at: Date): number {
+    db.query("UPDATE positions SET stop_reprices = stop_reprices + 1, stop_gap_seen_at = ? WHERE id = ?").run(at.toISOString(), positionId);
+    return exitWatchRepo.gap(db, positionId).reprices;
+  },
+  setGapState(db: Database, positionId: number, state: "flattening" | "done" | null): void {
+    db.query("UPDATE positions SET stop_gap_state = ? WHERE id = ?").run(state, positionId);
+  },
+  reprice(db: Database, intentId: number): { reprices: number; repricedAt: string | null } {
+    const r = db.query<{ n: number | null; at: string | null }, [number]>("SELECT reprices AS n, repriced_at AS at FROM orders WHERE id = ?").get(intentId);
+    return { reprices: r?.n ?? 0, repricedAt: r?.at ?? null };
+  },
+  markRepriced(db: Database, intentId: number, limitPrice: number | null, at: Date): void {
+    db.query("UPDATE orders SET reprices = reprices + 1, repriced_at = ?, limit_price = COALESCE(?, limit_price), updated_at = ? WHERE id = ?").run(
+      at.toISOString(),
+      limitPrice,
+      at.toISOString(),
+      intentId,
+    );
+  },
+};
+
 export const ordersRepo = {
   /** Commit an intent (state 'intent') BEFORE the broker call. Returns the row id. */
   insertIntent(db: Database, p: InsertOrderIntentInput): number {

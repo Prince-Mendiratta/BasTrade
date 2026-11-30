@@ -44,6 +44,7 @@ import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRe
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
 import { istDate as istDateOf, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 
 export interface WireConfig {
@@ -201,6 +202,8 @@ export interface WiredApp {
    * on every supervisor-loop tick (boot = the catch-up), replacing PaperBroker.runEodSquareOff.
    */
   squareOff: SquareOffWatchdog;
+  /** F3 review — the exit watchdog (stop gap-through, exit reprice, FUT entry TTL); run by supervisorTick. */
+  exitWatchdog: ExitWatchdog;
   squareOffOnce: () => Promise<SquareOffReport>;
   /**
    * R3b review H2 — ONE supervisor-loop tick: the supervisor pass, then the square-off — which runs
@@ -541,6 +544,23 @@ export function wireApp(cfg: WireConfig): WiredApp {
 
   // ── Wave 2 R3b — the end-of-day square-off watchdog (both lanes, the app's order manager so
   //    it shares the per-position locks). Live orders need TODAY's Angel session.
+  // F3 review HIGH-2 / HIGH-3 / MEDIUM-6 — the exit watchdog (stop gap-through, exit reprice, FUT entry
+  // TTL), both lanes, on every supervisor tick after the square-off. The live lane needs a session.
+  const exitWatchdog = new ExitWatchdog({
+    db,
+    orderManager: coreApp.orderManager,
+    now,
+    liveReady: () => sessionManager.isUsable(),
+    alert: (a) => {
+      log.warn("exit_watchdog_alert", { level: a.level, code: a.code, ...a.payload });
+      try {
+        auditRepo.append(db, "error", JSON.stringify(a.payload), a.level, `alert:${a.level}:${a.code}`);
+      } catch {
+        /* the log line stands */
+      }
+    },
+  });
+
   const squareOff = new SquareOffWatchdog({
     db,
     orderManager: coreApp.orderManager,
@@ -619,6 +639,12 @@ export function wireApp(cfg: WireConfig): WiredApp {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
         getLogger().error("squareoff_error", { message: e instanceof Error ? e.message : String(e) });
       }
+      try {
+        await exitWatchdog.tick();
+      } catch (e) {
+        if (e instanceof Error && e.name === "SimulatedCrash") throw e;
+        getLogger().error("exit_watchdog_error", { message: e instanceof Error ? e.message : String(e) });
+      }
       if (failure !== null) throw failure;
       return outcome;
     },
@@ -629,6 +655,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       reconnectHandler = fn;
     },
     squareOff,
+    exitWatchdog,
     squareOffOnce: () => squareOff.tick(),
     shutdownLtpFeeds: () => feedManager.stopLtp(),
     sessionManager,

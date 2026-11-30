@@ -123,7 +123,12 @@ CREATE TABLE IF NOT EXISTS positions (
   -- 'squaring' (written BEFORE its legs are cancelled: the supervisor must not re-arm them) |
   -- 'gave_up' (the attempts ran out: protection re-armed, P1) | 'done'. eod_attempts counts rounds.
   eod_state          TEXT,
-  eod_attempts       INTEGER NOT NULL DEFAULT 0
+  eod_attempts       INTEGER NOT NULL DEFAULT 0,
+  -- F3 review HIGH-2: the stop gap-through watch — since when the LTP has been beyond the SL-L's
+  -- trigger, how often its limit was repriced, and 'flattening' once it was cancelled for a flatten.
+  stop_gap_seen_at   TEXT,
+  stop_reprices      INTEGER NOT NULL DEFAULT 0,
+  stop_gap_state     TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -292,7 +297,10 @@ CREATE TABLE IF NOT EXISTS orders (
   avg_price          REAL,
   trace_id           TEXT,
   created_at         TEXT    NOT NULL,
-  updated_at         TEXT    NOT NULL
+  updated_at         TEXT    NOT NULL,
+  -- F3 review HIGH-3: how often this working exit LIMIT (Q / F) was repriced, and when last.
+  reprices           INTEGER NOT NULL DEFAULT 0,
+  repriced_at        TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ordertag ON orders(ordertag);
 -- NOT unique on purpose: a constraint failure inside the commit that records an ACK would abort
