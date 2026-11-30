@@ -23,7 +23,7 @@ import type { FillModel } from "./matching.ts";
 import type { ScripMasterRow } from "../broker/instruments.ts";
 import type { Settings, SymbolConfig } from "../engine/types.ts";
 import { openDb } from "../store/db.ts";
-import { settingsRepo, symbolsRepo } from "../store/repositories.ts";
+import { futuresSettingsRepo, settingsRepo, symbolsRepo, type FuturesSettingsUpdate } from "../store/repositories.ts";
 import { runEmulator, type EmulatorOptions, type SendResult } from "../../scripts/tv-emulate.ts";
 
 export interface SimSymbol {
@@ -34,6 +34,22 @@ export interface SimSymbol {
   tick?: number;
   path?: readonly Waypoint[];
   config?: Partial<SymbolConfig>;
+  /**
+   * Wave 2 F4 — an NFO index future. `symbol` is then the contract's TRADINGSYMBOL (the sim's price
+   * key, e.g. "NIFTY29DEC26FUT"); the trader's symbol config is seeded under `alertSymbol` (e.g.
+   * "NIFTY1!") — plus any `alsoAlertAs` configs on the same contract.
+   */
+  nfo?: {
+    underlying: string;
+    /** Scrip-master expiry "DDMMMYYYY". */
+    expiry: string;
+    lotSize: number;
+    freezeQty: number;
+    alertSymbol: string;
+    alsoAlertAs?: string[];
+    /** angel-sim's margin/v1/batch answer, ₹ per unit. */
+    marginPerUnit: number;
+  };
 }
 
 export interface WorldOptions {
@@ -56,6 +72,8 @@ export interface WorldOptions {
   keepDir?: boolean;
   /** Wall ms from now until the sim clock's epoch (time to set up). Default 300. */
   epochDelayMs?: number;
+  /** Wave 2 F4 — the stored futures settings to seed (futuresSettingsRepo). */
+  futuresSettings?: FuturesSettingsUpdate;
 }
 
 export interface AlertOptions {
@@ -113,6 +131,8 @@ export class SimWorld {
   private cookie: string | null = null;
   readonly alerts: AlertResult[] = [];
   readonly rows: ScripMasterRow[];
+  /** F4 — alert symbol → the sim's price key (an NFO alias "NIFTY1!" → "NIFTY29DEC26FUT"). */
+  readonly priceKeys = new Map<string, string>();
 
   constructor(readonly opts: WorldOptions) {
     this.dir = mkdtempSync(join(tmpdir(), "bastrade-sim-"));
@@ -123,17 +143,33 @@ export class SimWorld {
     const scripted: Record<string, { tick: number; points: readonly Waypoint[] }> = {};
     for (const s of opts.symbols) scripted[s.symbol] = { tick: s.tick ?? 0.05, points: s.path ?? [["09:00:00", s.price]] };
     this.paths = new ScriptedPaths(scripted, opts.date);
-    this.rows = opts.symbols.map((s) => ({
-      token: s.token,
-      symbol: `${s.symbol}-EQ`,
-      name: s.symbol,
-      exch_seg: "NSE",
-      tick_size: String(Math.round((s.tick ?? 0.05) * 100 * 1e6) / 1e6),
-      lotsize: "1",
-      instrumenttype: "",
-      expiry: "",
-      strike: "-1.000000",
-    }));
+    this.rows = opts.symbols.map((s) =>
+      s.nfo
+        ? {
+            token: s.token,
+            symbol: s.symbol,
+            name: s.nfo.underlying,
+            exch_seg: "NFO",
+            tick_size: String(Math.round((s.tick ?? 0.05) * 100 * 1e6) / 1e6),
+            lotsize: String(s.nfo.lotSize),
+            instrumenttype: "FUTIDX",
+            expiry: s.nfo.expiry,
+            strike: "-1.000000",
+            freeze_qty: String(s.nfo.freezeQty),
+          }
+        : {
+            token: s.token,
+            symbol: `${s.symbol}-EQ`,
+            name: s.symbol,
+            exch_seg: "NSE",
+            tick_size: String(Math.round((s.tick ?? 0.05) * 100 * 1e6) / 1e6),
+            lotsize: "1",
+            instrumenttype: "",
+            expiry: "",
+            strike: "-1.000000",
+          },
+    );
+    for (const s of opts.symbols) if (s.nfo) for (const a of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) this.priceKeys.set(a, s.symbol);
     const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
     this.sim = new AngelSim({
       clock: this.clock,
@@ -169,7 +205,32 @@ export class SimWorld {
     const db = openDb(this.dbPath);
     settingsRepo.ensureDefault(db);
     settingsRepo.update(db, { ...this.opts.settings, webhookSecret: this.secret });
+    if (this.opts.futuresSettings) futuresSettingsRepo.update(db, this.opts.futuresSettings);
     for (const s of this.opts.symbols) {
+      if (s.nfo) {
+        this.sim.marginPerUnit.set(s.token, s.nfo.marginPerUnit);
+        for (const alertSymbol of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) {
+          symbolsRepo.upsert(db, {
+            symbol: alertSymbol,
+            enabled: true,
+            product: "MIS",
+            qty: 0,
+            slPct: 1,
+            targetPct: 2,
+            bandLowerPct: 1,
+            bandUpperPct: 1,
+            paperMode: false,
+            allowLong: true,
+            allowShort: true,
+            kind: "FUT",
+            underlying: s.nfo.underlying,
+            lots: 1,
+            bandRef: "traded",
+            ...(s.config ?? {}),
+          });
+        }
+        continue;
+      }
       symbolsRepo.upsert(db, {
         symbol: s.symbol,
         enabled: true,
@@ -243,8 +304,9 @@ export class SimWorld {
     return res;
   }
 
-  async confirmCapital(amount: number): Promise<void> {
-    const r = await this.api("/api/capital", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ amount }) });
+  async confirmCapital(amount: number, futMarginBudget?: number): Promise<void> {
+    const body = futMarginBudget !== undefined ? { amount, futMarginBudget } : { amount };
+    const r = await this.api("/api/capital", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     if (r.status !== 200) throw new Error(`capital confirm failed: HTTP ${r.status} ${await r.text()}`);
   }
 
@@ -258,7 +320,7 @@ export class SimWorld {
 
   async alert(label: string, o: AlertOptions): Promise<AlertResult> {
     const now = this.now();
-    const price = o.price ?? this.sim.ltp(o.symbol) ?? 0;
+    const price = o.price ?? this.sim.ltp(this.priceKeys.get(o.symbol) ?? o.symbol) ?? 0;
     const bar = o.barTime ?? new Date(Math.floor(now / 60_000) * 60_000);
     const opts: EmulatorOptions = {
       mode: o.mode ?? "one",

@@ -16,13 +16,16 @@
 // instance, DB, cache or port is a production one (src/sim/guard.ts). Exit: 0 pass · 1 fail · 2 usage.
 
 import { writeFileSync } from "node:fs";
-import { runGoldenDay, formatReport, type RunOptions } from "../src/sim/runner.ts";
-import { goldenScenarios } from "../src/sim/golden.ts";
+import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type SimDay } from "../src/sim/runner.ts";
+import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
+
+/** Wave 2 F4 — the simulated days (`--day`): the T1 equity golden day (default) and the futures day. */
+const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTURES_DAY };
 
 class UsageError extends Error {}
 
-export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string } {
-  const o: RunOptions & { report?: string } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" };
+export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string; list?: boolean } {
+  const o: RunOptions & { report?: string; list?: boolean } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" };
   const val = (i: number, f: string): string => {
     const v = argv[i + 1];
     if (v === undefined || v.startsWith("--")) throw new UsageError(`${f} needs a value`);
@@ -45,10 +48,13 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
       case "--seed":
         o.seed = Math.trunc(num(val(i++, a), a, 0));
         break;
-      case "--only": {
+      case "--only":
         o.only = val(i++, a).split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-        const known = new Set(goldenScenarios().map((s) => s.id));
-        for (const id of o.only) if (!known.has(id)) throw new UsageError(`unknown scenario ${id} (known: ${[...known].join(", ")})`);
+        break;
+      case "--day": {
+        const d = DAYS[val(i++, a)];
+        if (!d) throw new UsageError(`--day must be one of ${Object.keys(DAYS).join(", ")}`);
+        o.day = d;
         break;
       }
       case "--flat":
@@ -71,12 +77,16 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
         o.report = val(i++, a);
         break;
       case "--list":
-        for (const s of goldenScenarios()) console.log(`${s.id}  [golden ${s.golden}]  ${s.title}`);
-        process.exit(0);
+        o.list = true;
         break;
       default:
         throw new UsageError(`unknown flag ${a}`);
     }
+  }
+  // --only is checked against the chosen day's scenarios (after every flag, so --day may come later).
+  if (o.only) {
+    const known = new Set((o.day ?? EQUITY_GOLDEN_DAY).scenarios().map((x) => x.id));
+    for (const id of o.only) if (!known.has(id)) throw new UsageError(`unknown scenario ${id} (known: ${[...known].join(", ")})`);
   }
   return o;
 }
@@ -84,8 +94,13 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
 if (import.meta.main) {
   try {
     const o = parseSimRunArgs(process.argv.slice(2));
+    const day = o.day ?? EQUITY_GOLDEN_DAY;
+    if (o.list) {
+      for (const s of day.scenarios()) console.log(`${s.id}  [golden ${s.golden}]  ${s.title}`);
+      process.exit(0);
+    }
     const r = await runGoldenDay(o);
-    console.log(formatReport({ ...r, config: { ...r.config, keepDir: o.keepDir === true } }));
+    console.log(formatReport({ ...r, config: { ...r.config, keepDir: o.keepDir === true } }, day.scenarios()));
     if (o.report) writeFileSync(o.report, JSON.stringify(r, null, 2));
     process.exit(r.ok ? 0 : 1);
   } catch (e) {

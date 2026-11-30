@@ -43,6 +43,8 @@ assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config
 
 const log = getLogger();
 const resolver = new DeferredResolver();
+/** Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX). */
+const TRADED_EXCHANGES = ["NSE", "NFO"] as const;
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];
@@ -204,6 +206,8 @@ await listenFirstBoot({
           await loadInstrumentResolver({
             url: config.angel.instrumentMasterUrl,
             cachePath: config.angel.instrumentMasterCachePath,
+            // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
+            exchanges: TRADED_EXCHANGES,
             onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
             onRows: (rows) => {
               bootScripRows = rows.length;
@@ -224,6 +228,7 @@ await listenFirstBoot({
             scripRefresher = new ScripMasterRefresher({
               url: config.angel.instrumentMasterUrl,
               cachePath: config.angel.instrumentMasterCachePath,
+              exchanges: TRADED_EXCHANGES,
               refreshAt: config.r3a.scripRefreshAt,
               isTradingDay: wired.isTradingDay,
               // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.

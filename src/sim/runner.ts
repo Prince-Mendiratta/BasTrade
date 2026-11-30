@@ -7,6 +7,37 @@
 import { readFileSync, existsSync } from "node:fs";
 import { SimWorld, IST_DATE } from "./world.ts";
 import { goldenScenarios, resetShared, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type Scenario, type ScenarioCtx } from "./golden.ts";
+import type { Settings } from "../engine/types.ts";
+import type { FuturesSettingsUpdate } from "../store/repositories.ts";
+
+/**
+ * Wave 2 F4 — one simulated trading day: its date, seeded settings, the morning's capital (and the
+ * futures margin budget) and its scenarios. The equity golden day (T1) is the default; the futures
+ * day is src/sim/goldenFutures.ts (`sim-run --day futures`).
+ */
+export interface SimDay {
+  name: string;
+  date: string;
+  settings: Partial<Settings>;
+  capital: number;
+  /** The futures margin budget confirmed with the capital (₹). */
+  futMarginBudget?: number;
+  /** The stored futures settings to seed. */
+  futuresSettings?: FuturesSettingsUpdate;
+  scenarios: () => Scenario[];
+  /** Default 15:05:00. */
+  endAt?: string;
+  reset?: () => void;
+}
+
+export const EQUITY_GOLDEN_DAY: SimDay = {
+  name: "equity",
+  date: GOLDEN_DATE,
+  settings: GOLDEN_SETTINGS,
+  capital: GOLDEN_CAPITAL,
+  scenarios: goldenScenarios,
+  reset: resetShared,
+};
 import { checkInbox, checkInvariants } from "./invariants.ts";
 import type { FillModel } from "./matching.ts";
 import { percentileSorted } from "../util/percentile.ts";
@@ -25,6 +56,8 @@ export interface RunOptions {
   /** Extra core env (e.g. ANGEL_USE_ORDER_POLLER=1). */
   coreEnv?: Record<string, string>;
   log?: (line: string) => void;
+  /** Wave 2 F4 — which day to run. Default the equity golden day. */
+  day?: SimDay;
 }
 
 export interface Check {
@@ -136,19 +169,21 @@ function stats(stage: string, xs: number[]): StageStats {
 export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const log = o.log ?? ((l: string) => console.log(l));
   const wall0 = performance.now();
-  resetShared();
-  const all = goldenScenarios();
+  const day = o.day ?? EQUITY_GOLDEN_DAY;
+  day.reset?.();
+  const all = day.scenarios();
   const scenarios = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
   const focus = [["09:14", "09:16"] as [string, string], ...scenarios.flatMap((s) => s.focus)];
   const w = new SimWorld({
-    date: GOLDEN_DATE,
+    date: day.date,
     start: "08:40",
     speed: o.speed,
     warpSpeed: o.warpSpeed,
     focus,
     seed: o.seed,
     symbols: all.flatMap((s) => s.symbols), // every symbol exists, even when a subset runs
-    settings: GOLDEN_SETTINGS,
+    settings: day.settings,
+    ...(day.futuresSettings ? { futuresSettings: day.futuresSettings } : {}),
     ...(o.fill ? { fill: o.fill } : {}),
     orderUpdateShape: o.orderUpdateShape,
     ...(o.coreEnv ? { coreEnv: o.coreEnv } : {}),
@@ -157,7 +192,8 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const results: ScenarioResult[] = [];
   const morning: Check[] = [];
   const config = {
-    date: GOLDEN_DATE,
+    day: day.name,
+    date: day.date,
     clock: w.clock.spec,
     speed: o.speed,
     warpSpeed: o.warpSpeed,
@@ -166,11 +202,12 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     orderUpdateShape: o.orderUpdateShape,
     exchangeLatencyMs: w.sim.opts.exchangeLatencyMs,
     priceSource: "scripted golden paths",
-    settings: GOLDEN_SETTINGS,
+    settings: day.settings,
+    ...(day.futuresSettings ? { futuresSettings: day.futuresSettings, futMarginBudget: day.futMarginBudget ?? null } : {}),
     // The sim-scaled REST timeouts in WALL ms at the fastest speed (N1: a sim timeout is STRICTER in wall time).
     minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed), read: REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) },
     timerResolutionSimMs: { focus: o.speed, warp: o.warpSpeed },
-    capitalConfirmed: GOLDEN_CAPITAL,
+    capitalConfirmed: day.capital,
     coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
     scenarios: scenarios.map((s) => s.id),
   };
@@ -184,7 +221,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const crashes: string[] = [];
   let latencies: RunReport["latencies"] = { note: "", stages: [], webhookClientMs: stats("webhook (client, wall)", []) };
   try {
-    log(`[sim-run] booting angel-sim + the core in ${w.dir} (sim ${GOLDEN_DATE} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
+    log(`[sim-run] booting angel-sim + the core in ${w.dir} (${day.name} day, sim ${day.date} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
     await w.boot();
     log(`[sim-run] core ready at ${w.hhmmss()} IST (wall +${((performance.now() - wall0) / 1000).toFixed(1)} s)`);
 
@@ -192,8 +229,11 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     await w.sleepUntil("09:00:00");
     morning.push({ label: "auto-mint at 08:45 minted today's session", ok: w.sim.logins === 1, detail: { logins: w.sim.logins } });
     await w.sleepUntil("09:05:00");
-    await w.confirmCapital(GOLDEN_CAPITAL);
-    morning.push({ label: "capital confirmed (₹5 L) at 09:05", ok: true });
+    await w.confirmCapital(day.capital, day.futMarginBudget);
+    morning.push({
+      label: day === EQUITY_GOLDEN_DAY ? "capital confirmed (₹5 L) at 09:05" : `capital confirmed (₹${day.capital.toLocaleString("en-IN")}${day.futMarginBudget !== undefined ? `, futures margin budget ₹${day.futMarginBudget.toLocaleString("en-IN")}` : ""}) at 09:05`,
+      ok: true,
+    });
     log(`[sim-run] ${w.hhmmss()} session minted, capital confirmed; ${scenarios.length} scenarios armed`);
 
     // ── the scenarios, concurrently, each on its own script ──
@@ -223,7 +263,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       }),
     );
 
-    await w.sleepUntil(o.endAt ?? END);
+    await w.sleepUntil(o.endAt ?? day.endAt ?? END);
     log(`[sim-run] ${w.hhmmss()} end of day: checking invariants`);
     const today = IST_DATE(w.now());
     invariants = w.readDb((db) => [...checkInvariants(db, w.sim, today), ...checkInbox(db, new Date(w.now()), 60)]);

@@ -76,19 +76,19 @@ export const GOLDEN_CAPITAL = 500_000;
 
 const dec = (a: AlertResult): string => `${a.decision?.decision ?? "?"}${a.decision?.reason ? ` ${a.decision.reason}` : ""}`;
 
-async function decided(ctx: ScenarioCtx, a: AlertResult, want: "PLACE" | "SKIP", reason?: string, waitSim = 90_000): Promise<void> {
+export async function decided(ctx: ScenarioCtx, a: AlertResult, want: "PLACE" | "SKIP", reason?: string, waitSim = 90_000): Promise<void> {
   await ctx.w.decision(a, ctx.w.now() + waitSim);
   const ok = a.decision?.decision === want && (reason === undefined || a.decision?.reason === reason) && a.decision?.state !== "failed";
   ctx.expect(`${a.label}: ${want}${reason ? ` ${reason}` : ""}`, ok, `got ${dec(a)} (state ${a.decision?.state ?? "?"})`);
 }
 
-async function closedWith(ctx: ScenarioCtx, a: AlertResult, reason: string): Promise<Record<string, unknown> | null> {
+export async function closedWith(ctx: ScenarioCtx, a: AlertResult, reason: string): Promise<Record<string, unknown> | null> {
   const p = await ctx.w.position(a);
   ctx.expect(`${a.label}: position closed ${reason}`, p?.status === "closed" && p?.exit_reason === reason, p ? `status ${String(p.status)} exit ${String(p.exit_reason)}` : "no position on the trace");
   return p;
 }
 
-async function openProtected(ctx: ScenarioCtx, a: AlertResult, waitSim = 30_000): Promise<Record<string, unknown> | null> {
+export async function openProtected(ctx: ScenarioCtx, a: AlertResult, waitSim = 30_000): Promise<Record<string, unknown> | null> {
   // The fill reaches the core by push (ms) or by the REST poller (seconds): wait a bounded while.
   const until = ctx.w.now() + waitSim;
   const working = (p: Record<string, unknown> | null) => (p?.sl_order_id ? ctx.w.sim.orders.find((o) => o.orderid === p.sl_order_id) : undefined);
@@ -102,7 +102,7 @@ async function openProtected(ctx: ScenarioCtx, a: AlertResult, waitSim = 30_000)
   return p;
 }
 
-const lockedOut = (w: SimWorld, symbol: string): boolean => w.readDb((db) => lockoutRepo.listSymbols(db, IST_DATE(w.now())).includes(symbol));
+export const lockedOut = (w: SimWorld, symbol: string): boolean => w.readDb((db) => lockoutRepo.listSymbols(db, IST_DATE(w.now())).includes(symbol));
 
 /** The core runs the REST order poller instead of the order-update socket (sim-run --poller). */
 const usesPoller = (w: SimWorld): boolean => w.opts.coreEnv?.ANGEL_USE_ORDER_POLLER === "1";
