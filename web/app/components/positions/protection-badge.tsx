@@ -26,11 +26,14 @@ export function ProtectionBadge({ protection, id }: { protection: CoreProtection
   const detail =
     protection.state === "gap_repricing" && protection.stopReprices > 0
       ? `${info.help} Moved ${protection.stopReprices} time${protection.stopReprices === 1 ? "" : "s"} so far.`
-      : why && (protection.state === "act_by_hand" || protection.state === "exit_in_flight")
-        ? `${why} ${info.help}`
-        : info.help;
+      : protection.state === "act_by_hand"
+        ? // The page banner carries what to do; the row says why.
+          (why ?? info.help)
+        : why && protection.state === "exit_in_flight"
+          ? why
+          : info.help;
   return (
-    <div className="flex max-w-56 flex-col gap-1">
+    <div className="flex max-w-52 flex-col gap-1">
       <Badge
         variant="outline"
         aria-describedby={id ? `${id}-why` : undefined}

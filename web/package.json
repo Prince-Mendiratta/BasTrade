@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test && playwright test -c playwright.futures.config.ts",
+    "test:e2e:mock": "playwright test",
+    "test:e2e:futures": "playwright test -c playwright.futures.config.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5",

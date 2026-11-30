@@ -268,7 +268,7 @@ export function SymbolEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={cn(fut && "sm:max-w-4xl")}>
+      <DialogContent className={cn(fut && "sm:max-w-5xl")}>
         <DialogHeader>
           <DialogTitle>
             {title}{" "}
@@ -286,7 +286,7 @@ export function SymbolEditDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit} noValidate className="max-h-[70vh] overflow-y-auto pr-1">
-          <div className={cn("grid gap-8", fut && "md:grid-cols-[minmax(0,1fr)_minmax(0,22rem)]")}>
+          <div className={cn("grid gap-8", fut && "md:grid-cols-[minmax(0,1fr)_minmax(0,25rem)]")}>
             <FieldGroup>
               {creating ? (
                 <>

@@ -28,9 +28,9 @@ export interface FuturesHintsProps {
 function Row({ label, value, sub, strong }: { label: string; value: string; sub?: string; strong?: boolean }) {
   return (
     <div className="flex items-baseline justify-between gap-3 py-1.5">
-      <dt className="text-sm text-muted-foreground">{label}</dt>
+      <dt className="shrink-0 text-sm text-muted-foreground">{label}</dt>
       <dd className={cn("text-right tabular-nums", strong ? "text-base font-semibold" : "text-sm font-medium")}>
-        {value}
+        <span className="block">{value}</span>
         {sub ? <span className="block text-xs font-normal text-muted-foreground">{sub}</span> : null}
       </dd>
     </div>

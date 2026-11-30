@@ -22,16 +22,13 @@ function HomePage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <HomeDashboard
-        status={status.data}
-        // The global mode lives on settings; default to PAPER (the fail-safe) until
-        // settings resolve so we never flash a misleading "LIVE" banner.
-        globalPaperMode={settings.data?.globalPaperMode ?? true}
-      />
-      <div className="mx-auto w-full max-w-6xl">
-        <HealthPanel health={health.data} error={health.isError} />
-      </div>
-    </div>
+    <HomeDashboard
+      status={status.data}
+      // The global mode lives on settings; default to PAPER (the fail-safe) until
+      // settings resolve so we never flash a misleading "LIVE" banner.
+      globalPaperMode={settings.data?.globalPaperMode ?? true}
+    >
+      <HealthPanel health={health.data} error={health.isError} />
+    </HomeDashboard>
   );
 }

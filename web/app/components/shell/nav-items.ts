@@ -6,7 +6,7 @@ import {
   Settings,
   Wrench,
   Timer,
-  CandlestickChart,
+  TrendingUp,
   type LucideIcon,
 } from "lucide-react";
 
@@ -25,7 +25,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { label: "Positions", to: "/positions", icon: Briefcase },
   { label: "Reports", to: "/reports", icon: BarChart3 },
   { label: "Latency", to: "/latency", icon: Timer },
-  { label: "Futures", to: "/futures", icon: CandlestickChart },
+  { label: "Futures", to: "/futures", icon: TrendingUp },
   { label: "Settings", to: "/settings", icon: Settings },
   { label: "Setup", to: "/setup", icon: Wrench },
 ] as const;

@@ -47,6 +47,14 @@ export function sessionView(s: NonNullable<CoreSystemHealth["session"]>): { labe
   };
 }
 
+/** A socket state in plain words. */
+function connText(state: string): string {
+  if (state === "open") return "connected";
+  if (state === "poller") return "checked every few seconds";
+  if (state === "none" || state === "closed") return "not connected";
+  return state;
+}
+
 function ageText(ms: number | null): string {
   if (ms === null) return "no price yet";
   if (ms < 1_000) return "just now";
@@ -97,7 +105,7 @@ export function HealthPanel({ health, error }: { health: CoreSystemHealth | unde
             Live prices
             {feeds ? (
               <span className="text-xs font-normal text-muted-foreground">
-                feed {feeds.ltpState} · order updates {feeds.orderUpdatesState}
+                prices {connText(feeds.ltpState)} · fills {connText(feeds.orderUpdatesState)}
               </span>
             ) : null}
           </h3>
