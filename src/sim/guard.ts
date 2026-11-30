@@ -5,7 +5,9 @@
 // SET (unset means the production default in src/config.ts) and must point at a LOOPBACK host on a
 // port that is not one of the VM's production ports. The instance must be "test" or "dev"
 // (BASTRADE_INSTANCE unset = "prod", fail-safe). The DB, the scrip-master cache, the HTTP port and
-// (when recording) the recordings dir must be explicit and not the production defaults.
+// (when recording) the recordings dir must be explicit and not the production defaults; the port is
+// parsed as config.ts parses it (no alias of 8080 slips through), BIND_HOST must be loopback, and no
+// alerting integration (TELEGRAM_*, HEALTHCHECKS*) may be configured.
 //
 // Used by the core's preload (src/sim/clockPreload.ts — the ONLY place sim time is switched on),
 // by scripts/angel-sim.ts and by scripts/sim-run.ts before anything is started.
@@ -41,6 +43,25 @@ export function simEndpointProblem(raw: string | undefined): string | null {
   return null;
 }
 
+/**
+ * A safe sim port: parsed the way src/config.ts parses PORT (`Number(...)`), so every alias of a
+ * production port ("08080", "0x1F90", "8080.0", " 8080") is caught. An integer 1024–65535 that is not
+ * in PRODUCTION_PORTS, else null.
+ */
+export function parseSafePort(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === "") return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) return null;
+  if (PRODUCTION_PORTS.has(String(n))) return null;
+  return n;
+}
+
+/** BIND_HOST values the sim core may listen on (unset = src/config.ts's 127.0.0.1 default). */
+const LOOPBACK_BIND = new Set(["127.0.0.1", "::1"]);
+
+/** Alerting integrations that must never fire from a practice session (R4: Telegram, Healthchecks.io). */
+const ALERTING_ENV_RE = /^(TELEGRAM_|HEALTHCHECKS)/i;
+
 const isProdDbPath = (p: string): boolean => /(^|[\\/])data[\\/]bastrade\.db$/.test(resolve(p)) || resolve(p) === resolve("./data/bastrade.db");
 
 /** Every reason this environment must not run on simulated time (empty = safe). */
@@ -59,9 +80,15 @@ export function simSafetyViolations(env: Record<string, string | undefined>): st
   const cache = env.ANGEL_INSTRUMENT_MASTER_CACHE_PATH?.trim();
   if (!cache) v.push("ANGEL_INSTRUMENT_MASTER_CACHE_PATH must be set explicitly (the default is the production cache)");
   else if (/(^|[\\/])data[\\/]scripmaster\.json$/.test(resolve(cache))) v.push(`ANGEL_INSTRUMENT_MASTER_CACHE_PATH ${cache} is the production cache`);
-  const port = env.PORT?.trim();
-  if (!port) v.push("PORT must be set explicitly (the default 8080 is the production core)");
-  else if (PRODUCTION_PORTS.has(port)) v.push(`PORT ${port} is a production port`);
+  const port = env.PORT;
+  if (port === undefined || port.trim() === "") v.push("PORT must be set explicitly (the default 8080 is the production core)");
+  else if (parseSafePort(port) === null) v.push(`PORT ${JSON.stringify(port)} must be an integer 1024–65535 that is not a production port (8080 / 80 / 443 / 3000 / 8787, in any spelling)`);
+  if (env.BIND_HOST !== undefined && !LOOPBACK_BIND.has(env.BIND_HOST.trim())) {
+    v.push(`BIND_HOST ${JSON.stringify(env.BIND_HOST)} must be loopback (unset, 127.0.0.1 or ::1)`);
+  }
+  for (const key of Object.keys(env)) {
+    if (ALERTING_ENV_RE.test(key) && env[key] !== undefined) v.push(`${key} is set: alerting integrations must not run in a practice session`);
+  }
   const recording = env.RECORDER_ENABLED === "1" || env.RECORDER_ENABLED?.toLowerCase() === "true";
   if (recording) {
     const dir = env.RECORDER_DIR?.trim();

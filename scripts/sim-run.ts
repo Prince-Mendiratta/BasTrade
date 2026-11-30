@@ -3,7 +3,8 @@
 // against angel-sim, driven by tv-emulate, asserting the golden scenarios through the trace API.
 // Runbook: docs/runbooks/practice-session.md.
 //
-//   bun scripts/sim-run.ts                      # the golden day: 10× in the action, 200× between
+//   bun scripts/sim-run.ts                      # the golden day: 10× in the action, 100× between
+//                                               # (100× keeps the core's 5 s REST read timeout ≥ 50 wall ms)
 //   bun scripts/sim-run.ts --speed 20 --warp 400 --seed 7
 //   bun scripts/sim-run.ts --only S01,S02 --keep           # a subset; keep the temp dir (DB, core.log)
 //   bun scripts/sim-run.ts --flat                           # flat order-update messages, not nested
@@ -21,7 +22,7 @@ import { goldenScenarios } from "../src/sim/golden.ts";
 class UsageError extends Error {}
 
 export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string } {
-  const o: RunOptions & { report?: string } = { speed: 10, warpSpeed: 200, seed: 1, orderUpdateShape: "nested" };
+  const o: RunOptions & { report?: string } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" };
   const val = (i: number, f: string): string => {
     const v = argv[i + 1];
     if (v === undefined || v.startsWith("--")) throw new UsageError(`${f} needs a value`);

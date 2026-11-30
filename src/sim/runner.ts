@@ -6,7 +6,7 @@
 
 import { readFileSync, existsSync } from "node:fs";
 import { SimWorld, IST_DATE } from "./world.ts";
-import { goldenScenarios, resetShared, EXPECTED_P1, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type Scenario, type ScenarioCtx } from "./golden.ts";
+import { goldenScenarios, resetShared, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type Scenario, type ScenarioCtx } from "./golden.ts";
 import { checkInbox, checkInvariants } from "./invariants.ts";
 import type { FillModel } from "./matching.ts";
 import { percentileSorted } from "../util/percentile.ts";
@@ -61,12 +61,33 @@ export interface RunReport {
   coreErrors: Record<string, number>;
   crashes: string[];
   latencies: { note: string; stages: StageStats[]; webhookClientMs: StageStats };
+  p1Verdict: { unexplained: string[]; missingRequired: string[] };
+  warnings: string[];
   counts: { alerts: number; orders: number; trades: number; lostPushes: number; logins: number; coreStarts: number };
   wallMs: number;
   dir: string;
 }
 
 const END = "15:05:00";
+
+/** The REST timeouts the core uses (src/broker/smartApiRest.ts defaults), sim ms. */
+const REST_ORDER_TIMEOUT_MS = 3000;
+const REST_READ_TIMEOUT_MS = 5000;
+/** Below this many WALL ms a sim-scaled REST timeout risks firing on a merely busy machine. */
+export const MIN_WALL_TIMEOUT_MS = 50;
+
+/**
+ * Review — every P1 must be explained by a fault some running scenario injected (its `allowsP1` /
+ * `requiresP1`), and every `requiresP1` kind must have fired. Pure.
+ */
+export function p1Verdict(p1s: Record<string, number>, scenarios: readonly Scenario[]): { unexplained: string[]; missingRequired: string[] } {
+  const allowed = new Set(scenarios.flatMap((s) => [...(s.allowsP1 ?? []), ...(s.requiresP1 ?? [])]));
+  const required = [...new Set(scenarios.flatMap((s) => s.requiresP1 ?? []))];
+  return {
+    unexplained: Object.keys(p1s).filter((k) => !allowed.has(k)).sort(),
+    missingRequired: required.filter((k) => !((p1s[k] ?? 0) > 0)).sort(),
+  };
+}
 
 function stats(stage: string, xs: number[]): StageStats {
   const s = [...xs].sort((a, b) => a - b);
@@ -108,11 +129,18 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     exchangeLatencyMs: w.sim.opts.exchangeLatencyMs,
     priceSource: "scripted golden paths",
     settings: GOLDEN_SETTINGS,
+    // The sim-scaled REST timeouts in WALL ms at the fastest speed (N1: a sim timeout is STRICTER in wall time).
+    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed), read: REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) },
+    timerResolutionSimMs: { focus: o.speed, warp: o.warpSpeed },
     capitalConfirmed: GOLDEN_CAPITAL,
     coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
     scenarios: scenarios.map((s) => s.id),
   };
   let invariants: string[] = [];
+  const warnings: string[] = [];
+  if (REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) < MIN_WALL_TIMEOUT_MS) {
+    warnings.push(`at ${Math.max(o.speed, o.warpSpeed)}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed)).toFixed(1)} ms of wall time: a busy machine can make it fire`);
+  }
   let p1s: Record<string, number> = {};
   const crashes: string[] = [];
   let latencies: RunReport["latencies"] = { note: "", stages: [], webhookClientMs: stats("webhook (client, wall)", []) };
@@ -165,6 +193,8 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       for (const r of db.query<{ reason: string; n: number }, []>("SELECT reason, COUNT(*) AS n FROM audit_log WHERE decision = 'P1' GROUP BY reason ORDER BY reason").all()) out[r.reason] = r.n;
       return out;
     });
+    const eff = w.readDb((db) => db.query<Record<string, unknown>, []>("SELECT max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, last_entry_time, square_off_time, global_paper_mode, kill_switch FROM settings WHERE id = 1").get());
+    (config as Record<string, unknown>).effectiveSettings = eff;
 
     // ── per-stage latencies (trace µs are SIM µs: ÷ the speed at the time = wall) ──
     const tr = await w.api("/api/traces?limit=500");
@@ -214,8 +244,16 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   };
   await w.shutdown();
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
-  const ok = results.every((r) => r.ok) && morning.every((c) => c.ok) && invariants.length === 0 && crashes.length === 0 && results.length === scenarios.length;
-  return { ok, config, scenarios: results, invariants, morning, p1s, coreErrors, crashes, latencies, counts, wallMs: performance.now() - wall0, dir: w.dir };
+  const verdict = p1Verdict(p1s, scenarios);
+  const ok =
+    results.every((r) => r.ok) &&
+    morning.every((c) => c.ok) &&
+    invariants.length === 0 &&
+    crashes.length === 0 &&
+    results.length === scenarios.length &&
+    verdict.unexplained.length === 0 &&
+    verdict.missingRequired.length === 0;
+  return { ok, config, scenarios: results, invariants, morning, p1s, p1Verdict: verdict, warnings, coreErrors, crashes, latencies, counts, wallMs: performance.now() - wall0, dir: w.dir };
 }
 
 /** The human report. */
@@ -225,7 +263,9 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   L.push(`══ BasTrade practice session (angel-sim) — ${r.ok ? "PASS" : "FAIL"} ══`);
   L.push(`config: date ${String(r.config.date)} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`);
   L.push(`fill model: ${JSON.stringify(r.config.fillModel)} · exchange latency ${String(r.config.exchangeLatencyMs)} ms (sim)`);
-  L.push(`settings: ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
+  L.push(`settings (seeded): ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
+  L.push(`settings (in force, from the DB): ${JSON.stringify(r.config.effectiveSettings ?? null)}`);
+  L.push(`timing: REST timeouts at the fastest speed = ${JSON.stringify(r.config.minWallRestTimeoutMs)} wall ms · timer resolution ≈ 1 wall ms = ${JSON.stringify(r.config.timerResolutionSimMs)} sim ms`);
   L.push(`core env (sim): ${JSON.stringify(r.config.coreEnv)}`);
   L.push("");
   for (const c of r.morning) L.push(`  ${c.ok ? "PASS" : "FAIL"}  morning  ${c.label}`);
@@ -250,8 +290,11 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   L.push("");
   const p1 = (keys: [string, number][]) => (keys.length === 0 ? "none" : keys.map(([k, n]) => `${k.replace(/^alert:P1:/, "")} ×${n}`).join(", "));
   const all = Object.entries(r.p1s);
-  L.push(`P1 alerts raised by the injected faults (expected): ${p1(all.filter(([k]) => EXPECTED_P1.has(k)))}`);
-  L.push(`P1 alerts NOT explained by a fault (review these): ${p1(all.filter(([k]) => !EXPECTED_P1.has(k)))}`);
+  const unexplained = new Set(r.p1Verdict.unexplained);
+  L.push(`P1 alerts explained by an injected fault: ${p1(all.filter(([k]) => !unexplained.has(k)))}`);
+  L.push(`P1 alerts NOT explained by any fault: ${p1(all.filter(([k]) => unexplained.has(k)))}${unexplained.size ? "  ✗ FAIL" : ""}`);
+  L.push(`required P1 alerts that never fired: ${r.p1Verdict.missingRequired.length ? `${r.p1Verdict.missingRequired.join(", ")}  ✗ FAIL` : "none"}`);
+  for (const x of r.warnings) L.push(`warning: ${x}`);
   L.push(`core error log lines: ${Object.keys(r.coreErrors).length === 0 ? "none" : Object.entries(r.coreErrors).map(([k, n]) => `${k} ×${n}`).join(", ")}`);
   L.push(`counts: ${JSON.stringify(r.counts)}`);
   L.push(`wall time: ${(r.wallMs / 1000).toFixed(1)} s${r.config.keepDir ? ` · kept ${r.dir}` : ""}`);

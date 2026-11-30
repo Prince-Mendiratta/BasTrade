@@ -76,7 +76,7 @@ describe("simSafetyViolations", () => {
   });
 
   it("PORT is parsed the way config.ts parses it: every alias of a production port is refused (review)", () => {
-    for (const alias of ["08080", "0x1F90", "8080.0", " 8080 ", "8.08e3", "0080", "0443", "3000.0", "0x223B"]) {
+    for (const alias of ["08080", "0x1F90", "8080.0", " 8080 ", "8.08e3", "0080", "0443", "3000.0", "0x2253"]) {
       expect(simSafetyViolations({ ...SAFE, PORT: alias }).join()).toContain("PORT");
     }
     for (const bad of ["1023", "0", "70000", "-1", "41004.5", "abc", ""]) {

@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { AngelSim } from "../src/sim/angelSim.ts";
 import { SimClock } from "../src/sim/clock.ts";
 import { CandlePaths, CompositeSource, ScriptedPaths, TickReplay, loadCandleFile, loadRecordedTicks, type IntrabarPath, type PriceSource } from "../src/sim/replay.ts";
-import { PRODUCTION_PORTS } from "../src/sim/guard.ts";
+import { PRODUCTION_PORTS, parseSafePort } from "../src/sim/guard.ts";
 import type { ScripMasterRow } from "../src/broker/instruments.ts";
 import type { Candle } from "../src/broker/candles.ts";
 
@@ -59,9 +59,8 @@ export function parseAngelSimArgs(argv: readonly string[]): Args {
     return v;
   };
   const port = (s: string, f: string): number => {
-    const n = Number(s);
-    if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new UsageError(`${f} must be a port 1024–65535`);
-    if (PRODUCTION_PORTS.has(String(n))) throw new UsageError(`${f} ${n} is a production port`);
+    const n = parseSafePort(s);
+    if (n === null) throw new UsageError(`${f} ${JSON.stringify(s)} must be a port 1024–65535 that is not a production port (${[...PRODUCTION_PORTS].join(" / ")}, in any spelling)`);
     return n;
   };
   for (let i = 0; i < argv.length; i++) {

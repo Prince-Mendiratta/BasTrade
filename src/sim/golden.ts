@@ -16,12 +16,15 @@
 //   09:30  S14 core SIGKILLed; KOTAKBANK's stop fills while it is down         open 3
 //   09:34  S7 capital cap (MARUTI ₹4.8 L > what is left)
 //   09:35  S9 NTPC stop → realized < −₹1 500 → BHARTIARTL SKIP daily_loss_halt
-//   14:58  S15 cancel-pending on HDFCBANK; 15:00 S13 square-off of the 3 left  open 0
+//   14:56  S17 an entry after the 14:55 last-entry cut-off → SKIP outside_hours
+//   14:58  S15 cancel-pending on HDFCBANK (+ a price cross inside the pending window: a flatten sent
+//          before the cancels are PROVEN would double-sell); 15:00 S13 square-off       open 0
 // Realized P&L stays positive until NTPC, so the halt fires exactly where S9 wants it.
 
 import type { SimWorld, SimSymbol, AlertResult } from "./world.ts";
 import { IST_DATE } from "./world.ts";
 import { lockoutRepo } from "../store/repositories.ts";
+import { parseOrdertag } from "../execution/ordertag.ts";
 import type { Settings } from "../engine/types.ts";
 
 export interface ScenarioCtx {
@@ -38,6 +41,10 @@ export interface Scenario {
   golden: string;
   symbols: SimSymbol[];
   focus: [string, string][];
+  /** P1 kinds (`alert:P1:<kind>`) this scenario's injected fault may raise. Any other P1 fails the run. */
+  allowsP1?: string[];
+  /** P1 kinds this scenario's fault MUST raise (the run fails if one never fires). Implies allowed. */
+  requiresP1?: string[];
   run(ctx: ScenarioCtx): Promise<void>;
 }
 
@@ -51,8 +58,7 @@ export const GOLDEN_SETTINGS: Partial<Settings> = {
   totalCapital: 500_000,
   tradingStart: "09:15",
   tradingEnd: "15:15",
-  lastEntryTime: "14:55",
-  squareOffTime: "15:00",
+  // lastEntryTime / squareOffTime are NOT set: the schema defaults (14:55 / 15:00) are what S17 / S13 exercise.
 };
 export const GOLDEN_CAPITAL = 500_000;
 
@@ -257,11 +263,11 @@ export function goldenScenarios(): Scenario[] {
       golden: "12",
       title: "order-update socket down while a target fills → the supervisor heals from the order book",
       symbols: [],
+      allowsP1: ["alert:P1:order_updates_down"],
       focus: [["09:20", "09:23"]],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("09:20:40");
-        const pushesBefore = w.sim.lostPushes;
         w.sim.orderFeed.refuse(40_000); // down 40 s (sim), every connection reset
         await w.sleepUntil("09:22:45"); // (S10 drops every socket at 09:23:00)
         const a = shared.AXISBANK;
@@ -269,7 +275,8 @@ export function goldenScenarios(): Scenario[] {
         const p = await closedWith(ctx, a, "target");
         const tgt = w.sim.orders.find((o) => o.orderid === p?.target_order_id);
         ctx.expect("S12: the target filled at the broker", tgt?.status === "complete", tgt?.status);
-        ctx.expect("S12: its fill push was LOST (socket down)", w.sim.lostPushes > pushesBefore, { lost: w.sim.lostPushes - pushesBefore });
+        const lost = w.sim.pushes.filter((x) => x.orderid === tgt?.orderid && x.status === "complete" && x.delivered === 0).length;
+        ctx.expect("S12: the target's FILL push was lost (socket down)", lost > 0, { targetOrder: tgt?.orderid, lostFillPushes: lost });
         if (usesPoller(w)) ctx.note("ANGEL_USE_ORDER_POLLER=1: the core has no order-update socket (the REST poller saw the fill)");
         else ctx.expect("S12: the order-update socket reconnected", w.sim.orderFeed.open >= 1, w.sim.orderFeed.open);
       },
@@ -279,6 +286,7 @@ export function goldenScenarios(): Scenario[] {
       golden: "session expiry",
       title: "the session expires mid-day → one re-mint, both sockets swap tokens, trading continues",
       symbols: [],
+      allowsP1: ["alert:P1:feed_handshake_rejected"],
       focus: [["09:23", "09:26"]],
       async run(ctx) {
         const { w } = ctx;
@@ -304,6 +312,7 @@ export function goldenScenarios(): Scenario[] {
       id: "S11",
       golden: "9 (feed drop)",
       title: "the LTP feed drops: a live alert is HELD (no fresh price), then placed once ticks return",
+      allowsP1: ["alert:P1:ltp_no_ticks", "alert:P1:ltp_symbol_stale"],
       symbols: [{ symbol: "LT", token: "11483", price: 3500, path: [["09:00:00", 3500], ["09:28:00", 3500], ["09:28:30", 3580]], config: { qty: 5 } }],
       focus: [["09:26", "09:30"]],
       async run(ctx) {
@@ -394,22 +403,70 @@ export function goldenScenarios(): Scenario[] {
     },
     {
       id: "S15",
-      golden: "cancel-pending at square-off",
-      title: "at the square-off Angel only ACKS HDFCBANK's cancels (applied 5 s later) → no double exit",
+      golden: "cancel-pending at square-off (R3b H1)",
+      title: "at the square-off Angel only ACKS HDFCBANK's cancels (applied 5 s later) and the price crosses the stop meanwhile → no flatten before the cancels are proven, no double sell",
       symbols: [],
       focus: [["14:57", "15:04"]],
+      requiresP1: ["alert:P1:squareoff_cancel_unproven"],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("14:58:00");
         w.sim.cancelLatency((o) => o.symbolname === "HDFCBANK", 5_000);
+        const isHdfc = (orderid?: string) => w.sim.orders.find((o) => o.orderid === orderid)?.symbolname === "HDFCBANK";
+        // The moment the first HDFCBANK cancel is only ACKNOWLEDGED, the price falls through the stop
+        // (1584) within the 5 s pending window: a leg still working at the exchange WILL fill. A core
+        // that flattens before the cancels are proven sells twice and opens a short.
+        let crossedAt: number | null = null;
+        const off = w.sim.onEvent((e) => {
+          if (crossedAt !== null || e.kind !== "cancel_pending" || !isHdfc(e.orderid)) return;
+          crossedAt = e.at;
+          w.paths.addPoints("HDFCBANK", [[e.at + 1_000, 1600], [e.at + 1_500, 1570]]);
+        });
         await w.sleepUntil("15:03:00");
-        const pendingSeen = w.sim.events.some((e) => e.kind === "cancel_pending" && w.sim.orders.find((o) => o.orderid === e.orderid)?.symbolname === "HDFCBANK");
-        ctx.expect("S15: a HDFCBANK cancel was acknowledged-but-pending", pendingSeen);
+        off();
+        w.sim.cancelLatency(null);
+        ctx.expect("S15: a HDFCBANK cancel was acknowledged-but-pending, and the price crossed the stop", crossedAt !== null);
+        // When did each pending cancel RESOLVE (cancelled, or filled first)?
+        const pendingIds = [...new Set(w.sim.events.filter((e) => e.kind === "cancel_pending" && isHdfc(e.orderid)).map((e) => e.orderid!))];
+        const resolvedAt = pendingIds.map((id) => {
+          const pend = w.sim.events.find((e) => e.kind === "cancel_pending" && e.orderid === id)!.at;
+          const done = w.sim.events.find((e) => e.orderid === id && e.at >= pend && (e.kind === "cancelled" || (e.kind === "filled" && e.detail?.status === "complete")));
+          return done?.at ?? null;
+        });
+        ctx.expect("S15: every pending cancel resolved (cancelled or filled)", resolvedAt.every((t) => t !== null), { pendingIds, resolvedAt });
+        const lastResolved = Math.max(...resolvedAt.map((t) => t ?? Infinity));
+        const squareOffs = w.sim.orders.filter((o) => o.symbolname === "HDFCBANK" && o.ordertag && parseOrdertag(o.ordertag)?.role === "Q");
+        const early = squareOffs.filter((o) => (w.sim.orderMeta(o.orderid)?.placedAt ?? 0) < lastResolved);
+        ctx.expect("S15: no square-off order was sent before the pending cancels resolved", early.length === 0, {
+          early: early.map((o) => ({ orderid: o.orderid, placedAt: w.hhmmss(w.sim.orderMeta(o.orderid)?.placedAt ?? 0) })),
+          lastResolved: Number.isFinite(lastResolved) ? w.hhmmss(lastResolved) : "never",
+        });
+        const p1 = w.readDb((db) =>
+          db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE decision = 'P1' AND reason = 'alert:P1:squareoff_cancel_unproven' AND payload LIKE '%\"symbol\":\"HDFCBANK\"%'").get()?.n ?? 0,
+        );
+        ctx.expect("S15: the unproven cancel was paged (P1 squareoff_cancel_unproven for HDFCBANK)", p1 > 0, p1);
         const net = [...w.sim.net().values()].find((n) => n.symbol === "HDFCBANK")?.qty ?? 0;
         ctx.expect("S15: HDFCBANK is flat at the broker (no reverse position)", net === 0, net);
         const sells = w.sim.orders.filter((o) => o.symbolname === "HDFCBANK" && o.transactiontype === "SELL" && o.filled > 0).reduce((n, o) => n + o.filled, 0);
         ctx.expect("S15: HDFCBANK sold exactly what it bought (10)", sells === 10, sells);
-        w.sim.cancelLatency(null);
+        const row = w.readDb((db) => db.query<{ status: string; exit_reason: string | null }, []>("SELECT status, exit_reason FROM positions WHERE symbol = 'HDFCBANK' AND status != 'failed' ORDER BY id DESC LIMIT 1").get());
+        ctx.expect("S15: the HDFCBANK row is closed (by the stop that filled, or eod)", row?.status === "closed" && (row.exit_reason === "stop_loss" || row.exit_reason === "eod"), row);
+      },
+    },
+    {
+      id: "S17",
+      golden: "last-entry cut-off (schema default 14:55)",
+      title: "an entry after the 14:55 last-entry time is skipped (outside_hours)",
+      symbols: [{ symbol: "WIPRO", token: "3787", price: 300, path: flat("WIPRO", 300) }],
+      focus: [["14:55", "14:57"]],
+      async run(ctx) {
+        const { w } = ctx;
+        const eff = w.readDb((db) => db.query<{ l: string; s: string }, []>("SELECT last_entry_time AS l, square_off_time AS s FROM settings WHERE id = 1").get());
+        ctx.expect("S17: the schema defaults are in force (last entry 14:55, square-off 15:00)", eff?.l === "14:55" && eff?.s === "15:00", eff);
+        await w.sleepUntil("14:56:00");
+        const a = await w.alert("S17 BUY WIPRO at 14:56", { symbol: "WIPRO", action: "BUY" });
+        await decided(ctx, a, "SKIP", "outside_hours");
+        ctx.expect("S17: no WIPRO order reached the broker", !w.sim.orders.some((o) => o.symbolname === "WIPRO"));
       },
     },
     {
@@ -425,10 +482,11 @@ export function goldenScenarios(): Scenario[] {
         ctx.expect("S13: RELIANCE, HDFCBANK and SBIN are open before 15:00", open.join(",") === "HDFCBANK,RELIANCE,SBIN", open);
         await w.sleepUntil("15:03:00");
         const rows = w.readDb((db) =>
-          db.query<{ symbol: string; status: string; exit_reason: string | null }, []>("SELECT symbol, status, exit_reason FROM positions WHERE symbol IN ('RELIANCE','HDFCBANK','SBIN') AND status != 'failed' ORDER BY id").all(),
+          db.query<{ symbol: string; status: string; exit_reason: string | null }, []>("SELECT symbol, status, exit_reason FROM positions WHERE symbol IN ('RELIANCE','SBIN') AND status != 'failed' ORDER BY id").all(),
         );
         const last = new Map(rows.map((r) => [r.symbol, r]));
-        for (const s of ["RELIANCE", "HDFCBANK", "SBIN"]) {
+        // (HDFCBANK is S15's: its stop is crossed during the pending cancels.)
+        for (const s of ["RELIANCE", "SBIN"]) {
           const r = last.get(s);
           ctx.expect(`S13: ${s} closed eod`, r?.status === "closed" && r?.exit_reason === "eod", r);
         }
@@ -439,21 +497,6 @@ export function goldenScenarios(): Scenario[] {
     },
   ];
 }
-
-/**
- * P1 alerts the injected faults are EXPECTED to raise (the report lists any other P1 as unexpected).
- *   feed_handshake_rejected   S10 — the old token's sockets are refused until the re-mint swaps them
- *   squareoff_cancel_unproven S15 — an acked-but-pending cancel ends the square-off round (by design)
- *   ltp_no_ticks / ltp_symbol_stale  S11 — the LTP feed is refused for 20 s
- *   order_updates_down        S12 — only if the order socket stays down past ORDER_UPDATES_DOWN_ALERT_MS
- */
-export const EXPECTED_P1 = new Set([
-  "alert:P1:feed_handshake_rejected",
-  "alert:P1:squareoff_cancel_unproven",
-  "alert:P1:ltp_no_ticks",
-  "alert:P1:ltp_symbol_stale",
-  "alert:P1:order_updates_down",
-]);
 
 /** Cross-scenario handles (S06 opens the positions S12 and S14 act on). Reset per run. */
 export const shared: Record<string, AlertResult | undefined> = {};

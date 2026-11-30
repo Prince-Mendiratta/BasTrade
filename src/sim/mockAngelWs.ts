@@ -47,6 +47,7 @@ export class MockAngelWs {
     if (this.server) return `ws://127.0.0.1:${this.port}`;
     this.server = Bun.serve<Conn>({
       port: this.port,
+      hostname: "127.0.0.1",
       fetch: (req, server) => {
         this.handshakes += 1;
         if (this.rejectHandshakes) return new Response("Invalid Token", { status: 401 });

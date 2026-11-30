@@ -341,9 +341,25 @@ export class AngelSim extends MockSmartApi {
     return `mock-feed-${this.logins}`;
   }
 
+  private readonly listeners = new Set<(e: SimEvent) => void>();
+
+  /** Subscribe to every sim event as it happens (a scenario reacting to the exchange). Returns unsubscribe. */
+  onEvent(fn: (e: SimEvent) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
   private log(kind: string, orderid?: string, detail?: Record<string, unknown>): void {
-    this.events.push({ at: this.opts.clock.now(), kind, ...(orderid ? { orderid } : {}), ...(detail ? { detail } : {}) });
+    const e: SimEvent = { at: this.opts.clock.now(), kind, ...(orderid ? { orderid } : {}), ...(detail ? { detail } : {}) };
+    this.events.push(e);
     if (this.events.length > 50_000) this.events.splice(0, 10_000);
+    for (const fn of this.listeners) {
+      try {
+        fn(e);
+      } catch {
+        /* a listener's bug must not break the exchange */
+      }
+    }
   }
 
   // ── REST ──────────────────────────────────────────────────────────────────────────────────
