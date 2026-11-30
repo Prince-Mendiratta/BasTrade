@@ -261,6 +261,9 @@ export class AngelBroker implements Broker {
     //   variety STOPLOSS for an NFO SL-L; duration DAY; squareoff/stoploss "0"  pending F0 canary
     //   ordertag accepted (and echoed) on NFO                              pending F0 canary
     //   getPosition netqty for NFO in UNITS (not lots)                    pending F0 canary
+    //   modifyOrder of a TRIGGERED SL-L (the exit watchdog's reprice)      pending F0 canary
+    //   cancelOrder accepted inside 15:15–15:20 (the entry-TTL cancel)     pending F0 canary
+    //   (docs/runbooks/live-canary.md §4 item 6)
     if (inst.exchange === "NFO") {
       const facts: { lotSize?: number; freezeQty?: number } = {};
       if (inst.lotSize !== undefined) facts.lotSize = inst.lotSize;

@@ -204,6 +204,14 @@ Check these lines:
 5. **NFO only.** Confirm the order was accepted with `quantity` = lot size in **units** (65). If
    Angel rejects it with "not a multiple of lot size" or similar, the unit question is answered
    the other way.
+6. **NFO — still open (F3 review), not answered by today's canary flow; record them when F0 runs:**
+   - **Modify of a TRIGGERED SL-L.** Does Angel accept a `modifyOrder` of an SL-L whose trigger
+     was hit (status `open`, its limit working unfilled)? The exit watchdog
+     (`src/execution/exitWatchdog.ts`) reprices a gapped-through stop that way; if Angel refuses,
+     each attempt fails (`stop_reprice_failed`) and the watchdog escalates to cancel + LIMIT flatten.
+   - **A cancel inside 15:15–15:20.** SmartAPI refuses order ENTRY then; is a CANCEL accepted? The
+     watchdog's FUT entry-TTL cancel (`ExitWatchdog.entries()`) does not skip that window today.
+   - **NFO `getPosition` netqty unit** — units (lots × lot size) or lots.
 
 ### Pin the fixture
 

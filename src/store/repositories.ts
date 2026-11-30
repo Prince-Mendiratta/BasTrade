@@ -1866,15 +1866,42 @@ export interface StopGapState {
   seenAt: string | null;
   reprices: number;
   state: "flattening" | "done" | null;
+  /** Round 3 — gap flattens sent for this row (bounded by stopFlattenAttempts). */
+  flattens: number;
+  /** Round 3 — the current escalation's flatten intent (orders.id), once written. */
+  flattenIntent: number | null;
 }
 
 /** F3 review HIGH-2 / HIGH-3 — the exit watchdog's persisted state (positions + orders columns). */
 export const exitWatchRepo = {
   gap(db: Database, positionId: number): StopGapState {
     const r = db
-      .query<{ s: string | null; n: number | null; st: string | null }, [number]>("SELECT stop_gap_seen_at AS s, stop_reprices AS n, stop_gap_state AS st FROM positions WHERE id = ?")
+      .query<{ s: string | null; n: number | null; st: string | null; f: number | null; fi: number | null }, [number]>(
+        "SELECT stop_gap_seen_at AS s, stop_reprices AS n, stop_gap_state AS st, stop_gap_flattens AS f, stop_gap_flatten_intent AS fi FROM positions WHERE id = ?",
+      )
       .get(positionId);
-    return { seenAt: r?.s ?? null, reprices: r?.n ?? 0, state: r?.st === "flattening" || r?.st === "done" ? r.st : null };
+    return {
+      seenAt: r?.s ?? null,
+      reprices: r?.n ?? 0,
+      state: r?.st === "flattening" || r?.st === "done" ? r.st : null,
+      flattens: r?.f ?? 0,
+      flattenIntent: r?.fi ?? null,
+    };
+  },
+  /** Round 3 — count one more gap flatten for this row. */
+  bumpFlattens(db: Database, positionId: number): number {
+    db.query("UPDATE positions SET stop_gap_flattens = stop_gap_flattens + 1 WHERE id = ?").run(positionId);
+    return exitWatchRepo.gap(db, positionId).flattens;
+  },
+  setFlattenIntent(db: Database, positionId: number, intentId: number | null): void {
+    db.query("UPDATE positions SET stop_gap_flatten_intent = ? WHERE id = ?").run(intentId, positionId);
+  },
+  /**
+   * Round 3 — back to the normal cycle on a (re-armed) stop: no escalation in progress, the reprice
+   * budget and the clock reset. The flatten count is KEPT (it bounds the escalations per row).
+   */
+  resetGap(db: Database, positionId: number): void {
+    db.query("UPDATE positions SET stop_gap_state = NULL, stop_reprices = 0, stop_gap_seen_at = NULL, stop_gap_flatten_intent = NULL WHERE id = ?").run(positionId);
   },
   setGapSeen(db: Database, positionId: number, at: Date | null): void {
     db.query("UPDATE positions SET stop_gap_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, positionId);

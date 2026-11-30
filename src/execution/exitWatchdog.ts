@@ -26,7 +26,7 @@ import { auditRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode }
 import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istMidnight } from "../util/calendar.ts";
 import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S, inSmartApiEntryBlock, squareOffWindow } from "./eodTimes.ts";
-import type { GapStep, OrderManager } from "./orderManager.ts";
+import { DEFAULT_STOP_FLATTEN_ATTEMPTS, type GapStep, type OrderManager } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
 export interface ExitWatchdogSettings {
@@ -34,6 +34,11 @@ export interface ExitWatchdogSettings {
   stopGapThroughS: number;
   /** Limit reprices of a gapped-through stop before it is cancelled and flattened. */
   stopRepriceAttempts: number;
+  /**
+   * Round 3 — gap flattens per position. A flatten that ends unfilled re-arms the stop at once (a new
+   * cycle may escalate again); once these are used the stop is simply kept (P1 stop_gap_flatten_exhausted).
+   */
+  stopFlattenAttempts: number;
   /** A Q / F exit LIMIT left behind by the market this long (since placed / last repriced) is repriced. */
   exitRepriceAfterS: number;
   /** Reprices of one exit LIMIT before P1 exit_reprice_exhausted. */
@@ -48,6 +53,7 @@ export interface ExitWatchdogSettings {
 export const DEFAULT_EXIT_WATCHDOG_SETTINGS: Readonly<ExitWatchdogSettings> = Object.freeze({
   stopGapThroughS: 5,
   stopRepriceAttempts: 3,
+  stopFlattenAttempts: DEFAULT_STOP_FLATTEN_ATTEMPTS,
   exitRepriceAfterS: 5,
   exitRepriceAttempts: 3,
   futEntryTtlS: 30,
@@ -131,16 +137,16 @@ export class ExitWatchdog {
     }
   }
 
-  /** 2. Open rows whose current stop is an SL-L. */
+  /** 2. Open rows whose current stop is an SL-L — and every row mid-escalation (it may have no stop at all). */
   private async stops(lane: PositionMode, s: ExitWatchdogSettings, blocked: boolean, report: ExitWatchdogReport): Promise<void> {
     const rows = this.db
       .query<{ id: number }, [string]>(
-        `SELECT p.id FROM positions p JOIN orders o ON o.broker_order_id = p.sl_order_id
-          WHERE p.status = 'open' AND p.mode = ? AND o.kind = 'STOPLOSS_LIMIT' ORDER BY p.id`,
+        `SELECT p.id FROM positions p LEFT JOIN orders o ON o.broker_order_id = p.sl_order_id
+          WHERE p.status = 'open' AND p.mode = ? AND (o.kind = 'STOPLOSS_LIMIT' OR p.stop_gap_state = 'flattening') ORDER BY p.id`,
       )
       .all(lane);
     for (const { id } of rows) {
-      const out = await this.mgr.checkGappedStop(id, { gapThroughS: s.stopGapThroughS, maxAttempts: s.stopRepriceAttempts, blocked });
+      const out = await this.mgr.checkGappedStop(id, { gapThroughS: s.stopGapThroughS, maxAttempts: s.stopRepriceAttempts, flattenAttempts: s.stopFlattenAttempts, blocked });
       this.recordGap(id, lane, out, report);
     }
   }
@@ -154,7 +160,7 @@ export class ExitWatchdog {
         return;
       case "flattening_sent":
         report.stopsFlattened += 1;
-        this.alert("P1", "stop_gapped_through", { ...base, why: out.why, flattenOrderId: out.orderId, qty: out.qty });
+        this.alert("P1", "stop_gapped_through", { ...base, why: out.why, flattenOrderId: out.orderId, qty: out.qty, attempt: out.attempt });
         return;
       case "cancel_unproven":
         this.alert("P1", "stop_gapped_through", { ...base, why: out.why, cancelUnproven: out.orderId });
@@ -163,7 +169,14 @@ export class ExitWatchdog {
         this.alert("P1", "stop_gapped_through", { ...base, why: out.why, unresolved: out.reason });
         return;
       case "flatten_failed":
-        this.alert("P1", "stop_gapped_through", { ...base, flattenFailed: out.message, rearmed: out.rearmed });
+        // Round 3 — a P1 per failed flatten attempt; the stop has been re-armed (rearmed = legs placed).
+        this.alert("P1", "stop_gap_flatten_failed", { ...base, attempt: out.attempt, message: out.message, rearmed: out.rearmed });
+        return;
+      case "exhausted":
+        this.alertOnce(`stop_gap_flatten_exhausted:${positionId}:${istDate(this.now())}`, "P1", "stop_gap_flatten_exhausted", { ...base, flattens: out.flattens });
+        return;
+      case "unpriceable":
+        this.alertOnce(`stop_gap_unpriceable:${positionId}:${istDate(this.now())}`, "P1", "stop_gap_unpriceable", { ...base, message: out.message });
         return;
       default:
         return;

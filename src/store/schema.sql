@@ -128,7 +128,10 @@ CREATE TABLE IF NOT EXISTS positions (
   -- trigger, how often its limit was repriced, and 'flattening' once it was cancelled for a flatten.
   stop_gap_seen_at   TEXT,
   stop_reprices      INTEGER NOT NULL DEFAULT 0,
-  stop_gap_state     TEXT
+  stop_gap_state     TEXT,
+  -- F3 review round 3: gap flattens sent for this row (bounded), and the current escalation's F intent.
+  stop_gap_flattens  INTEGER NOT NULL DEFAULT 0,
+  stop_gap_flatten_intent INTEGER
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

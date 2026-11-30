@@ -120,6 +120,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "stop_gap_seen_at", def: "TEXT" },
   { table: "positions", column: "stop_reprices", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "positions", column: "stop_gap_state", def: "TEXT" },
+  { table: "positions", column: "stop_gap_flattens", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "positions", column: "stop_gap_flatten_intent", def: "INTEGER" },
   { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
 ];

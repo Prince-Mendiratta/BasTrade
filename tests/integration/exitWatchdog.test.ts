@@ -73,7 +73,7 @@ async function liveLong(): Promise<{ id: number; sl: string; tg: string }> {
 
 describe("the defaults are the trader's decisions", () => {
   it("gap-through 5 s, 3 stop reprices, exit reprice after 5 s × 3, FUT entry TTL 30 s, deadline margin 60 s", () => {
-    expect(DEFAULT_EXIT_WATCHDOG_SETTINGS).toEqual({ stopGapThroughS: 5, stopRepriceAttempts: 3, exitRepriceAfterS: 5, exitRepriceAttempts: 3, futEntryTtlS: 30, deadlineMarginS: 60 });
+    expect(DEFAULT_EXIT_WATCHDOG_SETTINGS).toEqual({ stopGapThroughS: 5, stopRepriceAttempts: 3, stopFlattenAttempts: 3, exitRepriceAfterS: 5, exitRepriceAttempts: 3, futEntryTtlS: 30, deadlineMarginS: 60 });
   });
 });
 
