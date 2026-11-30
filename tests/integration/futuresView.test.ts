@@ -34,6 +34,7 @@ const base: ProtectionInput = {
   stopGapFlattens: 0,
   eodState: null,
   exits: [],
+  openedAt: null,
 };
 const limits = { stopFlattenAttempts: 3, exitRepriceAttempts: 3 };
 
@@ -63,7 +64,9 @@ describe("protectionOf", () => {
   });
   it("says since when: no stop since naked_since, the gap watch since stop_gap_seen_at, else null", () => {
     expect(protectionOf({ ...base, nakedSince: "2026-12-01T04:29:00Z" }, limits).since).toBe("2026-12-01T04:29:00Z");
-    expect(protectionOf({ ...base, slOrderId: null }, limits).since).toBeNull();
+    // No naked_since recorded: fall back to the open time (never an unknown start).
+    expect(protectionOf({ ...base, slOrderId: null, openedAt: "2026-12-01T04:00:00Z" }, limits).since).toBe("2026-12-01T04:00:00Z");
+    expect(protectionOf({ ...base, slOrderId: null, openedAt: null }, limits).since).toBeNull();
     expect(protectionOf({ ...base, stopGapSeenAt: "2026-12-01T04:28:00Z", stopReprices: 1 }, limits).since).toBe("2026-12-01T04:28:00Z");
     expect(protectionOf(base, limits).since).toBeNull();
   });
