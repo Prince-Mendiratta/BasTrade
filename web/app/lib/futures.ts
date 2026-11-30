@@ -284,11 +284,15 @@ export function unprotectedForMs(p: { state: string; since?: string | null }, no
   return Number.isFinite(t) ? Math.max(0, nowMs - t) : null;
 }
 
-/** Urgent = act by hand, or no stop for longer than UNPROTECTED_URGENT_AFTER_MS. */
+/**
+ * Urgent = act by hand, or no stop for longer than UNPROTECTED_URGENT_AFTER_MS. FAILS LOUD: an
+ * unprotected row whose start is missing or unparseable is urgent at once (never a quiet note).
+ */
 export function protectionIsUrgent(p: { state: string; since?: string | null }, nowMs: number): boolean {
   if (p.state === "act_by_hand") return true;
+  if (p.state !== "unprotected") return false;
   const ms = unprotectedForMs(p, nowMs);
-  return ms !== null && ms > UNPROTECTED_URGENT_AFTER_MS;
+  return ms === null || ms > UNPROTECTED_URGENT_AFTER_MS;
 }
 
 /** What to do about an urgent row, by lane: a PAPER row never sends the trader to the Angel app. */

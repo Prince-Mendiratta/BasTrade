@@ -86,6 +86,17 @@ describe("positions banner", () => {
     expect(alert).toHaveTextContent(/Angel app/);
   });
 
+  it("no stop with an unknown or unparseable start → needs you at once (fails loud)", () => {
+    for (const since of [null, undefined, "not-a-date"]) {
+      const { unmount } = render(
+        <PositionsView nowMs={NOW} closed={[]} active={[pos({ protection: { state: "unprotected", reason: "no_working_stop", stopReprices: 0, gapFlattens: 0, since } })]} />,
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent("1 position needs you");
+      expect(screen.queryByText("Putting a stop back")).toBeNull();
+      unmount();
+    }
+  });
+
   it("a PAPER act-by-hand row never says to use the Angel app", () => {
     render(<PositionsView nowMs={NOW} closed={[]} active={[pos({ mode: "paper", protection: { state: "act_by_hand", reason: "stop_gap_flatten_exhausted", stopReprices: 3, gapFlattens: 3, since: null } })]} />);
     const alert = screen.getByRole("alert");
