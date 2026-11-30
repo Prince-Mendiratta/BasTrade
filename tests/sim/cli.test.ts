@@ -56,18 +56,33 @@ describe("angel-sim args", () => {
 });
 
 describe("P1 verdict (review: an unexplained P1 fails the run; a scenario can REQUIRE one)", () => {
-  it("allows only the P1s the scenarios declare, and reports required ones that never fired", async () => {
-    const { p1Verdict } = await import("../../src/sim/runner.ts");
+  const at = (hms: string) => Date.parse(`2026-11-30T${hms}+05:30`);
+  it("allows only the P1s the scenarios declare, inside their windows, and reports required ones that never fired", async () => {
+    const { p1Verdict, MARKET_OPEN_ALLOWANCE } = await import("../../src/sim/runner.ts");
     const scenarios = goldenScenarios();
     const s15 = scenarios.find((s) => s.id === "S15")!;
-    expect(s15.requiresP1).toContain("alert:P1:squareoff_cancel_unproven");
-    const ok = p1Verdict({ "alert:P1:squareoff_cancel_unproven": 2, "alert:P1:feed_handshake_rejected": 1 }, scenarios);
-    expect(ok).toEqual({ unexplained: [], missingRequired: [] });
-    const bad = p1Verdict({ "alert:P1:naked_position": 1 }, scenarios);
-    expect(bad.unexplained).toEqual(["alert:P1:naked_position"]);
+    expect(s15.requiresP1?.map((x) => x.kind)).toContain("alert:P1:squareoff_cancel_unproven");
+    const ok = p1Verdict(
+      [
+        { kind: "alert:P1:squareoff_cancel_unproven", at: at("15:00:07") },
+        { kind: "alert:P1:feed_handshake_rejected", at: at("09:23:10") },
+      ],
+      scenarios,
+    );
+    expect(ok).toEqual({ unexplained: [], missingRequired: [], knownFindings: [] });
+    // a P1 no scenario declares, and the required one missing
+    const bad = p1Verdict([{ kind: "alert:P1:naked_position", at: at("10:00:00") }], scenarios);
+    expect(bad.unexplained).toEqual(["alert:P1:naked_position @ 10:00:00"]);
     expect(bad.missingRequired).toEqual(["alert:P1:squareoff_cancel_unproven"]);
+    // a declared kind OUTSIDE its scenario's window is unexplained
+    expect(p1Verdict([{ kind: "alert:P1:feed_handshake_rejected", at: at("11:00:00") }], scenarios).unexplained).toEqual(["alert:P1:feed_handshake_rejected @ 11:00:00"]);
     // a subset run only allows (and requires) what ITS scenarios declare
-    expect(p1Verdict({ "alert:P1:feed_handshake_rejected": 1 }, scenarios.filter((s) => s.id === "S01")).unexplained).toEqual(["alert:P1:feed_handshake_rejected"]);
+    expect(p1Verdict([{ kind: "alert:P1:feed_handshake_rejected", at: at("09:23:10") }], scenarios.filter((s) => s.id === "S01")).unexplained).toHaveLength(1);
+    // the known market-open race (R3 watchdog across the pre-open gap) is reported, not failed, at 09:15 only
+    expect(MARKET_OPEN_ALLOWANCE.kinds).toContain("alert:P1:ltp_no_ticks");
+    const open = p1Verdict([{ kind: "alert:P1:ltp_no_ticks", at: at("09:15:00.2") }, { kind: "alert:P1:ltp_symbol_stale", at: at("09:15:00.3") }], []);
+    expect(open.unexplained).toEqual([]);
+    expect(open.knownFindings).toHaveLength(2);
+    expect(p1Verdict([{ kind: "alert:P1:ltp_no_ticks", at: at("09:40:00") }], []).unexplained).toHaveLength(1);
   });
 });
-
