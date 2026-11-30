@@ -60,3 +60,33 @@ describe("F4 futures wiring", () => {
     w.tracer.stop();
   });
 });
+
+describe("F4 B5 — the stored order-policy and exit-watchdog settings drive production", () => {
+  it("a stored entry buffer of 0.1% prices the FUT LIMIT entry; a stored entry TTL of 10 s expires it on the supervisor tick", async () => {
+    let t = at;
+    const w = wireApp({
+      dbPath: ":memory:",
+      auth: { password: "pw", sessionSecret: "s".repeat(32) },
+      angel: { apiKey: "k", clientCode: "c", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: baseUrl, wsUrl: "ws://127.0.0.1:9" },
+      resolver: nfoResolver(),
+      now: () => new Date(t),
+      futMarginFallbackPct: 15,
+    });
+    seed(w);
+    futuresSettingsRepo.update(w.db, { futEntryLimitBufferPct: 0.1, futEntryTtlS: 10 });
+    const px = new Map([["NFO:58875", 25_700]]);
+    const src = { getLtp: (l: string) => px.get(l) ?? (() => { throw new Error("no ltp"); })(), onTick: () => () => {} };
+    w.live.setLtpSource(src);
+    w.paper.setLtpSource(src);
+    const res = await settledFetch(w.app, w.db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sec", symbol: "NIFTY1!", price: 25_700, barTime: "2", action: "BUY" }) }));
+    expect(await res.json()).toMatchObject({ decision: "PLACE" });
+    const entry = w.db.query<{ id: string; limit_price: number; status: string }, []>("SELECT id, limit_price, status FROM paper_orders").get()!;
+    expect(entry.limit_price).toBe(25_725.7); // 25,700 × 1.001
+    t += 11_000;
+    await w.supervisorTick();
+    expect(w.db.query<{ status: string }, [string]>("SELECT status FROM paper_orders WHERE id = ?").get(entry.id)!.status).toBe("cancelled");
+    expect(w.db.query<{ status: string; exit_reason: string }, []>("SELECT status, exit_reason FROM positions").get()).toEqual({ status: "closed", exit_reason: "unfilled" });
+    await w.app.worker.stop(1000);
+    w.tracer.stop();
+  });
+});
