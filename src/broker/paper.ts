@@ -54,7 +54,7 @@
 // at the next tick ± slippage, capped by its limit; a resting LIMIT (a target) fills AT its limit.
 // F3 review LOW-8 — that marketable fill is OPTIMISTIC: it assumes the LTP ± the symbol's
 // paper_slippage_ticks is available (no spread, no depth). Raise paper_slippage_ticks per symbol to
-// be more conservative (the futures backtest reports carry the same caveat).
+// be more conservative. (The futures backtest report states its own, stricter caveat: no slippage.)
 // DAY validity: at the F&O close (eodTimes.nfoCloseTime) every working NFO order LAPSES — status
 // 'lapsed', shown as cancelled in the book, never filled, no order update (how Angel reports a
 // lapse is UNVERIFIED). An NRML position's stop and target therefore do not survive the night, as
