@@ -258,21 +258,29 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   } finally {
     // The core must still be up (only S14 kills it, and restarts it).
     if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
-    const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
-    if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    try {
+      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
+      if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    } catch (e) {
+      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   const coreErrors: Record<string, number> = {};
-  if (w.core && existsSync(w.core.logFile)) {
-    for (const line of readFileSync(w.core.logFile, "utf8").split("\n")) {
-      if (/uncaught|unhandled/i.test(line) && !line.startsWith("{")) crashes.push(`core: ${line.slice(0, 200)}`);
-      if (!line.startsWith("{")) continue;
-      try {
-        const j = JSON.parse(line) as { level?: string; event?: string };
-        if (j.level === "error") coreErrors[j.event ?? "?"] = (coreErrors[j.event ?? "?"] ?? 0) + 1;
-      } catch {
-        /* not JSON */
+  try {
+    if (w.core && existsSync(w.core.logFile)) {
+      for (const line of readFileSync(w.core.logFile, "utf8").split("\n")) {
+        if (/uncaught|unhandled/i.test(line) && !line.startsWith("{")) crashes.push(`core: ${line.slice(0, 200)}`);
+        if (!line.startsWith("{")) continue;
+        try {
+          const j = JSON.parse(line) as { level?: string; event?: string };
+          if (j.level === "error") coreErrors[j.event ?? "?"] = (coreErrors[j.event ?? "?"] ?? 0) + 1;
+        } catch {
+          /* not JSON */
+        }
       }
     }
+  } catch (e) {
+    crashes.push(`reading core.log: ${e instanceof Error ? e.message : String(e)}`);
   }
   const counts = {
     alerts: w.alerts.length,
@@ -282,7 +290,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     logins: w.sim.logins,
     coreStarts: w.core?.starts ?? 0,
   };
-  await w.shutdown();
+  await w.shutdown().catch((e) => crashes.push(`teardown: ${e instanceof Error ? e.message : String(e)}`));
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
   const verdict = p1Verdict(p1Rows, scenarios);
   const ok =

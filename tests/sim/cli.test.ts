@@ -62,12 +62,15 @@ describe("P1 verdict (review: an unexplained P1 fails the run; a scenario can RE
     const scenarios = goldenScenarios();
     const s15 = scenarios.find((s) => s.id === "S15")!;
     expect(s15.requiresP1?.map((x) => x.kind)).toContain("alert:P1:squareoff_cancel_unproven");
+    // hygiene — S10 keeps the sockets up across the expiry: no handshake is ever refused, so the P1 is FORBIDDEN
+    const s10 = scenarios.find((s) => s.id === "S10")!;
+    expect([...(s10.allowsP1 ?? []), ...(s10.requiresP1 ?? [])]).toEqual([]);
+    expect(p1Verdict([{ kind: "alert:P1:feed_handshake_rejected", at: at("09:23:10") }], scenarios).unexplained).toEqual(["alert:P1:feed_handshake_rejected @ 09:23:10"]);
     // N-a — S12's socket outage outlasts ORDER_UPDATES_DOWN_ALERT_MS, so its P1 is REQUIRED (deterministic)
     expect(scenarios.find((s) => s.id === "S12")!.requiresP1?.map((x) => x.kind)).toContain("alert:P1:order_updates_down");
     const ok = p1Verdict(
       [
         { kind: "alert:P1:squareoff_cancel_unproven", at: at("15:00:07") },
-        { kind: "alert:P1:feed_handshake_rejected", at: at("09:23:10") },
         { kind: "alert:P1:order_updates_down", at: at("09:21:45") },
       ],
       scenarios,
@@ -78,9 +81,9 @@ describe("P1 verdict (review: an unexplained P1 fails the run; a scenario can RE
     expect(bad.unexplained).toEqual(["alert:P1:naked_position @ 10:00:00"]);
     expect(bad.missingRequired).toEqual(["alert:P1:order_updates_down", "alert:P1:squareoff_cancel_unproven"]);
     // a declared kind OUTSIDE its scenario's window is unexplained
-    expect(p1Verdict([{ kind: "alert:P1:feed_handshake_rejected", at: at("11:00:00") }], scenarios).unexplained).toEqual(["alert:P1:feed_handshake_rejected @ 11:00:00"]);
+    expect(p1Verdict([{ kind: "alert:P1:order_updates_down", at: at("11:00:00") }], scenarios).unexplained).toEqual(["alert:P1:order_updates_down @ 11:00:00"]);
     // a subset run only allows (and requires) what ITS scenarios declare
-    expect(p1Verdict([{ kind: "alert:P1:feed_handshake_rejected", at: at("09:23:10") }], scenarios.filter((s) => s.id === "S01")).unexplained).toHaveLength(1);
+    expect(p1Verdict([{ kind: "alert:P1:order_updates_down", at: at("09:21:45") }], scenarios.filter((s) => s.id === "S01")).unexplained).toHaveLength(1);
     // F-1 is fixed in R3 (f65936d): a P1 at the open is no longer allowed — it fails the run
     const open = p1Verdict([{ kind: "alert:P1:ltp_no_ticks", at: at("09:15:00.2") }, { kind: "alert:P1:ltp_symbol_stale", at: at("09:15:00.3") }], scenarios);
     expect(open.unexplained).toEqual(["alert:P1:ltp_no_ticks @ 09:15:00", "alert:P1:ltp_symbol_stale @ 09:15:00"]);

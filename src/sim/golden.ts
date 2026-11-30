@@ -301,24 +301,33 @@ export function goldenScenarios(): Scenario[] {
       golden: "session expiry",
       title: "the session expires mid-day → one re-mint, both sockets swap tokens, trading continues",
       symbols: [],
-      allowsP1: [{ kind: "alert:P1:feed_handshake_rejected", from: "09:23:00", to: "09:26:00" }],
+      // The sockets stay up across the expiry (the REST token dies; the re-mint hot-swaps both sockets'
+      // tokens), so no handshake is ever refused: feed_handshake_rejected is FORBIDDEN (deterministic).
       focus: [["09:23", "09:26"]],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("09:23:00");
         const logins = w.sim.logins;
-        w.sim.expireSession({ dropSockets: true });
+        const hs = { ltp: w.sim.ltpFeed.handshakes, ou: w.sim.orderFeed.handshakes };
+        const rejected = { ltp: w.sim.ltpFeed.rejectedHandshakes, ou: w.sim.orderFeed.rejectedHandshakes };
+        w.sim.expireSession({ dropSockets: false });
         await w.sleepUntil("09:23:20");
         const a = await w.alert("S10 BUY ITC (after the expiry)", { symbol: "ITC", action: "BUY" });
         await decided(ctx, a, "PLACE");
         ctx.expect("S10: exactly one re-mint", w.sim.logins === logins + 1, { before: logins, after: w.sim.logins });
         await w.sleepUntil("09:24:15");
         await openProtected(ctx, a);
+        // Both sockets re-handshook (with the new token: angel-sim refuses any other) and none was refused.
+        const swapped = w.sim.ltpFeed.handshakes > hs.ltp && (usesPoller(w) || w.sim.orderFeed.handshakes > hs.ou);
         ctx.expect(
-          usesPoller(w) ? "S10: the LTP socket reconnected with the new token (poller mode: no order socket)" : "S10: both sockets reconnected with the new token",
-          w.sim.ltpFeed.open >= 1 && (usesPoller(w) || w.sim.orderFeed.open >= 1),
-          { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open },
+          usesPoller(w) ? "S10: the LTP socket swapped to the new token (poller mode: no order socket)" : "S10: both sockets swapped to the new token",
+          swapped && w.sim.ltpFeed.open >= 1 && (usesPoller(w) || w.sim.orderFeed.open >= 1),
+          { handshakesBefore: hs, ltp: w.sim.ltpFeed.handshakes, ou: w.sim.orderFeed.handshakes, open: { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open } },
         );
+        ctx.expect("S10: no socket handshake was refused", w.sim.ltpFeed.rejectedHandshakes === rejected.ltp && w.sim.orderFeed.rejectedHandshakes === rejected.ou, {
+          before: rejected,
+          after: { ltp: w.sim.ltpFeed.rejectedHandshakes, ou: w.sim.orderFeed.rejectedHandshakes },
+        });
         await w.sleepUntil("09:26:00");
         await closedWith(ctx, a, "target");
       },

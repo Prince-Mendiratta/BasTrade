@@ -111,5 +111,5 @@ describe("webhook latency budget (file DB, WAL + synchronous=FULL)", () => {
       setLogger(prev);
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000); // hygiene: the assertions are per-request latencies; the test's TOTAL wall time (150 alerts on a loaded VM) is not what is measured
 });

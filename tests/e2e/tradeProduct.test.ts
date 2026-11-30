@@ -67,8 +67,11 @@ beforeEach(() => {
   alerts = [];
 });
 afterEach(() => {
-  db.close();
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // even when a close throws
+  }
 });
 
 const supervise = () =>

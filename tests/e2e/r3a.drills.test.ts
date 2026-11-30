@@ -76,11 +76,14 @@ beforeEach(() => {
   core = null;
 });
 afterEach(() => {
-  core?.stop();
-  api.stop();
-  ltp.stop();
-  ord.stop();
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    core?.stop();
+    api.stop();
+    ltp.stop();
+    ord.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // even when a stop throws
+  }
 });
 
 class Core {
