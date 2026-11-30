@@ -26,12 +26,14 @@ export interface CapitalFormProps {
   pending: boolean;
   error: string | null;
   /** The last successful confirmation (for the success line). */
-  result: { amount: number; mode: "paper" | "live" } | null;
+  result: { amount: number; mode: "paper" | "live"; futMarginBudget?: number } | null;
   paperCapital: number;
   liveCapital: number;
   /** Which lane to pre-select (driven by settings.globalPaperMode). */
   defaultMode: "paper" | "live";
-  onConfirm: (vars: { amount: number; mode: "paper" | "live" }) => void;
+  /** F6 — today's confirmed futures margin budget (null = not confirmed today). */
+  futMarginBudget?: number | null;
+  onConfirm: (vars: { amount: number; mode: "paper" | "live"; futMarginBudget?: number }) => void;
 }
 
 export function CapitalForm({
@@ -41,23 +43,36 @@ export function CapitalForm({
   paperCapital,
   liveCapital,
   defaultMode,
+  futMarginBudget = null,
   onConfirm,
 }: CapitalFormProps) {
   const [mode, setMode] = useState<"paper" | "live">(defaultMode);
   const [amount, setAmount] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [budget, setBudget] = useState("");
+  const [budgetError, setBudgetError] = useState<string | null>(null);
 
   const currentCap = mode === "paper" ? paperCapital : liveCapital;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setLocalError(null);
+    setBudgetError(null);
     const n = Number(amount);
     if (!Number.isFinite(n) || n <= 0) {
       setLocalError("Enter a positive amount.");
       return;
     }
-    onConfirm({ amount: n, mode });
+    if (budget.trim() === "") {
+      onConfirm({ amount: n, mode });
+      return;
+    }
+    const b = Number(budget);
+    if (!Number.isFinite(b) || b <= 0) {
+      setBudgetError("Enter a positive amount, or leave it empty if you are not trading futures today.");
+      return;
+    }
+    onConfirm({ amount: n, mode, futMarginBudget: b });
   }
 
   return (
@@ -115,6 +130,32 @@ export function CapitalForm({
               {localError ? <FieldError>{localError}</FieldError> : null}
             </Field>
 
+            <Field data-invalid={budgetError ? true : undefined}>
+              <FieldLabel htmlFor="capital-fut-budget">Futures margin budget (₹, optional)</FieldLabel>
+              <Input
+                id="capital-fut-budget"
+                type="number"
+                inputMode="numeric"
+                step={10000}
+                min={1}
+                placeholder="Leave empty if no futures today"
+                value={budget}
+                aria-invalid={budgetError ? true : undefined}
+                aria-describedby="capital-fut-budget-help"
+                onChange={(e) => setBudget(e.target.value)}
+              />
+              <FieldDescription id="capital-fut-budget-help">
+                The most exchange margin futures may use today, across all open futures trades. Futures stay off
+                until it is confirmed for the day.{" "}
+                {futMarginBudget !== null ? (
+                  <span className="font-medium text-foreground">Today: {formatInr(futMarginBudget)} confirmed.</span>
+                ) : (
+                  <span className="font-medium text-foreground">Not confirmed today.</span>
+                )}
+              </FieldDescription>
+              {budgetError ? <FieldError>{budgetError}</FieldError> : null}
+            </Field>
+
             {error ? (
               <Alert variant="destructive">
                 <AlertDescription>{error}</AlertDescription>
@@ -128,7 +169,8 @@ export function CapitalForm({
                   result.mode === "live" ? "text-loss" : "text-profit",
                 )}
               >
-                Confirmed {formatInr(result.amount)} for the {result.mode} lane.
+                Confirmed {formatInr(result.amount)} for the {result.mode} lane
+                {result.futMarginBudget !== undefined ? `, futures margin budget ${formatInr(result.futMarginBudget)}` : ""}.
               </p>
             ) : null}
 

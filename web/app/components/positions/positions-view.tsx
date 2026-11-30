@@ -4,14 +4,18 @@
 //   • closed  ← ClosedPosition (symbol, side, qty, product, entryPrice, exitReason, pnl, closedAt)
 // v2: a SHORT's stop sits above its entry and its target below; P&L is the core's
 // signed number for either side (a short that falls to target is a profit).
-// The core's OpenPosition / ClosedPosition shapes do NOT carry mode or strategyId
-// (they are stripped in src/store/repositories.ts), so those columns are not shown.
+// Wave 2 F6: the core also sends the lane, the contract, lots, the margin held, the LTP-based
+// P&L (₹ and index points) and a protection state (src/server/futuresView.ts). An older core
+// sends none of them: those cells show "—".
 
-import { Briefcase, Inbox } from "lucide-react";
+import { Briefcase, Inbox, Lock, Hand } from "lucide-react";
 import type { CoreActivePosition, CoreClosedPosition } from "@/server/core-data";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { SideBadge } from "@/components/side-badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { ProtectionBadge } from "@/components/positions/protection-badge";
+import { lockoutLabel, PROTECTION_LABELS } from "@/lib/futures";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Table,
@@ -29,6 +33,10 @@ const EXIT_LABELS: Record<string, string> = {
   stop_loss: "Stop loss",
   target: "Target",
   eod: "EOD square-off",
+  gap_stop: "Gap past stop",
+  gap_target: "Gap past target",
+  expiry: "Expiry",
+  roll: "Rolled",
   manual: "Manual",
   protect_failed: "Protect failed",
   unfilled: "Unfilled",
@@ -72,6 +80,46 @@ function PnlCell({ pnl }: { pnl: number | null }) {
   );
 }
 
+/** The symbol cell: name, product / FUT badge, the contract and the lane. */
+function SymbolCell({ p }: { p: CoreActivePosition | CoreClosedPosition }) {
+  const fut = p.kind === "FUT";
+  return (
+    <div className="flex flex-col gap-0.5">
+      <div className="flex items-center gap-2">
+        <span className="font-medium">{p.symbol}</span>
+        <Badge variant="secondary">{fut ? "FUT" : p.product}</Badge>
+        {p.mode ? (
+          <span className={cn("text-[11px] font-semibold", p.mode === "live" ? "text-loss" : "text-profit")}>
+            {p.mode.toUpperCase()}
+          </span>
+        ) : null}
+      </div>
+      {fut && p.contract ? <span className="font-mono text-xs text-muted-foreground">{p.contract}</span> : null}
+    </div>
+  );
+}
+
+/** Size: shares, or lots (and units) for a future. */
+function SizeCell({ p }: { p: CoreActivePosition | CoreClosedPosition }) {
+  if (p.kind === "FUT" && p.lots !== null) {
+    return (
+      <span className="flex flex-col items-end">
+        <span>
+          {formatNumber(p.lots)} lot{p.lots === 1 ? "" : "s"}
+        </span>
+        <span className="text-xs text-muted-foreground">{formatNumber(p.qty)} units</span>
+      </span>
+    );
+  }
+  return <>{formatNumber(p.qty)}</>;
+}
+
+function points(n: number | null): string | null {
+  if (n === null) return null;
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(n)} pts`;
+}
+
 function TableEmpty({ icon: Icon, title, description }: {
   icon: React.ComponentType<{ className?: string }>;
   title: string;
@@ -93,12 +141,89 @@ function TableEmpty({ icon: Icon, title, description }: {
 export function PositionsView({
   active,
   closed,
+  lockouts = [],
+  futMargin = null,
 }: {
   active: CoreActivePosition[];
   closed: CoreClosedPosition[];
+  /** Today's day-lockout keys (status.stoppedOutToday): symbols, and "FUT:<index>" for futures. */
+  lockouts?: string[];
+  /** Futures margin held per lane and today's budget (null = no futures data from the core). */
+  futMargin?: { used: { paper: number; live: number }; budget: number | null } | null;
 }) {
+  const needsYou = active.filter((p) => p.protection?.state === "act_by_hand" || p.protection?.state === "unprotected");
+  const hasFut = active.some((p) => p.kind === "FUT");
   return (
     <div className="flex flex-col gap-6">
+      {needsYou.length > 0 ? (
+        <Alert variant="destructive" role="alert">
+          <Hand aria-hidden="true" />
+          <AlertTitle>
+            {needsYou.length === 1 ? "1 position needs you" : `${needsYou.length} positions need you`}
+          </AlertTitle>
+          <AlertDescription>
+            <ul className="list-disc pl-5">
+              {needsYou.map((p) => (
+                <li key={p.id ?? p.symbol}>
+                  <span className="font-semibold">{p.symbol}</span>
+                  {p.contract ? ` (${p.contract})` : ""}: {PROTECTION_LABELS[p.protection!.state].label}.{" "}
+                  {PROTECTION_LABELS[p.protection!.state].help}
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {lockouts.length > 0 || (futMargin && (hasFut || futMargin.budget !== null)) ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          {lockouts.length > 0 ? (
+            <Card role="region" aria-label="Locked for today">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-sm">
+                  <Lock className="size-4 text-muted-foreground" aria-hidden="true" />
+                  Locked for today (stop-loss hit)
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <ul className="flex flex-col gap-1.5 text-sm">
+                  {lockouts.map((k) => {
+                    const l = lockoutLabel(k);
+                    return (
+                      <li key={k} className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="font-medium">{l.name}</span>
+                        <span className="text-xs text-muted-foreground">{l.detail}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </CardContent>
+            </Card>
+          ) : null}
+          {futMargin && (hasFut || futMargin.budget !== null) ? (
+            <Card role="region" aria-label="Futures margin">
+              <CardHeader>
+                <CardTitle className="text-sm">Futures margin held</CardTitle>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-1 text-sm">
+                <div className="flex justify-between gap-3">
+                  <span className="text-muted-foreground">Paper</span>
+                  <span className="tabular-nums">{formatInr(futMargin.used.paper)}</span>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <span className="text-muted-foreground">Live</span>
+                  <span className="tabular-nums">{formatInr(futMargin.used.live)}</span>
+                </div>
+                <div className="flex justify-between gap-3 border-t border-border/60 pt-1">
+                  <span className="text-muted-foreground">Today's budget</span>
+                  <span className="tabular-nums">{futMargin.budget !== null ? formatInr(futMargin.budget) : "Not confirmed"}</span>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+        </div>
+      ) : null}
+
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Open positions</CardTitle>
@@ -120,41 +245,59 @@ export function PositionsView({
                   <TableRow>
                     <TableHead>Symbol</TableHead>
                     <TableHead>Side</TableHead>
-                    <TableHead className="text-right">Qty</TableHead>
+                    <TableHead className="text-right">Size</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
                     <TableHead className="text-right">Stop</TableHead>
                     <TableHead className="text-right">Target</TableHead>
-                    <TableHead>Product</TableHead>
+                    <TableHead className="text-right">Now</TableHead>
+                    <TableHead className="text-right">P&amp;L</TableHead>
+                    <TableHead>Protection</TableHead>
+                    <TableHead className="text-right">Margin held</TableHead>
                     <TableHead>Opened</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {active.map((p) => (
-                    <TableRow key={p.symbol}>
-                      <TableCell className="font-medium">{p.symbol}</TableCell>
-                      <TableCell>
-                        <SideBadge side={p.side} />
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {formatNumber(p.qty)}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {formatInr(p.entryPrice)}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {formatInr(p.slPrice)}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {formatInr(p.targetPrice)}
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="secondary">{p.product}</Badge>
-                      </TableCell>
-                      <TableCell className="text-muted-foreground tabular-nums">
-                        {formatTs(p.openedAt)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {active.map((p, i) => {
+                    const pending = p.status === "pending";
+                    return (
+                      <TableRow key={p.id ?? `${p.symbol}-${i}`}>
+                        <TableCell>
+                          <SymbolCell p={p} />
+                        </TableCell>
+                        <TableCell>
+                          <SideBadge side={p.side} />
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          <SizeCell p={p} />
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {pending ? <span className="text-muted-foreground">≈ {formatInr(p.entryPrice)}</span> : formatInr(p.entryPrice)}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">{pending ? "—" : formatInr(p.slPrice)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{pending ? "—" : formatInr(p.targetPrice)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatInr(p.ltp)}</TableCell>
+                        <TableCell className="text-right">
+                          {p.pnlRupees !== null ? (
+                            <span className="flex flex-col items-end">
+                              <PnlCell pnl={p.pnlRupees} />
+                              {p.kind === "FUT" ? (
+                                <span className="text-xs text-muted-foreground tabular-nums">{points(p.pnlPoints)}</span>
+                              ) : null}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <ProtectionBadge protection={p.protection} id={`prot-${p.id ?? i}`} />
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {p.kind === "FUT" ? formatInr(p.capitalCharge) : <span className="text-muted-foreground">—</span>}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground tabular-nums">{formatTs(p.openedAt)}</TableCell>
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             </div>
@@ -183,23 +326,24 @@ export function PositionsView({
                   <TableRow>
                     <TableHead>Symbol</TableHead>
                     <TableHead>Side</TableHead>
-                    <TableHead className="text-right">Qty</TableHead>
+                    <TableHead className="text-right">Size</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
                     <TableHead>Exit reason</TableHead>
                     <TableHead className="text-right">P&amp;L</TableHead>
-                    <TableHead>Product</TableHead>
                     <TableHead>Closed</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {closed.map((p) => (
                     <TableRow key={p.id}>
-                      <TableCell className="font-medium">{p.symbol}</TableCell>
+                      <TableCell>
+                        <SymbolCell p={p} />
+                      </TableCell>
                       <TableCell>
                         <SideBadge side={p.side} />
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
-                        {formatNumber(p.qty)}
+                        <SizeCell p={p} />
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatInr(p.entryPrice)}
@@ -208,10 +352,12 @@ export function PositionsView({
                         <ExitReasonBadge reason={p.exitReason} />
                       </TableCell>
                       <TableCell className="text-right">
-                        <PnlCell pnl={p.pnl} />
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="secondary">{p.product}</Badge>
+                        <span className="flex flex-col items-end">
+                          <PnlCell pnl={p.pnl} />
+                          {p.kind === "FUT" && p.pnlPoints !== null ? (
+                            <span className="text-xs text-muted-foreground tabular-nums">{points(p.pnlPoints)}</span>
+                          ) : null}
+                        </span>
                       </TableCell>
                       <TableCell className="text-muted-foreground tabular-nums">
                         {formatTs(p.closedAt)}
