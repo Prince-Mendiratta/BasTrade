@@ -965,10 +965,17 @@ export class OrderManager {
     const flattened = pos.qty + this.excessCommitted(positionId);
     const extra = cumulative - flattened;
     if (extra <= 0) return;
-    const spec = withInstrument(
-      this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
-      pos.instrument,
-    );
+    let spec: OrderSpec;
+    try {
+      spec = withInstrument(
+        this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
+        pos.instrument,
+      );
+    } catch (e) {
+      // Review MEDIUM-4 — a futures flatten with no price at all (never the entry fill): page it.
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId, cumulative, flattened, extra, message: errMsg(e) }), "P1", "alert:P1:late_entry_fill_unflattened");
+      return;
+    }
     const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", false, { why: "late_entry_fill" }, undefined, { role: "X", entryFilled: cumulative });
     if (out.kind === "placed") ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
     auditRepo.append(
@@ -1674,6 +1681,16 @@ export class OrderManager {
         return { kind: "gave_up", rearmed };
       }
 
+      // 2b. Review MEDIUM-4 — the exit must be PRICEABLE before any leg is cancelled: a futures
+      //     flatten is never priced off the entry fill, so with no live / last price at all this round
+      //     sends nothing and keeps the stop (P1; the next round tries again).
+      try {
+        this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
+      } catch (e) {
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, message: errMsg(e) }), "P1", "alert:P1:squareoff_unpriced");
+        return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
+      }
+
       // 3. Write-ahead: from here the row is being squared off.
       positionsRepo.setEodState(this.db, positionId, "squaring", true);
 
@@ -1741,10 +1758,18 @@ export class OrderManager {
         this.closeSquaredOff(positionId, null);
         return { kind: "closed" };
       }
-      const spec = withInstrument(
-        this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
-        pos.instrument,
-      );
+      let spec: OrderSpec;
+      try {
+        spec = withInstrument(
+          this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+          pos.instrument,
+        );
+      } catch (e) {
+        // The price vanished between the probe and now: never leave the legs cancelled — re-arm.
+        await this.rearmAfterFailedRound(positionId);
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, qty: held, message: errMsg(e) }), "P1", "alert:P1:squareoff_unpriced");
+        return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
+      }
       const snap = pos;
       const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: "eod" }, () => this.resendFlattenCheck(snap), {
         role: "Q",
@@ -2744,14 +2769,37 @@ export class OrderManager {
     const p = this.policy;
     const label = `${instrument.exchange}:${instrument.token}`;
     const quote = (): number => this.broker.getLtp(label);
+    // Review MEDIUM-4 — an EXIT on a stale feed is priced off the LAST LTP regardless of age (paged),
+    // never the entry fill; with no price at all the policy throws (the caller's failure path).
+    const exitQuote = (r: { symbol: string; qty: number }) => (): number => {
+      try {
+        return quote();
+      } catch (e) {
+        const last = this.broker.getLastLtp?.(label);
+        if (!last || !Number.isFinite(last.price) || last.price <= 0) throw e;
+        // Once per contract per IST day (the square-off prices its exit twice: a probe, then the order).
+        const seen = `seen:flatten_priced_stale:${label}:${this.today()}`;
+        if (!this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) {
+          auditRepo.append(this.db, "decision", null, "SEEN", seen);
+          auditRepo.append(
+            this.db,
+            "error",
+            JSON.stringify({ symbol: r.symbol, label, qty: r.qty, price: last.price, ageMs: last.ageMs, why: errMsg(e) }),
+            "P1",
+            "alert:P1:flatten_priced_stale",
+          );
+        }
+        return last.price;
+      }
+    };
     const view: OrderTypePolicy = {
       name: p.name,
       entry: (r) => p.entry({ ...r, kind: "FUT", quote }),
       stop: (r) => p.stop({ ...r, kind: "FUT" }),
       target: (r) => p.target({ ...r, kind: "FUT" }),
-      flatten: (r) => p.flatten({ ...r, kind: "FUT", quote }),
+      flatten: (r) => p.flatten({ ...r, kind: "FUT", quote: exitQuote(r) }),
     };
-    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", quote: r.quote ?? quote });
+    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", quote: r.quote ?? exitQuote(r) });
     if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", quote: r.quote ?? quote });
     return view;
   }

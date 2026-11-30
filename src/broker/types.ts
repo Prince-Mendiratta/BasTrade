@@ -429,4 +429,11 @@ export interface Broker {
    * or undefined if unknown. Read once per webhook to record tick age at decision time.
    */
   getLtpAgeUs?(symbol: string): number | undefined;
+
+  /**
+   * F3 review MEDIUM-4 (OPTIONAL) — the LAST cached price for `symbol` (a feed label) and its age,
+   * IGNORING the staleness rule getLtp applies; undefined if none was ever received. Only an exit's
+   * price falls back to it (a flatten on a stale feed), never an entry or a gate.
+   */
+  getLastLtp?(symbol: string): { price: number; ageMs: number } | undefined;
 }

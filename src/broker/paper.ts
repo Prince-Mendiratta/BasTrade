@@ -86,7 +86,7 @@ import {
   settingsRepo,
   type PaperOrderRecord,
 } from "../store/repositories.ts";
-import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
+import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
 import { BrokerError } from "./smartApiRest.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { istDate, istHHMM } from "../util/calendar.ts";
@@ -247,7 +247,8 @@ export class PaperBroker implements Broker {
     const prices: { trigger?: number; limit?: number } = {};
     if (trigger !== undefined) prices.trigger = trigger;
     if (limit !== undefined) prices.limit = limit;
-    assertNfoOrder(spec, nfoFacts, prices);
+    // Review LOW-7 — an exit above the freeze is stored as-is (never blocked), paged like live.
+    if (assertNfoOrder(spec, nfoFacts, prices).exitAboveFreeze) noteExitAboveFreeze(this.db, spec, nfoFacts.freezeQty!);
     const out: { tick: number; lotSize: number; trigger?: number; limit?: number } = { tick, lotSize: ref.lotSize! };
     if (trigger !== undefined) out.trigger = trigger;
     if (limit !== undefined) out.limit = limit;
@@ -339,6 +340,16 @@ export class PaperBroker implements Broker {
 
   getLtp(symbol: string): number {
     return this.ltpSource.getLtp(symbol);
+  }
+
+  /** F3 review MEDIUM-4 — the shared feed's last price regardless of age. */
+  getLastLtp(symbol: string): { price: number; ageMs: number } | undefined {
+    const src = this.ltpSource as TickSource & { getLastLtp?: (s: string) => { price: number; ageMs: number } | undefined };
+    try {
+      return src.getLastLtp?.(symbol);
+    } catch {
+      return undefined;
+    }
   }
 
   /**

@@ -39,7 +39,7 @@ import type { InstrumentKey, Product } from "../engine/types.ts";
 import { BrokerError, type SmartApiRest } from "./smartApiRest.ts";
 import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
-import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, v1LongSpec } from "./orderSpec.ts";
+import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
 import { auditRepo, ordersRepo, positionsRepo } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 
@@ -257,6 +257,7 @@ export class AngelBroker implements Broker {
     //   quantity in UNITS (lots × lotsize)                                 pending F0 canary
     //   variety STOPLOSS for an NFO SL-L; duration DAY; squareoff/stoploss "0"  pending F0 canary
     //   ordertag accepted (and echoed) on NFO                              pending F0 canary
+    //   getPosition netqty for NFO in UNITS (not lots)                    pending F0 canary
     if (inst.exchange === "NFO") {
       const facts: { lotSize?: number; freezeQty?: number } = {};
       if (inst.lotSize !== undefined) facts.lotSize = inst.lotSize;
@@ -264,7 +265,8 @@ export class AngelBroker implements Broker {
       const prices: { trigger?: number; limit?: number } = {};
       if (trigger !== undefined) prices.trigger = trigger;
       if (limit !== undefined) prices.limit = limit;
-      assertNfoOrder(spec, facts, prices);
+      // Review LOW-7 — an exit above the freeze goes out as-is (never blocked locally), paged.
+      if (assertNfoOrder(spec, facts, prices).exitAboveFreeze) noteExitAboveFreeze(this.db, spec, facts.freezeQty!);
     }
     const payload: Record<string, string> = {
       variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",
@@ -414,6 +416,16 @@ export class AngelBroker implements Broker {
 
   getLtp(symbol: string): number {
     return this.ltpSource.getLtp(symbol);
+  }
+
+  /** F3 review MEDIUM-4 — the last cached price regardless of age, when the source exposes it. */
+  getLastLtp(symbol: string): { price: number; ageMs: number } | undefined {
+    const src = this.ltpSource as LtpSource & { getLastLtp?: (s: string) => { price: number; ageMs: number } | undefined };
+    try {
+      return src.getLastLtp?.(symbol);
+    } catch {
+      return undefined;
+    }
   }
 
   /** v2 Batch A — tick age from the warm feed, when the source exposes it. */

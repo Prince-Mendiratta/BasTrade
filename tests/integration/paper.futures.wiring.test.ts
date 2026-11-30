@@ -39,12 +39,13 @@ describe("F3 paper futures wiring", () => {
     w.tracer.stop();
   });
 
-  it("the wired PaperBroker refuses 28 NIFTY lots (above freeze_qty 1801 − 1) from the master's facts", async () => {
+  it("the wired PaperBroker refuses a 28-lot NIFTY ENTRY (above freeze_qty 1801 − 1) from the master's facts", async () => {
     const clock = { t: Date.parse("2026-12-01T10:00:00.000+05:30") };
     const w = wire(clock);
     let code: string | undefined;
     try {
-      await w.paper.placeOrder({ ...CURRENT_ORDER_POLICY.stop({ ...leg, qty: 28 * 65, level: 25_443.1 }), instrument: refOf(NIFTY_DEC) });
+      // An ENTRY (review LOW-7: an exit above the freeze is let through with a P1, never refused).
+      await w.paper.placeOrder({ ...CURRENT_ORDER_POLICY.entry({ ...leg, product: "MIS", qty: 28 * 65, quote: () => 25_700 }), instrument: refOf(NIFTY_DEC) });
     } catch (e) {
       code = (e as { errorcode?: string }).errorcode;
     }

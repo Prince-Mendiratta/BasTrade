@@ -334,16 +334,15 @@ export function futuresOrderPolicy(
     },
 
     flatten(req) {
-      // The live quote of the position's own contract; a cold feed falls back to the reference
-      // price (a flatten must still go out — it is the no-naked-position path).
-      let q: number | undefined;
+      // The quote of the position's own contract. Review MEDIUM-4: NEVER refPrice (the entry fill can
+      // be hours old — a limit off it may sit unfilled, or sit outside LPP). The order manager's quote
+      // already falls back to the last LTP regardless of age (paging P1 flatten_priced_stale).
+      let q: number;
       try {
-        q = req.quote ? liveQuote(req.quote, "futures flatten") : undefined;
-      } catch {
-        q = undefined;
+        q = liveQuote(req.quote, "futures flatten");
+      } catch (e) {
+        throw new Error(`futures flatten: no price (${e instanceof Error ? e.message : String(e)})`);
       }
-      if (q === undefined && req.refPrice !== undefined && Number.isFinite(req.refPrice) && req.refPrice > 0) q = req.refPrice;
-      if (q === undefined) throw new Error("futures flatten: no price (the feed is cold and no reference price was given)");
       return exitLimit(req, "flatten", q, forExit().exitLimitBufferPct);
     },
 
