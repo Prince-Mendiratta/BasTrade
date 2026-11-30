@@ -12,7 +12,7 @@
 // It prints the env to give the core (ANGEL_* URLs + SIM_CLOCK). Faults at runtime:
 //   curl -s -XPOST localhost:<rest>/sim/fault -d '{"kind":"session_expiry"}'
 //   kinds: session_expiry, ag8001 {n}, rate_limit {n}, book_down {ms}, book_up, ltp_drop, ltp_refuse {ms},
-//          ltp_half_open {ms}, ou_drop, ou_refuse {ms}, ou_half_open {ms}, cancel_latency {symbol, ms},
+//          ltp_half_open {ms}, ltp_heal, ou_drop, ou_refuse {ms}, ou_half_open {ms}, ou_heal, cancel_latency {symbol, ms},
 //          cancel_latency_off        (every ms is SIM time)
 //   curl -s localhost:<rest>/sim/clock · /sim/state
 //
