@@ -127,6 +127,12 @@ function parseSymbolConfig(
       bandUpperPct: raw.bandUpperPct as number,
       allowLong,
       allowShort,
+      // Wave 2 F6 — the LANE is never set by this route (only POST /api/symbols/:symbol/mode, with
+      // its open-position guard and audit row). An edit keeps the stored paper flag and slippage;
+      // before, they were dropped and the upsert wrote paper_mode = 0 (every edit went LIVE). A new
+      // symbol starts on paper: promoting it is an explicit, confirmed step.
+      paperMode: existing ? existing.paperMode === true : true,
+      ...(existing?.paperSlippageTicks !== undefined ? { paperSlippageTicks: existing.paperSlippageTicks } : {}),
       ...fut.fields,
     },
   };
