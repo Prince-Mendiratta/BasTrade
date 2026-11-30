@@ -19,6 +19,31 @@ import { createApp } from "../../src/server/webhook.ts";
 import { dayStateRepo, angelSessionRepo, symbolsRepo, auditRepo } from "../../src/store/repositories.ts";
 import { TraceRecorder, type TraceEventRow } from "../../src/observability/trace.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
+
+/**
+ * Log events emitted by background timers / loops (the feed watchdog and subscription poll, the
+ * supervisor loop's square-off and exit watchdogs, the session manager), never by a webhook flow.
+ * A leftover timer from an earlier test file can log one while this file's logger is installed.
+ */
+const BACKGROUND_LOG_EVENTS: ReadonlySet<string> = new Set([
+  "feed_subscription_problem",
+  "feed_subscription_poll_failed",
+  "feed_auth_suspect",
+  "feed_apply_session_failed",
+  "ltp_no_ticks_reconnect",
+  "exit_watchdog_alert",
+  "exit_watchdog_error",
+  "squareoff_alert",
+  "squareoff_error",
+  "squareoff_placed",
+  "supervisor_alert",
+  "reconciler_loop_error",
+  "reconciler_skipped",
+  "paper_day_lapse_error",
+  "session_auth_error",
+  "session_minted",
+  "clock_drift",
+]);
 import { settledFetch } from "../helpers/settle.ts";
 
 const SECRET = "shared-secret";
@@ -192,12 +217,14 @@ describe("trace — one alert end to end", () => {
     const flowAudits = auditRepo.getAll(db);
     expect(flowAudits.length).toBeGreaterThanOrEqual(3);
     expect(flowAudits.every((a) => a.trace_id === traceId)).toBe(true);
-    // F3 review round 3 — the test swaps the GLOBAL logger, so a stray async line from another test
-    // file's leftover timer (it carries no traceId) can land here. Check the flow's OWN lines: every
-    // line that carries a traceId carries THIS one, and the flow did log.
-    const logged = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.traceId !== undefined);
-    expect(logged.length).toBeGreaterThan(0);
-    expect(logged.every((l) => l.traceId === traceId)).toBe(true);
+    // F3 review — the test swaps the GLOBAL logger, so a line from another file's leftover timer can
+    // land here. Exclude ONLY the known background (timer-driven, never part of a webhook flow)
+    // events by name; every other line — a flow line that lost its traceId included — must carry
+    // THIS trace id, and the flow's own events must be present.
+    const logged = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => !BACKGROUND_LOG_EVENTS.has(String(l.event)));
+    const logEvents = logged.map((l) => l.event);
+    for (const e of ["webhook_in", "webhook_decision"]) expect(logEvents).toContain(e);
+    expect(logged.filter((l) => l.traceId !== traceId)).toEqual([]);
   });
 
   it("SKIP (engine): ordered trace stops after decide.end, no broker stages", async () => {

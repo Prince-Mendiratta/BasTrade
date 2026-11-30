@@ -236,3 +236,47 @@ describe("round 3 HIGH (a) — the supervisor alone sees a terminal flatten in i
     expect(roles(id)).toContain("S");
   });
 });
+
+describe("review nit 2 — after the flattens are exhausted the KEPT stop is still repriced (modify only)", () => {
+  it("the kept SL-L's limit moves to the 2% cap edge once (no-op modifies skipped), follows a recovering market, no 4th flatten; the P1 says act by hand", async () => {
+    const id = await liveLong();
+    api.onPlaced(async (o) => {
+      if (roleOf(o)?.role === "F") o.status = "rejected";
+    });
+    core.ticks.px.set(K, 24_800);
+    let s = 0;
+    for (; s <= 120; s += 5) await pass(s);
+    expect(codes().filter((c) => c === "stop_gap_flatten_exhausted")).toHaveLength(1);
+    const ex = alerts.find((a) => a.code === "stop_gap_flatten_exhausted")!;
+    expect(String(ex.payload.message)).toMatch(/effectively unprotected.*act by hand/i);
+    const kept = positionsRepo.getById(core.db, id)!.slOrderId!;
+    const onKept = () => modifies().filter((h) => h.body.orderid === kept);
+    expect(onKept().map((h) => h.body.price)).toEqual(["24934.3"]); // 25,443 − (2% − 1 tick), rounded toward the trigger
+    expect(api.get(kept)).toMatchObject({ triggerprice: 25_443, price: 24_934.3, status: "open" });
+    core.ticks.px.set(K, 25_000); // the market comes back: the limit follows (inside the cap now)
+    for (; s <= 150; s += 5) await pass(s);
+    expect(onKept().map((h) => h.body.price)).toEqual(["24934.3", "24950"]);
+    expect(fOrders(id)).toHaveLength(3); // never a 4th flatten
+    api.fill(kept, 24_960);
+    await pushLive(core, api, kept);
+    expect(positionsRepo.getById(core.db, id)!.status).toBe("closed");
+    expect(lockoutRepo.listSymbols(core.db, DATE)).toContain("NIFTY1!");
+  });
+});
+
+describe("review nit 3 — squareOffOwnsProtection is a pure predicate", () => {
+  it("a terminal flatten in the book makes it false WITHOUT touching the DB (the settle is a locked step the supervisor runs first)", async () => {
+    const id = await liveLong();
+    core.ticks.px.set(K, 24_800);
+    await pass(0);
+    await pass(6);
+    const f = fOrders(id)[0]!;
+    f.status = "rejected";
+    const intentBefore = core.db.query<{ state: string; updated_at: string }, [string]>("SELECT state, updated_at FROM orders WHERE broker_order_id = ?").get(f.orderid)!;
+    const book = new Map((await core.angel.listOrders()).map((o) => [o.orderId, o] as const));
+    expect(core.mgr.squareOffOwnsProtection(id, book)).toBe(false);
+    expect(core.db.query<{ state: string; updated_at: string }, [string]>("SELECT state, updated_at FROM orders WHERE broker_order_id = ?").get(f.orderid)).toEqual(intentBefore);
+    await core.mgr.settleGapFlattenFromBook(id, book);
+    expect(core.db.query<{ state: string }, [string]>("SELECT state FROM orders WHERE broker_order_id = ?").get(f.orderid)!.state).toBe("done");
+  });
+});
