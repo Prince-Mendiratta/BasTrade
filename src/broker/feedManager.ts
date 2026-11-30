@@ -71,6 +71,12 @@ export interface FeedManagerDeps {
   watchdogIntervalMs?: number;
   subscriptionPollMs?: number;
   tracer?: TraceRecorder;
+  /**
+   * F4 — each ENABLED symbol's feed label (equity: itself; a FUT symbol: its active contract's
+   * "NFO:<token>", null when none today) — health() reports `bySymbol` from it (the dashboard and the
+   * sim's morning check look a symbol up without knowing its contract).
+   */
+  symbolLabels?: () => readonly { symbol: string; label: string | null }[];
   /** T0b — raw order-update messages (the recorder tap). */
   onOrderUpdateEvent?: WSOrderUpdatesDeps["onEvent"];
   /** Test / tuning overrides passed through to the clients. */
@@ -83,6 +89,8 @@ export interface FeedManagerHealth {
     subscriptions: number;
     reconnects: number;
     symbols: Record<string, { tickAgeMs: number | null; stale: boolean }>;
+    /** F4 — by enabled symbol (a FUT symbol resolved to its active contract's label). */
+    bySymbol?: Record<string, { label: string | null; tickAgeMs: number | null; stale: boolean }>;
   };
   orderUpdates: WSOrderUpdatesHealth | { state: "none" | "poller" };
   noTickReconnects: number;
@@ -379,6 +387,18 @@ export class FeedManager {
       ltp = { ...h, symbols };
     } else {
       ltp = { state: "none", subscriptions: 0, reconnects: 0, symbols };
+    }
+    if (this.deps.symbolLabels) {
+      const bySymbol: Record<string, { label: string | null; tickAgeMs: number | null; stale: boolean }> = {};
+      try {
+        for (const { symbol, label } of this.deps.symbolLabels()) {
+          const t = label !== null ? this.ltp?.lastTickAt(label) : undefined;
+          bySymbol[symbol] = { label, tickAgeMs: t === undefined ? null : now - t, stale: label !== null && this.staleSymbols.has(label) };
+        }
+      } catch {
+        /* health must never throw */
+      }
+      ltp.bySymbol = bySymbol;
     }
     const orderUpdates: FeedManagerHealth["orderUpdates"] = this.deps.usePoller
       ? { state: "poller" }

@@ -48,6 +48,7 @@
 //
 // Pure apart from the injected candle fetchers; no clock, no network of its own.
 
+import { lockoutKeyFor } from "../engine/futures.ts";
 import { decide } from "../engine/decide.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import type {
@@ -568,7 +569,7 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
       };
       if (reason === "stop_loss" || reason === "gap_stop") {
         lockout.add(t.symbol);
-        lockout.add(t.underlying); // L6: lock the underlying too, so the next contract is locked
+        lockout.add(lockoutKeyFor(t.underlying)); // L6: lock the underlying too ("FUT:<u>"), so the next contract is locked
       }
       open.splice(open.indexOf(l), 1);
     };

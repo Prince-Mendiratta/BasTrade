@@ -15,6 +15,14 @@ import type {
   SymbolConfig,
 } from "./types.ts";
 
+/**
+ * F4 review low 3 — the day-lockout key of a futures UNDERLYING: namespaced ("FUT:NIFTY"), so it can
+ * never collide with an equity or stock-future symbol of the same name in the symbol-keyed table.
+ */
+export function lockoutKeyFor(underlying: string): string {
+  return `FUT:${underlying}`;
+}
+
 /** Default max age of InstrumentContext.marginPerLot (seconds). Operational, not a trading rule. */
 export const DEFAULT_MARGIN_MAX_AGE_S = 600;
 /** A marginAsOf up to this far in the FUTURE is tolerated (caller clock ordering), no further. */

@@ -224,14 +224,18 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     // ── the open (reviewer hardening): by 09:16 the core holds a FRESH tick for every enabled symbol ──
     const openCheck = (async () => {
       await w.sleepUntil(FRESH_TICK_BY);
-      const m = (await (await w.api("/api/metrics")).json()) as { health?: { feeds?: { ltp?: { symbols?: Record<string, { tickAgeMs: number | null; stale: boolean }> } } } };
-      const seen = m.health?.feeds?.ltp?.symbols ?? {};
-      const notFresh = w.opts.symbols
-        .map((s) => s.symbol)
-        .filter((sym) => {
-          const x = seen[sym];
-          return !x || x.tickAgeMs === null || x.tickAgeMs > FRESH_TICK_MS || x.stale;
-        });
+      type Tick = { tickAgeMs: number | null; stale: boolean };
+      const m = (await (await w.api("/api/metrics")).json()) as { health?: { feeds?: { ltp?: { symbols?: Record<string, Tick>; bySymbol?: Record<string, Tick & { label: string | null }> } } } };
+      // F4 — by the trader's ENABLED symbols: the core's `bySymbol` resolves a FUT symbol ("NIFTY1!") to
+      // its active contract's feed label; equity falls back to the per-label map (the same key).
+      const seen = { ...(m.health?.feeds?.ltp?.symbols ?? {}), ...(m.health?.feeds?.ltp?.bySymbol ?? {}) };
+      const enabled = w.opts.symbols.flatMap((s) =>
+        s.nfo ? [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])] : s.config?.enabled === false ? [] : [s.symbol],
+      );
+      const notFresh = enabled.filter((sym) => {
+        const x = seen[sym];
+        return !x || x.tickAgeMs === null || x.tickAgeMs > FRESH_TICK_MS || x.stale;
+      });
       morning.push({ label: `a fresh tick (≤ ${FRESH_TICK_MS / 1000} s) for every enabled symbol by ${FRESH_TICK_BY}`, ok: notFresh.length === 0, detail: { notFresh, seen } });
     })();
 

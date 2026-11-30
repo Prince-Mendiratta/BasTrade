@@ -383,7 +383,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
     clientCode: cfg.angel.clientCode,
     session: () => sessionManager.current(),
     // R3a review M2 — enabled symbols ∪ every symbol still holding an open / pending position.
-    subscriptions: () => feedSubscriptions(db, cfg.resolver),
+    subscriptions: () => feedSubscriptions(db, cfg.resolver, now(), { isTradingDay }),
+    // F4 — /api/metrics feed health by enabled symbol (a FUT symbol by its active contract).
+    symbolLabels: () => enabledSymbolLabels(db, cfg.resolver, now(), isTradingDay),
     // WSOrderUpdates is a LIVE-only feed: drive the LIVE broker's emitOrderUpdate (its subscribers
     // include the RoutingBroker's fan-out).
     orderUpdateBroker: live,
@@ -436,7 +438,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
   const margins = new MarginCache({
     source: new AngelMarginSource(rest),
     now: () => now().getTime(),
-    contracts: () => futuresContractsToday(db, cfg.resolver, now()),
+    contracts: () => futuresContractsToday(db, cfg.resolver, now(), isTradingDay),
     alert: (code, payload) => alert(code, payload),
     ready: () => sessionUsable(),
     ...(cfg.futMarginFallbackPct !== undefined ? { fallbackPct: cfg.futMarginFallbackPct } : {}),
@@ -568,7 +570,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
     connectLtpFeed,
-    enabledSubscriptions: () => feedSubscriptions(db, cfg.resolver),
+    enabledSubscriptions: () => feedSubscriptions(db, cfg.resolver, now(), { isTradingDay }),
     // Symmetry with G.1 — start the order-update push client on /api/session success too,
     // so a fresh-day workflow (server up → first login) brings BOTH feeds online without
     // a restart. Only wired when the poller fallback is NOT active.
@@ -763,8 +765,11 @@ export function feedSubscriptions(
   db: Database,
   resolver: InstrumentResolver,
   now: Date = new Date(),
-  /** F4 hook (and tests): FUT symbol configs from elsewhere until the store persists `kind`. */
-  opts: { futures?: readonly FutFeedConfig[] } = {},
+  /**
+   * F4: extra FUT configs (tests); `isTradingDay` — F4 review low 2: THE trading-day predicate the
+   * worker uses, so the feed, the margin cache and the worker always pick the same contract.
+   */
+  opts: { futures?: readonly FutFeedConfig[]; isTradingDay?: (isoDate: string) => boolean } = {},
 ): readonly FeedSubscription[] {
   const equities = enabledSubscriptions(db, resolver);
   const stored = symbolsRepo
@@ -800,6 +805,7 @@ export function feedSubscriptions(
     held,
     today: istDateOf(now),
     resolver,
+    ...(opts.isTradingDay ? { resolveOptions: { isTradingDay: opts.isTradingDay } } : {}),
   });
   reportFeedProblems(db, plan.problems);
   return plan.subscriptions;
@@ -809,19 +815,40 @@ export function feedSubscriptions(
  * Wave 2 F4 — the contract each enabled FUT symbol trades today (resolveFuture with its roll days),
  * deduplicated: what the margin cache keeps priced. Never throws (an unresolvable symbol is skipped).
  */
-export function futuresContractsToday(db: Database, resolver: InstrumentResolver, now: Date): ContractSnapshot[] {
+export function futuresContractsToday(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): ContractSnapshot[] {
   const out = new Map<string, ContractSnapshot>();
   if (!resolver.resolveFuture) return [];
   for (const c of symbolsRepo.listEnabled(db)) {
     if (c.kind !== "FUT") continue;
     try {
-      const snap = snapshotOf(resolver.resolveFuture(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0));
+      const snap = snapshotOf(resolver.resolveFuture(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {}));
       out.set(`${snap.exchange}:${snap.token}`, snap);
     } catch {
       /* not in the master today: the worker SKIPs contract_unresolved */
     }
   }
   return [...out.values()];
+}
+
+/**
+ * F4 — each enabled symbol's feed label for the feed health (equity: itself; FUT: its active
+ * contract's "NFO:<token>", null when it has none today). The same predicate as the worker.
+ */
+export function enabledSymbolLabels(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): { symbol: string; label: string | null }[] {
+  const out: { symbol: string; label: string | null }[] = [];
+  for (const c of symbolsRepo.listEnabled(db)) {
+    if (c.kind !== "FUT") {
+      out.push({ symbol: c.symbol, label: c.symbol });
+      continue;
+    }
+    try {
+      const k = resolver.resolveFuture!(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {});
+      out.push({ symbol: c.symbol, label: `${k.exchange}:${k.symboltoken}` });
+    } catch {
+      out.push({ symbol: c.symbol, label: null });
+    }
+  }
+  return out;
 }
 
 /** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */

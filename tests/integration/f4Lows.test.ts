@@ -101,7 +101,7 @@ describe("low 1 — the scrip refresh validates NFO too", () => {
 
   it("a download without the NFO futures (too few FUTIDX rows) is refused: the old master stays, P1", async () => {
     body = NFO_ROWS.filter((r) => r.exch_seg !== "NFO");
-    expect(await make().tick()).toBe("failed");
+    expect(await make().refresh("test")).toBe("failed");
     expect(alerts).toEqual(["scrip_master_refresh_failed"]);
     expect(resolver.resolveFuture("NIFTY", "2026-11-30", 0).symboltoken).toBe("58875");
   });
@@ -109,13 +109,13 @@ describe("low 1 — the scrip refresh validates NFO too", () => {
   it("a download where an enabled FUT underlying no longer resolves is refused", async () => {
     // Keep ≥ 90% of the FUTIDX rows, but drop every NIFTY contract.
     body = [...NFO_ROWS.filter((r) => r.name !== "NIFTY"), ...NFO_ROWS.filter((r) => r.exch_seg === "NFO" && r.name !== "NIFTY").map((r) => ({ ...r, token: `9${r.token}`, symbol: `${r.symbol}X` }))];
-    expect(await make().tick()).toBe("failed");
+    expect(await make().refresh("test")).toBe("failed");
     expect(alerts).toEqual(["scrip_master_refresh_failed"]);
   });
 
   it("a good download (all futures present) is applied", async () => {
     body = NFO_ROWS;
-    expect(await make().tick()).toBe("refreshed");
+    expect(await make().refresh("test")).toBe("refreshed");
     expect(alerts).toEqual([]);
   });
 });

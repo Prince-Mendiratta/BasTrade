@@ -63,6 +63,7 @@ import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
+import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
@@ -2858,8 +2859,8 @@ export class OrderManager {
    */
   private lockOut(today: string, pos: PositionRecord): void {
     lockoutRepo.add(this.db, today, pos.symbol);
-    const u = pos.instrument?.kind === "FUT" ? pos.instrument.underlying : null;
-    if (u && u !== pos.symbol) lockoutRepo.add(this.db, today, u);
+    // F4 review low 3 — the underlying under its namespaced key (never a bare name).
+    if (pos.instrument?.kind === "FUT" && pos.instrument.underlying) lockoutRepo.add(this.db, today, lockoutKeyFor(pos.instrument.underlying));
   }
 
   /** F4 — the warm LTP of a futures contract by its feed label, or null. */
