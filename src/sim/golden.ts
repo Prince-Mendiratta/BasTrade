@@ -10,7 +10,7 @@
 //   09:16  S1–S5 + S8 open RELIANCE, TCS, INFY(short), HDFCBANK, SBIN        open ≤ 5
 //   09:18  targets / stops done; RELIANCE re-enters; TCS is locked out         open 3
 //   09:19  S6 cap: AXISBANK + KOTAKBANK → 5; ICICIBANK SKIP max_positions      open 5
-//   09:20  S12 order-update socket down; AXISBANK's target fills unheard       open 4
+//   09:20  S12 order-update socket down 70 s (P1 required); AXISBANK's target fills unheard   open 4
 //   09:23  S10 session expiry; ITC entry after the re-mint → target            open 4
 //   09:26  S11 LTP feed refused; LT held, then placed → target                 open 4
 //   09:30  S14 core SIGKILLed; KOTAKBANK's stop fills while it is down         open 3
@@ -277,12 +277,13 @@ export function goldenScenarios(): Scenario[] {
       golden: "12",
       title: "order-update socket down while a target fills → the supervisor heals from the order book",
       symbols: [],
-      allowsP1: [{ kind: "alert:P1:order_updates_down", from: "09:20:40", to: "09:23:00" }],
+      // N-a — the outage (70 s) outlasts ORDER_UPDATES_DOWN_ALERT_MS (60 s): the page is REQUIRED.
+      requiresP1: [{ kind: "alert:P1:order_updates_down", from: "09:21:30", to: "09:22:45" }],
       focus: [["09:20", "09:23"]],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("09:20:40");
-        w.sim.orderFeed.refuse(40_000); // down 40 s (sim), every connection reset
+        w.sim.orderFeed.refuse(70_000); // down 70 s (sim) > the 60 s order_updates_down threshold
         await w.sleepUntil("09:22:45"); // (S10 drops every socket at 09:23:00)
         const a = shared.AXISBANK;
         if (!a) return ctx.expect("S12: AXISBANK position from S06", false);
