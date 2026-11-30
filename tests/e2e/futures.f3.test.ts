@@ -105,6 +105,9 @@ beforeEach(() => {
   });
   const broker = new RoutingBroker({ db, paper, live: angel });
   mgr = new OrderManager(broker, db, () => new Date(clock), undefined, undefined, {
+    // F3 review HIGH-1 — NRML is hard-disabled until F7; these tests exercise the NRML plumbing
+    // F7 will build on (CARRYFORWARD payloads, the paper DAY lapse), so they opt in explicitly.
+    futCarryEnabled: true,
     instruments: resolver,
     unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
   });
