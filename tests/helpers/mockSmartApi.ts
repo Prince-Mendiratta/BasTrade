@@ -72,6 +72,11 @@ export class MockSmartApi {
   readonly pendingCancels = new Set<string>();
   /** R3b nit N2 — an order-book outage: getOrderBook answers HTTP 503 while true. */
   bookDown = false;
+  /**
+   * F3 review — stop orders whose trigger was hit. Angel shows a working stop as "trigger pending"
+   * until then, and a triggered SL-L (a limit on the book) as "open".
+   */
+  readonly triggered = new Set<string>();
 
   start(): string {
     this.server = Bun.serve({ port: 0, fetch: (req) => this.handle(req) });
@@ -95,6 +100,19 @@ export class MockSmartApi {
       transactiontype: o.transactiontype, producttype: o.producttype, fillsize: q, fillprice: price,
       ...(o.exchange === "NFO" ? { exchange: o.exchange, symboltoken: o.symboltoken } : {}),
     });
+  }
+
+  /** F3 review — the exchange hits this stop's trigger (an SL-L becomes a working LIMIT). */
+  trigger(orderid: string): void {
+    this.get(orderid);
+    this.triggered.add(orderid);
+  }
+
+  /** Angel's raw orderstatus of a mock order (F3: an untriggered stop is "trigger pending"). */
+  private rawStatus(o: MockOrder): string {
+    if (o.status === "open" && this.pendingCancels.has(o.orderid)) return "cancel pending";
+    if (o.status === "open" && o.variety === "STOPLOSS" && !this.triggered.has(o.orderid)) return "trigger pending";
+    return o.status;
   }
 
   /** The next `n` cancelOrder calls fail (a transient reject / reset). */
@@ -229,8 +247,8 @@ export class MockSmartApi {
         return ok(
           this.orders.map((o) => ({
             orderid: o.orderid, ordertag: o.ordertag,
-            orderstatus: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
-            status: o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status,
+            orderstatus: this.rawStatus(o),
+            status: this.rawStatus(o),
             transactiontype: o.transactiontype, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
             symboltoken: o.symboltoken, exchange: o.exchange, quantity: String(o.quantity),
             filledshares: String(o.filled), averageprice: o.avg, triggerprice: o.triggerprice, price: o.price,
