@@ -1,0 +1,333 @@
+// Wave 2 T1 — the SIM WORLD: one practice session's moving parts, wired together.
+//
+//   SimClock (shared spec) ─┬─ AngelSim (in this process: REST, both sockets, matching, faults)
+//                           ├─ the REAL core (child process: src/index.ts + the clock preload)
+//                           └─ the driver: tv-emulate (in-process, its clock = sim time), the
+//                              dashboard API (login, capital, traces) and read-only DB / sim views.
+//
+// Everything lives in a fresh temp dir (DB, scrip-master cache, core.log), on OS-picked loopback
+// ports, with BASTRADE_INSTANCE=test. Nothing here can reach Angel or production: the guard
+// (src/sim/guard.ts) checks the core's env before the child is spawned AND inside it (preload).
+
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:net";
+import { AngelSim } from "./angelSim.ts";
+import { SimClock, buildDaySchedule } from "./clock.ts";
+import { CoreProcess } from "./coreProcess.ts";
+import { ScriptedPaths, CompositeSource, type PriceSource, type Waypoint } from "./replay.ts";
+import type { FillModel } from "./matching.ts";
+import type { ScripMasterRow } from "../broker/instruments.ts";
+import type { Settings, SymbolConfig } from "../engine/types.ts";
+import { openDb } from "../store/db.ts";
+import { settingsRepo, symbolsRepo } from "../store/repositories.ts";
+import { runEmulator, type EmulatorOptions, type SendResult } from "../../scripts/tv-emulate.ts";
+
+export interface SimSymbol {
+  symbol: string;
+  token: string;
+  /** Flat price from 09:00 unless `path` says otherwise. */
+  price: number;
+  tick?: number;
+  path?: readonly Waypoint[];
+  config?: Partial<SymbolConfig>;
+}
+
+export interface WorldOptions {
+  date: string;
+  /** IST time the sim day starts (the core boots then). */
+  start: string;
+  speed: number;
+  warpSpeed: number;
+  focus: readonly (readonly [string, string])[];
+  seed: number;
+  symbols: readonly SimSymbol[];
+  settings: Partial<Settings>;
+  fill?: Partial<FillModel>;
+  orderUpdateShape?: "nested" | "flat";
+  /** Extra price sources (recorded ticks / candles); scripted symbols win. */
+  sources?: readonly PriceSource[];
+  /** Extra / overriding core env (e.g. ANGEL_USE_ORDER_POLLER=1). */
+  coreEnv?: Record<string, string>;
+  /** Keep the temp dir after shutdown (for forensics). */
+  keepDir?: boolean;
+  /** Wall ms from now until the sim clock's epoch (time to set up). Default 300. */
+  epochDelayMs?: number;
+}
+
+export interface AlertOptions {
+  symbol: string;
+  action: "BUY" | "SELL";
+  /** Default: the sim's current LTP. */
+  price?: number;
+  /** Default: the sim minute, floored. */
+  barTime?: Date;
+  /** `{{timenow}}` this many sim ms in the past (a stale alert). */
+  firedAgoMs?: number;
+  mode?: "one" | "duplicate" | "bad-secret";
+}
+
+export interface AlertResult {
+  label: string;
+  sends: SendResult[];
+  traceId: string | null;
+  /** The worker's decision (from the trace's inbox.done), once known. */
+  decision: { decision: string | null; reason: string | null; state: string | null } | null;
+  sentAt: number;
+}
+
+export interface TraceTimeline {
+  traceId: string;
+  events: { stage: string; tsUs: number; durUs: number | null; attrs: Record<string, unknown> | null }[];
+  audit: Record<string, unknown>[];
+  position: Record<string, unknown> | null;
+}
+
+export const IST_DATE = (ms: number): string => new Date(ms + 5.5 * 3_600_000).toISOString().slice(0, 10);
+
+/** An OS-picked free loopback port. */
+export async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const a = s.address();
+      const port = typeof a === "object" && a ? a.port : 0;
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+export class SimWorld {
+  readonly dir: string;
+  readonly dbPath: string;
+  readonly clock: SimClock;
+  readonly paths: ScriptedPaths;
+  readonly sim: AngelSim;
+  readonly secret = `sim-${randomBytes(12).toString("hex")}`;
+  readonly password = `sim-${randomBytes(12).toString("hex")}`;
+  core!: CoreProcess;
+  private cookie: string | null = null;
+  readonly alerts: AlertResult[] = [];
+  readonly rows: ScripMasterRow[];
+
+  constructor(readonly opts: WorldOptions) {
+    this.dir = mkdtempSync(join(tmpdir(), "bastrade-sim-"));
+    this.dbPath = join(this.dir, "bastrade.db");
+    this.clock = new SimClock(
+      buildDaySchedule({ date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) }),
+    );
+    const scripted: Record<string, { tick: number; points: readonly Waypoint[] }> = {};
+    for (const s of opts.symbols) scripted[s.symbol] = { tick: s.tick ?? 0.05, points: s.path ?? [["09:00:00", s.price]] };
+    this.paths = new ScriptedPaths(scripted, opts.date);
+    this.rows = opts.symbols.map((s) => ({
+      token: s.token,
+      symbol: `${s.symbol}-EQ`,
+      name: s.symbol,
+      exch_seg: "NSE",
+      tick_size: String(Math.round((s.tick ?? 0.05) * 100 * 1e6) / 1e6),
+      lotsize: "1",
+      instrumenttype: "",
+      expiry: "",
+      strike: "-1.000000",
+    }));
+    const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
+    this.sim = new AngelSim({
+      clock: this.clock,
+      instruments: this.rows,
+      source,
+      date: opts.date,
+      fill: { seed: opts.seed, ...(opts.fill ?? {}) },
+      orderUpdateShape: opts.orderUpdateShape ?? "nested",
+    });
+  }
+
+  /** Sim epoch ms of IST "HH:MM[:SS]" on the sim date. */
+  at(hms: string): number {
+    const t = hms.length === 5 ? `${hms}:00` : hms;
+    return Date.parse(`${this.opts.date}T${t}+05:30`);
+  }
+
+  now(): number {
+    return this.clock.now();
+  }
+
+  hhmmss(ms = this.now()): string {
+    return new Date(ms + 5.5 * 3_600_000).toISOString().slice(11, 19);
+  }
+
+  sleepUntil(hms: string | number): Promise<void> {
+    return this.clock.sleepUntil(typeof hms === "number" ? hms : this.at(hms));
+  }
+
+  /** Start angel-sim, seed the temp DB (settings + symbols), wait for the epoch, boot the core. */
+  async boot(): Promise<void> {
+    const urls = await this.sim.serve();
+    const db = openDb(this.dbPath);
+    settingsRepo.ensureDefault(db);
+    settingsRepo.update(db, { ...this.opts.settings, webhookSecret: this.secret });
+    for (const s of this.opts.symbols) {
+      symbolsRepo.upsert(db, {
+        symbol: s.symbol,
+        enabled: true,
+        product: "MIS",
+        qty: 10,
+        slPct: 1,
+        targetPct: 2,
+        bandLowerPct: 1,
+        bandUpperPct: 1,
+        paperMode: false,
+        allowLong: true,
+        allowShort: false,
+        ...(s.config ?? {}),
+      });
+    }
+    db.close();
+    const port = await freePort();
+    this.core = new CoreProcess({
+      workDir: this.dir,
+      env: {
+        BASTRADE_INSTANCE: "test",
+        PORT: String(port),
+        BIND_HOST: "127.0.0.1",
+        DB_PATH: this.dbPath,
+        DASHBOARD_PASSWORD: this.password,
+        SESSION_SECRET: randomBytes(32).toString("hex"),
+        ANGEL_API_KEY: "sim-api-key",
+        ANGEL_CLIENT_CODE: "SIM001",
+        ANGEL_MPIN: "0000",
+        ANGEL_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+        ANGEL_REST_BASE_URL: urls.rest,
+        ANGEL_WS_URL: urls.ws,
+        ANGEL_ORDER_UPDATE_URL: urls.orderUpdates,
+        ANGEL_INSTRUMENT_MASTER_URL: urls.scripMaster,
+        ANGEL_INSTRUMENT_MASTER_CACHE_PATH: join(this.dir, "scripmaster.json"),
+        // angel-sim echoes ordertag in the book and the pushes (what the live canary must PROVE for Angel).
+        ORDERTAG_ECHO_VERIFIED: "1",
+        AUTO_MINT_SESSION: "1",
+        RECORDER_ENABLED: "0",
+        SIM_CLOCK: this.clock.toEnv(),
+        ...(this.opts.coreEnv ?? {}),
+      },
+    });
+    await this.clock.sleepUntil(this.clock.spec.segments[0]!.at);
+    await this.core.start();
+  }
+
+  async shutdown(): Promise<void> {
+    try {
+      if (this.core?.running) await this.core.stop(15_000);
+    } finally {
+      await this.sim.stop();
+      if (!this.opts.keepDir) rmSync(this.dir, { recursive: true, force: true });
+    }
+  }
+
+  // ── the dashboard API (as the trader / the operator) ─────────────────────────────────────
+
+  async api(path: string, init: RequestInit = {}): Promise<Response> {
+    if (!this.cookie) {
+      const r = await fetch(`${this.core.url}/api/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: this.password }), redirect: "manual" });
+      const set = r.headers.get("set-cookie");
+      if (r.status !== 200 || !set) throw new Error(`dashboard login failed: HTTP ${r.status}`);
+      this.cookie = set.split(";")[0]!;
+    }
+    const res = await fetch(`${this.core.url}${path}`, { ...init, headers: { ...(init.headers ?? {}), cookie: this.cookie }, redirect: "manual" });
+    if (res.status === 401) {
+      this.cookie = null; // a restarted core: log in again once
+      return this.api(path, init);
+    }
+    return res;
+  }
+
+  async confirmCapital(amount: number): Promise<void> {
+    const r = await this.api("/api/capital", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ amount }) });
+    if (r.status !== 200) throw new Error(`capital confirm failed: HTTP ${r.status} ${await r.text()}`);
+  }
+
+  async trace(traceId: string): Promise<TraceTimeline | null> {
+    const r = await this.api(`/api/traces/${encodeURIComponent(traceId)}`);
+    if (r.status !== 200) return null;
+    return (await r.json()) as TraceTimeline;
+  }
+
+  // ── alerts (tv-emulate, in-process; its clock is the sim clock) ──────────────────────────
+
+  async alert(label: string, o: AlertOptions): Promise<AlertResult> {
+    const now = this.now();
+    const price = o.price ?? this.sim.ltp(o.symbol) ?? 0;
+    const bar = o.barTime ?? new Date(Math.floor(now / 60_000) * 60_000);
+    const opts: EmulatorOptions = {
+      mode: o.mode ?? "one",
+      url: `${this.core.url}/webhook`,
+      symbol: o.symbol,
+      action: o.action,
+      price: Math.round(price * 100) / 100,
+      barTime: bar.toISOString(),
+      interval: "5",
+      speed: 1,
+      sides: "both",
+      dryRun: false,
+      follow: o.mode !== "bad-secret",
+      iKnowThisIsProd: false,
+    };
+    const lines: string[] = [];
+    const report = await runEmulator(opts, {
+      env: { TV_EMULATE_SECRET: this.secret, CORE_DASHBOARD_PASSWORD: this.password },
+      now: () => new Date(this.now() - (o.firedAgoMs ?? 0)),
+      log: (l) => lines.push(l),
+    });
+    const last = report.sends[report.sends.length - 1];
+    const res: AlertResult = {
+      label,
+      sends: report.sends,
+      traceId: report.sends[0]?.traceId ?? null,
+      decision: last?.outcome ?? null,
+      sentAt: now,
+    };
+    if (!report.ok && o.mode !== "bad-secret") res.decision ??= { decision: null, reason: `emulator: ${report.failures.join("; ")}`, state: null };
+    this.alerts.push(res);
+    return res;
+  }
+
+  /** Poll an alert's trace until the worker has decided (inbox.done) or `untilSim` passes. */
+  async decision(a: AlertResult, untilSimMs: number): Promise<AlertResult["decision"]> {
+    if (!a.traceId) return a.decision;
+    for (;;) {
+      const t = await this.trace(a.traceId);
+      const done = t?.events.find((e) => e.stage === "inbox.done");
+      if (done) {
+        const x = done.attrs ?? {};
+        a.decision = {
+          decision: typeof x.decision === "string" ? x.decision : null,
+          reason: typeof x.reason === "string" ? x.reason : null,
+          state: typeof x.state === "string" ? x.state : null,
+        };
+        return a.decision;
+      }
+      if (this.now() > untilSimMs) return a.decision;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  /** The position the alert's trace opened (exit reason, P&L, legs), re-read now. */
+  async position(a: AlertResult): Promise<Record<string, unknown> | null> {
+    if (!a.traceId) return null;
+    return (await this.trace(a.traceId))?.position ?? null;
+  }
+
+  // ── read-only DB views (the temp DB; never the production one) ───────────────────────────
+
+  readDb<T>(fn: (db: Database) => T): T {
+    const db = new Database(this.dbPath, { readonly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 2000");
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+}

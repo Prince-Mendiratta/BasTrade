@@ -275,3 +275,59 @@ describe("R3a review low — tickless reconnects back off", () => {
     expect(m.health().noTickReconnects).toBe(before + 1);
   });
 });
+
+describe("F-1 (T1) — no false alarm at the open: staleness counts from the market-open instant", () => {
+  it("ticks until the pre-open ends, then a lull: no P1 / reconnect before open + FEED_NO_TICK_RECONNECT_MS; a dead feed after the open alarms on time", async () => {
+    const openAt = Date.now() + 200; // "09:15:00"; the pre-open ticks stop well before it ("09:08")
+    const m = make({
+      marketOpen: () => Date.now() >= openAt,
+      marketOpenAt: () => openAt,
+      noTickReconnectMs: 120,
+      staleAlertMs: 160,
+    });
+    await m.ensureLtp();
+    ltpMock.emitLtp("2885", 250_000);
+    await waitFor(() => m.isLtpHealthy("RELIANCE", 1000));
+    // Watch through the pre-open and the first 100 ms of the market (< the 120 ms window).
+    while (Date.now() < openAt + 100) {
+      m.watchdogTick();
+      await Bun.sleep(5);
+    }
+    expect(alerts).toEqual([]);
+    expect(ltpMock.connections.length).toBe(1);
+    // Still no tick: now it is a dead feed in market hours → alarms (and reconnects) on time.
+    while (Date.now() < openAt + 400) {
+      m.watchdogTick();
+      await Bun.sleep(5);
+    }
+    expect(kinds()).toContain("ltp_no_ticks");
+    expect(kinds()).toContain("ltp_symbol_stale");
+    expect(ltpMock.connections.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("an order-update socket down since before the open → order_updates_down only once it has been down orderDownAlertMs INTO the market", async () => {
+    const openAt = Date.now() + 200;
+    const m = make({ marketOpen: () => Date.now() >= openAt, marketOpenAt: () => openAt, orderDownAlertMs: 120 });
+    await m.ensureOrderUpdates();
+    ordMock.refuse(); // down from "08:50"
+    while (Date.now() < openAt + 80) {
+      m.watchdogTick();
+      await Bun.sleep(5);
+    }
+    expect(kinds()).not.toContain("order_updates_down");
+    while (Date.now() < openAt + 300) {
+      m.watchdogTick();
+      await Bun.sleep(5);
+    }
+    expect(kinds().filter((k) => k === "order_updates_down")).toHaveLength(1);
+  });
+
+  it("a market-open instant in the FUTURE (a test override of marketOpen) is ignored — the feed still alarms", async () => {
+    const m = make({ marketOpenAt: () => Date.now() + 3_600_000 });
+    await m.ensureLtp();
+    await Bun.sleep(100);
+    m.watchdogTick();
+    await waitFor(() => ltpMock.connections.length === 2);
+    expect(kinds()).toContain("ltp_no_ticks");
+  });
+});

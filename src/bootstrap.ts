@@ -43,7 +43,7 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
-import { istDate as istDateOf, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 
@@ -119,7 +119,7 @@ export interface WireConfig {
   /** FeedManager options. */
   feeds?: Pick<
     FeedManagerDeps,
-    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen"
+    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen" | "marketOpenAt"
   > & {
     /**
      * Live entries also need a fresh tick for their symbol (within liveFreshTickMs, default 10 s) and
@@ -385,6 +385,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
     onAuthSuspect: (stream, why) => void probeSession(stream, why),
     alert,
     marketOpen: cfg.feeds?.marketOpen ?? (() => inTradingWindow(now())),
+    // F-1 — today's session open from the shared calendar (special sessions included): staleness
+    // clocks start no earlier. Wall clock, like the feed's own tick ages.
+    marketOpenAt:
+      cfg.feeds?.marketOpenAt ??
+      ((nowMs: number) => {
+        const date = istDate(nowMs);
+        const hours = calendar.sessionHours(date);
+        const open = hours ? hhmmMinutes(hours.open) : null;
+        return open === null ? null : istMidnight(date).getTime() + open * 60_000;
+      }),
     ...(cfg.orderUpdates?.useOrderPoller === true ? { usePoller: true } : {}),
     tracer,
     ...(cfg.trace?.feedTickSampleEvery !== undefined

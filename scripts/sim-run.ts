@@ -1,0 +1,95 @@
+#!/usr/bin/env bun
+// sim-run — the off-hours PRACTICE SESSION (Wave 2 T1): a full simulated trading day of the REAL core
+// against angel-sim, driven by tv-emulate, asserting the golden scenarios through the trace API.
+// Runbook: docs/runbooks/practice-session.md.
+//
+//   bun scripts/sim-run.ts                      # the golden day: 10× in the action, 100× between
+//                                               # (100× keeps the core's 5 s REST read timeout ≥ 50 wall ms)
+//   bun scripts/sim-run.ts --speed 20 --warp 400 --seed 7
+//   bun scripts/sim-run.ts --only S01,S02 --keep           # a subset; keep the temp dir (DB, core.log)
+//   bun scripts/sim-run.ts --flat                           # flat order-update messages, not nested
+//   bun scripts/sim-run.ts --poller                         # the core on ANGEL_USE_ORDER_POLLER=1
+//   bun scripts/sim-run.ts --fill '{"slippageJitterTicks":2}' --report /tmp/sim.json
+//
+// SAFETY: everything is on loopback, OS-picked ports, a fresh temp DB, BASTRADE_INSTANCE=test; the core
+// gets a BUILT env (no shell / .env inheritance) and refuses to start on simulated time if any Angel URL,
+// instance, DB, cache or port is a production one (src/sim/guard.ts). Exit: 0 pass · 1 fail · 2 usage.
+
+import { writeFileSync } from "node:fs";
+import { runGoldenDay, formatReport, type RunOptions } from "../src/sim/runner.ts";
+import { goldenScenarios } from "../src/sim/golden.ts";
+
+class UsageError extends Error {}
+
+export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string } {
+  const o: RunOptions & { report?: string } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" };
+  const val = (i: number, f: string): string => {
+    const v = argv[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new UsageError(`${f} needs a value`);
+    return v;
+  };
+  const num = (s: string, f: string, min: number): number => {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < min) throw new UsageError(`${f} must be a number ≥ ${min}`);
+    return n;
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    switch (a) {
+      case "--speed":
+        o.speed = num(val(i++, a), a, 1);
+        break;
+      case "--warp":
+        o.warpSpeed = num(val(i++, a), a, 1);
+        break;
+      case "--seed":
+        o.seed = Math.trunc(num(val(i++, a), a, 0));
+        break;
+      case "--only": {
+        o.only = val(i++, a).split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+        const known = new Set(goldenScenarios().map((s) => s.id));
+        for (const id of o.only) if (!known.has(id)) throw new UsageError(`unknown scenario ${id} (known: ${[...known].join(", ")})`);
+        break;
+      }
+      case "--flat":
+        o.orderUpdateShape = "flat";
+        break;
+      case "--poller":
+        o.coreEnv = { ...(o.coreEnv ?? {}), ANGEL_USE_ORDER_POLLER: "1" };
+        break;
+      case "--fill":
+        try {
+          o.fill = JSON.parse(val(i++, a)) as RunOptions["fill"];
+        } catch {
+          throw new UsageError("--fill must be a JSON object of fill-model knobs");
+        }
+        break;
+      case "--keep":
+        o.keepDir = true;
+        break;
+      case "--report":
+        o.report = val(i++, a);
+        break;
+      case "--list":
+        for (const s of goldenScenarios()) console.log(`${s.id}  [golden ${s.golden}]  ${s.title}`);
+        process.exit(0);
+        break;
+      default:
+        throw new UsageError(`unknown flag ${a}`);
+    }
+  }
+  return o;
+}
+
+if (import.meta.main) {
+  try {
+    const o = parseSimRunArgs(process.argv.slice(2));
+    const r = await runGoldenDay(o);
+    console.log(formatReport({ ...r, config: { ...r.config, keepDir: o.keepDir === true } }));
+    if (o.report) writeFileSync(o.report, JSON.stringify(r, null, 2));
+    process.exit(r.ok ? 0 : 1);
+  } catch (e) {
+    console.error(`sim-run: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(e instanceof UsageError ? 2 : 1);
+  }
+}
