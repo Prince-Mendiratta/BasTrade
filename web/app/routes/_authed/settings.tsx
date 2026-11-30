@@ -4,7 +4,8 @@ import { toast } from "sonner";
 import { SettingsView } from "@/components/settings/settings-view";
 import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
-import { useSettings, useSymbols } from "@/lib/queries";
+import { useFuturesSettings, useSettings, useSymbols } from "@/lib/queries";
+import { DayEndCard, friendlyEodError } from "@/components/settings/day-end-card";
 import { shortsLiveLine } from "@/components/symbols/mode-change-modal";
 import { useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
 import type { SettingsPatchInput } from "@/server/core-mutations";
@@ -29,6 +30,9 @@ function SettingsPage() {
   const toggleKill = useToggleKillSwitch();
 
   const [rulesError, setRulesError] = useState<string | null>(null);
+  const [eodError, setEodError] = useState<string | null>(null);
+  // F6 — the futures square-off must not be before the stored last futures entry.
+  const futures = useFuturesSettings();
 
   // A pending dangerous toggle awaiting confirmation. `kind` selects the copy +
   // which mutation to fire on confirm. Only the dangerous DIRECTION is confirmed
@@ -48,6 +52,14 @@ function SettingsPage() {
     saveSettings.mutate(patch, {
       onSuccess: () => toast.success("Settings saved."),
       onError: (e) => setRulesError(msg(e, "Could not save settings.")),
+    });
+  }
+
+  function handleSaveEod(patch: SettingsPatchInput) {
+    setEodError(null);
+    saveSettings.mutate(patch, {
+      onSuccess: () => toast.success("Day-end times saved."),
+      onError: (e) => setEodError(friendlyEodError(msg(e, "Could not save the day-end times."))),
     });
   }
 
@@ -126,6 +138,22 @@ function SettingsPage() {
       ) : (
         <ScreenSkeleton rows={4} />
       )}
+
+      {settings.data ? (
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          <DayEndCard
+            times={{
+              ...(settings.data.lastEntryTime ? { lastEntryTime: settings.data.lastEntryTime } : {}),
+              ...(settings.data.squareOffTime ? { squareOffTime: settings.data.squareOffTime } : {}),
+              ...(settings.data.futSquareOffTime ? { futSquareOffTime: settings.data.futSquareOffTime } : {}),
+            }}
+            {...(futures.data?.futLastEntry ? { futLastEntry: futures.data.futLastEntry } : {})}
+            saving={saveSettings.isPending}
+            error={eodError}
+            onSave={handleSaveEod}
+          />
+        </div>
+      ) : null}
 
       <ConfirmModal
         open={confirm !== null}
