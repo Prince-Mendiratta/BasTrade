@@ -52,6 +52,9 @@
 // filled only by ticks on its contract (the feed labels a contract "NFO:<token>"), and slips by the
 // snapshot's tick. A LIMIT crossed when placed (marketable — an entry, flatten or square-off) fills
 // at the next tick ± slippage, capped by its limit; a resting LIMIT (a target) fills AT its limit.
+// F3 review LOW-8 — that marketable fill is OPTIMISTIC: it assumes the LTP ± the symbol's
+// paper_slippage_ticks is available (no spread, no depth). Raise paper_slippage_ticks per symbol to
+// be more conservative (the futures backtest reports carry the same caveat).
 // DAY validity: at the F&O close (eodTimes.nfoCloseTime) every working NFO order LAPSES — status
 // 'lapsed', shown as cancelled in the book, never filled, no order update (how Angel reports a
 // lapse is UNVERIFIED). An NRML position's stop and target therefore do not survive the night, as

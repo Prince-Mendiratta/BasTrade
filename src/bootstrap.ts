@@ -716,9 +716,15 @@ export function enabledSubscriptions(
  * the key label "NFO:<token>" (or "NSE:<index token>"); equity labels are unchanged. FUT symbol
  * configs come from the store once it persists `kind` (F4) — until then only held contracts appear.
  */
-export function feedSubscriptions(db: Database, resolver: InstrumentResolver, now: Date = new Date()): readonly FeedSubscription[] {
+export function feedSubscriptions(
+  db: Database,
+  resolver: InstrumentResolver,
+  now: Date = new Date(),
+  /** F4 hook (and tests): FUT symbol configs from elsewhere until the store persists `kind`. */
+  opts: { futures?: readonly FutFeedConfig[] } = {},
+): readonly FeedSubscription[] {
   const equities = enabledSubscriptions(db, resolver);
-  const futures = symbolsRepo
+  const stored = symbolsRepo
     .listEnabled(db)
     .filter((c) => c.kind === "FUT")
     .map((c) => {
@@ -727,6 +733,7 @@ export function feedSubscriptions(db: Database, resolver: InstrumentResolver, no
       if (c.bandRef !== undefined) f.bandRef = c.bandRef;
       return f;
     });
+  const futures = [...stored, ...(opts.futures ?? [])];
   const rows = db
     .query<{ symbol: string; inst_exchange: string | null; inst_token: string | null }, []>(
       "SELECT symbol, inst_exchange, inst_token FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
@@ -744,13 +751,35 @@ export function feedSubscriptions(db: Database, resolver: InstrumentResolver, no
       /* not in the master: nothing to subscribe (the supervisor alarms on the position itself) */
     }
   }
-  return planFeedSubscriptions({
+  const plan = planFeedSubscriptions({
     equities: equities.map((e) => ({ symbol: e.symbol, token: e.token })),
     futures,
     held,
     today: istDateOf(now),
     resolver,
-  }).subscriptions;
+  });
+  reportFeedProblems(db, plan.problems);
+  return plan.subscriptions;
+}
+
+/** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */
+const reportedFeedProblems = new WeakMap<Database, Set<string>>();
+
+/** Log each NEW feed-plan problem once, with one P2 (an unsubscribed contract or reference price). */
+function reportFeedProblems(db: Database, problems: readonly string[]): void {
+  if (problems.length === 0) return;
+  let seen = reportedFeedProblems.get(db);
+  if (!seen) reportedFeedProblems.set(db, (seen = new Set()));
+  for (const p of problems) {
+    if (seen.has(p)) continue;
+    seen.add(p);
+    getLogger().warn("feed_subscription_problem", { problem: p });
+    try {
+      auditRepo.append(db, "error", JSON.stringify({ problem: p }), "P2", "alert:P2:feed_subscription_problem");
+    } catch {
+      /* the log line stands */
+    }
+  }
 }
 
 export type { AngelSession };
