@@ -152,6 +152,12 @@ describe("F6 dashboard futures routes", () => {
     });
   });
 
+  it("GET /api/positions — a PAPER row with no stop order (naked_since is live-supervisor only) reports since = its open time", async () => {
+    insertFut({ mode: "paper", sl_order_id: null, opened_at: "2026-12-01T04:20:00.000Z" });
+    const body = (await (await get("/api/positions")).json()) as { active: Record<string, unknown>[] };
+    expect(body.active[0]).toMatchObject({ mode: "paper", protection: { state: "unprotected", reason: "no_working_stop", since: "2026-12-01T04:20:00.000Z" } });
+  });
+
   it("GET /api/positions — a SHORT's points are entry − LTP; no LTP → null P&L; the gap watch and the exhausted flatten show", async () => {
     insertFut({ side: "SHORT", sl_price: 25_957, target_price: 25_186, stop_gap_seen_at: "2026-12-01T04:29:00Z", stop_reprices: 1 });
     insertFut({ symbol: "BNF1!", inst_underlying: "BANKNIFTY", inst_token: "58872", inst_tradingsymbol: "BANKNIFTY29DEC26FUT", inst_lot_size: 30, qty: 30, stop_gap_flattens: 3 });
