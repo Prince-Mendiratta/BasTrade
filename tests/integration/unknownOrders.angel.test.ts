@@ -126,7 +126,7 @@ describe("AngelBroker: accepted order, response after the hard timeout", () => {
     // One entry POST. R1b: a trade-book hit is an EXECUTED entry, so it is protected at once.
     expect(placed.filter((p) => p.body.ordertype === "MARKET")).toHaveLength(1);
     expect(placed.map((p) => p.body.ordertype)).toEqual(["MARKET", "STOPLOSS_MARKET", "LIMIT"]);
-  });
+  }, 30_000); // hygiene: a heavy test (~2 s idle) must not hit bun's 5 s default on a loaded VM
 
   it("a timed-out stop is adopted with the broker's held trigger; exactly one stop", async () => {
     const { db, angel, mgr } = setup();

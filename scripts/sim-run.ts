@@ -18,6 +18,7 @@
 import { writeFileSync } from "node:fs";
 import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type SimDay } from "../src/sim/runner.ts";
 import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
+import { shutdownAllWorlds } from "../src/sim/world.ts";
 
 /** Wave 2 F4 — the simulated days (`--day`): the T1 equity golden day (default) and the futures day. */
 const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTURES_DAY };
@@ -92,6 +93,14 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
 }
 
 if (import.meta.main) {
+  // Ctrl-C / kill: stop the core child and angel-sim and remove the temp dir (unless --keep).
+  const onSignal = (sig: string): void => {
+    console.error(`sim-run: ${sig} — tearing down`);
+    void shutdownAllWorlds().finally(() => process.exit(130));
+  };
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGHUP", () => onSignal("SIGHUP"));
   try {
     const o = parseSimRunArgs(process.argv.slice(2));
     const day = o.day ?? EQUITY_GOLDEN_DAY;

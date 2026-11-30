@@ -10,7 +10,7 @@
 //   09:16  S1–S5 + S8 open RELIANCE, TCS, INFY(short), HDFCBANK, SBIN        open ≤ 5
 //   09:18  targets / stops done; RELIANCE re-enters; TCS is locked out         open 3
 //   09:19  S6 cap: AXISBANK + KOTAKBANK → 5; ICICIBANK SKIP max_positions      open 5
-//   09:20  S12 order-update socket down; AXISBANK's target fills unheard       open 4
+//   09:20  S12 order-update socket down 70 s (P1 required); AXISBANK's target fills unheard   open 4
 //   09:23  S10 session expiry; ITC entry after the re-mint → target            open 4
 //   09:26  S11 LTP feed refused; LT held, then placed → target                 open 4
 //   09:30  S14 core SIGKILLed; KOTAKBANK's stop fills while it is down         open 3
@@ -277,12 +277,13 @@ export function goldenScenarios(): Scenario[] {
       golden: "12",
       title: "order-update socket down while a target fills → the supervisor heals from the order book",
       symbols: [],
-      allowsP1: [{ kind: "alert:P1:order_updates_down", from: "09:20:40", to: "09:23:00" }],
+      // N-a — the outage (70 s) outlasts ORDER_UPDATES_DOWN_ALERT_MS (60 s): the page is REQUIRED.
+      requiresP1: [{ kind: "alert:P1:order_updates_down", from: "09:21:30", to: "09:22:45" }],
       focus: [["09:20", "09:23"]],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("09:20:40");
-        w.sim.orderFeed.refuse(40_000); // down 40 s (sim), every connection reset
+        w.sim.orderFeed.refuse(70_000); // down 70 s (sim) > the 60 s order_updates_down threshold
         await w.sleepUntil("09:22:45"); // (S10 drops every socket at 09:23:00)
         const a = shared.AXISBANK;
         if (!a) return ctx.expect("S12: AXISBANK position from S06", false);
@@ -300,24 +301,33 @@ export function goldenScenarios(): Scenario[] {
       golden: "session expiry",
       title: "the session expires mid-day → one re-mint, both sockets swap tokens, trading continues",
       symbols: [],
-      allowsP1: [{ kind: "alert:P1:feed_handshake_rejected", from: "09:23:00", to: "09:26:00" }],
+      // The sockets stay up across the expiry (the REST token dies; the re-mint hot-swaps both sockets'
+      // tokens), so no handshake is ever refused: feed_handshake_rejected is FORBIDDEN (deterministic).
       focus: [["09:23", "09:26"]],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("09:23:00");
         const logins = w.sim.logins;
-        w.sim.expireSession({ dropSockets: true });
+        const hs = { ltp: w.sim.ltpFeed.handshakes, ou: w.sim.orderFeed.handshakes };
+        const rejected = { ltp: w.sim.ltpFeed.rejectedHandshakes, ou: w.sim.orderFeed.rejectedHandshakes };
+        w.sim.expireSession({ dropSockets: false });
         await w.sleepUntil("09:23:20");
         const a = await w.alert("S10 BUY ITC (after the expiry)", { symbol: "ITC", action: "BUY" });
         await decided(ctx, a, "PLACE");
         ctx.expect("S10: exactly one re-mint", w.sim.logins === logins + 1, { before: logins, after: w.sim.logins });
         await w.sleepUntil("09:24:15");
         await openProtected(ctx, a);
+        // Both sockets re-handshook (with the new token: angel-sim refuses any other) and none was refused.
+        const swapped = w.sim.ltpFeed.handshakes > hs.ltp && (usesPoller(w) || w.sim.orderFeed.handshakes > hs.ou);
         ctx.expect(
-          usesPoller(w) ? "S10: the LTP socket reconnected with the new token (poller mode: no order socket)" : "S10: both sockets reconnected with the new token",
-          w.sim.ltpFeed.open >= 1 && (usesPoller(w) || w.sim.orderFeed.open >= 1),
-          { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open },
+          usesPoller(w) ? "S10: the LTP socket swapped to the new token (poller mode: no order socket)" : "S10: both sockets swapped to the new token",
+          swapped && w.sim.ltpFeed.open >= 1 && (usesPoller(w) || w.sim.orderFeed.open >= 1),
+          { handshakesBefore: hs, ltp: w.sim.ltpFeed.handshakes, ou: w.sim.orderFeed.handshakes, open: { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open } },
         );
+        ctx.expect("S10: no socket handshake was refused", w.sim.ltpFeed.rejectedHandshakes === rejected.ltp && w.sim.orderFeed.rejectedHandshakes === rejected.ou, {
+          before: rejected,
+          after: { ltp: w.sim.ltpFeed.rejectedHandshakes, ou: w.sim.orderFeed.rejectedHandshakes },
+        });
         await w.sleepUntil("09:26:00");
         await closedWith(ctx, a, "target");
       },

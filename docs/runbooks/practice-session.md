@@ -54,8 +54,7 @@ trader-facing results always state their configuration). It also shows:
 - the invariants;
 - **per-stage latency** in wall ms (see §5 for how it is measured);
 - the P1 alerts the core raised: every one must match a scenario's `allowsP1` / `requiresP1` (kind
-  AND IST window), or the run fails. One exception is reported but not failed: the known finding
-  **F-1** at 09:15:00–09:15:30 (see below);
+  AND IST window), or the run fails. There is no allowance at the open: a P1 at 09:15 fails;
 - the core's error log lines;
 - counts and wall time.
 
@@ -125,8 +124,8 @@ trader-facing results always state their configuration). It also shows:
 | S08 | stale | an alert TradingView fired 5 min ago is SKIPped `stale`; no order |
 | S16 | 4 | a wrong webhook secret gets 401 and is never decided |
 | S06 | 7 (cap) | 5 positions are open, so the 6th is SKIPped `max_positions` |
-| S12 | 12 | the order-update socket is down while a target fills; the supervisor heals from the book |
-| S10 | session expiry | the session expires mid-day: ONE re-mint, both sockets swap tokens, the next entry trades |
+| S12 | 12 | the order-update socket is refused for 70 s (past the 60 s `ORDER_UPDATES_DOWN_ALERT_MS`) while a target fills; the supervisor heals from the book; P1 `order_updates_down` is REQUIRED |
+| S10 | session expiry | the session expires mid-day (REST token dead, sockets left up): ONE re-mint, both sockets swap to the new token, no handshake refused (`feed_handshake_rejected` is forbidden), the next entry trades |
 | S11 | 9 (feed drop) | the LTP feed is refused for 20 s: a live alert is HELD, then placed once ticks return |
 | S14 | 13 | restart mid-position: the core is SIGKILLed, the stop fills while it is down, and the reboot books `stop_loss` plus the lockout |
 | S07 | capital | an entry costing more than the confirmed capital left is SKIPped `insufficient_capital` |
@@ -227,15 +226,17 @@ stays **open and unfilled**: the position is unprotected, as on the exchange.
 
 ---
 
-### Known finding F-1 (reported every run; for the R3 owner)
+### The open
 
-`src/broker/feedManager.ts` (watchdogTick) measures "no ticks" from the last tick or the socket's
-open, not from the market open. NSE's pre-open ends at 09:08 and nothing trades until 09:15. So if
-the watchdog's first market-hours check runs before the first trade tick, it pages
-`ltp_no_ticks` + `ltp_symbol_stale` (one per subscribed symbol) and forces a reconnect at
-09:15:00. It is a race: some runs hit it, some don't. It probably happens live too (whether Angel
-streams anything between 09:08 and 09:15 is unverified). The fix would be to floor the "last tick"
-at the market-open instant. `sim-run` allows it ONLY at 09:15:00–09:15:30 and always lists it.
+F-1 (R3's feed watchdog measured "no ticks" across the 09:08–09:15 pre-open gap and could page
+`ltp_no_ticks` / `ltp_symbol_stale` at 09:15:00) is fixed in R3 (f65936d: the watchdog clocks start
+at the calendar's session open). The golden day therefore allows NO P1 at the open, and the morning
+checks also require a fresh tick (≤ 10 s, LIVE_FRESH_TICK_MS) for every enabled symbol by 09:16
+(read from `GET /api/metrics` → `health.feeds.ltp.symbols`).
+
+Every sim temp dir (`/tmp/bastrade-sim-*`) carries an `OWNER.json` (pid, checkout, command, keep):
+a stray one is either a `--keep` run or a run killed by SIGKILL; `sim-run` removes it on normal exit,
+on a failure, and on SIGINT / SIGTERM / SIGHUP.
 
 The in-suite end-to-end run (`tests/sim/simRun.e2e.test.ts`, ~20 s) is skipped with
 `BASTRADE_SKIP_SIM_E2E=1 bun test` for a quick local loop.

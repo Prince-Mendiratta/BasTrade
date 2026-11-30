@@ -94,7 +94,7 @@ export interface RunReport {
   coreErrors: Record<string, number>;
   crashes: string[];
   latencies: { note: string; stages: StageStats[]; webhookClientMs: StageStats };
-  p1Verdict: { unexplained: string[]; missingRequired: string[]; knownFindings: string[] };
+  p1Verdict: { unexplained: string[]; missingRequired: string[] };
   warnings: string[];
   counts: { alerts: number; orders: number; trades: number; lostPushes: number; logins: number; coreStarts: number };
   wallMs: number;
@@ -102,26 +102,16 @@ export interface RunReport {
 }
 
 const END = "15:05:00";
+/** Reviewer hardening: the core must hold a fresh tick for every enabled symbol by this time. */
+const FRESH_TICK_BY = "09:16:00";
+/** LIVE_FRESH_TICK_MS (the core's default). */
+const FRESH_TICK_MS = 10_000;
 
 /** The REST timeouts the core uses (src/broker/smartApiRest.ts defaults), sim ms. */
 const REST_ORDER_TIMEOUT_MS = 3000;
 const REST_READ_TIMEOUT_MS = 5000;
 /** Below this many WALL ms a sim-scaled REST timeout risks firing on a merely busy machine. */
 export const MIN_WALL_TIMEOUT_MS = 50;
-
-/**
- * KNOWN FINDING F-1 (reported, not fixed in T1 — R3's FeedManager): the LTP watchdog measures "no ticks"
- * from the last tick / socket open, not from the market open. NSE's pre-open ends 09:08 and nothing
- * trades until 09:15, so if the watchdog's first market-hours check runs before the first trade tick it
- * pages ltp_no_ticks + ltp_symbol_stale and forces a reconnect at 09:15:00. A race: some runs see it.
- * It is allowed ONLY in this 30 s window and always listed in the report.
- */
-export const MARKET_OPEN_ALLOWANCE = {
-  kinds: ["alert:P1:ltp_no_ticks", "alert:P1:ltp_symbol_stale"],
-  from: "09:15:00",
-  to: "09:15:30",
-  finding: "F-1: the R3 feed watchdog measures across the 09:08–09:15 pre-open gap (src/broker/feedManager.ts watchdogTick)",
-};
 
 export interface P1Row {
   kind: string;
@@ -139,25 +129,20 @@ const inWindow = (at: number, w: { from: string; to: string }): boolean => msOfD
 
 /**
  * Review — every P1 must be explained by a fault some running scenario injected (its `allowsP1` /
- * `requiresP1`, kind AND time window), and every `requiresP1` must have fired in its window. The
- * market-open race (F-1) is listed under knownFindings. Pure.
+ * `requiresP1`, kind AND time window), and every `requiresP1` must have fired in its window. There is
+ * no market-open allowance any more (F-1 was fixed in R3, f65936d): a P1 at 09:15 fails the run. Pure.
  */
-export function p1Verdict(rows: readonly P1Row[], scenarios: readonly Scenario[]): { unexplained: string[]; missingRequired: string[]; knownFindings: string[] } {
+export function p1Verdict(rows: readonly P1Row[], scenarios: readonly Scenario[]): { unexplained: string[]; missingRequired: string[] } {
   const allow = scenarios.flatMap((s) => [...(s.allowsP1 ?? []), ...(s.requiresP1 ?? [])]);
   const unexplained: string[] = [];
-  const knownFindings: string[] = [];
   for (const r of rows) {
     if (allow.some((a) => a.kind === r.kind && inWindow(r.at, a))) continue;
-    if (MARKET_OPEN_ALLOWANCE.kinds.includes(r.kind) && inWindow(r.at, MARKET_OPEN_ALLOWANCE)) {
-      knownFindings.push(`${r.kind} @ ${istHms(r.at)}`);
-      continue;
-    }
     unexplained.push(`${r.kind} @ ${istHms(r.at)}`);
   }
   const missingRequired = [
     ...new Set(scenarios.flatMap((s) => s.requiresP1 ?? []).filter((q) => !rows.some((r) => r.kind === q.kind && inWindow(r.at, q))).map((q) => q.kind)),
   ].sort();
-  return { unexplained, missingRequired, knownFindings };
+  return { unexplained, missingRequired };
 }
 
 function stats(stage: string, xs: number[]): StageStats {
@@ -236,9 +221,24 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     });
     log(`[sim-run] ${w.hhmmss()} session minted, capital confirmed; ${scenarios.length} scenarios armed`);
 
+    // ── the open (reviewer hardening): by 09:16 the core holds a FRESH tick for every enabled symbol ──
+    const openCheck = (async () => {
+      await w.sleepUntil(FRESH_TICK_BY);
+      const m = (await (await w.api("/api/metrics")).json()) as { health?: { feeds?: { ltp?: { symbols?: Record<string, { tickAgeMs: number | null; stale: boolean }> } } } };
+      const seen = m.health?.feeds?.ltp?.symbols ?? {};
+      const notFresh = w.opts.symbols
+        .map((s) => s.symbol)
+        .filter((sym) => {
+          const x = seen[sym];
+          return !x || x.tickAgeMs === null || x.tickAgeMs > FRESH_TICK_MS || x.stale;
+        });
+      morning.push({ label: `a fresh tick (≤ ${FRESH_TICK_MS / 1000} s) for every enabled symbol by ${FRESH_TICK_BY}`, ok: notFresh.length === 0, detail: { notFresh, seen } });
+    })();
+
     // ── the scenarios, concurrently, each on its own script ──
-    await Promise.all(
-      scenarios.map(async (s) => {
+    await Promise.all([
+      openCheck,
+      ...scenarios.map(async (s) => {
         const r: ScenarioResult = { id: s.id, golden: s.golden, title: s.title, ok: true, checks: [], notes: [] };
         results.push(r);
         const ctx: ScenarioCtx = {
@@ -261,7 +261,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
           log(`  [${w.hhmmss()}] ERROR ${s.id}: ${r.error}`);
         }
       }),
-    );
+    ]);
 
     await w.sleepUntil(o.endAt ?? day.endAt ?? END);
     log(`[sim-run] ${w.hhmmss()} end of day: checking invariants`);
@@ -298,21 +298,29 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   } finally {
     // The core must still be up (only S14 kills it, and restarts it).
     if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
-    const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
-    if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    try {
+      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
+      if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    } catch (e) {
+      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   const coreErrors: Record<string, number> = {};
-  if (w.core && existsSync(w.core.logFile)) {
-    for (const line of readFileSync(w.core.logFile, "utf8").split("\n")) {
-      if (/uncaught|unhandled/i.test(line) && !line.startsWith("{")) crashes.push(`core: ${line.slice(0, 200)}`);
-      if (!line.startsWith("{")) continue;
-      try {
-        const j = JSON.parse(line) as { level?: string; event?: string };
-        if (j.level === "error") coreErrors[j.event ?? "?"] = (coreErrors[j.event ?? "?"] ?? 0) + 1;
-      } catch {
-        /* not JSON */
+  try {
+    if (w.core && existsSync(w.core.logFile)) {
+      for (const line of readFileSync(w.core.logFile, "utf8").split("\n")) {
+        if (/uncaught|unhandled/i.test(line) && !line.startsWith("{")) crashes.push(`core: ${line.slice(0, 200)}`);
+        if (!line.startsWith("{")) continue;
+        try {
+          const j = JSON.parse(line) as { level?: string; event?: string };
+          if (j.level === "error") coreErrors[j.event ?? "?"] = (coreErrors[j.event ?? "?"] ?? 0) + 1;
+        } catch {
+          /* not JSON */
+        }
       }
     }
+  } catch (e) {
+    crashes.push(`reading core.log: ${e instanceof Error ? e.message : String(e)}`);
   }
   const counts = {
     alerts: w.alerts.length,
@@ -322,7 +330,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     logins: w.sim.logins,
     coreStarts: w.core?.starts ?? 0,
   };
-  await w.shutdown();
+  await w.shutdown().catch((e) => crashes.push(`teardown: ${e instanceof Error ? e.message : String(e)}`));
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
   const verdict = p1Verdict(p1Rows, scenarios);
   const ok =
@@ -371,7 +379,6 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   const p1 = (keys: [string, number][]) => (keys.length === 0 ? "none" : keys.map(([k, n]) => `${k.replace(/^alert:P1:/, "")} ×${n}`).join(", "));
   L.push(`P1 alerts raised (all): ${p1(Object.entries(r.p1s))}`);
   L.push(`P1 alerts NOT explained by a scenario's fault + window: ${r.p1Verdict.unexplained.length ? `${r.p1Verdict.unexplained.join(", ")}  ✗ FAIL` : "none"}`);
-  L.push(`known finding at the open (${MARKET_OPEN_ALLOWANCE.finding}): ${r.p1Verdict.knownFindings.length ? r.p1Verdict.knownFindings.join(", ") : "not hit this run"}`);
   L.push(`required P1 alerts that never fired: ${r.p1Verdict.missingRequired.length ? `${r.p1Verdict.missingRequired.join(", ")}  ✗ FAIL` : "none"}`);
   for (const x of r.warnings) L.push(`warning: ${x}`);
   L.push(`core error log lines: ${Object.keys(r.coreErrors).length === 0 ? "none" : Object.entries(r.coreErrors).map(([k, n]) => `${k} ×${n}`).join(", ")}`);
