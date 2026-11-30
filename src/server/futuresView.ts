@@ -49,10 +49,22 @@ export interface ProtectionView {
   reason: string;
   stopReprices: number;
   gapFlattens: number;
+  /**
+   * Since when (ISO): `unprotected` → when the broker was first seen holding it with no working
+   * stop (naked_since; null = unknown); `gap_repricing` → when the LTP first sat past the stop.
+   * null otherwise. The dashboard waits ~30 s before calling a re-arm urgent.
+   */
+  since: string | null;
 }
 
 export function protectionOf(p: ProtectionInput, limits: { stopFlattenAttempts: number; exitRepriceAttempts: number }): ProtectionView {
-  const out = (state: ProtectionState, reason: string): ProtectionView => ({ state, reason, stopReprices: p.stopReprices, gapFlattens: p.stopGapFlattens });
+  const out = (state: ProtectionState, reason: string): ProtectionView => ({
+    state,
+    reason,
+    stopReprices: p.stopReprices,
+    gapFlattens: p.stopGapFlattens,
+    since: state === "unprotected" ? p.nakedSince : state === "gap_repricing" ? p.stopGapSeenAt : null,
+  });
   if (p.status === "pending") return out("entry_working", "entry_pending");
   if (p.stopGapFlattens >= limits.stopFlattenAttempts) return out("act_by_hand", "stop_gap_flatten_exhausted");
   if (p.exits.some((e) => e.reprices >= limits.exitRepriceAttempts)) return out("act_by_hand", "exit_reprice_exhausted");
