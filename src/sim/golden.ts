@@ -72,14 +72,24 @@ async function closedWith(ctx: ScenarioCtx, a: AlertResult, reason: string): Pro
   return p;
 }
 
-async function openProtected(ctx: ScenarioCtx, a: AlertResult): Promise<Record<string, unknown> | null> {
-  const p = await ctx.w.position(a);
-  const sl = p?.sl_order_id ? ctx.w.sim.orders.find((o) => o.orderid === p.sl_order_id) : undefined;
+async function openProtected(ctx: ScenarioCtx, a: AlertResult, waitSim = 30_000): Promise<Record<string, unknown> | null> {
+  // The fill reaches the core by push (ms) or by the REST poller (seconds): wait a bounded while.
+  const until = ctx.w.now() + waitSim;
+  const working = (p: Record<string, unknown> | null) => (p?.sl_order_id ? ctx.w.sim.orders.find((o) => o.orderid === p.sl_order_id) : undefined);
+  let p = await ctx.w.position(a);
+  while (!(p?.status === "open" && working(p)?.status === "open") && ctx.w.now() < until) {
+    await new Promise((r) => setTimeout(r, 50));
+    p = await ctx.w.position(a);
+  }
+  const sl = working(p);
   ctx.expect(`${a.label}: open with a working stop at the broker`, p?.status === "open" && sl?.status === "open", p ? `status ${String(p.status)}, stop ${sl?.status ?? "none"}` : "no position");
   return p;
 }
 
 const lockedOut = (w: SimWorld, symbol: string): boolean => w.readDb((db) => lockoutRepo.listSymbols(db, IST_DATE(w.now())).includes(symbol));
+
+/** The core runs the REST order poller instead of the order-update socket (sim-run --poller). */
+const usesPoller = (w: SimWorld): boolean => w.opts.coreEnv?.ANGEL_USE_ORDER_POLLER === "1";
 
 const flat = (symbol: string, price: number): SimSymbol["path"] => [["09:00:00", price]];
 
@@ -260,7 +270,8 @@ export function goldenScenarios(): Scenario[] {
         const tgt = w.sim.orders.find((o) => o.orderid === p?.target_order_id);
         ctx.expect("S12: the target filled at the broker", tgt?.status === "complete", tgt?.status);
         ctx.expect("S12: its fill push was LOST (socket down)", w.sim.lostPushes > pushesBefore, { lost: w.sim.lostPushes - pushesBefore });
-        ctx.expect("S12: the order-update socket reconnected", w.sim.orderFeed.open >= 1, w.sim.orderFeed.open);
+        if (usesPoller(w)) ctx.note("ANGEL_USE_ORDER_POLLER=1: the core has no order-update socket (the REST poller saw the fill)");
+        else ctx.expect("S12: the order-update socket reconnected", w.sim.orderFeed.open >= 1, w.sim.orderFeed.open);
       },
     },
     {
@@ -280,7 +291,11 @@ export function goldenScenarios(): Scenario[] {
         ctx.expect("S10: exactly one re-mint", w.sim.logins === logins + 1, { before: logins, after: w.sim.logins });
         await w.sleepUntil("09:24:15");
         await openProtected(ctx, a);
-        ctx.expect("S10: both sockets reconnected with the new token", w.sim.ltpFeed.open >= 1 && w.sim.orderFeed.open >= 1, { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open });
+        ctx.expect(
+          usesPoller(w) ? "S10: the LTP socket reconnected with the new token (poller mode: no order socket)" : "S10: both sockets reconnected with the new token",
+          w.sim.ltpFeed.open >= 1 && (usesPoller(w) || w.sim.orderFeed.open >= 1),
+          { ltp: w.sim.ltpFeed.open, ou: w.sim.orderFeed.open },
+        );
         await w.sleepUntil("09:26:00");
         await closedWith(ctx, a, "target");
       },
