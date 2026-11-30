@@ -83,7 +83,8 @@ export function simSafetyViolations(env: Record<string, string | undefined>): st
   const port = env.PORT;
   if (port === undefined || port.trim() === "") v.push("PORT must be set explicitly (the default 8080 is the production core)");
   else if (parseSafePort(port) === null) v.push(`PORT ${JSON.stringify(port)} must be an integer 1024–65535 that is not a production port (8080 / 80 / 443 / 3000 / 8787, in any spelling)`);
-  if (env.BIND_HOST !== undefined && !LOOPBACK_BIND.has(env.BIND_HOST.trim())) {
+  // Untrimmed: config.ts hands BIND_HOST to Bun.serve as-is, so " 127.0.0.1" is NOT what it looks like.
+  if (env.BIND_HOST !== undefined && !LOOPBACK_BIND.has(env.BIND_HOST)) {
     v.push(`BIND_HOST ${JSON.stringify(env.BIND_HOST)} must be loopback (unset, 127.0.0.1 or ::1)`);
   }
   for (const key of Object.keys(env)) {

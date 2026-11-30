@@ -99,7 +99,8 @@ describe("simSafetyViolations", () => {
   it("BIND_HOST must be loopback (unset, 127.0.0.1 or ::1)", () => {
     expect(simSafetyViolations({ ...SAFE, BIND_HOST: "127.0.0.1" })).toEqual([]);
     expect(simSafetyViolations({ ...SAFE, BIND_HOST: "::1" })).toEqual([]);
-    for (const bad of ["0.0.0.0", "::", "10.0.0.4", "20.219.30.202", "bastrade.princem.si", ""]) {
+    // N-b — checked UNTRIMMED, exactly as config.ts hands it to Bun.serve
+    for (const bad of ["0.0.0.0", "::", "10.0.0.4", "20.219.30.202", "bastrade.princem.si", "", " 127.0.0.1", "127.0.0.1 ", "::1\n"]) {
       expect(simSafetyViolations({ ...SAFE, BIND_HOST: bad }).join()).toContain("BIND_HOST");
     }
   });
