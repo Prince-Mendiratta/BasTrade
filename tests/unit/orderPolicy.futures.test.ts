@@ -126,10 +126,9 @@ describe("F3 policy — FUT flatten (and the square-off) is a marketable LIMIT o
     expect(s).toMatchObject({ side: "BUY", kind: "LIMIT", limitRounding: "down" });
     expect(s.limitPrice).toBeCloseTo(25_800 * (1 + b), 9);
   });
-  it("a cold feed falls back to refPrice (a flatten must still be sent); neither → throws", () => {
-    const s = p.flatten({ ...fut, positionSide: "LONG", refPrice: 25_700, quote: () => { throw new Error("cold"); } });
-    expect(s.limitPrice).toBeCloseTo(25_700 * (1 - b), 9);
-    expect(() => p.flatten({ ...fut, positionSide: "LONG" })).toThrow(/no price/);
+  it("review MEDIUM-4: never priced off refPrice (the entry fill can be hours old) — no quote → throws", () => {
+    expect(() => p.flatten({ ...fut, positionSide: "LONG", refPrice: 25_700, quote: () => { throw new Error("cold"); } })).toThrow(/no price/);
+    expect(() => p.flatten({ ...fut, positionSide: "LONG", refPrice: 25_700 })).toThrow(/no price/);
   });
 });
 
