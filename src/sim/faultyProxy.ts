@@ -2,6 +2,7 @@
 // TRANSPORT level exactly as they do on a real network:
 //   drop()           every connection is reset (the client sees a close / ECONNRESET);
 //   refuse(ms)       for `ms`, new connections are accepted and reset at once (a dead endpoint);
+//   heal()           end a refusal / half-open now (stalled connections are reset).
 //   halfOpen(ms)     for `ms`, NOTHING flows on existing or new connections in either direction while
 //                    the TCP connections stay up (no ticks, no pong, no handshake answer). When it
 //                    ends, the stalled connections are reset (a half-open socket never comes back).
@@ -96,18 +97,26 @@ export class FaultyProxy {
     }, ms);
   }
 
+  /** End any refusal / half-open NOW (stalled half-open connections are reset: they never come back). */
+  heal(): void {
+    this.refusing = false;
+    this.endHalfOpen();
+  }
+
+  private endHalfOpen(): void {
+    this.blackhole = false;
+    for (const p of [...this.pairs]) {
+      if (!p.stalled) continue;
+      reset(p.client);
+      p.upstream.destroy();
+      this.pairs.delete(p);
+    }
+  }
+
   halfOpen(ms: number): void {
     this.blackhole = true;
     for (const p of this.pairs) p.stalled = true;
-    this.schedule(() => {
-      this.blackhole = false;
-      for (const p of [...this.pairs]) {
-        if (!p.stalled) continue;
-        reset(p.client);
-        p.upstream.destroy();
-        this.pairs.delete(p);
-      }
-    }, ms);
+    this.schedule(() => this.endHalfOpen(), ms);
   }
 
   async stop(): Promise<void> {

@@ -98,6 +98,8 @@ export interface SocketControl {
   drop(): void;
   refuse(simMs: number): void;
   halfOpen(simMs: number): void;
+  /** End a refusal / half-open now (stalled half-open connections are reset). */
+  heal(): void;
   readonly open: number;
   readonly handshakes: number;
   readonly rejectedHandshakes: number;
@@ -276,6 +278,10 @@ export class AngelSim extends MockSmartApi {
       halfOpen: (ms) => {
         this.log(`${kind}_fault_half_open`, undefined, { ms });
         proxy.halfOpen(ms);
+      },
+      heal: () => {
+        this.log(`${kind}_fault_healed`);
+        proxy.heal();
       },
       get open() {
         return self.wsSockets[kind].size;
@@ -481,6 +487,12 @@ export class AngelSim extends MockSmartApi {
           break;
         case "cancel_latency":
           this.cancelLatency(f.symbol ? (o) => o.symbolname === f.symbol : () => true, f.ms ?? 5_000);
+          break;
+        case "ltp_heal":
+          this.ltpFeed.heal();
+          break;
+        case "ou_heal":
+          this.orderFeed.heal();
           break;
         case "cancel_latency_off":
           this.cancelLatency(null);
