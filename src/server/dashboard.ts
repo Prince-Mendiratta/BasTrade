@@ -341,10 +341,20 @@ export async function handleDashboardApi(
     if (method === "POST") {
       const raw = await readJson(req);
       if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      // Wave 2 F6 review — `create: true` (the dashboard's "Add a symbol") must never overwrite an
+      // existing symbol: 409 symbol_exists. Without it the route is the usual upsert.
+      if (raw.create !== undefined && typeof raw.create !== "boolean") {
+        return Response.json({ ok: false, error: "create must be a boolean" }, { status: 400 });
+      }
       const parsed = parseSymbolConfig(raw, (sym) => symbolsRepo.get(db, sym));
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      const existed = symbolsRepo.get(db, parsed.cfg.symbol) !== undefined;
+      if (raw.create === true && existed) {
+        return Response.json({ ok: false, error: "symbol_exists", symbol: parsed.cfg.symbol }, { status: 409 });
+      }
       symbolsRepo.upsert(db, parsed.cfg);
-      return Response.json({ ok: true, symbol: parsed.cfg.symbol });
+      // The response says what happened, so the dashboard words it from the core.
+      return Response.json({ ok: true, symbol: parsed.cfg.symbol, created: !existed, mode: parsed.cfg.paperMode === true ? "paper" : "live" });
     }
     return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 });
   }
