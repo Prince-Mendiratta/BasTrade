@@ -57,6 +57,14 @@ export async function handleCapital(req: Request, deps: CapitalDeps): Promise<Re
     }
   }
 
+  // Wave 2 F4 — the morning FUTURES margin budget (₹), optional: confirmed for today with the capital.
+  let futMarginBudget: number | undefined;
+  if (raw.futMarginBudget !== undefined) {
+    const b = typeof raw.futMarginBudget === "number" ? raw.futMarginBudget : Number(raw.futMarginBudget);
+    if (!Number.isFinite(b) || b <= 0) return Response.json({ ok: false, error: "invalid_fut_margin_budget" }, { status: 400 });
+    futMarginBudget = b;
+  }
+
   const today = istDate(now()); // R24 — the IST trading date
   // Atomic (M7): set the cap + confirm today in one transaction so they can't diverge.
   db.transaction(() => {
@@ -67,12 +75,13 @@ export async function handleCapital(req: Request, deps: CapitalDeps): Promise<Re
       settingsRepo.update(db, { totalCapital: amount });
     }
     dayStateRepo.update(db, today, { capitalConfirmed: true });
+    if (futMarginBudget !== undefined) dayStateRepo.setFutMarginBudget(db, today, futMarginBudget);
   })();
 
   auditRepo.append(
     db,
     "order",
-    JSON.stringify({ amount, mode, date: today }),
+    JSON.stringify({ amount, mode, date: today, ...(futMarginBudget !== undefined ? { futMarginBudget } : {}) }),
     "CAPITAL",
     null,
   );

@@ -23,6 +23,7 @@ import type { Product, SymbolConfig, Settings } from "../engine/types.ts";
 import {
   symbolsRepo,
   settingsRepo,
+  futuresSettingsRepo,
   positionsRepo,
   dayStateRepo,
   lockoutRepo,
@@ -31,6 +32,7 @@ import {
   angelSessionRepo,
 } from "../store/repositories.ts";
 import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
+import { parseFuturesSettings } from "./futuresSettings.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -76,13 +78,22 @@ function parseSymbolConfig(
 ): { cfg: SymbolConfig } | { error: string } {
   const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
   if (symbol.length === 0) return { error: "symbol required" };
-  if (!isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
+  // Wave 2 F4 — an index future: lots (qty is ignored), MIS only, its own fields (parseFutFields).
+  if (raw.kind !== undefined && raw.kind !== "FUT" && raw.kind !== "EQ") return { error: "kind must be FUT (or absent / EQ for equity)" };
+  const isFut = raw.kind === "FUT";
+  if (!isFut && !isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
+  if (isFut && raw.qty !== undefined && !(typeof raw.qty === "number" && Number.isInteger(raw.qty) && raw.qty >= 0)) {
+    return { error: "qty is ignored for futures (lots × the contract's lot size); omit it or send 0" };
+  }
   // F3 review HIGH-1 — say WHY a carry-forward future is refused (NRML is refused for every
   // symbol by the product check below; equity never had it).
   if (raw.kind === "FUT" && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
+  if (isFut && raw.product !== "MIS") return { error: "product must be MIS for futures (intraday; carry-forward is F7)" };
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }
+  const fut = parseFutFields(raw, isFut);
+  if ("error" in fut) return fut;
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
     if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
   }
@@ -101,15 +112,55 @@ function parseSymbolConfig(
       symbol,
       enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
       product,
-      qty: raw.qty,
+      qty: isFut ? ((raw.qty as number | undefined) ?? 0) : (raw.qty as number),
       slPct: raw.slPct as number,
       targetPct: raw.targetPct as number,
       bandLowerPct: raw.bandLowerPct as number,
       bandUpperPct: raw.bandUpperPct as number,
       allowLong,
       allowShort,
+      ...fut.fields,
     },
   };
+}
+
+/**
+ * Wave 2 F4 — the futures fields of a symbol body. FUT: underlying (required), lots (a positive
+ * integer ≤ 100), bandRef (REQUIRED: the signal chart is the trader's call), exitMode pct | points
+ * (points → positive slPoints / targetPoints), rollDaysBeforeExpiry (0–20). Equity: none of them
+ * (points exits are futures-only).
+ */
+function parseFutFields(raw: Record<string, unknown>, isFut: boolean): { fields: Partial<SymbolConfig> } | { error: string } {
+  const futKeys = ["underlying", "lots", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const;
+  if (!isFut) {
+    if (raw.exitMode === "points") return { error: "points exits are futures-only (kind FUT)" };
+    if (raw.exitMode !== undefined && raw.exitMode !== "pct") return { error: "exitMode must be pct or points" };
+    for (const k of futKeys) if (raw[k] !== undefined) return { error: `${k} is a futures field: it needs kind FUT` };
+    if (raw.bandRef !== undefined && raw.bandRef !== "traded") return { error: "bandRef other than traded is a futures field: it needs kind FUT" };
+    return { fields: {} };
+  }
+  const underlying = typeof raw.underlying === "string" ? raw.underlying.trim().toUpperCase() : "";
+  if (!/^[A-Z0-9&-]{1,32}$/.test(underlying)) return { error: "underlying required for futures (e.g. NIFTY)" };
+  if (!isPositiveInt(raw.lots) || raw.lots > 100) return { error: "lots must be a positive integer (≤ 100)" };
+  if (raw.bandRef !== "traded" && raw.bandRef !== "chart_contract" && raw.bandRef !== "spot") {
+    return { error: "bandRef is required for futures: traded, chart_contract or spot" };
+  }
+  const exitMode = raw.exitMode ?? "pct";
+  if (exitMode !== "pct" && exitMode !== "points") return { error: "exitMode must be pct or points" };
+  const fields: Partial<SymbolConfig> = { kind: "FUT", underlying, lots: raw.lots, bandRef: raw.bandRef, exitMode };
+  if (exitMode === "points") {
+    for (const k of ["slPoints", "targetPoints"] as const) {
+      const v = raw[k];
+      if (!(typeof v === "number" && Number.isFinite(v) && v > 0)) return { error: `${k} must be a positive number of index points` };
+      fields[k] = v;
+    }
+  }
+  if (raw.rollDaysBeforeExpiry !== undefined) {
+    const v = raw.rollDaysBeforeExpiry;
+    if (!(typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 20)) return { error: "rollDaysBeforeExpiry must be an integer 0–20" };
+    fields.rollDaysBeforeExpiry = v;
+  }
+  return { fields };
 }
 
 /** A trading-hours field must be "HH:MM" (24h). Used by the settings validator. */
@@ -392,6 +443,24 @@ export async function handleDashboardApi(
     return Response.json({ ok: true, symbol, mode: newMode });
   }
 
+  // ── Wave 2 F4 — the futures settings (risk, order policy, exit watchdog) ─────
+  if (pathname === "/api/futures-settings") {
+    if (method === "GET") return Response.json({ settings: futuresSettingsRepo.get(db) });
+    if (method === "PUT") {
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      }
+      const parsed = parseFuturesSettings((body ?? {}) as Record<string, unknown>, futuresSettingsRepo.get(db), settingsRepo.get(db), config.squareOffDeadlineMarginS);
+      if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      futuresSettingsRepo.update(db, parsed.partial);
+      auditRepo.append(db, "order", JSON.stringify(parsed.partial), "FUT_SETTINGS", null);
+      return Response.json({ ok: true, settings: futuresSettingsRepo.get(db) });
+    }
+  }
+
   // ── settings (webhook secret REDACTED — I2) ───────────────────────────────
   if (pathname === "/api/settings") {
     if (method === "GET") {
@@ -413,7 +482,8 @@ export async function handleDashboardApi(
       // R3b review L5 / nit N3 — the shared order checks, on the MERGED (stored + requested) values:
       // last entry strictly before the square-off, square-offs on/after 09:15, and futLastEntry ≤
       // futSquareOffTime once futLastEntry is a stored setting (F4).
-      const merged = { ...current, ...parsed.partial } as typeof current & { futLastEntry?: string };
+      // F4 — futLastEntry is a stored futures setting now.
+      const merged = { ...current, ...parsed.partial, futLastEntry: futuresSettingsRepo.get(db).futLastEntry } as typeof current & { futLastEntry?: string };
       const orderError = validateEodOrder(
         { lastEntryTime: lastEntry, squareOffTime: squareOff, futLastEntry: merged.futLastEntry, futSquareOffTime: merged.futSquareOffTime },
         config.squareOffDeadlineMarginS,

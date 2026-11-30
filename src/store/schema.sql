@@ -19,7 +19,18 @@ CREATE TABLE IF NOT EXISTS symbols (
   -- the operator enables it symbol by symbol (fail-safe). Shorts additionally require MIS (the
   -- dashboard rejects allow_short=1 on a CNC symbol; the engine skips short_requires_mis).
   allow_long           INTEGER NOT NULL DEFAULT 1,
-  allow_short          INTEGER NOT NULL DEFAULT 0
+  allow_short          INTEGER NOT NULL DEFAULT 0,
+  -- Wave 2 F4: index futures. ALL NULL for an equity symbol (it reads back with none of these keys).
+  -- For FUT: product MIS = intraday (NRML is refused until F7); qty is ignored (lots × the contract's
+  -- lot size); band_ref is REQUIRED (the signal chart is the trader's decision).
+  kind                    TEXT,     -- 'FUT' | NULL (= equity)
+  underlying              TEXT,     -- e.g. 'NIFTY' for the alert symbol 'NIFTY1!'
+  lots                    INTEGER,
+  exit_mode               TEXT,     -- 'pct' | 'points' (NULL = pct)
+  sl_points               REAL,
+  target_points           REAL,
+  band_ref                TEXT,     -- 'traded' | 'chart_contract' | 'spot'
+  roll_days_before_expiry INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -38,6 +49,27 @@ CREATE TABLE IF NOT EXISTS settings (
   -- Paper's own capital cap, isolated from live's total_capital so paper deployment
   -- cannot eat into live's budget and vice versa.
   paper_total_capital REAL   NOT NULL DEFAULT 0,
+  -- Wave 2 F4: futures settings — ALL NULLABLE: NULL = not configured (futures stay off; see
+  -- futuresSettingsRepo). THE TRADER'S DECISION. The risk settings feed decide()'s F2 gates; the
+  -- order-policy and exit-watchdog ones override the code defaults.
+  fut_leverage_cap            REAL,
+  fut_max_risk_per_trade      REAL,
+  fut_risk_budget_mode        TEXT,
+  fut_last_entry              TEXT,
+  fut_expiry_cutoff           TEXT,
+  fut_carry_margin_buffer_pct REAL,
+  fut_overnight_gap_pct       REAL,
+  fut_margin_max_age_s        REAL,
+  fut_max_basis_pct           REAL,
+  fut_entry_limit_buffer_pct  REAL,
+  fut_exit_limit_buffer_pct   REAL,
+  fut_stop_limit_gap_pct      REAL,
+  xw_stop_gap_through_s       REAL,
+  xw_stop_reprice_attempts    INTEGER,
+  xw_stop_flatten_attempts    INTEGER,
+  xw_exit_reprice_after_s     REAL,
+  xw_exit_reprice_attempts    INTEGER,
+  xw_fut_entry_ttl_s          REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).
@@ -131,7 +163,14 @@ CREATE TABLE IF NOT EXISTS positions (
   stop_gap_state     TEXT,
   -- F3 review round 3: gap flattens sent for this row (bounded), and the current escalation's F intent.
   stop_gap_flattens  INTEGER NOT NULL DEFAULT 0,
-  stop_gap_flatten_intent INTEGER
+  stop_gap_flatten_intent INTEGER,
+  -- Wave 2 F4: the entry's risk at the stop (₹; F2's daily risk budget counts it), an entry-price
+  -- estimate for the pending row (the LTP the gauntlet sized it at), and the exit spec (points mode).
+  risk_at_stop       REAL,
+  entry_estimate     REAL,
+  exit_mode          TEXT,
+  sl_points          REAL,
+  target_points      REAL
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -155,7 +194,9 @@ CREATE TABLE IF NOT EXISTS day_state (
   paper_realized_pnl     REAL    NOT NULL DEFAULT 0,
   paper_deployed_capital REAL    NOT NULL DEFAULT 0,
   paper_trades_count     INTEGER NOT NULL DEFAULT 0,
-  paper_halted           INTEGER NOT NULL DEFAULT 0
+  paper_halted           INTEGER NOT NULL DEFAULT 0,
+  -- Wave 2 F4: the morning FUTURES margin budget (₹), confirmed with the capital; NULL = not confirmed today.
+  fut_margin_budget REAL
 );
 
 -- Symbols stopped-out today -> blocked from re-entry (target exits do NOT add a row).

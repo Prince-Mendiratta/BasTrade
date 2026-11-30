@@ -12,6 +12,7 @@
 import type { Database } from "bun:sqlite";
 import { currentTraceId } from "../observability/traceContext.ts";
 import type {
+  ExitSpec,
   SymbolConfig,
   Settings,
   OpenPosition,
@@ -37,6 +38,14 @@ interface SymbolRow {
   paper_slippage_ticks: number;
   allow_long: number;
   allow_short: number;
+  kind?: string | null;
+  underlying?: string | null;
+  lots?: number | null;
+  exit_mode?: string | null;
+  sl_points?: number | null;
+  target_points?: number | null;
+  band_ref?: string | null;
+  roll_days_before_expiry?: number | null;
 }
 
 interface SettingsRow {
@@ -88,6 +97,8 @@ interface PositionRow {
   entry_qty?: number | null;
   capital_charge?: number | null;
   inbox_id?: number | null;
+  risk_at_stop?: number | null;
+  entry_estimate?: number | null;
 }
 
 interface DayStateRow {
@@ -136,7 +147,26 @@ function toSymbolConfig(row: SymbolRow): SymbolConfig {
     paperSlippageTicks: row.paper_slippage_ticks,
     allowLong: row.allow_long === 1,
     allowShort: row.allow_short === 1,
+    ...futSymbolFields(row),
   };
+}
+
+/**
+ * Wave 2 F4 — the stored futures fields of a symbol, as optional SymbolConfig keys. An equity row
+ * (kind NULL) gets NONE of them, so it reads back exactly as before F4.
+ */
+function futSymbolFields(row: SymbolRow): Partial<SymbolConfig> {
+  const out: Partial<SymbolConfig> = {};
+  if (row.kind !== "FUT") return out;
+  out.kind = "FUT";
+  if (row.underlying) out.underlying = row.underlying;
+  if (typeof row.lots === "number") out.lots = row.lots;
+  if (row.exit_mode === "pct" || row.exit_mode === "points") out.exitMode = row.exit_mode;
+  if (typeof row.sl_points === "number") out.slPoints = row.sl_points;
+  if (typeof row.target_points === "number") out.targetPoints = row.target_points;
+  if (row.band_ref === "traded" || row.band_ref === "chart_contract" || row.band_ref === "spot") out.bandRef = row.band_ref;
+  if (typeof row.roll_days_before_expiry === "number") out.rollDaysBeforeExpiry = row.roll_days_before_expiry;
+  return out;
 }
 
 /** Map the stored side to the PositionSide union (anything but 'SHORT' reads as LONG). */
@@ -176,11 +206,24 @@ export const symbolsRepo = {
     // explicitly false, short OFF unless explicitly true.
     const allowLong = cfg.allowLong === false ? 0 : 1;
     const allowShort = cfg.allowShort === true ? 1 : 0;
+    // Wave 2 F4 — the futures fields: written for a FUT config, NULL for equity (an equity re-save
+    // of a former FUT symbol clears them).
+    const isFut = cfg.kind === "FUT";
+    const f = (v: unknown) => (isFut && v !== undefined ? v : null);
     db.query(
       `INSERT INTO symbols
-         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks, allow_long, allow_short)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks, allow_long, allow_short,
+          kind, underlying, lots, exit_mode, sl_points, target_points, band_ref, roll_days_before_expiry)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(symbol) DO UPDATE SET
+         kind                 = excluded.kind,
+         underlying           = excluded.underlying,
+         lots                 = excluded.lots,
+         exit_mode            = excluded.exit_mode,
+         sl_points            = excluded.sl_points,
+         target_points        = excluded.target_points,
+         band_ref             = excluded.band_ref,
+         roll_days_before_expiry = excluded.roll_days_before_expiry,
          enabled              = excluded.enabled,
          product              = excluded.product,
          qty                  = excluded.qty,
@@ -205,6 +248,14 @@ export const symbolsRepo = {
       paperSlippageTicks,
       allowLong,
       allowShort,
+      isFut ? "FUT" : null,
+      f(cfg.underlying) as string | null,
+      f(cfg.lots) as number | null,
+      f(cfg.exitMode) as string | null,
+      f(cfg.slPoints) as number | null,
+      f(cfg.targetPoints) as number | null,
+      f(cfg.bandRef) as string | null,
+      f(cfg.rollDaysBeforeExpiry) as number | null,
     );
   },
 
@@ -314,6 +365,90 @@ export const settingsRepo = {
   },
 };
 
+// ── futures settings (Wave 2 F4) ──────────────────────────────────────────────────
+
+/**
+ * Wave 2 F4 — the STORED futures settings (settings table, NULLABLE columns; NULL = not configured,
+ * never 0). THE TRADER'S DECISION. Three groups:
+ *   • the F2 risk settings decide() reads (futMarginBudget is NOT here: it is confirmed each morning
+ *     on day_state; futCarryEnabled is never stored — only F7 may turn carry-forward on);
+ *   • the futures order-policy settings (src/execution/orderPolicy.ts);
+ *   • the exit-watchdog settings (src/execution/exitWatchdog.ts).
+ * An absent key = the code default (policy / watchdog) or "not configured" (risk → futures off).
+ */
+export interface FuturesStoredSettings {
+  futLeverageCap?: number;
+  maxRiskPerTrade?: number;
+  riskBudgetMode?: "daily" | "off";
+  futLastEntry?: string;
+  futExpiryCutoff?: string;
+  futCarryMarginBufferPct?: number;
+  futOvernightGapPct?: number;
+  futMarginMaxAgeS?: number;
+  futMaxBasisPct?: number;
+  futEntryLimitBufferPct?: number;
+  futExitLimitBufferPct?: number;
+  futStopLimitGapPct?: number;
+  stopGapThroughS?: number;
+  stopRepriceAttempts?: number;
+  stopFlattenAttempts?: number;
+  exitRepriceAfterS?: number;
+  exitRepriceAttempts?: number;
+  futEntryTtlS?: number;
+}
+
+/** A partial update: a value sets it, null clears it (back to "not configured" / the default). */
+export type FuturesSettingsUpdate = { [K in keyof FuturesStoredSettings]?: FuturesStoredSettings[K] | null };
+
+export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: string } = {
+  futLeverageCap: "fut_leverage_cap",
+  maxRiskPerTrade: "fut_max_risk_per_trade",
+  riskBudgetMode: "fut_risk_budget_mode",
+  futLastEntry: "fut_last_entry",
+  futExpiryCutoff: "fut_expiry_cutoff",
+  futCarryMarginBufferPct: "fut_carry_margin_buffer_pct",
+  futOvernightGapPct: "fut_overnight_gap_pct",
+  futMarginMaxAgeS: "fut_margin_max_age_s",
+  futMaxBasisPct: "fut_max_basis_pct",
+  futEntryLimitBufferPct: "fut_entry_limit_buffer_pct",
+  futExitLimitBufferPct: "fut_exit_limit_buffer_pct",
+  futStopLimitGapPct: "fut_stop_limit_gap_pct",
+  stopGapThroughS: "xw_stop_gap_through_s",
+  stopRepriceAttempts: "xw_stop_reprice_attempts",
+  stopFlattenAttempts: "xw_stop_flatten_attempts",
+  exitRepriceAfterS: "xw_exit_reprice_after_s",
+  exitRepriceAttempts: "xw_exit_reprice_attempts",
+  futEntryTtlS: "xw_fut_entry_ttl_s",
+};
+
+export const futuresSettingsRepo = {
+  /** Only the CONFIGURED keys (a fresh DB → {}). */
+  get(db: Database): FuturesStoredSettings {
+    const row = db.query<Record<string, unknown>, []>("SELECT * FROM settings WHERE id = 1").get();
+    const out: Record<string, unknown> = {};
+    if (!row) return out as FuturesStoredSettings;
+    for (const [key, col] of Object.entries(FUTURES_SETTINGS_COLUMNS)) {
+      const v = row[col];
+      if (v !== null && v !== undefined) out[key] = v;
+    }
+    return out as FuturesStoredSettings;
+  },
+  /** Set (value) / clear (null) only the keys present. The caller validates (src/server/futuresSettings.ts). */
+  update(db: Database, partial: FuturesSettingsUpdate): void {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    for (const [key, v] of Object.entries(partial)) {
+      if (v === undefined) continue;
+      const col = FUTURES_SETTINGS_COLUMNS[key as keyof FuturesStoredSettings];
+      if (!col) throw new Error(`futuresSettingsRepo.update: unknown key ${key}`);
+      sets.push(`${col} = ?`);
+      values.push(v as string | number | null);
+    }
+    if (sets.length === 0) return;
+    db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...values);
+  },
+};
+
 // ── positions ──────────────────────────────────────────────────────────────────
 
 /** Position routing mode — every row is tagged with how it was routed. */
@@ -376,6 +511,12 @@ export interface InsertPendingInput {
   capitalCharge?: number | null;
   /** Wave 2 R2 — the alert_inbox row this entry comes from. */
   inboxId?: number | null;
+  /** Wave 2 F4 — FUT: ₹ loss at the stop the gauntlet sized against (F2's daily risk budget). */
+  riskAtStop?: number | null;
+  /** Wave 2 F4 — FUT: the LTP the gauntlet sized the entry at (getActive's entryPrice before the fill). */
+  entryEstimate?: number | null;
+  /** Wave 2 F4 — the exit spec (points mode places levels from it, never from sl/target %). */
+  exit?: ExitSpec | null;
 }
 
 /** v2 Batch A — which leg of a position an order id is, and that position's trace. */
@@ -536,7 +677,14 @@ function f2Fields(row: PositionRow): Partial<OpenPosition> {
   if (typeof row.inst_lot_size === "number") out.lotSize = row.inst_lot_size;
   // Only a STORED charge (every R2 entry writes one; the migration backfills open rows).
   if (typeof row.capital_charge === "number" && Number.isFinite(row.capital_charge)) out.capitalCharge = row.capital_charge;
+  // F4 — the stored ₹ risk at the stop (F2's daily risk budget sees open FUT risk).
+  if (typeof row.risk_at_stop === "number" && Number.isFinite(row.risk_at_stop)) out.riskAtStop = row.risk_at_stop;
   return out;
+}
+
+/** A finite number, else null. */
+function finiteOrNull(v: number | null | undefined): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
 function toOpenPosition(row: PositionRow): OpenPosition {
@@ -624,8 +772,8 @@ export const positionsRepo = {
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
                               inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,
-                              capital_charge, inbox_id)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -648,6 +796,11 @@ export const positionsRepo = {
       p.qty,
       p.capitalCharge !== undefined && p.capitalCharge !== null && Number.isFinite(p.capitalCharge) ? p.capitalCharge : null,
       p.inboxId ?? null,
+      finiteOrNull(p.riskAtStop),
+      finiteOrNull(p.entryEstimate),
+      p.exit ? p.exit.mode : null,
+      p.exit && p.exit.mode === "points" ? p.exit.sl : null,
+      p.exit && p.exit.mode === "points" ? p.exit.target : null,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -942,7 +1095,8 @@ export const positionsRepo = {
         return {
           symbol: row.symbol,
           qty: row.qty,
-          entryPrice: row.entry_price ?? 0,
+          // F4 — a pending FUT row reports the gauntlet's entry estimate (its notional / risk must count).
+          entryPrice: row.entry_price ?? row.entry_estimate ?? 0,
           slPrice: 0,
           targetPrice: 0,
           product: row.product as Product,
@@ -959,6 +1113,18 @@ export const positionsRepo = {
    * Derived from the positions themselves, so it does not reset with the day (a CNC position held
    * overnight still counts) and it includes entries that have not filled yet.
    */
+  /** Wave 2 F4 — a position's stored exit spec (null for a pre-F4 / equity % row: use sl_pct / target_pct). */
+  exitSpecOf(db: Database, id: number): ExitSpec | null {
+    const r = db
+      .query<{ m: string | null; sl: number | null; tg: number | null; slp: number | null; tgp: number | null }, [number]>(
+        "SELECT exit_mode AS m, sl_points AS sl, target_points AS tg, sl_pct AS slp, target_pct AS tgp FROM positions WHERE id = ?",
+      )
+      .get(id);
+    if (!r || r.m === null) return null;
+    if (r.m === "points") return r.sl !== null && r.tg !== null ? { mode: "points", sl: r.sl, target: r.tg } : null;
+    return r.slp !== null && r.tgp !== null ? { mode: "pct", sl: r.slp, target: r.tgp } : null;
+  },
+
   deployedCapital(db: Database, mode: PositionMode): number {
     const row = db
       .query<{ c: number | null }, [string]>(
@@ -1352,6 +1518,16 @@ export const dayStateRepo = {
     db.query("INSERT OR IGNORE INTO day_state (date) VALUES (?)").run(date);
     // Guaranteed present after the insert-or-ignore above.
     return dayStateRepo.get(db, date)!;
+  },
+
+  /** Wave 2 F4 — the futures margin budget confirmed for `date` (null = not confirmed that day). */
+  futMarginBudget(db: Database, date: string): number | null {
+    return db.query<{ b: number | null }, [string]>("SELECT fut_margin_budget AS b FROM day_state WHERE date = ?").get(date)?.b ?? null;
+  },
+
+  /** Wave 2 F4 — confirm the futures margin budget for `date` (the row must exist: ensureToday). */
+  setFutMarginBudget(db: Database, date: string, budget: number): void {
+    db.query("UPDATE day_state SET fut_margin_budget = ? WHERE date = ?").run(budget, date);
   },
 
   update(db: Database, date: string, partial: Partial<DayStatePersisted>): void {
