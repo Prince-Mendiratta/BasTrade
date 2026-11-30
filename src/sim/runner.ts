@@ -20,6 +20,8 @@ export interface RunOptions {
   /** Run only these scenario ids (their dependencies are NOT pulled in automatically). */
   only?: string[];
   keepDir?: boolean;
+  /** IST "HH:MM:SS" the day is checked and ended at. Default 15:05:00 (after the square-off). */
+  endAt?: string;
   /** Extra core env (e.g. ANGEL_USE_ORDER_POLLER=1). */
   coreEnv?: Record<string, string>;
   log?: (line: string) => void;
@@ -154,7 +156,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       }),
     );
 
-    await w.sleepUntil(END);
+    await w.sleepUntil(o.endAt ?? END);
     log(`[sim-run] ${w.hhmmss()} end of day: checking invariants`);
     const today = IST_DATE(w.now());
     invariants = w.readDb((db) => [...checkInvariants(db, w.sim, today), ...checkInbox(db, new Date(w.now()), 60)]);
