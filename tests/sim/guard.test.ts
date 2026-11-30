@@ -2,7 +2,7 @@
 // against Angel, production, the production DB / caches, or a production port.
 
 import { describe, it, expect } from "bun:test";
-import { simSafetyViolations, assertSimSafe } from "../../src/sim/guard.ts";
+import { simSafetyViolations, assertSimSafe, parseSafePort } from "../../src/sim/guard.ts";
 
 const SAFE: Record<string, string> = {
   BASTRADE_INSTANCE: "test",
@@ -74,4 +74,41 @@ describe("simSafetyViolations", () => {
   it("assertSimSafe throws a message listing every violation", () => {
     expect(() => assertSimSafe({})).toThrow(/sim clock refused[\s\S]*BASTRADE_INSTANCE[\s\S]*ANGEL_REST_BASE_URL/);
   });
+
+  it("PORT is parsed the way config.ts parses it: every alias of a production port is refused (review)", () => {
+    for (const alias of ["08080", "0x1F90", "8080.0", " 8080 ", "8.08e3", "0080", "0443", "3000.0", "0x223B"]) {
+      expect(simSafetyViolations({ ...SAFE, PORT: alias }).join()).toContain("PORT");
+    }
+    for (const bad of ["1023", "0", "70000", "-1", "41004.5", "abc", ""]) {
+      expect(simSafetyViolations({ ...SAFE, PORT: bad }).join()).toContain("PORT");
+    }
+    expect(simSafetyViolations({ ...SAFE, PORT: "41004" })).toEqual([]);
+  });
+
+  it("parseSafePort: an integer 1024–65535 that is not a production port, else null", () => {
+    expect(parseSafePort("41004")).toBe(41004);
+    expect(parseSafePort("08080")).toBeNull();
+    expect(parseSafePort("0x1F90")).toBeNull();
+    expect(parseSafePort("8080.0")).toBeNull();
+    expect(parseSafePort("1024")).toBe(1024);
+    expect(parseSafePort("65535")).toBe(65535);
+    expect(parseSafePort("65536")).toBeNull();
+    expect(parseSafePort(undefined)).toBeNull();
+  });
+
+  it("BIND_HOST must be loopback (unset, 127.0.0.1 or ::1)", () => {
+    expect(simSafetyViolations({ ...SAFE, BIND_HOST: "127.0.0.1" })).toEqual([]);
+    expect(simSafetyViolations({ ...SAFE, BIND_HOST: "::1" })).toEqual([]);
+    for (const bad of ["0.0.0.0", "::", "10.0.0.4", "20.219.30.202", "bastrade.princem.si", ""]) {
+      expect(simSafetyViolations({ ...SAFE, BIND_HOST: bad }).join()).toContain("BIND_HOST");
+    }
+  });
+
+  it("refuses alerting integrations (TELEGRAM_*, HEALTHCHECKS*) in a sim environment (R4 readiness)", () => {
+    expect(simSafetyViolations({ ...SAFE, TELEGRAM_BOT_TOKEN: "x" }).join()).toContain("TELEGRAM_BOT_TOKEN");
+    expect(simSafetyViolations({ ...SAFE, TELEGRAM_CHAT_ID: "1" }).join()).toContain("TELEGRAM_CHAT_ID");
+    expect(simSafetyViolations({ ...SAFE, HEALTHCHECKS_URL: "https://hc-ping.com/x" }).join()).toContain("HEALTHCHECKS_URL");
+    expect(simSafetyViolations({ ...SAFE, HEALTHCHECKS_PING_KEY: "k" }).join()).toContain("HEALTHCHECKS_PING_KEY");
+  });
 });
+

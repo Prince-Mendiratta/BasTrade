@@ -6,8 +6,8 @@ import { parseAngelSimArgs, buildSource } from "../../scripts/angel-sim.ts";
 import { goldenScenarios } from "../../src/sim/golden.ts";
 
 describe("sim-run args", () => {
-  it("defaults to the golden day at 10× / 200× warp, seed 1, nested order updates", () => {
-    expect(parseSimRunArgs([])).toMatchObject({ speed: 10, warpSpeed: 200, seed: 1, orderUpdateShape: "nested" });
+  it("defaults to the golden day at 10× / 100× warp, seed 1, nested order updates", () => {
+    expect(parseSimRunArgs([])).toMatchObject({ speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" });
   });
 
   it("parses the knobs and refuses junk", () => {
@@ -22,10 +22,10 @@ describe("sim-run args", () => {
 });
 
 describe("the golden day", () => {
-  it("covers the 15 golden scenarios of the plan (+ the bad-secret probe), each with a focus window", () => {
+  it("covers the 15 golden scenarios of the plan (+ the bad-secret and last-entry probes), each with a focus window", () => {
     const s = goldenScenarios();
-    expect(s.length).toBe(16);
-    expect(new Set(s.map((x) => x.id)).size).toBe(16);
+    expect(s.length).toBe(17);
+    expect(new Set(s.map((x) => x.id)).size).toBe(17);
     for (const x of s) expect(x.focus.length).toBeGreaterThan(0);
     // every symbol is owned by exactly one scenario
     const syms = s.flatMap((x) => x.symbols.map((y) => y.symbol));
@@ -41,7 +41,10 @@ describe("angel-sim args", () => {
       { symbol: "TCS", token: "11536", price: 100 },
     ]);
     expect(a.path).toBe("pessimistic");
-    for (const p of ["8080", "3000", "8787"]) expect(() => parseAngelSimArgs(["--symbols", "A:1", "--port-rest", p])).toThrow(/production port|1024/);
+    for (const p of ["8080", "3000", "8787", "08080", "0x1F90", "8080.0", "0443", "1023"]) {
+      expect(() => parseAngelSimArgs(["--symbols", "A:1", "--port-rest", p])).toThrow(/port/);
+    }
+    expect(parseAngelSimArgs(["--symbols", "A:1", "--port-rest", "41001"]).ports.rest).toBe(41001);
     expect(() => parseAngelSimArgs([])).toThrow(/--symbols/);
     expect(() => parseAngelSimArgs(["--symbols", "A:1", "--ticks", "/tmp"])).toThrow(/--ticks-day/);
   });
@@ -51,3 +54,20 @@ describe("angel-sim args", () => {
     expect(buildSource(a).priceAt("RELIANCE", Date.parse("2026-11-30T10:00:00+05:30"))).toBe(1000);
   });
 });
+
+describe("P1 verdict (review: an unexplained P1 fails the run; a scenario can REQUIRE one)", () => {
+  it("allows only the P1s the scenarios declare, and reports required ones that never fired", async () => {
+    const { p1Verdict } = await import("../../src/sim/runner.ts");
+    const scenarios = goldenScenarios();
+    const s15 = scenarios.find((s) => s.id === "S15")!;
+    expect(s15.requiresP1).toContain("alert:P1:squareoff_cancel_unproven");
+    const ok = p1Verdict({ "alert:P1:squareoff_cancel_unproven": 2, "alert:P1:feed_handshake_rejected": 1 }, scenarios);
+    expect(ok).toEqual({ unexplained: [], missingRequired: [] });
+    const bad = p1Verdict({ "alert:P1:naked_position": 1 }, scenarios);
+    expect(bad.unexplained).toEqual(["alert:P1:naked_position"]);
+    expect(bad.missingRequired).toEqual(["alert:P1:squareoff_cancel_unproven"]);
+    // a subset run only allows (and requires) what ITS scenarios declare
+    expect(p1Verdict({ "alert:P1:feed_handshake_rejected": 1 }, scenarios.filter((s) => s.id === "S01")).unexplained).toEqual(["alert:P1:feed_handshake_rejected"]);
+  });
+});
+
