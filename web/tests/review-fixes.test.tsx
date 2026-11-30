@@ -72,6 +72,8 @@ function sym(over: Partial<CoreSymbol>): CoreSymbol {
     paperSlippageTicks: 1,
     allowLong: true,
     allowShort: false,
+    kind: "EQ",
+    exitMode: "pct",
     ...over,
   };
 }

@@ -1,3 +1,4 @@
+import { SYMBOL_V2 } from "@/test/fixtures";
 // Render tests for the Symbols and Settings screens. The Symbols table became
 // interactive in Batch 5 (toggle / edit / promote), so the tests pass the action
 // callbacks; the deeper interaction coverage lives in symbols-mutations.test.tsx
@@ -17,7 +18,7 @@ const symbolHandlers = () => ({
 });
 
 const SYMBOLS: CoreSymbol[] = [
-  {
+  { ...SYMBOL_V2,
     symbol: "RELIANCE",
     enabled: true,
     product: "MIS",
@@ -31,7 +32,7 @@ const SYMBOLS: CoreSymbol[] = [
     allowLong: true,
     allowShort: false,
   },
-  {
+  { ...SYMBOL_V2,
     symbol: "INFY",
     enabled: false,
     product: "CNC",

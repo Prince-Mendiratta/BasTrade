@@ -48,10 +48,21 @@ function errorMessage(
     const body = err.body as { reason?: string; error?: string } | undefined;
     if (body?.reason === "open_position") return "Open position exists — close it first.";
     if (body?.reason) return `Mode change blocked: ${body.reason}`;
-    if (body?.error) return body.error;
+    if (body?.error) return friendlySymbolError(body.error);
     return err.message;
   }
   return err instanceof Error ? err.message : fallback;
+}
+
+/** The core's futures validation messages, in the trader's words (the raw text otherwise). */
+export function friendlySymbolError(raw: string): string {
+  if (/bandRef is required/i.test(raw)) return "Choose which price your TradingView chart shows (band reference). It is required for futures.";
+  if (/carry-forward|NRML/i.test(raw)) return "Carry-forward (NRML) futures are not available yet. Use intraday (MIS).";
+  if (/lots must be/i.test(raw)) return "Lots must be a whole number from 1 to 100.";
+  if (/underlying required/i.test(raw)) return "Choose the index this future is on.";
+  if (/(slPoints|targetPoints) must be/i.test(raw)) return "Enter the stop-loss and target in index points (more than 0).";
+  if (/rollDaysBeforeExpiry/i.test(raw)) return "The roll days must be a whole number from 0 to 20.";
+  return raw;
 }
 
 function SymbolsPage() {
@@ -65,8 +76,8 @@ function SymbolsPage() {
   // Turning shorts ON for a LIVE symbol asks first (real money, new behaviour).
   const [confirmShort, setConfirmShort] = useState<string | null>(null);
 
-  // Edit-dialog state.
-  const [editing, setEditing] = useState<CoreSymbol | null>(null);
+  // Edit-dialog state: a symbol = edit it; "new" = add one (F6); null = closed.
+  const [editing, setEditing] = useState<CoreSymbol | "new" | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
 
   // Mode-confirm modal state.
@@ -131,7 +142,7 @@ function SymbolsPage() {
     setEditError(null);
     save.mutate(cfg, {
       onSuccess: () => {
-        toast.success(`${cfg.symbol} updated.`);
+        toast.success(editing === "new" ? `${cfg.symbol} added (paper).` : `${cfg.symbol} updated.`);
         setEditing(null);
       },
       onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit")),
@@ -165,6 +176,10 @@ function SymbolsPage() {
           symbols={symbols.data}
           onToggleEnabled={handleToggle}
           onEdit={handleEdit}
+          onAdd={() => {
+            setEditError(null);
+            setEditing("new");
+          }}
           onChangeMode={handleRequestMode}
           onChangeSides={handleChangeSides}
           busySymbol={
@@ -182,7 +197,7 @@ function SymbolsPage() {
       {editing ? (
         <SymbolEditDialog
           open={editing !== null}
-          symbol={editing}
+          symbol={editing === "new" ? null : editing}
           pending={save.isPending}
           error={editError}
           onSubmit={handleSaveEdit}

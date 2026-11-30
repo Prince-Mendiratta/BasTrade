@@ -1,3 +1,4 @@
+import { ACTIVE_V2, CLOSED_V2, SYMBOL_V2 } from "@/test/fixtures";
 // v2 Batch D — long/short across the dashboard.
 //
 //   • Positions: a side badge (Long / Short) on open and closed trades; the core's
@@ -42,7 +43,7 @@ beforeEach(() => {
 // ── positions ───────────────────────────────────────────────────────────────
 
 const ACTIVE: CoreActivePosition[] = [
-  {
+  { ...ACTIVE_V2,
     symbol: "SBIN",
     qty: 5,
     entryPrice: 800,
@@ -52,7 +53,7 @@ const ACTIVE: CoreActivePosition[] = [
     openedAt: "2026-11-28T04:00:00.000Z",
     side: "SHORT",
   },
-  {
+  { ...ACTIVE_V2,
     symbol: "INFY",
     qty: 2,
     entryPrice: 1500,
@@ -65,7 +66,7 @@ const ACTIVE: CoreActivePosition[] = [
 ];
 
 const CLOSED: CoreClosedPosition[] = [
-  {
+  { ...CLOSED_V2,
     id: 3,
     symbol: "SBIN",
     qty: 5,
@@ -101,7 +102,7 @@ describe("PositionsView — side", () => {
 // ── symbols ─────────────────────────────────────────────────────────────────
 
 const SYMBOLS: CoreSymbol[] = [
-  {
+  { ...SYMBOL_V2,
     symbol: "RELIANCE",
     enabled: true,
     product: "MIS",
@@ -115,7 +116,7 @@ const SYMBOLS: CoreSymbol[] = [
     allowLong: true,
     allowShort: false,
   },
-  {
+  { ...SYMBOL_V2,
     symbol: "INFY",
     enabled: true,
     product: "CNC",

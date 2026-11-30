@@ -23,6 +23,10 @@ import {
   getTrace,
   getLatencyMetrics,
   getCoreHealth,
+  getFuturesSettings,
+  getFuturesQuote,
+  getFuturesReport,
+  getSystemHealth,
 } from "@/server/core-fns";
 import type { ReportFilters } from "@/server/core-data";
 
@@ -186,4 +190,58 @@ export function useLatencyMetrics(windowSec: number) {
 
 export function useCoreHealth() {
   return useQuery(coreHealthQueryOptions());
+}
+
+// ── futures + system health (Wave 2 F6) ─────────────────────────────────────────
+
+export function futuresSettingsQueryOptions() {
+  return queryOptions({
+    queryKey: ["futures-settings"] as const,
+    queryFn: () => getFuturesSettings(),
+    staleTime: CONFIG_STALE_MS,
+  });
+}
+
+/** The contract quote for the symbol editor. Idle until an index is chosen. */
+export function futuresQuoteQueryOptions(underlying: string, rollDays: number) {
+  return queryOptions({
+    queryKey: ["futures-quote", underlying, rollDays] as const,
+    queryFn: () => getFuturesQuote({ data: { underlying, rollDays } }),
+    enabled: /^[A-Z0-9&-]{1,32}$/.test(underlying),
+    staleTime: 10_000,
+    refetchInterval: 15_000,
+  });
+}
+
+export function futuresReportQueryOptions(filters: ReportFilters) {
+  return queryOptions({
+    queryKey: ["reports", "futures", filters] as const,
+    queryFn: () => getFuturesReport({ data: filters }),
+    staleTime: REPORT_STALE_MS,
+  });
+}
+
+export function systemHealthQueryOptions() {
+  return queryOptions({
+    queryKey: ["system-health"] as const,
+    queryFn: () => getSystemHealth(),
+    staleTime: 10_000,
+    refetchInterval: 15_000,
+  });
+}
+
+export function useFuturesSettings() {
+  return useQuery(futuresSettingsQueryOptions());
+}
+
+export function useFuturesQuote(underlying: string, rollDays: number) {
+  return useQuery(futuresQuoteQueryOptions(underlying, rollDays));
+}
+
+export function useFuturesReport(filters: ReportFilters) {
+  return useQuery(futuresReportQueryOptions(filters));
+}
+
+export function useSystemHealth() {
+  return useQuery(systemHealthQueryOptions());
 }
