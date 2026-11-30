@@ -217,3 +217,18 @@ describe("round 3 LOW — an unpriceable gap flatten never cancels the legs", ()
     expect(codes().filter((c) => c === "stop_gap_unpriceable")).toHaveLength(1);
   });
 });
+
+describe("round 3 HIGH (a) — the supervisor alone sees a terminal flatten in its book", () => {
+  it("F rejected AFTER the post-ack check, push missed: supervisor-only passes re-arm the stop (the predicate settles F from the book)", async () => {
+    const id = await liveLong();
+    core.ticks.px.set(K, 24_800);
+    await pass(0);
+    await pass(6); // escalates: F accepted and working
+    const f = fOrders(id)[0]!;
+    expect(f.status).toBe("open");
+    f.status = "rejected"; // the exchange rejects it later; no push
+    core.clock.t = at(11);
+    await reconcile({ broker: core.angel, db: core.db, now: () => new Date(core.clock.t), orderManager: core.mgr, supervisor: { ordertagEchoVerified: true, alert: (a) => alerts.push(a), inTradingWindow: (n) => CAL.inMarketHours(n) } });
+    expect(roles(id)).toContain("S");
+  });
+});
