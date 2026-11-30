@@ -250,7 +250,8 @@ describe("shorts: the MIS-only rule is EQ only", () => {
 
 describe("lockout and one position, matched by UNDERLYING", () => {
   it("a stop-out recorded against the underlying locks the alert symbol", () => {
-    expect(reason(runFut({ day: { stoppedOutToday: ["NIFTY"] } }))).toBe("stopped_out_today");
+    // F4 review low 3 — the underlying's lockout key is namespaced: "FUT:NIFTY".
+    expect(reason(runFut({ day: { stoppedOutToday: ["FUT:NIFTY"] } }))).toBe("stopped_out_today");
   });
 
   it("a stop-out recorded against the alert symbol also locks (either key)", () => {
@@ -258,7 +259,7 @@ describe("lockout and one position, matched by UNDERLYING", () => {
   });
 
   it("another underlying's stop-out does not lock", () => {
-    expect(runFut({ day: { stoppedOutToday: ["BANKNIFTY"] } }).type).toBe("PLACE");
+    expect(runFut({ day: { stoppedOutToday: ["FUT:BANKNIFTY"] } }).type).toBe("PLACE");
   });
 
   it("an open position on the same underlying (another contract / symbol) blocks", () => {

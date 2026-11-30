@@ -98,7 +98,7 @@ describe("M4 — a FUT stop-out locks the underlying", () => {
     const sl = positionsRepo.getById(core.db, positionId)!.slOrderId!;
     api.fill(sl, 25_600);
     await pushLive(core, api, sl);
-    expect(lockoutRepo.listSymbols(core.db, DATE)).toEqual(["NIFTY", "NIFTY1!"]);
+    expect(lockoutRepo.listSymbols(core.db, DATE)).toEqual(["FUT:NIFTY", "NIFTY1!"]);
     const d = runFut({ config: { symbol: "NIFTY", bandRef: "spot" }, day: { stoppedOutToday: lockoutRepo.listSymbols(core.db, DATE) } });
     expect(reason(d)).toBe("stopped_out_today");
     expect(checkInvariants(core.db, api, DATE)).toEqual([]);

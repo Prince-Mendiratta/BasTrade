@@ -105,7 +105,7 @@ export function futuresScenarios(): Scenario[] {
         await w.sleepUntil("10:26:00");
         const c = await closedWith(ctx, a, "stop_loss");
         ctx.expect("F02: it was a SHORT, P&L < 0", c?.side === "SHORT" && Number(c?.pnl) < 0, { side: c?.side, pnl: c?.pnl });
-        ctx.expect("F02: the UNDERLYING BANKNIFTY is locked out", lockedOut(w, "BANKNIFTY"));
+        ctx.expect("F02: the UNDERLYING BANKNIFTY is locked out (FUT:BANKNIFTY)", lockedOut(w, "FUT:BANKNIFTY"));
         const b = await w.alert("F02 BUY BANKNIFTY (another config, same index)", { symbol: "BANKNIFTY", action: "BUY", price: at(ctx, BANKNIFTY) });
         await decided(ctx, b, "SKIP", "stopped_out_today");
       },
@@ -128,7 +128,7 @@ export function futuresScenarios(): Scenario[] {
         ctx.expect("F03: P&L < 0", Number(c?.pnl) < 0, c?.pnl);
         const repriced = w.readDb((db) => db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM audit_log WHERE reason IN ('stop_repriced', 'stop_gap_flatten_sent')").get()!.n);
         ctx.expect("F03: the exit watchdog acted on the gapped stop (repriced / flattened)", repriced > 0, repriced);
-        ctx.expect("F03: FINNIFTY locked out", lockedOut(w, "FINNIFTY"));
+        ctx.expect("F03: FINNIFTY locked out (FUT:FINNIFTY)", lockedOut(w, "FUT:FINNIFTY"));
       },
     },
     {
