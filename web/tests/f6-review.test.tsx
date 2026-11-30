@@ -86,10 +86,21 @@ describe("positions banner", () => {
     expect(alert).toHaveTextContent(/Angel app/);
   });
 
-  it("no stop with an unknown or unparseable start → needs you at once (fails loud)", () => {
+  it("a PAPER row with no stop and no since is timed from its open time (amber, then urgent past 30 s)", () => {
+    const unprotected = { state: "unprotected" as const, reason: "no_working_stop", stopReprices: 0, gapFlattens: 0, since: null };
+    const fresh = render(<PositionsView nowMs={NOW} closed={[]} active={[pos({ mode: "paper", openedAt: "2026-12-01T04:59:50Z", protection: unprotected })]} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(screen.getByRole("status")).getByText("Putting a stop back")).toBeInTheDocument();
+    fresh.unmount();
+    render(<PositionsView nowMs={NOW} closed={[]} active={[pos({ mode: "paper", openedAt: "2026-12-01T04:58:00Z", protection: unprotected })]} />);
+    expect(screen.getByRole("alert")).toHaveTextContent(/paper: No stop working/);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/Angel app/);
+  });
+
+  it("no stop with no usable since AND no usable open time → needs you at once (fails loud)", () => {
     for (const since of [null, undefined, "not-a-date"]) {
       const { unmount } = render(
-        <PositionsView nowMs={NOW} closed={[]} active={[pos({ protection: { state: "unprotected", reason: "no_working_stop", stopReprices: 0, gapFlattens: 0, since } })]} />,
+        <PositionsView nowMs={NOW} closed={[]} active={[pos({ openedAt: "bad", protection: { state: "unprotected", reason: "no_working_stop", stopReprices: 0, gapFlattens: 0, since } })]} />,
       );
       expect(screen.getByRole("alert")).toHaveTextContent("1 position needs you");
       expect(screen.queryByText("Putting a stop back")).toBeNull();

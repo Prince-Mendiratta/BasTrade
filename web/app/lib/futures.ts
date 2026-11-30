@@ -278,20 +278,26 @@ export function lockoutLabel(key: string): { name: string; isFutures: boolean; d
 export const UNPROTECTED_URGENT_AFTER_MS = 30_000;
 
 /** How long a row has been without a working stop (ms), or null when unknown / not unprotected. */
-export function unprotectedForMs(p: { state: string; since?: string | null }, nowMs: number): number | null {
-  if (p.state !== "unprotected" || !p.since) return null;
-  const t = Date.parse(p.since);
-  return Number.isFinite(t) ? Math.max(0, nowMs - t) : null;
+export function unprotectedForMs(p: { state: string; since?: string | null }, nowMs: number, openedAt?: string | null): number | null {
+  if (p.state !== "unprotected") return null;
+  // naked_since is set only by the LIVE supervisor's broker check: a paper row (or a live one while
+  // Angel's position book is unreadable) has none — fall back to the open time.
+  for (const at of [p.since, openedAt]) {
+    if (!at) continue;
+    const t = Date.parse(at);
+    if (Number.isFinite(t)) return Math.max(0, nowMs - t);
+  }
+  return null;
 }
 
 /**
- * Urgent = act by hand, or no stop for longer than UNPROTECTED_URGENT_AFTER_MS. FAILS LOUD: an
- * unprotected row whose start is missing or unparseable is urgent at once (never a quiet note).
+ * Urgent = act by hand, or no stop for longer than UNPROTECTED_URGENT_AFTER_MS, timed from `since`,
+ * else the open time. FAILS LOUD: with neither usable, an unprotected row is urgent at once.
  */
-export function protectionIsUrgent(p: { state: string; since?: string | null }, nowMs: number): boolean {
+export function protectionIsUrgent(p: { state: string; since?: string | null }, nowMs: number, openedAt?: string | null): boolean {
   if (p.state === "act_by_hand") return true;
   if (p.state !== "unprotected") return false;
-  const ms = unprotectedForMs(p, nowMs);
+  const ms = unprotectedForMs(p, nowMs, openedAt);
   return ms === null || ms > UNPROTECTED_URGENT_AFTER_MS;
 }
 
