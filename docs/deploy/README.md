@@ -576,7 +576,10 @@ Drills: `tests/e2e/r3a.drills.test.ts` (K16, K17, K18, the scrip-master failure,
 - Reconnects use jittered exponential backoff, from 0.5 s up to a 30 s cap.
 - A keepalive runs every 10 s on both sockets: the text `ping` plus a protocol ping. **Half-open
   detection:** if nothing comes back for 30 s, the socket is reconnected.
-- **The no-tick watchdog** runs in market hours only:
+- **The no-tick watchdog** runs in market hours only. Every staleness clock (no ticks, a stale
+  symbol, the order socket down) starts no earlier than today's session open from the NSE calendar
+  (09:15, or a special session's own open), so the pre-open lull (ticks stop at 09:08) does not
+  alarm at 09:15:00:
   - no tick on any subscribed token for `FEED_NO_TICK_RECONNECT_MS` → reconnect + P1 `ltp_no_ticks`.
     Each forced reconnect that brings no tick doubles the gap before the next (cap 5 min), so a
     small book in a lull does not reconnect, and kick the supervisor, every window;
