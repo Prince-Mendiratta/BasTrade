@@ -55,6 +55,13 @@ export interface FeedManagerDeps {
   alert?: (kind: string, payload: Record<string, unknown>) => void;
   /** Market hours (the watchdog is idle outside them). */
   marketOpen?: () => boolean;
+  /**
+   * F-1 (T1) — the epoch-ms instant TODAY's market session opened (the shared calendar's session
+   * hours: 09:15, or a special session's own open), or null. Every staleness clock starts no earlier
+   * than it: the pre-open ends at 09:08, so "no tick since 09:08" must not alarm at 09:15:00. An
+   * instant in the future (a test forcing marketOpen) is ignored.
+   */
+  marketOpenAt?: (nowMs: number) => number | null;
   /** ANGEL_USE_ORDER_POLLER=1: no order-update socket (the REST poller is the order stream). */
   usePoller?: boolean;
   /** Defaults: 15 s / 30 s / 60 s, watchdog every 1 s, subscription poll every 5 s (0 = no timer). */
@@ -276,12 +283,20 @@ export class FeedManager {
       this.ordersDownAlerted = false;
       return;
     }
+    // F-1 — nothing can be stale from before today's open.
+    let openedAt = 0;
+    try {
+      const t = this.deps.marketOpenAt?.(now) ?? null;
+      if (t !== null && Number.isFinite(t) && t <= now) openedAt = t;
+    } catch {
+      openedAt = 0;
+    }
     const feed = this.ltp;
     if (feed) {
       const h = feed.health();
       const subs = feed.subscriptions();
       if (h.state === "open" && h.openSince !== null && subs.length > 0) {
-        const lastAny = Math.max(h.openSince, h.lastTickAt ?? 0);
+        const lastAny = Math.max(h.openSince, h.lastTickAt ?? 0, openedAt);
         // R3a review — a tick since the last forced reconnect ends the lull: back to one window.
         if (h.lastTickAt !== null && h.lastTickAt > this.lastForcedAt) this.tickless = 0;
         // Each forced reconnect that brings no tick doubles the gap before the next (cap 5 min): a
@@ -304,7 +319,7 @@ export class FeedManager {
           // Measured from the symbol's last tick (or since we started watching it) — NOT from the
           // latest socket open: a feed that keeps reconnecting without ticks must still alarm.
           if (!this.watchedSince.has(s.symbol)) this.watchedSince.set(s.symbol, h.openSince);
-          const last = feed.lastTickAt(s.symbol) ?? this.watchedSince.get(s.symbol)!;
+          const last = Math.max(feed.lastTickAt(s.symbol) ?? this.watchedSince.get(s.symbol)!, openedAt);
           if (now - last > this.staleAlertMs) {
             if (!this.staleSymbols.has(s.symbol)) {
               this.staleSymbols.add(s.symbol);
@@ -324,9 +339,12 @@ export class FeedManager {
       const oh = this.orders.health();
       if (oh.downSince === null) {
         this.ordersDownAlerted = false;
-      } else if (!this.ordersDownAlerted && now - oh.downSince > this.orderDownMs) {
-        this.ordersDownAlerted = true;
-        this.alert("order_updates_down", { ms: now - oh.downSince, state: oh.state });
+      } else {
+        const since = Math.max(oh.downSince, openedAt);
+        if (!this.ordersDownAlerted && now - since > this.orderDownMs) {
+          this.ordersDownAlerted = true;
+          this.alert("order_updates_down", { ms: now - since, downSince: oh.downSince, state: oh.state });
+        }
       }
     }
   }
