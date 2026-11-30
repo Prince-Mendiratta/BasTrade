@@ -543,7 +543,18 @@ export function createApp(deps: AppDeps): App {
       }
 
       // Dashboard JSON API (symbols / settings / kill-switch / status / positions / log).
-      const dash = await handleDashboardApi(req, pathname, { db, broker, now, tracer });
+      const dash = await handleDashboardApi(req, pathname, {
+        db,
+        broker,
+        now,
+        tracer,
+        // Wave 2 F6 — read-only futures sources for the symbol editor's quote.
+        futures: {
+          ...(deps.instruments ? { resolver: deps.instruments } : {}),
+          ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}),
+          ...(deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}),
+        },
+      });
       if (dash) return dash;
 
       if (pathname === "/api/capital" && req.method === "POST") {

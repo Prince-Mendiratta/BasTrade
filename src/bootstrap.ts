@@ -15,6 +15,7 @@ import type { App, AppDeps } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
 import { futuresSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
+import { marginHealth } from "./server/futuresView.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
@@ -518,6 +519,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
       freshTickMs: liveFreshTickMs,
     },
   }));
+  // Wave 2 F6 — the margin cache's freshness per active FUT contract (the dashboard's health panel).
+  getMetrics().registerHealth("margins", () =>
+    marginHealth({
+      contracts: futuresContractsToday(db, cfg.resolver, now(), isTradingDay),
+      quote: (c) => margins.get(c),
+      nowMs: now().getTime(),
+      maxAgeS: futuresSettingsRepo.get(db).futMarginMaxAgeS ?? 600,
+      fallbackPct: margins.fallbackPct,
+    }),
+  );
 
   // Whether to offer the auto-start to the session route. Tied to the env-toggle: when the
   // poller fallback is active, the route MUST NOT start the push client (a single source of

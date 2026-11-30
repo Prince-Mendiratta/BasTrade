@@ -39,6 +39,9 @@ import { percentile } from "../util/percentile.ts";
 import type { TraceRecorder } from "../observability/trace.ts";
 import { getLastClockHealth } from "../observability/clock.ts";
 import { parseInclude, parseWindowSec, traceMetrics } from "./traces.ts";
+import { dashboardPositions, futMarginUsed, futuresQuote } from "./futuresView.ts";
+import type { InstrumentResolver } from "../broker/instruments.ts";
+import type { MarginCache } from "../broker/marginCache.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -46,6 +49,11 @@ export interface DashboardDeps {
   now: () => Date;
   /** v2 Batch A — when present, /api/metrics adds per-stage trace percentiles. */
   tracer?: TraceRecorder;
+  /**
+   * Wave 2 F6 — read-only futures sources for the dashboard: the contract resolver (the symbol
+   * editor's quote) and the margin cache. Absent → /api/futures-quote answers 503.
+   */
+  futures?: { resolver?: InstrumentResolver; margins?: MarginCache; isTradingDay?: (isoDate: string) => boolean };
 }
 
 const PRODUCTS: readonly Product[] = ["MIS", "CNC"];
@@ -564,14 +572,28 @@ export async function handleDashboardApi(
       stoppedOutToday: lockoutRepo.listSymbols(db, today),
       latencyP50,
       latencyP95,
+      // Wave 2 F6 — today's confirmed futures margin budget (null = not confirmed today) and the
+      // margin the active FUT positions hold, per lane.
+      futMarginBudget: dayStateRepo.futMarginBudget(db, today),
+      futMarginUsed: futMarginUsed(db),
     });
   }
 
   // ── positions ────────────────────────────────────────────────────────────
   if (pathname === "/api/positions" && method === "GET") {
-    return Response.json({
-      active: positionsRepo.getActive(db),
-      closed: positionsRepo.getRecentClosed(db, 50),
+    // Wave 2 F6 — the legacy OpenPosition / ClosedPosition keys plus id, lane, contract, lots,
+    // margin held, LTP-based P&L and the protection state (src/server/futuresView.ts).
+    return Response.json(dashboardPositions(db, { getLtp: (label) => broker.getLtp(label) }));
+  }
+
+  // ── Wave 2 F6 — the contract a NEW futures entry would trade (the symbol editor's ₹ hints) ──
+  if (pathname === "/api/futures-quote" && method === "GET") {
+    return futuresQuote(new URL(req.url), {
+      ...(deps.futures?.resolver ? { resolver: deps.futures.resolver } : {}),
+      ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}),
+      ...(deps.futures?.isTradingDay ? { isTradingDay: deps.futures.isTradingDay } : {}),
+      getLtp: (label) => broker.getLtp(label),
+      now,
     });
   }
 
