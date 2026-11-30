@@ -173,7 +173,12 @@ export class ExitWatchdog {
         this.alert("P1", "stop_gap_flatten_failed", { ...base, attempt: out.attempt, message: out.message, rearmed: out.rearmed });
         return;
       case "exhausted":
-        this.alertOnce(`stop_gap_flatten_exhausted:${positionId}:${istDate(this.now())}`, "P1", "stop_gap_flatten_exhausted", { ...base, flattens: out.flattens });
+        this.alertOnce(`stop_gap_flatten_exhausted:${positionId}:${istDate(this.now())}`, "P1", "stop_gap_flatten_exhausted", {
+          ...base,
+          flattens: out.flattens,
+          message:
+            "every gap flatten failed: the stop is KEPT and its limit is still repriced (modify only), but it may not fill — the position is effectively unprotected: act by hand (docs/runbooks/exit-watchdog.md)",
+        });
         return;
       case "unpriceable":
         this.alertOnce(`stop_gap_unpriceable:${positionId}:${istDate(this.now())}`, "P1", "stop_gap_unpriceable", { ...base, message: out.message });

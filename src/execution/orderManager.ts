@@ -63,7 +63,7 @@ import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
-import type { ExitReason, PositionMode, PositionRecord } from "../store/repositories.ts";
+import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
   dayStateRepo,
@@ -329,7 +329,7 @@ export type GapStep =
   | { kind: "cancel_unproven"; orderId: OrderId; why: string }
   | { kind: "unresolved"; reason: string; why: string }
   | { kind: "flatten_failed"; message: string; rearmed: number; attempt: number }
-  | { kind: "exhausted"; flattens: number }
+  | { kind: "exhausted"; flattens: number; repriced: boolean }
   | { kind: "unpriceable"; message: string };
 
 /** Round 3 — gap flattens per position before the stop is simply kept (THE TRADER'S DECISION). */
@@ -2877,6 +2877,8 @@ export class OrderManager {
       }
       const limit = exit?.kind === "LIMIT" ? exit.limitPrice : undefined;
       const reachable = limit !== undefined && this.withinSlLimitGap(pos, pos.slPrice, limit);
+      const exhausted = st.flattens >= (opts.flattenAttempts ?? DEFAULT_STOP_FLATTEN_ATTEMPTS);
+      if (exhausted) return this.repriceKeptStop(pos, intent, exit, limit, st.flattens, now);
       if (reachable && st.reprices < opts.maxAttempts) {
         const base = this.policyFor(pos.instrument).stop({ ...leg, level: pos.slPrice });
         const spec = withInstrument({ ...base, limitPrice: limit, ...(exit!.limitRounding ? { limitRounding: exit!.limitRounding } : {}) }, pos.instrument);
@@ -2898,9 +2900,56 @@ export class OrderManager {
         );
         return { kind: "repriced", attempt, ok: error === null };
       }
-      if (st.flattens >= (opts.flattenAttempts ?? DEFAULT_STOP_FLATTEN_ATTEMPTS)) return { kind: "exhausted", flattens: st.flattens };
       return this.gapFlatten(pos, q, limit === undefined ? "no_limit_exit" : reachable ? "attempts_exhausted" : "gap_cap");
     });
+  }
+
+  /**
+   * Review nit 2 — the flattens are used up: the stop is KEPT, and its limit is still repriced with a
+   * MODIFY only (a modify can never double-exit; it lets the stop fill if the market comes back):
+   * the marketable exit price, clamped inside the exchange's SL-L gap cap; at most once per
+   * gap-through window (the clock restarts on each modify), and only when it moves the limit by at
+   * least a tick. No further flatten. Under the lock.
+   */
+  private async repriceKeptStop(
+    pos: PositionRecord,
+    intent: OrderIntentRecord,
+    exit: OrderSpec | undefined,
+    limit: number | undefined,
+    flattens: number,
+    now: Date,
+  ): Promise<GapStep> {
+    if (limit === undefined || pos.slPrice === null || !pos.slOrderId || !this.broker.modifyOrder) return { kind: "exhausted", flattens, repriced: false };
+    const kept = this.clampToSlLimitGap(pos, pos.slPrice, limit, intent.side);
+    const tick = pos.instrument?.tickSize && pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0.05;
+    if (intent.limitPrice !== null && Math.abs(kept - intent.limitPrice) < tick) return { kind: "exhausted", flattens, repriced: false };
+    const leg = { symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
+    const base = this.policyFor(pos.instrument).stop({ ...leg, level: pos.slPrice });
+    const spec = withInstrument({ ...base, limitPrice: kept, ...(exit?.limitRounding ? { limitRounding: exit.limitRounding } : {}) }, pos.instrument);
+    let error: string | null = null;
+    try {
+      const placed = await this.broker.modifyOrder(pos.slOrderId, spec);
+      exitWatchRepo.markRepriced(this.db, intent.id, placed.limitPrice ?? kept, now);
+    } catch (e) {
+      error = errMsg(e);
+    }
+    const attempt = exitWatchRepo.bumpStopReprices(this.db, pos.id, now);
+    auditRepo.append(
+      this.db,
+      error === null ? "order" : "error",
+      JSON.stringify({ positionId: pos.id, orderId: pos.slOrderId, attempt, trigger: pos.slPrice, limit: kept, wanted: limit, error }),
+      "REPRICE",
+      error === null ? "stop_repriced_kept" : "stop_reprice_failed",
+    );
+    return { kind: "exhausted", flattens, repriced: error === null };
+  }
+
+  /** The nearest limit to `limit` the exchange's SL-L gap cap allows (NFO; equity: unchanged). */
+  private clampToSlLimitGap(pos: PositionRecord, trigger: number, limit: number, side: "BUY" | "SELL"): number {
+    if (pos.instrument?.exchange !== "NFO") return limit;
+    const tick = pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0;
+    const room = (trigger * NFO_SL_LIMIT_GAP_MAX_PCT) / 100 - tick;
+    return side === "SELL" ? Math.max(limit, trigger - room) : Math.min(limit, trigger + room);
   }
 
   /** The exchange's SL-L gap cap (NFO: ≤ 2% of the trigger, one tick of rounding margin). Equity: no cap known. */
@@ -3062,6 +3111,27 @@ export class OrderManager {
   }
 
   /**
+   * Review nit 3 — under the lock: settle this row's gap flatten(s) that the supervisor's book shows
+   * terminal and under-filled (record what filled, mark done), so the exit-capacity guard lets the
+   * supervisor re-arm the stop. A no-op outside an escalation. The supervisor calls it before
+   * squareOffOwnsProtection.
+   */
+  async settleGapFlattenFromBook(positionId: number, book: ReadonlyMap<OrderId, BrokerOrder>): Promise<void> {
+    if (exitWatchRepo.gap(this.db, positionId).state !== "flattening") return;
+    await this.withLock(positionId, async () => {
+      if (exitWatchRepo.gap(this.db, positionId).state !== "flattening") return;
+      for (const i of ordersRepo.listForPosition(this.db, positionId)) {
+        if (i.role !== "F" || i.state !== "placed" || !i.brokerOrderId || i.filledQty >= i.qty) continue;
+        const o = book.get(i.brokerOrderId);
+        if (!o || o.status === "open") continue;
+        const filled = o.status === "complete" ? (o.filledQty ?? i.qty) : (o.filledQty ?? 0);
+        if (filled > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, filled, o.avgPrice ?? null, this.now());
+        if (filled < i.qty) ordersRepo.markDone(this.db, i.id, this.now(), `gap flatten ${o.status} (book)`);
+      }
+    });
+  }
+
+  /**
    * HIGH-2 / round 3 — a gap flatten of this row is working (the supervisor must not re-arm next to
    * it). With the supervisor's book snapshot, a flatten the book shows TERMINAL and under-filled is
    * NOT in flight (as for a square-off) — the row is then naked and handled like any other.
@@ -3077,16 +3147,9 @@ export class OrderManager {
       }
       if (i.state !== "placed") continue;
       const o = book && i.brokerOrderId ? book.get(i.brokerOrderId) : undefined;
-      if (o && o.status !== "open") {
-        // Settled from the book, as the square-off's settle does: record what it filled and mark it
-        // done, so the exit-capacity guard lets the caller (the supervisor) re-arm the stop at once.
-        const filled = o.status === "complete" ? (o.filledQty ?? i.qty) : (o.filledQty ?? 0);
-        if (filled > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, filled, o.avgPrice ?? null, this.now());
-        if (filled < i.qty) {
-          ordersRepo.markDone(this.db, i.id, this.now(), `gap flatten ${o.status} (book)`);
-          continue;
-        }
-      }
+      // Pure (review nit 3): the book's terminal, under-filled flatten is simply not in flight; the
+      // write that settles it is settleGapFlattenFromBook, a locked step the supervisor runs first.
+      if (o && o.status !== "open" && (o.status === "complete" ? (o.filledQty ?? i.qty) : (o.filledQty ?? 0)) < i.qty) continue;
       inFlight = true;
     }
     return inFlight;
