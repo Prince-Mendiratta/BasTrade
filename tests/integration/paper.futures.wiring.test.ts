@@ -10,6 +10,7 @@ import { wireApp } from "../../src/bootstrap.ts";
 import { CURRENT_ORDER_POLICY } from "../../src/execution/orderPolicy.ts";
 import { paperOrdersRepo } from "../../src/store/repositories.ts";
 import { NIFTY_DEC, nfoResolver, refOf } from "../helpers/nfo.ts";
+import { futAlert } from "../helpers/futCore.ts";
 
 function wire(clock: { t: number }) {
   return wireApp({
@@ -51,6 +52,25 @@ describe("F3 paper futures wiring", () => {
     }
     expect(code).toBe("NFO_FREEZE_QTY");
     expect(paperOrdersRepo.listAll(w.db)).toHaveLength(0);
+    await w.app.worker.stop(1000);
+    w.tracer.stop();
+  });
+});
+
+describe("F3 review — the exit watchdog is wired into supervisorTick", () => {
+  it("a paper FUT LIMIT entry unfilled 31 s after placement is cancelled and closed 'unfilled' by supervisorTick", async () => {
+    const clock = { t: Date.parse("2026-12-01T10:00:00.000+05:30") };
+    const w = wire(clock);
+    const px = new Map<string, number>([["NFO:58875", 25_700]]);
+    const src = { getLtp: (l: string) => px.get(l) ?? (() => { throw new Error("no ltp"); })(), onTick: () => () => {} };
+    w.live.setLtpSource(src);
+    w.paper.setLtpSource(src);
+    const intent = futAlert({ paper: true, lots: 1 });
+    const { positionId, entryOrderId } = await w.app.orderManager.placeEntry(intent, { capitalCharge: intent.capitalCharge! });
+    clock.t += 31_000;
+    await w.supervisorTick();
+    expect(paperOrdersRepo.getById(w.db, entryOrderId)!.status).toBe("cancelled");
+    expect(w.db.query<{ status: string; exit_reason: string }, [number]>("SELECT status, exit_reason FROM positions WHERE id = ?").get(positionId)).toEqual({ status: "closed", exit_reason: "unfilled" });
     await w.app.worker.stop(1000);
     w.tracer.stop();
   });
