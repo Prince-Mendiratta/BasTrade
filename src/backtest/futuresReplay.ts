@@ -333,7 +333,9 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
   }
   if (input.rollPolicy !== "close-at-cutoff") throw new Error(`unknown rollPolicy ${String(input.rollPolicy)}`);
 
-  const s = input.settings;
+  // F3 review HIGH-1 — the live engine refuses NRML futures until F7 (fut_carry_disabled). The
+  // backtest MODELS the close lapse and the next-open re-arm itself (07 §3.7), so it always opts in.
+  const s = { ...input.settings, futCarryEnabled: true };
   const holidays = input.holidays ?? nseHolidays(); // R3b review L3 — live's merged calendar
   // R3b — MIS futures square off at futSquareOffTime, as live (absent = the pre-R3b tradingEnd).
   const tradingEndMin = hhmmToMinutes(s.futSquareOffTime ?? s.tradingEnd);

@@ -139,6 +139,12 @@ export interface SymbolConfig {
   targetPoints?: number;
   /** Band reference. Absent = "traded" for EQ; REQUIRED for FUT (the signal chart is undecided). */
   bandRef?: BandRef;
+  /**
+   * Wave 2 F3 — FUT: trading days before expiry from which NEW entries trade the next contract
+   * (resolveFuture's rollDays; 07 §3.1 roll_days_before_expiry). Absent = 0. The engine ignores it;
+   * the feed plan and (F4) the caller that builds the snapshot read it.
+   */
+  rollDaysBeforeExpiry?: number;
 }
 
 /** Global settings. */
@@ -208,6 +214,12 @@ export interface FuturesRiskSettings {
    * (a sanity bound on the traded tick, which sizes the trade). Absent = 2 (NSE's LPP band).
    */
   futMaxBasisPct?: number;
+  /**
+   * F3 review HIGH-1 — carry-forward (NRML) futures. Absent / false = DISABLED: a FUT symbol with
+   * product NRML SKIPs `fut_carry_disabled`. Overnight protection (the lapse, the 09:15 re-arm with
+   * a gap check) is F7's; only F7 may turn this on.
+   */
+  futCarryEnabled?: boolean;
 }
 
 /** What `decide()` reads: the persisted settings plus the (optional) futures risk settings. */
@@ -287,7 +299,8 @@ export type SkipReason =
   | "insufficient_margin" // margin charge exceeds the remaining futures margin budget
   | "notional_cap" // Σ FUT notional would exceed futLeverageCap × confirmed capital
   | "risk_per_trade" // ₹ loss at the stop exceeds maxRiskPerTrade
-  | "risk_budget"; // realised loss + open risk + this risk would exceed maxDailyLoss
+  | "risk_budget" // realised loss + open risk + this risk would exceed maxDailyLoss
+  | "fut_carry_disabled"; // F3 review HIGH-1: NRML (carry-forward) futures are off until F7
 
 export interface OrderIntent {
   symbol: string;

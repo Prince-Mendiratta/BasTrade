@@ -30,6 +30,17 @@ interface Row {
   exit_reason: string | null;
   pnl: number | null;
   closed_at: string | null;
+  inst_exchange: string | null;
+  inst_token: string | null;
+}
+
+/**
+ * F3 — does DB row `r` hold the broker's net row `n`? Equity: by symbol (as before). NFO: by contract
+ * (exchange + token) — Angel names an NFO row by its underlying ("NIFTY"), our row by the alert
+ * symbol ("NIFTY1!"), and every expiry shares the underlying.
+ */
+function holds(r: Row, n: { symbol: string; token: string; exchange?: string }): boolean {
+  return n.exchange === "NFO" ? r.inst_exchange === "NFO" && r.inst_token === n.token : r.symbol === n.symbol;
 }
 
 export function checkInvariants(db: Database, api: MockSmartApi, today: string): string[] {
@@ -42,7 +53,7 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
   const net = [...api.net().values()].filter((n) => n.qty !== 0);
   for (const n of net) {
     const side = n.qty > 0 ? "LONG" : "SHORT";
-    const mine = open.filter((r) => r.symbol === n.symbol && r.side === side);
+    const mine = open.filter((r) => holds(r, n) && r.side === side);
     if (mine.length !== 1) {
       v.push(`I1: broker holds ${n.qty} ${n.symbol}, DB has ${mine.length} open row(s)`);
       continue;
@@ -54,7 +65,7 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     if (!working.some((o) => o.orderid === r.sl_order_id)) v.push(`I1: position ${r.id} (${n.symbol}) has no working stop`);
   }
   for (const r of open) {
-    if (!net.some((n) => n.symbol === r.symbol)) v.push(`I1: open row ${r.id} but the broker is flat on ${r.symbol}`);
+    if (!net.some((n) => holds(r, n))) v.push(`I1: open row ${r.id} but the broker is flat on ${r.symbol}`);
   }
 
   // I2

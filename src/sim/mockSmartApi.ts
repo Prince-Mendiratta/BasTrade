@@ -47,6 +47,9 @@ export interface MockTrade {
   producttype: string;
   fillsize: number;
   fillprice: number;
+  /** F3 — NFO trades only (Angel's tradebook carries them; equity rows keep the pre-F3 mock shape). */
+  exchange?: string;
+  symboltoken?: string;
 }
 
 const ok = (data: unknown): Response => Response.json({ status: true, message: "SUCCESS", errorcode: "", data });
@@ -77,6 +80,11 @@ export class MockSmartApi {
   readonly pendingCancels = new Set<string>();
   /** R3b nit N2 — an order-book outage: getOrderBook answers HTTP 503 while true. */
   bookDown = false;
+  /**
+   * F3 review — stop orders whose trigger was hit (trigger()). Angel shows a working stop as
+   * "trigger pending" until then, and a triggered SL-L (a limit on the book) as "open".
+   */
+  readonly triggered = new Set<string>();
 
   start(port = 0): string {
     this.server = Bun.serve({ port, hostname: "127.0.0.1", fetch: (req) => this.handle(req) });
@@ -91,9 +99,25 @@ export class MockSmartApi {
     return `A${String(++this.seq).padStart(6, "0")}`;
   }
 
-  /** T1 — the order's status word as the order book shows it. */
+  /**
+   * T1 — the order's status word as the order book shows it. F3 — like Angel, a WORKING stop order
+   * reads "trigger pending" until its trigger is hit (then an SL-L is a working LIMIT: "open").
+   */
   protected statusWord(o: MockOrder): string {
-    return o.status === "open" && this.pendingCancels.has(o.orderid) ? "cancel pending" : o.status;
+    if (o.status === "open" && this.pendingCancels.has(o.orderid)) return "cancel pending";
+    if (o.status === "open" && o.ordertype.startsWith("STOPLOSS") && !this.isStopTriggered(o)) return "trigger pending";
+    return o.status;
+  }
+
+  /** F3 — has this stop's trigger been hit? Tests drive it with trigger(); angel-sim overrides it. */
+  protected isStopTriggered(o: MockOrder): boolean {
+    return this.triggered.has(o.orderid);
+  }
+
+  /** F3 review — the exchange hits this stop's trigger (an SL-L becomes a working LIMIT). */
+  trigger(orderid: string): void {
+    this.get(orderid);
+    this.triggered.add(orderid);
   }
 
   /** T1 — one getOrderBook row. */
@@ -125,6 +149,7 @@ export class MockSmartApi {
     this.trades.push({
       orderid: o.orderid, ordertag: o.ordertag, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
       transactiontype: o.transactiontype, producttype: o.producttype, fillsize: q, fillprice: price,
+      ...(o.exchange === "NFO" ? { exchange: o.exchange, symboltoken: o.symboltoken } : {}),
     });
     this.changed(o, "filled");
   }
@@ -195,13 +220,17 @@ export class MockSmartApi {
     return this.orders.filter((o) => o.status === "open");
   }
 
-  /** Net quantity per (symbol, product) from executions: + bought, − sold. */
-  net(): Map<string, { symbol: string; token: string; product: string; qty: number }> {
-    const m = new Map<string, { symbol: string; token: string; product: string; qty: number }>();
+  /**
+   * Net quantity per (symbol, product) from executions: + bought, − sold. F3 — NFO rows are netted
+   * per CONTRACT (exchange + token: the underlying name is shared across expiries) and carry the
+   * exchange + tradingsymbol so getPosition reports them as Angel does.
+   */
+  net(): Map<string, { symbol: string; token: string; product: string; qty: number; exchange: string; tradingsymbol: string }> {
+    const m = new Map<string, { symbol: string; token: string; product: string; qty: number; exchange: string; tradingsymbol: string }>();
     for (const t of this.trades) {
       const o = this.get(t.orderid);
-      const key = `${t.symbolname}|${t.producttype}`;
-      const cur = m.get(key) ?? { symbol: t.symbolname, token: o.symboltoken, product: t.producttype, qty: 0 };
+      const key = o.exchange === "NFO" ? `NFO:${o.symboltoken}|${t.producttype}` : `${t.symbolname}|${t.producttype}`;
+      const cur = m.get(key) ?? { symbol: t.symbolname, token: o.symboltoken, product: t.producttype, qty: 0, exchange: o.exchange, tradingsymbol: o.tradingsymbol };
       cur.qty += t.transactiontype === "BUY" ? t.fillsize : -t.fillsize;
       m.set(key, cur);
     }
@@ -266,10 +295,11 @@ export class MockSmartApi {
         return ok(this.trades.map((t) => ({ ...t, fillsize: String(t.fillsize), fillprice: String(t.fillprice) })));
       case "getPosition":
         return ok(
-          [...this.net().values()].map((n) => ({
-            tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE",
-            netqty: String(n.qty), producttype: n.product,
-          })),
+          [...this.net().values()].map((n) =>
+            n.exchange === "NFO"
+              ? { tradingsymbol: n.tradingsymbol, symbolname: n.symbol, symboltoken: n.token, exchange: "NFO", netqty: String(n.qty), producttype: n.product }
+              : { tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE", netqty: String(n.qty), producttype: n.product },
+          ),
         );
       case "getHolding":
         return ok([]);
@@ -286,7 +316,8 @@ export class MockSmartApi {
       orderid: this.nextOrderId(),
       ordertag: typeof body.ordertag === "string" ? body.ordertag : undefined,
       tradingsymbol: String(body.tradingsymbol),
-      symbolname: String(body.tradingsymbol).replace(/-EQ$/, ""),
+      // F3 — Angel's symbolname for an NFO contract is its UNDERLYING ("NIFTY29DEC26FUT" → "NIFTY").
+      symbolname: body.exchange === "NFO" ? String(body.tradingsymbol).replace(/\d{2}[A-Z]{3}\d{2}FUT$/, "") : String(body.tradingsymbol).replace(/-EQ$/, ""),
       symboltoken: String(body.symboltoken),
       exchange: String(body.exchange),
       transactiontype: body.transactiontype === "SELL" ? "SELL" : "BUY",

@@ -278,6 +278,16 @@ export class LtpFeed implements LtpSource, TickSource {
     return tick.ltp;
   }
 
+  /**
+   * F3 review MEDIUM-4 — the last cached price for `symbol` and its age, WITHOUT the staleness rule
+   * (getLtp throws past maxStalenessMs). For pricing an exit on a stale feed only. Never throws.
+   */
+  getLastLtp(symbol: string): { price: number; ageMs: number } | undefined {
+    const key = this.symbolToKey.get(symbol);
+    const tick = key === undefined ? undefined : this.cache.get(key);
+    return tick ? { price: tick.ltp, ageMs: Math.max(0, this.now() - tick.receivedAt) } : undefined;
+  }
+
   /** R3a — the same rule by instrument key (exchangeType + token). */
   getLtpByKey(exchangeType: number, token: string): number {
     const key = instrumentKey(exchangeType, token);

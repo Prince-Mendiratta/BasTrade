@@ -47,6 +47,12 @@ export interface Contract extends Instrument {
   lotSize: number;
   /** FUT only: the scrip-master instrument type. */
   instrumentType?: "FUTIDX";
+  /**
+   * Wave 2 F3 — FUT only: Angel's `freeze_qty` (units). It reads as the exchange freeze limit + 1
+   * (NIFTY 1801 vs NSE's 1,800; semantics UNVERIFIED, Angel question 4), so ONE order may carry at most
+   * `freezeQty − 1` units. Absent when the master row lacks it → futures ENTRIES fail closed.
+   */
+  freezeQty?: number;
 }
 
 export interface ResolveFutureOptions {
@@ -88,6 +94,8 @@ export interface ScripMasterRow {
   /** "FUTIDX" | "FUTSTK" | "OPTIDX" | "OPTSTK" | "" (equity). */
   instrumenttype?: string;
   strike?: string;
+  /** Wave 2 F3 — NFO: Angel's per-order freeze quantity in units, e.g. "1801" (exchange limit + 1). */
+  freeze_qty?: string;
 }
 
 /** "NSE:2885" — the stringified key (feed maps, logs, trace attrs). */
@@ -215,6 +223,8 @@ export function buildResolver(
         lotSize,
         instrumentType: "FUTIDX",
       };
+      const freeze = Number(row.freeze_qty);
+      if (Number.isInteger(freeze) && freeze > 1) contract.freezeQty = freeze;
       const key = instrumentKeyString({ exchange: "NFO", token: row.token });
       if (byKeyMap.has(key)) continue;
       byKeyMap.set(key, contract);

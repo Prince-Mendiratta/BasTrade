@@ -108,6 +108,22 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "fut_square_off_time", def: "TEXT NOT NULL DEFAULT '15:10'" },
   { table: "positions", column: "eod_state", def: "TEXT" },
   { table: "positions", column: "eod_attempts", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Wave 2 F3 — NFO paper orders: snapshot tick + lot size, DAY validity + trade date, marketable flag.
+  { table: "paper_orders", column: "tick_size", def: "REAL" },
+  { table: "paper_orders", column: "lot_size", def: "INTEGER" },
+  { table: "paper_orders", column: "validity", def: "TEXT" },
+  { table: "paper_orders", column: "trade_date", def: "TEXT" },
+  { table: "paper_orders", column: "marketable", def: "INTEGER" },
+  // F3 review MEDIUM-5 — when a paper SL-L's trigger was hit.
+  { table: "paper_orders", column: "triggered_at", def: "TEXT" },
+  // F3 review HIGH-2 / HIGH-3 — the exit watchdog's state.
+  { table: "positions", column: "stop_gap_seen_at", def: "TEXT" },
+  { table: "positions", column: "stop_reprices", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "positions", column: "stop_gap_state", def: "TEXT" },
+  { table: "positions", column: "stop_gap_flattens", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "positions", column: "stop_gap_flatten_intent", def: "INTEGER" },
+  { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "orders", column: "repriced_at", def: "TEXT" },
 ];
 
 /**

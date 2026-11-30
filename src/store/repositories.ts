@@ -1748,7 +1748,8 @@ export const auditRepo = {
 // ── orders (Wave 2 R1a — write-ahead order intents) ──────────────────────────
 
 /** E entry · S stop · T target · F flatten · Q square-off (mirrors src/execution/ordertag.ts). */
-export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X";
+/** Wave 2 F3 — R roll exit · N roll entry (F8 places them; see src/execution/ordertag.ts). */
+export type OrderIntentRole = "E" | "S" | "T" | "F" | "Q" | "X" | "R" | "N";
 /** `done` (R1 review) — the order is no longer working at the broker (filled / cancelled). */
 export type OrderIntentState = "intent" | "placed" | "failed" | "unknown" | "done";
 /** How an `unknown` intent was settled. */
@@ -1859,6 +1860,72 @@ function toOrderIntentRecord(r: OrderIntentRow): OrderIntentRecord {
     avgPrice: r.avg_price ?? null,
   };
 }
+
+/** F3 review HIGH-2 — a position's stop gap-through watch state. */
+export interface StopGapState {
+  seenAt: string | null;
+  reprices: number;
+  state: "flattening" | "done" | null;
+  /** Round 3 — gap flattens sent for this row (bounded by stopFlattenAttempts). */
+  flattens: number;
+  /** Round 3 — the current escalation's flatten intent (orders.id), once written. */
+  flattenIntent: number | null;
+}
+
+/** F3 review HIGH-2 / HIGH-3 — the exit watchdog's persisted state (positions + orders columns). */
+export const exitWatchRepo = {
+  gap(db: Database, positionId: number): StopGapState {
+    const r = db
+      .query<{ s: string | null; n: number | null; st: string | null; f: number | null; fi: number | null }, [number]>(
+        "SELECT stop_gap_seen_at AS s, stop_reprices AS n, stop_gap_state AS st, stop_gap_flattens AS f, stop_gap_flatten_intent AS fi FROM positions WHERE id = ?",
+      )
+      .get(positionId);
+    return {
+      seenAt: r?.s ?? null,
+      reprices: r?.n ?? 0,
+      state: r?.st === "flattening" || r?.st === "done" ? r.st : null,
+      flattens: r?.f ?? 0,
+      flattenIntent: r?.fi ?? null,
+    };
+  },
+  /** Round 3 — count one more gap flatten for this row. */
+  bumpFlattens(db: Database, positionId: number): number {
+    db.query("UPDATE positions SET stop_gap_flattens = stop_gap_flattens + 1 WHERE id = ?").run(positionId);
+    return exitWatchRepo.gap(db, positionId).flattens;
+  },
+  setFlattenIntent(db: Database, positionId: number, intentId: number | null): void {
+    db.query("UPDATE positions SET stop_gap_flatten_intent = ? WHERE id = ?").run(intentId, positionId);
+  },
+  /**
+   * Round 3 — back to the normal cycle on a (re-armed) stop: no escalation in progress, the reprice
+   * budget and the clock reset. The flatten count is KEPT (it bounds the escalations per row).
+   */
+  resetGap(db: Database, positionId: number): void {
+    db.query("UPDATE positions SET stop_gap_state = NULL, stop_reprices = 0, stop_gap_seen_at = NULL, stop_gap_flatten_intent = NULL WHERE id = ?").run(positionId);
+  },
+  setGapSeen(db: Database, positionId: number, at: Date | null): void {
+    db.query("UPDATE positions SET stop_gap_seen_at = ? WHERE id = ?").run(at ? at.toISOString() : null, positionId);
+  },
+  bumpStopReprices(db: Database, positionId: number, at: Date): number {
+    db.query("UPDATE positions SET stop_reprices = stop_reprices + 1, stop_gap_seen_at = ? WHERE id = ?").run(at.toISOString(), positionId);
+    return exitWatchRepo.gap(db, positionId).reprices;
+  },
+  setGapState(db: Database, positionId: number, state: "flattening" | "done" | null): void {
+    db.query("UPDATE positions SET stop_gap_state = ? WHERE id = ?").run(state, positionId);
+  },
+  reprice(db: Database, intentId: number): { reprices: number; repricedAt: string | null } {
+    const r = db.query<{ n: number | null; at: string | null }, [number]>("SELECT reprices AS n, repriced_at AS at FROM orders WHERE id = ?").get(intentId);
+    return { reprices: r?.n ?? 0, repricedAt: r?.at ?? null };
+  },
+  markRepriced(db: Database, intentId: number, limitPrice: number | null, at: Date): void {
+    db.query("UPDATE orders SET reprices = reprices + 1, repriced_at = ?, limit_price = COALESCE(?, limit_price), updated_at = ? WHERE id = ?").run(
+      at.toISOString(),
+      limitPrice,
+      at.toISOString(),
+      intentId,
+    );
+  },
+};
 
 export const ordersRepo = {
   /** Commit an intent (state 'intent') BEFORE the broker call. Returns the row id. */
@@ -2127,7 +2194,8 @@ export const ordersRepo = {
 
 export type PaperOrderSide = "BUY" | "SELL";
 export type PaperOrderType = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";
-export type PaperOrderStatus = "open" | "complete" | "cancelled";
+/** Wave 2 F3 — 'lapsed': an NFO DAY order past its session's close (never filled; the book shows cancelled). */
+export type PaperOrderStatus = "open" | "complete" | "cancelled" | "lapsed";
 
 interface PaperOrderRow {
   id: string;
@@ -2146,6 +2214,12 @@ interface PaperOrderRow {
   exchange?: string | null;
   symboltoken?: string | null;
   ordertag?: string | null;
+  tick_size?: number | null;
+  lot_size?: number | null;
+  validity?: string | null;
+  trade_date?: string | null;
+  marketable?: number | null;
+  triggered_at?: string | null;
 }
 
 export interface PaperOrderRecord {
@@ -2167,6 +2241,16 @@ export interface PaperOrderRecord {
   symboltoken: string | null;
   /** Wave 2 R1a — the spec's client tag (null for an untagged spec). */
   ordertag: string | null;
+  /** Wave 2 F3 — NFO only (null on equity): the snapshot tick (₹) and lot size. */
+  tickSize: number | null;
+  lotSize: number | null;
+  /** Wave 2 F3 — NFO only: 'DAY', and the IST trade date the DAY validity belongs to. */
+  validity: "DAY" | null;
+  tradeDate: string | null;
+  /** Wave 2 F3 — NFO LIMIT only: crossed at placement (fills at the market, capped by the limit). */
+  marketable: boolean | null;
+  /** F3 review MEDIUM-5 — an SL-L whose trigger was hit (ISO); null = not yet. */
+  triggeredAt: string | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -2184,6 +2268,12 @@ export interface InsertPaperOrderInput {
   symboltoken?: string | null;
   /** Wave 2 R1a — the spec's client tag. */
   ordertag?: string | null;
+  /** Wave 2 F3 — NFO only. */
+  tickSize?: number | null;
+  lotSize?: number | null;
+  validity?: "DAY" | null;
+  tradeDate?: string | null;
+  marketable?: boolean | null;
 }
 
 function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
@@ -2204,6 +2294,12 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     exchange: row.exchange ?? null,
     symboltoken: row.symboltoken ?? null,
     ordertag: row.ordertag ?? null,
+    tickSize: row.tick_size ?? null,
+    lotSize: row.lot_size ?? null,
+    validity: row.validity === "DAY" ? "DAY" : null,
+    tradeDate: row.trade_date ?? null,
+    marketable: row.marketable === null || row.marketable === undefined ? null : row.marketable === 1,
+    triggeredAt: row.triggered_at ?? null,
   };
 }
 
@@ -2215,8 +2311,9 @@ export const paperOrdersRepo = {
   insert(db: Database, p: InsertPaperOrderInput): void {
     db.query(
       `INSERT INTO paper_orders
-         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?)`,
+         (id, symbol, side, qty, type, product, trigger_price, limit_price, status, placed_at, mode_at_place, exchange, symboltoken, ordertag,
+          tick_size, lot_size, validity, trade_date, marketable)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.id,
       p.symbol,
@@ -2230,6 +2327,11 @@ export const paperOrdersRepo = {
       p.exchange ?? null,
       p.symboltoken ?? null,
       p.ordertag ?? null,
+      p.tickSize ?? null,
+      p.lotSize ?? null,
+      p.validity ?? null,
+      p.tradeDate ?? null,
+      p.marketable === undefined || p.marketable === null ? null : p.marketable ? 1 : 0,
     );
   },
 
@@ -2254,12 +2356,48 @@ export const paperOrdersRepo = {
         .all()
         .map(toPaperOrderRecord);
     }
+    // F3 — an NFO order is filled by its CONTRACT's ticks (listOpenByKey), never by a symbol label.
     return db
       .query<PaperOrderRow, [string]>(
-        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? ORDER BY placed_at, id",
+        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? AND exchange IS NOT 'NFO' ORDER BY placed_at, id",
       )
       .all(symbol)
       .map(toPaperOrderRecord);
+  },
+
+  /** Wave 2 F3 — open orders on one contract (exchange + token): the futures tick path. */
+  listOpenByKey(db: Database, exchange: string, token: string): PaperOrderRecord[] {
+    return db
+      .query<PaperOrderRow, [string, string]>(
+        "SELECT * FROM paper_orders WHERE status = 'open' AND exchange = ? AND symboltoken = ? ORDER BY placed_at, id",
+      )
+      .all(exchange, token)
+      .map(toPaperOrderRecord);
+  },
+
+  /**
+   * Wave 2 F3 — open NFO DAY orders whose session is over: a trade date before `today`, or today's
+   * once `closed` (the F&O close has passed). Oldest first.
+   */
+  listExpiredDay(db: Database, today: string, closed: boolean): PaperOrderRecord[] {
+    return db
+      .query<PaperOrderRow, [string, number, string]>(
+        `SELECT * FROM paper_orders WHERE status = 'open' AND exchange = 'NFO' AND validity = 'DAY'
+           AND (trade_date < ? OR (? = 1 AND trade_date = ?)) ORDER BY placed_at, id`,
+      )
+      .all(today, closed ? 1 : 0, today)
+      .map(toPaperOrderRecord);
+  },
+
+  /** F3 review MEDIUM-5 — record that an open SL-L's trigger was hit (first time only). */
+  markTriggered(db: Database, id: string, at: Date): void {
+    db.query("UPDATE paper_orders SET triggered_at = ? WHERE id = ? AND status = 'open' AND triggered_at IS NULL").run(at.toISOString(), id);
+  },
+
+  /** Wave 2 F3 — open → lapsed (one-shot). True iff this call lapsed the row. */
+  markLapsed(db: Database, id: string): boolean {
+    const { changes } = db.query("UPDATE paper_orders SET status = 'lapsed' WHERE id = ? AND status = 'open'").run(id);
+    return changes === 1;
   },
 
   /**

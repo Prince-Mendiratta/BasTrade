@@ -43,7 +43,9 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
-import { hhmmMinutes, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
+import { ExitWatchdog } from "./execution/exitWatchdog.ts";
+import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 
 export interface WireConfig {
   /** sqlite DB path. ":memory:" is allowed for tests. */
@@ -200,6 +202,8 @@ export interface WiredApp {
    * on every supervisor-loop tick (boot = the catch-up), replacing PaperBroker.runEodSquareOff.
    */
   squareOff: SquareOffWatchdog;
+  /** F3 review — the exit watchdog (stop gap-through, exit reprice, FUT entry TTL); run by supervisorTick. */
+  exitWatchdog: ExitWatchdog;
   squareOffOnce: () => Promise<SquareOffReport>;
   /**
    * R3b review H2 — ONE supervisor-loop tick: the supervisor pass, then the square-off — which runs
@@ -302,6 +306,14 @@ export function wireApp(cfg: WireConfig): WiredApp {
       }
     },
     now,
+    // Wave 2 F3 — paper refuses what live refuses (freeze qty, lot size) for NFO orders.
+    contractFacts: (key) => {
+      try {
+        return cfg.resolver.byKey?.(key);
+      } catch {
+        return undefined;
+      }
+    },
   });
 
   const broker = new RoutingBroker({ db, paper, live });
@@ -542,6 +554,23 @@ export function wireApp(cfg: WireConfig): WiredApp {
 
   // ── Wave 2 R3b — the end-of-day square-off watchdog (both lanes, the app's order manager so
   //    it shares the per-position locks). Live orders need TODAY's Angel session.
+  // F3 review HIGH-2 / HIGH-3 / MEDIUM-6 — the exit watchdog (stop gap-through, exit reprice, FUT entry
+  // TTL), both lanes, on every supervisor tick after the square-off. The live lane needs a session.
+  const exitWatchdog = new ExitWatchdog({
+    db,
+    orderManager: coreApp.orderManager,
+    now,
+    liveReady: () => sessionManager.isUsable(),
+    alert: (a) => {
+      log.warn("exit_watchdog_alert", { level: a.level, code: a.code, ...a.payload });
+      try {
+        auditRepo.append(db, "error", JSON.stringify(a.payload), a.level, `alert:${a.level}:${a.code}`);
+      } catch {
+        /* the log line stands */
+      }
+    },
+  });
+
   const squareOff = new SquareOffWatchdog({
     db,
     orderManager: coreApp.orderManager,
@@ -603,6 +632,12 @@ export function wireApp(cfg: WireConfig): WiredApp {
     supervisorTick: async (): Promise<ReconcileOutcome> => {
       let failure: unknown = null;
       let outcome: ReconcileOutcome = "ok";
+      // Wave 2 F3 — paper NFO DAY orders lapse at the F&O close (before the pass reads the books).
+      try {
+        paper.lapseDayOrders(now());
+      } catch (e) {
+        getLogger().error("paper_day_lapse_error", { message: e instanceof Error ? e.message : String(e) });
+      }
       try {
         outcome = await reconcileOnce();
       } catch (e) {
@@ -614,6 +649,12 @@ export function wireApp(cfg: WireConfig): WiredApp {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
         getLogger().error("squareoff_error", { message: e instanceof Error ? e.message : String(e) });
       }
+      try {
+        await exitWatchdog.tick();
+      } catch (e) {
+        if (e instanceof Error && e.name === "SimulatedCrash") throw e;
+        getLogger().error("exit_watchdog_error", { message: e instanceof Error ? e.message : String(e) });
+      }
       if (failure !== null) throw failure;
       return outcome;
     },
@@ -624,6 +665,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       reconnectHandler = fn;
     },
     squareOff,
+    exitWatchdog,
     squareOffOnce: () => squareOff.tick(),
     shutdownLtpFeeds: () => feedManager.stopLtp(),
     sessionManager,
@@ -661,6 +703,7 @@ export function enabledSubscriptions(
 ): readonly FeedSubscription[] {
   const out: FeedSubscription[] = [];
   for (const cfg of symbolsRepo.listEnabled(db)) {
+    if (cfg.kind === "FUT") continue; // F3 — a futures symbol is planned by feedSubscriptions
     try {
       const inst = resolver.resolve(cfg.symbol);
       out.push({ symbol: cfg.symbol, token: inst.symboltoken });
@@ -671,43 +714,82 @@ export function enabledSubscriptions(
   return out;
 }
 
-/** SmartAPI WebSocket exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm). */
-const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3 };
-
 /**
  * R3a review M2 — what the trading LTP feed subscribes: every enabled symbol, PLUS every symbol with
  * an open or pending position (by the position's stored contract — token + exchange — or, for a
  * pre-F1 row with no snapshot, by resolving its symbol). Disabling a symbol must not drop the price
  * of a position it still holds (paper SL / target / EOD fills, the supervisor's orphan-protect).
  * Deduplicated by exchangeType:token, enabled symbols first.
+ *
+ * Wave 2 F3 — futures (src/broker/feedPlan.ts): an enabled FUT symbol subscribes its active and next
+ * contracts and its band reference; a held NFO contract is subscribed by its snapshot. Those carry
+ * the key label "NFO:<token>" (or "NSE:<index token>"); equity labels are unchanged. FUT symbol
+ * configs come from the store once it persists `kind` (F4) — until then only held contracts appear.
  */
-export function feedSubscriptions(db: Database, resolver: InstrumentResolver): readonly FeedSubscription[] {
-  const out: FeedSubscription[] = [];
-  const seen = new Set<string>();
-  const add = (s: FeedSubscription): void => {
-    const key = `${s.exchangeType ?? 1}:${s.token}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(s);
-  };
-  for (const s of enabledSubscriptions(db, resolver)) add({ ...s, exchangeType: s.exchangeType ?? 1 });
+export function feedSubscriptions(
+  db: Database,
+  resolver: InstrumentResolver,
+  now: Date = new Date(),
+  /** F4 hook (and tests): FUT symbol configs from elsewhere until the store persists `kind`. */
+  opts: { futures?: readonly FutFeedConfig[] } = {},
+): readonly FeedSubscription[] {
+  const equities = enabledSubscriptions(db, resolver);
+  const stored = symbolsRepo
+    .listEnabled(db)
+    .filter((c) => c.kind === "FUT")
+    .map((c) => {
+      const f: FutFeedConfig = { symbol: c.symbol, underlying: c.underlying ?? c.symbol };
+      if (c.rollDaysBeforeExpiry !== undefined) f.rollDays = c.rollDaysBeforeExpiry;
+      if (c.bandRef !== undefined) f.bandRef = c.bandRef;
+      return f;
+    });
+  const futures = [...stored, ...(opts.futures ?? [])];
   const rows = db
     .query<{ symbol: string; inst_exchange: string | null; inst_token: string | null }, []>(
       "SELECT symbol, inst_exchange, inst_token FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
     )
     .all();
+  const held: HeldInstrument[] = [];
   for (const r of rows) {
     if (r.inst_token && r.inst_exchange && EXCHANGE_TYPE[r.inst_exchange] !== undefined) {
-      add({ symbol: r.symbol, token: r.inst_token, exchangeType: EXCHANGE_TYPE[r.inst_exchange] });
+      held.push({ symbol: r.symbol, exchange: r.inst_exchange, token: r.inst_token });
       continue;
     }
     try {
-      add({ symbol: r.symbol, token: resolver.resolve(r.symbol).symboltoken, exchangeType: 1 });
+      held.push({ symbol: r.symbol, exchange: "NSE", token: resolver.resolve(r.symbol).symboltoken });
     } catch {
       /* not in the master: nothing to subscribe (the supervisor alarms on the position itself) */
     }
   }
-  return out;
+  const plan = planFeedSubscriptions({
+    equities: equities.map((e) => ({ symbol: e.symbol, token: e.token })),
+    futures,
+    held,
+    today: istDateOf(now),
+    resolver,
+  });
+  reportFeedProblems(db, plan.problems);
+  return plan.subscriptions;
+}
+
+/** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */
+const reportedFeedProblems = new WeakMap<Database, Set<string>>();
+
+/** Log each NEW feed-plan problem once, with one P2 (an unsubscribed contract or reference price). */
+function reportFeedProblems(db: Database, problems: readonly string[]): void {
+  if (problems.length === 0) return;
+  let seen = reportedFeedProblems.get(db);
+  if (!seen) reportedFeedProblems.set(db, (seen = new Set()));
+  for (const p of problems) {
+    if (seen.has(p)) continue;
+    seen.add(p);
+    getLogger().warn("feed_subscription_problem", { problem: p });
+    try {
+      auditRepo.append(db, "error", JSON.stringify({ problem: p }), "P2", "alert:P2:feed_subscription_problem");
+    } catch {
+      /* the log line stands */
+    }
+  }
 }
 
 export type { AngelSession };

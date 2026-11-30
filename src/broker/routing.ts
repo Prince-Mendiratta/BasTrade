@@ -165,6 +165,11 @@ export class RoutingBroker implements Broker {
     return this.live.getLtp(symbol);
   }
 
+  /** F3 review MEDIUM-4 — follows getLtp (the shared live feed). */
+  getLastLtp(symbol: string): { price: number; ageMs: number } | undefined {
+    return this.live.getLastLtp?.(symbol);
+  }
+
   /** v2 Batch A — tick age follows getLtp (the shared live feed). */
   getLtpAgeUs(symbol: string): number | undefined {
     return this.live.getLtpAgeUs?.(symbol);

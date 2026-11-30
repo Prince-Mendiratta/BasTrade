@@ -752,6 +752,8 @@ describe("futures square-off (expiry day) — MockBroker", () => {
     settingsRepo.ensureDefault(db);
     const broker = new MockBroker();
     broker.setLtp("NIFTY29DEC26FUT", 25000);
+    // F3 — a futures exit is priced off its CONTRACT's feed label ("NFO:<token>"), never the entry fill.
+    broker.setLtp("NFO:58875", 25000);
     const mgr = new OrderManager(broker, db, () => new Date(clock));
     broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
     const alerts: SupervisorAlert[] = [];

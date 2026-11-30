@@ -123,7 +123,15 @@ CREATE TABLE IF NOT EXISTS positions (
   -- 'squaring' (written BEFORE its legs are cancelled: the supervisor must not re-arm them) |
   -- 'gave_up' (the attempts ran out: protection re-armed, P1) | 'done'. eod_attempts counts rounds.
   eod_state          TEXT,
-  eod_attempts       INTEGER NOT NULL DEFAULT 0
+  eod_attempts       INTEGER NOT NULL DEFAULT 0,
+  -- F3 review HIGH-2: the stop gap-through watch — since when the LTP has been beyond the SL-L's
+  -- trigger, how often its limit was repriced, and 'flattening' once it was cancelled for a flatten.
+  stop_gap_seen_at   TEXT,
+  stop_reprices      INTEGER NOT NULL DEFAULT 0,
+  stop_gap_state     TEXT,
+  -- F3 review round 3: gap flattens sent for this row (bounded), and the current escalation's F intent.
+  stop_gap_flattens  INTEGER NOT NULL DEFAULT 0,
+  stop_gap_flatten_intent INTEGER
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -234,7 +242,7 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   product       TEXT NOT NULL,                       -- 'MIS' | 'CNC'
   trigger_price REAL,                                -- for STOPLOSS_*; else NULL
   limit_price   REAL,                                -- for LIMIT / STOPLOSS_LIMIT; else NULL
-  status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled'
+  status        TEXT NOT NULL DEFAULT 'open',        -- 'open' | 'complete' | 'cancelled' | 'lapsed' (F3: NFO DAY order past its session)
   fill_price    REAL,                                -- set on markFilled
   placed_at     TEXT NOT NULL,
   filled_at     TEXT,
@@ -244,7 +252,18 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   symboltoken   TEXT,
   -- Wave 2 R1a: the spec's client ordertag, echoed on the paper order book and fill updates so
   -- the ordertag lookup path is exercised hermetically (index in db.ts INDEX_MIGRATIONS).
-  ordertag      TEXT
+  ordertag      TEXT,
+  -- Wave 2 F3: NFO (futures) orders only — NULL on equity orders, which behave exactly as before.
+  -- The contract's tick (₹) and lot size from the spec's snapshot, the order's validity ('DAY'),
+  -- its IST trade date (a DAY order lapses at that session's F&O close), and whether a LIMIT was
+  -- already crossed when placed (1 = marketable: fills at the market, capped by its limit).
+  tick_size     REAL,
+  lot_size      INTEGER,
+  validity      TEXT,
+  trade_date    TEXT,
+  marketable    INTEGER,
+  -- F3 review MEDIUM-5: an SL-L whose trigger was hit (it then behaves as a LIMIT); NULL = not yet.
+  triggered_at  TEXT
 );
 
 -- Wave 2 R1a: write-ahead order intents (audit 05 §4.2). One row per PHYSICAL order, committed
@@ -281,7 +300,10 @@ CREATE TABLE IF NOT EXISTS orders (
   avg_price          REAL,
   trace_id           TEXT,
   created_at         TEXT    NOT NULL,
-  updated_at         TEXT    NOT NULL
+  updated_at         TEXT    NOT NULL,
+  -- F3 review HIGH-3: how often this working exit LIMIT (Q / F) was repriced, and when last.
+  reprices           INTEGER NOT NULL DEFAULT 0,
+  repriced_at        TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ordertag ON orders(ordertag);
 -- NOT unique on purpose: a constraint failure inside the commit that records an ACK would abort

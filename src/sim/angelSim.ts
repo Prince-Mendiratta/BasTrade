@@ -493,12 +493,14 @@ export class AngelSim extends MockSmartApi {
     return Response.json({ ok: false, error: "not found" }, { status: 404 });
   }
 
-  protected override statusWord(o: MockOrder): string {
-    const base = super.statusWord(o);
-    if (base !== "open") return base;
+  /**
+   * F3 merge — the base mock now reports an untriggered stop as "trigger pending" itself, via this
+   * hook. angel-sim's engine owns the trigger: a stop is triggered once the engine says so (or a test
+   * called trigger()); an order without sim metadata keeps angel-sim's old reading ("open").
+   */
+  protected override isStopTriggered(o: MockOrder): boolean {
     const m = this.meta.get(o.orderid);
-    if (o.ordertype.startsWith("STOPLOSS") && m && !m.triggered) return "trigger pending";
-    return base;
+    return m === undefined || m.triggered || this.triggered.has(o.orderid);
   }
 
   protected override bookRow(o: MockOrder): Record<string, unknown> {

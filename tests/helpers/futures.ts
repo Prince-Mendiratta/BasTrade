@@ -94,6 +94,10 @@ export const futSettings: EngineSettings = {
   futCarryMarginBufferPct: 10,
   futOvernightGapPct: 1,
   futMarginMaxAgeS: 600,
+  // F3 review HIGH-1 — NRML futures are hard-disabled until F7 (decide SKIPs fut_carry_disabled
+  // without this). The engine tests exercise the NRML math, so the shared fixture opts in; the
+  // gate itself is tested in tests/integration/futCarryDisabled.test.ts.
+  futCarryEnabled: true,
 };
 
 export const futDay: DayState = {

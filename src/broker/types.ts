@@ -20,6 +20,12 @@ export interface InstrumentRef extends InstrumentKey {
   tradingsymbol?: string;
   /** Rupees. */
   tickSize?: number;
+  /**
+   * Wave 2 F3 — FUT only (absent on equity, so equity specs stay byte-identical): the contract kind
+   * and its units per lot, from the position's snapshot. The adapters validate qty against it.
+   */
+  kind?: "FUT";
+  lotSize?: number;
 }
 
 export interface ReadOpts {
@@ -44,8 +50,12 @@ export type OrderId = string;
 /** Transaction side of a single order (not the position's side). */
 export type OrderSide = "BUY" | "SELL";
 
-/** Why the order exists in a position's lifecycle. */
-export type OrderPurpose = "entry" | "stop" | "target" | "flatten";
+/**
+ * Why the order exists in a position's lifecycle. Wave 2 F3 — `roll_exit` / `roll_entry` are the two
+ * legs of a futures rollover (close the old contract, then open the next one). F3 defines their
+ * specs only; the rollover itself is F8.
+ */
+export type OrderPurpose = "entry" | "stop" | "target" | "flatten" | "roll_exit" | "roll_entry";
 
 /** Exchange order type. Mirrors SmartAPI's `ordertype` enum. */
 export type OrderKind = "MARKET" | "LIMIT" | "STOPLOSS_MARKET" | "STOPLOSS_LIMIT";
@@ -231,6 +241,17 @@ export interface BrokerOrder {
   filledQty?: number;
   /** R1 review — when the broker accepted the order (epoch ms), when reported. */
   placedAtMs?: number;
+  /**
+   * F3 review HIGH-2 — the broker's own status string (Angel: "trigger pending", "open", "complete",
+   * "cancelled", …). `status` normalises "trigger pending" and "open" both to "open".
+   */
+  rawStatus?: string;
+  /**
+   * F3 review HIGH-2 — a WORKING stop order only: false while it waits for its trigger ("trigger
+   * pending"), true once the trigger was hit and its limit is on the book unfilled ("open") — an
+   * SL-L the market gapped through. Absent for other orders / states.
+   */
+  triggered?: boolean;
 }
 
 /**
@@ -419,4 +440,11 @@ export interface Broker {
    * or undefined if unknown. Read once per webhook to record tick age at decision time.
    */
   getLtpAgeUs?(symbol: string): number | undefined;
+
+  /**
+   * F3 review MEDIUM-4 (OPTIONAL) — the LAST cached price for `symbol` (a feed label) and its age,
+   * IGNORING the staleness rule getLtp applies; undefined if none was ever received. Only an exit's
+   * price falls back to it (a flatten on a stale feed), never an entry or a gate.
+   */
+  getLastLtp?(symbol: string): { price: number; ageMs: number } | undefined;
 }
