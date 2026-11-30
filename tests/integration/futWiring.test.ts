@@ -74,6 +74,8 @@ describe("F4 B5 — the stored order-policy and exit-watchdog settings drive pro
     });
     seed(w);
     futuresSettingsRepo.update(w.db, { futEntryLimitBufferPct: 0.1, futEntryTtlS: 10 });
+    angelSessionRepo.set(w.db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() });
+    // No margin quote yet: the PAPER entry is sized by the flagged 15% fallback.
     const px = new Map([["NFO:58875", 25_700]]);
     const src = { getLtp: (l: string) => px.get(l) ?? (() => { throw new Error("no ltp"); })(), onTick: () => () => {} };
     w.live.setLtpSource(src);

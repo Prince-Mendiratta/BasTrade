@@ -5,7 +5,8 @@
 
 import type { Settings } from "../engine/types.ts";
 import { FUTURES_SETTINGS_COLUMNS, type FuturesSettingsUpdate, type FuturesStoredSettings } from "../store/repositories.ts";
-import { DEFAULT_FUTURES_ORDER_SETTINGS, validateFuturesOrderSettings } from "../execution/orderPolicy.ts";
+import { DEFAULT_FUTURES_ORDER_SETTINGS, validateFuturesOrderSettings, type FuturesOrderSettings } from "../execution/orderPolicy.ts";
+import type { ExitWatchdogSettings } from "../execution/exitWatchdog.ts";
 import { validateEodOrder } from "../execution/eodTimes.ts";
 
 const HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
@@ -71,4 +72,23 @@ export function parseFuturesSettings(
   const eod = validateEodOrder({ futLastEntry: merged.futLastEntry as string | undefined, futSquareOffTime: settings.futSquareOffTime }, squareOffDeadlineMarginS);
   if (eod) return { error: eod };
   return { partial: partial as FuturesSettingsUpdate };
+}
+
+/** The futures order-policy settings from the stored ones (unset keys → the code defaults). */
+export function orderSettingsOf(stored: FuturesStoredSettings): FuturesOrderSettings {
+  return {
+    entryLimitBufferPct: stored.futEntryLimitBufferPct ?? DEFAULT_FUTURES_ORDER_SETTINGS.entryLimitBufferPct,
+    exitLimitBufferPct: stored.futExitLimitBufferPct ?? DEFAULT_FUTURES_ORDER_SETTINGS.exitLimitBufferPct,
+    stopLimitGapPct: stored.futStopLimitGapPct ?? DEFAULT_FUTURES_ORDER_SETTINGS.stopLimitGapPct,
+  };
+}
+
+/** The exit-watchdog settings from the stored ones (only the configured keys; the rest default). */
+export function exitWatchdogSettingsOf(stored: FuturesStoredSettings): Partial<ExitWatchdogSettings> {
+  const out: Partial<ExitWatchdogSettings> = {};
+  for (const k of ["stopGapThroughS", "stopRepriceAttempts", "stopFlattenAttempts", "exitRepriceAfterS", "exitRepriceAttempts", "futEntryTtlS"] as const) {
+    const v = stored[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
 }
