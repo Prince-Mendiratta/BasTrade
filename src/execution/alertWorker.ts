@@ -29,7 +29,10 @@
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
-import type { DayState, MarketContext, OrderIntent, Signal } from "../engine/types.ts";
+import type { DayState, EngineSettings, InstrumentContext, MarketContext, OrderIntent, Signal, SymbolConfig } from "../engine/types.ts";
+import { snapshotOf, type InstrumentResolver } from "../broker/instruments.ts";
+import { feedLabel, SPOT_INDEX_TOKENS } from "../broker/feedPlan.ts";
+import type { MarginCache } from "../broker/marginCache.ts";
 import {
   OrderManager,
   OrderOutcomeUnknownError,
@@ -40,6 +43,7 @@ import {
   angelSessionRepo,
   auditRepo,
   dayStateRepo,
+  futuresSettingsRepo,
   inboxRepo,
   lockoutRepo,
   positionsRepo,
@@ -122,7 +126,19 @@ export interface AlertWorkerDeps {
    * special session) SKIPs `outside_hours`. Production wires src/util/calendar.ts; absent = no check.
    */
   isTradingDay?: (istDate: string) => boolean;
+  /**
+   * Wave 2 F4 — index futures. The instrument source (resolveFuture picks the contract a new entry
+   * trades) and the margin-per-lot cache (a MEMORY read — refreshed off the hot path). Absent → a FUT
+   * symbol has no snapshot and decide() SKIPs contract_unresolved (the safe state).
+   */
+  futures?: { resolver?: Pick<InstrumentResolver, "resolveFuture">; margins?: MarginCache };
 }
+
+/** Wave 2 F4 — the stored futures RISK settings decide() reads (the policy / watchdog ones are not its). */
+const FUT_RISK_KEYS = [
+  "futLeverageCap", "maxRiskPerTrade", "riskBudgetMode", "futLastEntry", "futExpiryCutoff",
+  "futCarryMarginBufferPct", "futOvernightGapPct", "futMarginMaxAgeS", "futMaxBasisPct",
+] as const;
 
 /** What processing one row ended in (for the pass loop). */
 type RowOutcome = "finished" | "held" | "reserved";
@@ -221,6 +237,67 @@ export class AlertWorker {
   }
 
   /** Resolves once nothing is scheduled, running or in flight (held rows waiting do not count). */
+
+  /**
+   * Wave 2 F4 — the futures inputs of a FUT symbol, from MEMORY only (the hot path): the contract a
+   * new entry trades (resolveFuture: the roll days, the NSE calendar), its LTP by feed label, the band
+   * reference LTP (spot → the NSE index; chart_contract → the nearest contract) and the margin per lot
+   * (the cache; the paper-only fallback when configured). Anything missing stays absent: decide()
+   * fails closed on it (contract_unresolved / band_ref_unavailable / margin_unavailable).
+   */
+  private futuresSnapshot(cfg: SymbolConfig, lane: PositionMode, today: string): { ltp: number; label: string | null; instrument?: InstrumentContext } {
+    const resolver = this.deps.futures?.resolver;
+    const underlying = cfg.underlying ?? cfg.symbol;
+    const cal = this.deps.isTradingDay ? { isTradingDay: this.deps.isTradingDay } : {};
+    let contract;
+    try {
+      if (!resolver?.resolveFuture) return { ltp: NaN, label: null };
+      contract = snapshotOf(resolver.resolveFuture(underlying, today, cfg.rollDaysBeforeExpiry ?? 0, cal));
+    } catch {
+      return { ltp: NaN, label: null };
+    }
+    const label = feedLabel(contract);
+    const read = (l: string): number | undefined => {
+      try {
+        const v = this.deps.broker.getLtp(l);
+        return Number.isFinite(v) && v > 0 ? v : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const ltp = read(label) ?? NaN;
+    const instrument: InstrumentContext = { ...contract };
+    if (cfg.bandRef === "spot") {
+      const t = SPOT_INDEX_TOKENS[underlying];
+      const v = t ? read(feedLabel({ exchange: "NSE", token: t })) : undefined;
+      if (v !== undefined) instrument.underlyingLtp = v;
+    } else if (cfg.bandRef === "chart_contract") {
+      try {
+        const near = resolver.resolveFuture!(underlying, today, 0, cal);
+        const v = read(feedLabel({ exchange: near.exchange, token: near.symboltoken }));
+        if (v !== undefined) instrument.chartContractLtp = v;
+      } catch {
+        /* no nearest contract: the reference stays missing (band_ref_unavailable) */
+      }
+    }
+    const q = this.deps.futures?.margins?.quoteFor(contract, lane, ltp);
+    if (q) {
+      instrument.marginPerLot = q.perLot;
+      instrument.marginAsOf = q.asOf;
+    }
+    return { ltp, label, instrument };
+  }
+
+  /** Wave 2 F4 — the stored futures risk settings + today's confirmed margin budget (configured keys only). */
+  private futuresRiskSettings(today: string): Partial<EngineSettings> {
+    const stored = futuresSettingsRepo.get(this.deps.db);
+    const out: Record<string, unknown> = {};
+    for (const k of FUT_RISK_KEYS) if (stored[k] !== undefined) out[k] = stored[k];
+    const budget = dayStateRepo.futMarginBudget(this.deps.db, today);
+    if (budget !== null) out.futMarginBudget = budget;
+    return out as Partial<EngineSettings>;
+  }
+
   async idle(): Promise<void> {
     for (;;) {
       if (this.scheduled) {
@@ -503,16 +580,23 @@ export class AlertWorker {
     const evaluate = () => {
       const settings = settingsRepo.get(db);
       const symbolConfig = symbolsRepo.get(db, row.symbol);
-      let ltp: number;
-      try {
-        ltp = broker.getLtp(row.symbol);
-      } catch {
-        // Cold feed / unknown symbol: never fabricate a price (decide() fails safe on NaN).
-        ltp = NaN;
-      }
       const at = now();
-      const market: MarketContext = { ltp, now: at };
       const today = istDate(at); // R24 — the IST trading date
+      const isFut = symbolConfig?.kind === "FUT";
+      // F4 — a future is priced by its CONTRACT's feed label (the alert symbol is not a contract).
+      const fut = isFut ? this.futuresSnapshot(symbolConfig!, settings.globalPaperMode || symbolConfig!.paperMode === true ? "paper" : "live", today) : null;
+      let ltp: number;
+      if (fut) {
+        ltp = fut.ltp;
+      } else {
+        try {
+          ltp = broker.getLtp(row.symbol);
+        } catch {
+          // Cold feed / unknown symbol: never fabricate a price (decide() fails safe on NaN).
+          ltp = NaN;
+        }
+      }
+      const market: MarketContext = fut?.instrument ? { ltp, now: at, instrument: fut.instrument } : { ltp, now: at };
       // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
       const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
       // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.
@@ -532,7 +616,10 @@ export class AlertWorker {
               stoppedOutToday: lockoutRepo.listSymbols(db, today),
             }
           : { ...persistedDay, deployedCapital: deployed, stoppedOutToday: lockoutRepo.listSymbols(db, today) };
-      const effectiveSettings = mode === "paper" ? { ...settings, totalCapital: settings.paperTotalCapital } : settings;
+      const laneSettings = mode === "paper" ? { ...settings, totalCapital: settings.paperTotalCapital } : settings;
+      // F4 — a FUT symbol also reads the stored futures risk settings and TODAY's confirmed margin
+      // budget (absent → futures_not_configured). Equity reads exactly what it read before.
+      const effectiveSettings: EngineSettings = isFut ? { ...laneSettings, ...this.futuresRiskSettings(today) } : laneSettings;
       // The secret was verified (constant time) at intake, before the row existed; the stored body
       // is redacted, so the verified secret is supplied here.
       const signal: Signal = {
@@ -546,13 +633,20 @@ export class AlertWorker {
       };
       // Active positions (open AND pending, incl. entries reserved by earlier rows of this worker).
       const openPositions = positionsRepo.getActive(db);
-      const ltpAgeUs = broker.getLtpAgeUs?.(row.symbol);
-      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed });
+      const ltpAgeUs = broker.getLtpAgeUs?.(fut?.label ?? row.symbol);
+      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed, ...(fut ? { contract: fut.label, margin: fut.instrument?.marginPerLot ?? null } : {}) });
       if (ltpAgeUs !== undefined) trace.measure("ltp.tick_age", ltpAgeUs, { symbol: row.symbol });
       trace.mark("decide.start");
       const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);
       trace.mark("decide.end", { decision: decision.type, reason: decision.type === "SKIP" ? decision.reason : null });
-      return { decision, ltp, mode };
+      if (isFut && decision.type === "SKIP" && decision.reason === "margin_unavailable") {
+        try {
+          p1Once(db, at, "fut_margin_unavailable", { symbol: row.symbol, mode, contract: fut?.label ?? null, marginAsOf: fut?.instrument?.marginAsOf ?? null });
+        } catch {
+          /* an alert write must not change the outcome */
+        }
+      }
+      return { decision, ltp, mode, label: fut?.label ?? null };
     };
 
     try {
@@ -572,7 +666,7 @@ export class AlertWorker {
 
     type Step =
       | { kind: "outcome"; outcome: RowOutcome }
-      | { kind: "needReady" }
+      | { kind: "needReady"; label: string | null }
       | { kind: "reserved"; reservation: EntryReservation };
     /**
      * Decide and (on PLACE) reserve as ONE IMMEDIATE transaction (review N1): the write lock is taken
@@ -615,9 +709,13 @@ export class AlertWorker {
           log.warn("webhook_decision", { symbol: row.symbol, reason: "live_blocked_echo_unverified" });
           return { kind: "outcome", outcome: skip("live_blocked_echo_unverified", "live") };
         }
-        if (checkReady && isLive && this.deps.ensureLiveEntriesReady) return { kind: "needReady" };
+        if (checkReady && isLive && this.deps.ensureLiveEntriesReady) return { kind: "needReady", label: ev.label };
         const at = now();
-        const r = this.deps.orderManager.reserveEntry(order, { capitalCharge: reservationCharge(order, ev.ltp), inboxId: row.id });
+        const r = this.deps.orderManager.reserveEntry(order, {
+          capitalCharge: reservationCharge(order, ev.ltp),
+          inboxId: row.id,
+          ...(order.instrument?.kind === "FUT" && Number.isFinite(ev.ltp) ? { entryEstimate: ev.ltp } : {}),
+        });
         // Defensive: the row must still be 'received' (one worker per DB); otherwise roll it ALL back.
         if (!inboxRepo.markProcessing(db, row.id, { positionId: r.positionId, mode: order.mode ?? "live", at })) {
           throw new InboxRowTaken(row.id);
@@ -635,7 +733,8 @@ export class AlertWorker {
       let reason: string | null = this.passNotReady;
       if (reason === null) {
         try {
-          const r = await this.deps.ensureLiveEntriesReady!(row.symbol);
+          // F4 — a future's fresh-tick check is on its CONTRACT's label.
+          const r = await this.deps.ensureLiveEntriesReady!(step.label ?? row.symbol);
           reason = r === true ? null : r === false ? "tag_sequence_unverified" : r.ready ? null : r.reason;
         } catch {
           reason = "tag_sequence_unverified";

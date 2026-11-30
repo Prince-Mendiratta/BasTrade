@@ -160,6 +160,7 @@ const drain = makeShutdown({
     wired.shutdownOrderUpdates();
     wired.shutdownLtpFeeds();
     wired.feedManager.stop();
+    wired.margins.stop();
   },
   stopServer: async () => {
     if (server) await server.stop(false);
@@ -286,6 +287,7 @@ await listenFirstBoot({
           run: () => {
             wired.sessionManager.start(15_000);
             wired.feedManager.start();
+            wired.margins.start(); // F4 — the futures margin refresh (off the hot path; needs a session)
           },
         },
         {

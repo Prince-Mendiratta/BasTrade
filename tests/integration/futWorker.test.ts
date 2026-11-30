@@ -72,15 +72,16 @@ beforeEach(async () => {
 });
 
 const pending = () =>
-  db.query<{ symbol: string; qty: number; inst_token: string; inst_tradingsymbol: string; capital_charge: number; risk_at_stop: number; entry_estimate: number; mode: string }, []>(
-    "SELECT symbol, qty, inst_token, inst_tradingsymbol, capital_charge, risk_at_stop, entry_estimate, mode FROM positions",
+  // (mode is not asserted: with MockBroker the lane is re-derived from its order ids, as for equity)
+  db.query<{ symbol: string; qty: number; inst_token: string; inst_tradingsymbol: string; capital_charge: number; risk_at_stop: number; entry_estimate: number }, []>(
+    "SELECT symbol, qty, inst_token, inst_tradingsymbol, capital_charge, risk_at_stop, entry_estimate FROM positions",
   ).all();
 
 describe("B4 — the worker's futures snapshot", () => {
   it("PLACE: the Dec contract, 2 lots = 130 units, the margin charge, the risk at stop, the entry estimate (paper)", async () => {
     const { a, fetch } = app();
     expect(await alert(fetch)).toMatchObject({ decision: "PLACE" });
-    expect(pending()).toEqual([{ symbol: "NIFTY1!", qty: 130, inst_token: "58875", inst_tradingsymbol: "NIFTY29DEC26FUT", capital_charge: 380_000, risk_at_stop: 130 * 257, entry_estimate: 25_700, mode: "paper" }]);
+    expect(pending()).toEqual([{ symbol: "NIFTY1!", qty: 130, inst_token: "58875", inst_tradingsymbol: "NIFTY29DEC26FUT", capital_charge: 380_000, risk_at_stop: 130 * 257, entry_estimate: 25_700 }]);
     await a.worker.stop(1000);
   });
 

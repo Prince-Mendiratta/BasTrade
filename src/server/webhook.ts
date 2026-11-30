@@ -23,6 +23,7 @@ import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
+import type { MarginCache } from "../broker/marginCache.ts";
 import { RejectTally } from "./rejectTally.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo } from "../store/repositories.ts";
 import type { AngelSession } from "../store/repositories.ts";
@@ -54,6 +55,11 @@ export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 export interface AppDeps {
   /** R3b — the NSE calendar's trading-day test for the alert worker (absent = no calendar gate). */
   isTradingDay?: (istDate: string) => boolean;
+  /**
+   * Wave 2 F4 — the margin-per-lot cache for index futures (bootstrap refreshes it off the hot path).
+   * The futures resolver is `instruments` (resolveFuture).
+   */
+  futures?: { margins?: MarginCache };
   broker: Broker;
   db: Database;
   /**
@@ -325,6 +331,9 @@ export function createApp(deps: AppDeps): App {
     ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
     ...(deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}),
+    ...(deps.instruments || deps.futures?.margins
+      ? { futures: { ...(deps.instruments ? { resolver: deps.instruments } : {}), ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}) } }
+      : {}),
   });
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);

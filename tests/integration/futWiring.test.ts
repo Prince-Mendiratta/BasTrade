@@ -1,0 +1,62 @@
+// Wave 2 F4 — production wiring of the futures snapshot (wireApp against the hermetic mock SmartAPI on
+// an OS-picked port; never Angel). The margin cache is fed by margin/v1/batch for each enabled FUT
+// symbol's active contract — only with a usable session — and the wired worker PLACEs a paper NIFTY1!
+// alert from it; without a session the cache does not call out at all.
+
+import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { wireApp } from "../../src/bootstrap.ts";
+import { angelSessionRepo, dayStateRepo, futuresSettingsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
+import { MockSmartApi } from "../helpers/mockSmartApi.ts";
+import { settledFetch } from "../helpers/settle.ts";
+import { NIFTY_DEC, nfoResolver } from "../helpers/nfo.ts";
+
+let api: MockSmartApi;
+let baseUrl: string;
+beforeAll(() => {
+  api = new MockSmartApi();
+  baseUrl = api.start();
+});
+afterAll(() => api.stop());
+
+const at = Date.parse("2026-12-01T10:00:00.000+05:30");
+function wire() {
+  return wireApp({
+    dbPath: ":memory:",
+    auth: { password: "pw", sessionSecret: "s".repeat(32) },
+    angel: { apiKey: "k", clientCode: "c", mpin: "1", totpSecret: "JBSWY3DPEHPK3PXP", restBaseUrl: baseUrl, wsUrl: "ws://127.0.0.1:9" },
+    resolver: nfoResolver(),
+    now: () => new Date(at),
+    futMarginFallbackPct: null,
+  });
+}
+function seed(w: ReturnType<typeof wire>): void {
+  settingsRepo.update(w.db, { killSwitch: true, webhookSecret: "sec", globalPaperMode: true, paperTotalCapital: 1_000_000, maxDailyLoss: 100_000 });
+  futuresSettingsRepo.update(w.db, { futLeverageCap: 5, maxRiskPerTrade: 60_000, futLastEntry: "15:00", futExpiryCutoff: "14:30" });
+  symbolsRepo.upsert(w.db, { symbol: "NIFTY1!", enabled: true, product: "MIS", qty: 0, slPct: 1, targetPct: 2, bandLowerPct: 1, bandUpperPct: 1, kind: "FUT", underlying: "NIFTY", lots: 1, bandRef: "traded" });
+  dayStateRepo.ensureToday(w.db, "2026-12-01");
+  dayStateRepo.update(w.db, "2026-12-01", { capitalConfirmed: true });
+  dayStateRepo.setFutMarginBudget(w.db, "2026-12-01", 500_000);
+}
+
+describe("F4 futures wiring", () => {
+  it("no session → the margin cache makes no call; with today's session it prices the active contract and a paper alert PLACEs", async () => {
+    const w = wire();
+    seed(w);
+    api.marginPerUnit.set("58875", 2_923.08);
+    api.hits.length = 0;
+    await w.margins.refresh();
+    expect(api.hits.filter((h) => h.path.endsWith("/margin/v1/batch"))).toHaveLength(0);
+    angelSessionRepo.set(w.db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() });
+    await w.margins.refresh();
+    expect(w.margins.get(NIFTY_DEC)!.perLot).toBeCloseTo(65 * 2_923.08, 6);
+    const px = new Map([["NFO:58875", 25_700]]);
+    const src = { getLtp: (l: string) => px.get(l) ?? (() => { throw new Error("no ltp"); })(), onTick: () => () => {} };
+    w.live.setLtpSource(src);
+    w.paper.setLtpSource(src);
+    const res = await settledFetch(w.app, w.db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sec", symbol: "NIFTY1!", price: 25_700, barTime: "1", action: "BUY" }) }));
+    expect(await res.json()).toMatchObject({ decision: "PLACE" });
+    expect(w.db.query<{ inst_token: string; qty: number }, []>("SELECT inst_token, qty FROM positions").get()).toEqual({ inst_token: "58875", qty: 65 });
+    await w.app.worker.stop(1000);
+    w.tracer.stop();
+  });
+});

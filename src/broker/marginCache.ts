@@ -67,6 +67,8 @@ export interface MarginCacheDeps {
   refreshMs?: number;
   /** The paper fallback %; null disables it. Default DEFAULT_FUT_MARGIN_FALLBACK_PCT. */
   fallbackPct?: number | null;
+  /** false → a refresh is skipped (bootstrap: no usable Angel session — no dead-token calls, no P1). */
+  ready?: () => boolean;
 }
 
 export class MarginCache {
@@ -104,6 +106,11 @@ export class MarginCache {
   }
 
   private async doRefresh(): Promise<void> {
+    try {
+      if (this.deps.ready && !this.deps.ready()) return;
+    } catch {
+      return;
+    }
     let contracts: readonly ContractSnapshot[];
     try {
       contracts = this.deps.contracts();
