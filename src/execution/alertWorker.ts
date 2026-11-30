@@ -703,6 +703,16 @@ export class AlertWorker {
         }
         const order = ev.decision.order;
         const isLive = (order.mode ?? "live") === "live";
+        // F4 review — defence in depth: the flagged fallback margin is PAPER-only (MarginCache.quoteFor
+        // never hands it to live). Should a fallback figure ever reach a non-paper entry, refuse it.
+        if (ev.marginFallback && order.mode !== "paper") {
+          try {
+            p1Once(db, nowDate, "fut_margin_fallback_live_blocked", { symbol: row.symbol, mode: order.mode ?? "live", contract: ev.marginFallback.contract });
+          } catch {
+            /* an alert write must not change the outcome */
+          }
+          return { kind: "outcome", outcome: skip("margin_unavailable", ev.mode) };
+        }
         // R1 re-verify N1(a) — LIVE entries wait for a VERIFIED ordertag echo (the canary flips it).
         if (this.deps.ordertagEcho?.required && !this.deps.ordertagEcho.verified && isLive) {
           try {
