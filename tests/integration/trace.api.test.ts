@@ -294,5 +294,5 @@ describe("trace read API", () => {
     };
     expect(sys.traces.truncated).toBe(true);
     expect(sys.traces.rows).toBeLessThanOrEqual(50_000);
-  });
+  }, 30_000); // hygiene: a heavy test (~2 s idle) must not hit bun's 5 s default on a loaded VM
 });
