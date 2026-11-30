@@ -321,3 +321,25 @@ describe("a carried position whose contract expires while its data is missing", 
     expect(r.days.find((d) => d.date === "2026-12-29")!.dataGaps).toEqual([expect.objectContaining({ contract: "NIFTY29DEC26FUT" })]);
   });
 });
+
+// F3 review HIGH-1 — the live-only carry gate must not blind the backtest: replayFutures models the
+// close lapse and the next-open re-arm itself (07 §3.7), so an NRML symbol trades even when the
+// settings (e.g. the CLI's) do not set futCarryEnabled.
+describe("carry-forward (NRML) is backtested without futCarryEnabled", async () => {
+  const store = candleStore({ [`NIFTY29DEC26FUT|${D1}`]: flatDay(D1, 25_700) });
+  const { futCarryEnabled: _ignored, ...cliSettings } = futSettings;
+  const r = await replayFutures(
+    baseInput({
+      from: D1,
+      to: D1,
+      signals: [sig(at(D1, "10:00"), 25_700)],
+      symbols: { "NIFTY1!": { config: futCfg({ product: "NRML" }), signalChart: "contract" } },
+      settings: cliSettings,
+      getContractCandles: store.get,
+    }),
+  );
+  it("the NRML entry is taken (never fut_carry_disabled)", () => {
+    expect(r.outcomes.some((o) => o.kind === "skip" && o.decision.type === "SKIP" && o.decision.reason === "fut_carry_disabled")).toBe(false);
+    expect(trades(r)).toHaveLength(1);
+  });
+});
