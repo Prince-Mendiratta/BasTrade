@@ -79,6 +79,11 @@ export class MarginCache {
 
   constructor(private readonly deps: MarginCacheDeps) {}
 
+  /** The paper fallback % in force (null = disabled) — reports and audit rows name it. */
+  get fallbackPct(): number | null {
+    return this.deps.fallbackPct === undefined ? DEFAULT_FUT_MARGIN_FALLBACK_PCT : this.deps.fallbackPct;
+  }
+
   /** The cached Angel quote for a contract (memory only). */
   get(c: ContractSnapshot): MarginQuote | undefined {
     return this.quotes.get(`${c.exchange}:${c.token}`);

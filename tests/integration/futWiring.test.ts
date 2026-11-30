@@ -46,7 +46,7 @@ describe("F4 futures wiring", () => {
     api.hits.length = 0;
     await w.margins.refresh();
     expect(api.hits.filter((h) => h.path.endsWith("/margin/v1/batch"))).toHaveLength(0);
-    angelSessionRepo.set(w.db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() });
+    angelSessionRepo.set(w.db, { jwtToken: "sim-jwt-token-0001", feedToken: "sim-feed-token-0001", generatedAt: new Date(at).toISOString() }); // realistic: the trace redacts session tokens
     await w.margins.refresh();
     expect(w.margins.get(NIFTY_DEC)!.perLot).toBeCloseTo(65 * 2_923.08, 6);
     const px = new Map([["NFO:58875", 25_700]]);
@@ -74,7 +74,7 @@ describe("F4 B5 — the stored order-policy and exit-watchdog settings drive pro
     });
     seed(w);
     futuresSettingsRepo.update(w.db, { futEntryLimitBufferPct: 0.1, futEntryTtlS: 10 });
-    angelSessionRepo.set(w.db, { jwtToken: "j", feedToken: "f", generatedAt: new Date(at).toISOString() });
+    angelSessionRepo.set(w.db, { jwtToken: "sim-jwt-token-0001", feedToken: "sim-feed-token-0001", generatedAt: new Date(at).toISOString() }); // realistic: the trace redacts session tokens
     // No margin quote yet: the PAPER entry is sized by the flagged 15% fallback.
     const px = new Map([["NFO:58875", 25_700]]);
     const src = { getLtp: (l: string) => px.get(l) ?? (() => { throw new Error("no ltp"); })(), onTick: () => () => {} };

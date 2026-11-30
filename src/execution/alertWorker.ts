@@ -245,7 +245,11 @@ export class AlertWorker {
    * (the cache; the paper-only fallback when configured). Anything missing stays absent: decide()
    * fails closed on it (contract_unresolved / band_ref_unavailable / margin_unavailable).
    */
-  private futuresSnapshot(cfg: SymbolConfig, lane: PositionMode, today: string): { ltp: number; label: string | null; instrument?: InstrumentContext } {
+  private futuresSnapshot(
+    cfg: SymbolConfig,
+    lane: PositionMode,
+    today: string,
+  ): { ltp: number; label: string | null; instrument?: InstrumentContext; marginSource?: "angel" | "fallback" } {
     const resolver = this.deps.futures?.resolver;
     const underlying = cfg.underlying ?? cfg.symbol;
     const cal = this.deps.isTradingDay ? { isTradingDay: this.deps.isTradingDay } : {};
@@ -285,7 +289,7 @@ export class AlertWorker {
       instrument.marginPerLot = q.perLot;
       instrument.marginAsOf = q.asOf;
     }
-    return { ltp, label, instrument };
+    return { ltp, label, instrument, ...(q ? { marginSource: q.source } : {}) };
   }
 
   /** Wave 2 F4 — the stored futures risk settings + today's confirmed margin budget (configured keys only). */
@@ -634,7 +638,7 @@ export class AlertWorker {
       // Active positions (open AND pending, incl. entries reserved by earlier rows of this worker).
       const openPositions = positionsRepo.getActive(db);
       const ltpAgeUs = broker.getLtpAgeUs?.(fut?.label ?? row.symbol);
-      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed, ...(fut ? { contract: fut.label, margin: fut.instrument?.marginPerLot ?? null } : {}) });
+      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed, ...(fut ? { contract: fut.label, margin: fut.instrument?.marginPerLot ?? null, marginSource: fut.marginSource ?? null } : {}) });
       if (ltpAgeUs !== undefined) trace.measure("ltp.tick_age", ltpAgeUs, { symbol: row.symbol });
       trace.mark("decide.start");
       const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);
@@ -646,7 +650,7 @@ export class AlertWorker {
           /* an alert write must not change the outcome */
         }
       }
-      return { decision, ltp, mode, label: fut?.label ?? null };
+      return { decision, ltp, mode, label: fut?.label ?? null, marginFallback: fut?.marginSource === "fallback" ? { perLot: fut.instrument?.marginPerLot ?? null, contract: fut.label } : null };
     };
 
     try {
@@ -721,6 +725,16 @@ export class AlertWorker {
           throw new InboxRowTaken(row.id);
         }
         auditRepo.append(db, "decision", row.body, "PLACE", null);
+        // Lead's decision 1 — a PAPER futures entry sized on the flagged fallback margin says so.
+        if (ev.marginFallback) {
+          auditRepo.append(
+            db,
+            "decision",
+            JSON.stringify({ symbol: row.symbol, lane: ev.mode, contract: ev.marginFallback.contract, marginPerLot: ev.marginFallback.perLot, fallbackPct: this.deps.futures?.margins?.fallbackPct ?? null, positionId: r.positionId, note: "PAPER: margin sized by the flagged fallback (no Angel margin quote) — not Angel's figure" }),
+            "MARGIN_FALLBACK",
+            "fut_margin_fallback",
+          );
+        }
         return { kind: "reserved", reservation: r };
       }).immediate();
 
