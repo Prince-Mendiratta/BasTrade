@@ -15,13 +15,13 @@ scenarios are asserted through the trace API, and the §6 invariants I1–I7 mus
 ```bash
 cd /home/prince/BasTrade            # any checkout; nothing is read from .env
 
-# The golden day (≈ 5 min wall): 10× in the action windows, 200× in the quiet stretches between
+# The golden day (≈ 7 min wall): 10× in the action windows, 100× in the quiet stretches between
 bun scripts/sim-run.ts
 
 # Variations
 bun scripts/sim-run.ts --list                     # the scenarios
 bun scripts/sim-run.ts --seed 7                   # another seeded fill / jitter draw
-bun scripts/sim-run.ts --speed 20 --warp 400      # faster (less margin for the core's timers)
+bun scripts/sim-run.ts --speed 20 --warp 200      # faster: the report WARNS once a REST timeout is < 50 wall ms
 bun scripts/sim-run.ts --flat                     # FLAT order-update messages instead of NESTED
 bun scripts/sim-run.ts --poller                   # the core on ANGEL_USE_ORDER_POLLER=1
 bun scripts/sim-run.ts --fill '{"slippageJitterTicks":3,"stopSlippageTicks":2}'
@@ -33,15 +33,19 @@ bun scripts/angel-sim.ts --symbols RELIANCE:2885:1245,TCS:11536:3400 --speed 10
 bun scripts/angel-sim.ts --symbols RELIANCE:2885 --candles ./data/recorded-candles/RELIANCE --path pessimistic
 bun scripts/angel-sim.ts --symbols RELIANCE:2885 --ticks ./data/recordings --ticks-day 2026-11-27
 #   → prints the ANGEL_* URLs + SIM_CLOCK to give the core. Start the core with:
-#   BASTRADE_INSTANCE=test PORT=<free> DB_PATH=/tmp/x/bt.db ANGEL_INSTRUMENT_MASTER_CACHE_PATH=/tmp/x/sm.json \
-#     ANGEL_…=… SIM_CLOCK='…' DASHBOARD_PASSWORD=… SESSION_SECRET=… \
-#     bun --preload ./src/sim/clockPreload.ts src/index.ts
+#   (from a temp dir, with --env-file=/dev/null: otherwise Bun auto-loads the checkout's PRODUCTION .env)
+#   cd "$(mktemp -d)" && env -i PATH="$PATH" HOME="$HOME" \
+#     BASTRADE_INSTANCE=test PORT=<free> DB_PATH=$PWD/bt.db ANGEL_INSTRUMENT_MASTER_CACHE_PATH=$PWD/sm.json \
+#     ANGEL_…=… SIM_CLOCK='…' DASHBOARD_PASSWORD=… SESSION_SECRET=… ORDERTAG_ECHO_VERIFIED=1 \
+#     bun --preload /home/prince/BasTrade/src/sim/clockPreload.ts --env-file=/dev/null /home/prince/BasTrade/src/index.ts
 #   Faults:  curl -s -XPOST 127.0.0.1:<rest>/sim/fault -d '{"kind":"ltp_refuse","ms":20000}'
 #   State:   curl -s 127.0.0.1:<rest>/sim/state     Clock: curl -s 127.0.0.1:<rest>/sim/clock
 ```
 
-**Exit codes (sim-run):** 0 = every scenario, the morning checks and I1–I7 passed. 1 = something
-failed: the report lists every failed check with what was seen instead. 2 = a usage error.
+**Exit codes (sim-run):** 0 = every scenario, the morning checks and I1–I7 passed, AND every P1 the
+core raised is explained by a scenario's injected fault in that scenario's time window, AND every P1
+a scenario requires fired. 1 = something failed: the report lists every failed check with what was
+seen instead. 2 = a usage error.
 
 **Reading the report.** The config block states the exact test configuration: date, speeds, seed,
 the whole fill model, the exchange latency, the settings, and the confirmed capital (rule:
@@ -49,7 +53,9 @@ trader-facing results always state their configuration). It also shows:
 - one line per scenario with its checks;
 - the invariants;
 - **per-stage latency** in wall ms (see §5 for how it is measured);
-- the P1 alerts the core raised. Several are the expected result of an injected fault;
+- the P1 alerts the core raised: every one must match a scenario's `allowsP1` / `requiresP1` (kind
+  AND IST window), or the run fails. One exception is reported but not failed: the known finding
+  **F-1** at 09:15:00–09:15:30 (see below);
 - the core's error log lines;
 - counts and wall time.
 
@@ -81,7 +87,12 @@ trader-facing results always state their configuration). It also shows:
      at a **loopback** host on a non-production port;
    - `BASTRADE_INSTANCE` is `test` or `dev` (unset means `prod`);
    - `DB_PATH`, `ANGEL_INSTRUMENT_MASTER_CACHE_PATH` and `PORT` are explicit, and not the
-     production DB, cache or ports;
+     production DB, cache or ports. `PORT` is parsed exactly as `config.ts` parses it, so no alias
+     of a production port gets through (`08080`, `0x1F90`, `8080.0`); it must be an integer
+     1024–65535;
+   - `BIND_HOST` is unset, `127.0.0.1` or `::1`;
+   - no alerting integration is configured (any `TELEGRAM_*` or `HEALTHCHECKS*` variable is
+     refused), so a practice session can never page Prince's phone;
    - when recording is on, `RECORDER_DIR` is explicit and not the production one.
 
    `sim-run` also builds the core's env from scratch. Only PATH, HOME and TMPDIR pass through,
@@ -120,8 +131,9 @@ trader-facing results always state their configuration). It also shows:
 | S14 | 13 | restart mid-position: the core is SIGKILLed, the stop fills while it is down, and the reboot books `stop_loss` plus the lockout |
 | S07 | capital | an entry costing more than the confirmed capital left is SKIPped `insufficient_capital` |
 | S09 | 7 (halt) | a big stop takes realized P&L below −₹1 500, so the next entry is SKIPped `daily_loss_halt` |
-| S15 | cancel-pending | at the 15:00 square-off Angel only ACKs HDFCBANK's cancels (applied 5 s later): no double sell |
-| S13 | 14 | the 15:00 MIS square-off flattens every open position (`eod`); the broker ends flat with nothing working |
+| S15 | cancel-pending (R3b H1) | at the 15:00 square-off Angel only ACKs HDFCBANK's cancels (applied 8 s later), and the price crosses the stop 3.5 s after the latest ack. Requires: P1 `squareoff_cancel_unproven` for HDFCBANK, no square-off order before the pending cancels resolve, HDFCBANK flat, 10 sold. **Mutation-proven**: with the `if (!gone.proven) return … cancel_unproven` line (orderManager.ts, the target/stop loop) deleted, S15 fails (an early flatten, 20 sold, −10 net) |
+| S17 | last-entry cut-off | with the schema defaults (14:55 / 15:00; `GOLDEN_SETTINGS` does not override them), an alert at 14:56 is SKIPped `outside_hours` |
+| S13 | 14 | the 15:00 MIS square-off flattens RELIANCE and SBIN (`eod`; HDFCBANK is S15's); the broker ends flat with nothing working |
 
 The morning is also checked: the auto-mint at 08:45 runs, and the capital is confirmed at 09:05
 (the trader's one click, via `POST /api/capital`).
@@ -160,7 +172,8 @@ The morning is also checked: the auto-mint at 08:45 runs, and the capital is con
 | Gap | Effect |
 |---|---|
 | Filesystem mtimes are wall time (the scrip-master cache age, recorder files) | When the sim date is ahead of today, the core does a boot "stale cache" refresh from angel-sim. Harmless. |
-| `fetch` itself and Bun's native socket timers (ws handshake / close internals) run on wall time | At 10× a network timeout is effectively 10× more lenient in sim terms. |
+| Sim-scaled timeouts are STRICTER in wall time: `AbortSignal.timeout` (the REST timeouts) is patched, so a 5 s read timeout is 500 ms of wall time at 10× and 50 ms at 100×. A 3 s order timeout is 30 ms of wall time at 100×. | The default warp is 100× so REST reads keep ≥ 50 wall ms; no orders are scripted in the warp. The report prints the REST timeouts in wall ms and WARNS when a read timeout drops below 50 ms. Only Bun's native socket internals (the ws close handshake) stay on wall time. |
+| Timer resolution is about 1 wall ms, i.e. ~1 ms × speed of sim time | 10 sim ms at 10×, 100 sim ms at 100×. A sim timer never fires EARLY (it re-arms), but it can fire that much late. |
 | The LTP socket sends LTP-mode (1) frames only; quote / snap modes are not encoded | The trading feed only uses LTP mode. The tick recorder is off in the sim. |
 | `getCandleData` is not served | The backtest's candle fetch is not exercised (it has its own fixtures). |
 | One price per symbol (no bid/ask, depth or volume); intrabar candle paths are a heuristic | Fills are "at LTP ± ticks", not against a book. |
@@ -189,8 +202,13 @@ The morning is also checked: the auto-mint at 08:45 runs, and the capital is con
    halt fires at ~09:36. Fit the scenario into the timeline in the file header, or give it a
    window where it cannot change another scenario's outcome. Entries after S09's halt are
    always SKIPped.
-3. Run it alone with `--only SXX --keep`, then run the whole day twice. `tests/sim/cli.test.ts`
-   pins the scenario count and the one-owner-per-symbol rule: update it.
+3. Declare the P1s its fault raises: `allowsP1: [{ kind: "alert:P1:<kind>", from, to }]`, or
+   `requiresP1` when the scenario's point is that the core MUST page. Any undeclared P1, or one
+   outside its window, fails the run.
+4. Run it alone with `--only SXX --keep`, then run the whole day twice. `tests/sim/cli.test.ts`
+   pins the scenario count and the one-owner-per-symbol rule: update it. If the scenario guards a
+   specific line of core logic, prove it: delete that line in a `/tmp` copy of the checkout
+   (`git archive HEAD | tar -x -C /tmp/x`, symlink `node_modules`) and check the scenario FAILS there.
 
 Fill-model knobs (`--fill` JSON; every one is printed in the report):
 - `seed`
@@ -208,6 +226,19 @@ A SELL stop gapped through fills at the gapped price (SL-M). An SL-L whose limit
 stays **open and unfilled**: the position is unprotected, as on the exchange.
 
 ---
+
+### Known finding F-1 (reported every run; for the R3 owner)
+
+`src/broker/feedManager.ts` (watchdogTick) measures "no ticks" from the last tick or the socket's
+open, not from the market open. NSE's pre-open ends at 09:08 and nothing trades until 09:15. So if
+the watchdog's first market-hours check runs before the first trade tick, it pages
+`ltp_no_ticks` + `ltp_symbol_stale` (one per subscribed symbol) and forces a reconnect at
+09:15:00. It is a race: some runs hit it, some don't. It probably happens live too (whether Angel
+streams anything between 09:08 and 09:15 is unverified). The fix would be to floor the "last tick"
+at the market-open instant. `sim-run` allows it ONLY at 09:15:00–09:15:30 and always lists it.
+
+The in-suite end-to-end run (`tests/sim/simRun.e2e.test.ts`, ~20 s) is skipped with
+`BASTRADE_SKIP_SIM_E2E=1 bun test` for a quick local loop.
 
 ## 5. Latency numbers
 

@@ -34,6 +34,13 @@ export interface ScenarioCtx {
   note(line: string): void;
 }
 
+export interface P1Allowance {
+  kind: string;
+  /** IST "HH:MM[:SS]" window, inclusive. */
+  from: string;
+  to: string;
+}
+
 export interface Scenario {
   id: string;
   title: string;
@@ -41,10 +48,13 @@ export interface Scenario {
   golden: string;
   symbols: SimSymbol[];
   focus: [string, string][];
-  /** P1 kinds (`alert:P1:<kind>`) this scenario's injected fault may raise. Any other P1 fails the run. */
-  allowsP1?: string[];
-  /** P1 kinds this scenario's fault MUST raise (the run fails if one never fires). Implies allowed. */
-  requiresP1?: string[];
+  /**
+   * P1 alerts (`alert:P1:<kind>`) this scenario's injected fault may raise, and the IST window they may
+   * fire in. Any other P1, or one outside its window, fails the run.
+   */
+  allowsP1?: P1Allowance[];
+  /** P1 alerts this scenario's fault MUST raise in the window (the run fails if one never fires). */
+  requiresP1?: P1Allowance[];
   run(ctx: ScenarioCtx): Promise<void>;
 }
 
@@ -96,6 +106,10 @@ const lockedOut = (w: SimWorld, symbol: string): boolean => w.readDb((db) => loc
 
 /** The core runs the REST order poller instead of the order-update socket (sim-run --poller). */
 const usesPoller = (w: SimWorld): boolean => w.opts.coreEnv?.ANGEL_USE_ORDER_POLLER === "1";
+
+/** S15: how long Angel holds HDFCBANK's cancels "pending", and when (after the latest ack) the price crosses. */
+const PENDING_MS = 8_000;
+const CROSS_AFTER_MS = 3_500;
 
 const flat = (symbol: string, price: number): SimSymbol["path"] => [["09:00:00", price]];
 
@@ -263,7 +277,7 @@ export function goldenScenarios(): Scenario[] {
       golden: "12",
       title: "order-update socket down while a target fills → the supervisor heals from the order book",
       symbols: [],
-      allowsP1: ["alert:P1:order_updates_down"],
+      allowsP1: [{ kind: "alert:P1:order_updates_down", from: "09:20:40", to: "09:23:00" }],
       focus: [["09:20", "09:23"]],
       async run(ctx) {
         const { w } = ctx;
@@ -286,7 +300,7 @@ export function goldenScenarios(): Scenario[] {
       golden: "session expiry",
       title: "the session expires mid-day → one re-mint, both sockets swap tokens, trading continues",
       symbols: [],
-      allowsP1: ["alert:P1:feed_handshake_rejected"],
+      allowsP1: [{ kind: "alert:P1:feed_handshake_rejected", from: "09:23:00", to: "09:26:00" }],
       focus: [["09:23", "09:26"]],
       async run(ctx) {
         const { w } = ctx;
@@ -312,7 +326,10 @@ export function goldenScenarios(): Scenario[] {
       id: "S11",
       golden: "9 (feed drop)",
       title: "the LTP feed drops: a live alert is HELD (no fresh price), then placed once ticks return",
-      allowsP1: ["alert:P1:ltp_no_ticks", "alert:P1:ltp_symbol_stale"],
+      allowsP1: [
+        { kind: "alert:P1:ltp_no_ticks", from: "09:26:00", to: "09:30:00" },
+        { kind: "alert:P1:ltp_symbol_stale", from: "09:26:00", to: "09:30:00" },
+      ],
       symbols: [{ symbol: "LT", token: "11483", price: 3500, path: [["09:00:00", 3500], ["09:28:00", 3500], ["09:28:30", 3580]], config: { qty: 5 } }],
       focus: [["09:26", "09:30"]],
       async run(ctx) {
@@ -404,23 +421,30 @@ export function goldenScenarios(): Scenario[] {
     {
       id: "S15",
       golden: "cancel-pending at square-off (R3b H1)",
-      title: "at the square-off Angel only ACKS HDFCBANK's cancels (applied 5 s later) and the price crosses the stop meanwhile → no flatten before the cancels are proven, no double sell",
+      title: "at the square-off Angel only ACKS HDFCBANK's cancels (applied 8 s later) and the price crosses the stop meanwhile → no flatten before the cancels are proven, no double sell",
       symbols: [],
       focus: [["14:57", "15:04"]],
-      requiresP1: ["alert:P1:squareoff_cancel_unproven"],
+      requiresP1: [{ kind: "alert:P1:squareoff_cancel_unproven", from: "15:00:00", to: "15:03:00" }],
       async run(ctx) {
         const { w } = ctx;
         await w.sleepUntil("14:58:00");
-        w.sim.cancelLatency((o) => o.symbolname === "HDFCBANK", 5_000);
+        w.sim.cancelLatency((o) => o.symbolname === "HDFCBANK", PENDING_MS);
         const isHdfc = (orderid?: string) => w.sim.orders.find((o) => o.orderid === orderid)?.symbolname === "HDFCBANK";
-        // The moment the first HDFCBANK cancel is only ACKNOWLEDGED, the price falls through the stop
-        // (1584) within the 5 s pending window: a leg still working at the exchange WILL fill. A core
-        // that flattens before the cancels are proven sells twice and opens a short.
+        // The price falls through the stop (1584) CROSS_AFTER_MS after the LATEST acknowledged-but-pending
+        // HDFCBANK cancel, i.e. inside that leg's pending window. The correct core stops at the first
+        // unproven cancel (P1) and leaves the stop working: the stop fills, the row closes stop_loss, flat.
+        // A core that carries on — cancels the stop too and FLATTENS before either cancel is proven
+        // (each proof gives up after ~1–2 s of book re-reads) — sends its square-off, then the
+        // still-working stop fills as well: a double sell, a short.
         let crossedAt: number | null = null;
+        let timer: ReturnType<SimWorld["clock"]["setTimeout"]> | null = null;
         const off = w.sim.onEvent((e) => {
           if (crossedAt !== null || e.kind !== "cancel_pending" || !isHdfc(e.orderid)) return;
-          crossedAt = e.at;
-          w.paths.addPoints("HDFCBANK", [[e.at + 1_000, 1600], [e.at + 1_500, 1570]]);
+          if (timer) w.clock.clearTimeout(timer);
+          timer = w.clock.setTimeout(() => {
+            crossedAt = w.now();
+            w.paths.addPoints("HDFCBANK", [[crossedAt, 1600], [crossedAt + 500, 1570]]);
+          }, CROSS_AFTER_MS);
         });
         await w.sleepUntil("15:03:00");
         off();
