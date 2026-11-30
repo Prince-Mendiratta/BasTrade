@@ -82,6 +82,14 @@ describe("F4 B5 — the stored order-policy and exit-watchdog settings drive pro
     w.paper.setLtpSource(src);
     const res = await settledFetch(w.app, w.db)(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: "sec", symbol: "NIFTY1!", price: 25_700, barTime: "2", action: "BUY" }) }));
     expect(await res.json()).toMatchObject({ decision: "PLACE" });
+    // Lead's decision 1 — the paper-only margin fallback is FLAGGED wherever it is used: the trace's
+    // engine inputs and an audit row (tied to the alert's trace id).
+    const fb = w.db.query<{ payload: string; trace_id: string | null }, []>("SELECT payload, trace_id FROM audit_log WHERE reason = 'fut_margin_fallback'").all();
+    expect(fb).toHaveLength(1);
+    expect(JSON.parse(fb[0]!.payload)).toMatchObject({ symbol: "NIFTY1!", lane: "paper", fallbackPct: 15, marginPerLot: 65 * 25_700 * 0.15 });
+    w.tracer.flush();
+    const inputs = w.db.query<{ attrs: string }, [string]>("SELECT attrs FROM trace_events WHERE trace_id = ? AND stage = 'engine.inputs'").get(fb[0]!.trace_id!);
+    expect(JSON.parse(inputs!.attrs)).toMatchObject({ marginSource: "fallback" });
     const entry = w.db.query<{ id: string; limit_price: number; status: string }, []>("SELECT id, limit_price, status FROM paper_orders").get()!;
     expect(entry.limit_price).toBe(25_725.7); // 25,700 × 1.001
     t += 11_000;
