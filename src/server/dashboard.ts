@@ -56,6 +56,9 @@ function isNonNegNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+/** F3 review HIGH-1 — carry-forward futures stay off until F7's overnight protection. */
+const FUT_CARRY_DISABLED_ERROR = "carry-forward (NRML) futures are disabled until overnight protection is built (F7); use MIS";
+
 /** Shorts are intraday only — the one cross-field rule for the per-side switches (Batch B). */
 const SHORT_REQUIRES_MIS_ERROR = "allowShort requires product MIS (shorts are intraday only)";
 
@@ -74,6 +77,9 @@ function parseSymbolConfig(
   const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
   if (symbol.length === 0) return { error: "symbol required" };
   if (!isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
+  // F3 review HIGH-1 — say WHY a carry-forward future is refused (NRML is refused for every
+  // symbol by the product check below; equity never had it).
+  if (raw.kind === "FUT" && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }

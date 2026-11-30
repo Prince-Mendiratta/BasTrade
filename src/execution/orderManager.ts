@@ -223,6 +223,11 @@ export interface OrderManagerOptions {
    */
   instruments?: InstrumentResolver;
   /**
+   * F3 review HIGH-1 — accept carry-forward (NRML) FUTURES entries. Default false: reserveEntry
+   * refuses them in both lanes until F7 (overnight protection) sets this.
+   */
+  futCarryEnabled?: boolean;
+  /**
    * R1a — how an `unknown` order is looked up (see UnknownOrderResolver). Defaults: 3 order-book
    * reads at 0 s, 2.5 s, 2.5 s, real sleeps. Tests inject a no-wait sleep.
    */
@@ -371,6 +376,10 @@ export class OrderManager {
    */
   reserveEntry(intent: OrderIntent, opts: ReserveEntryOptions = {}): EntryReservation {
     const side = positionSideFor(intent.side);
+    // F3 review HIGH-1 — carry-forward futures are off until F7 (defence in depth behind decide()).
+    if (intent.instrument?.kind === "FUT" && intent.product === "NRML" && this.opts.futCarryEnabled !== true) {
+      throw new Error(`reserveEntry: ${intent.symbol} is a carry-forward (NRML) future — disabled until overnight protection (F7); refused`);
+    }
     // F3 — points-mode exits must be placed from intent.exit + the snapshot tick (F4, review L3).
     // Until then refuse them BEFORE anything is written: the fill handler would use slPct.
     if (intent.exit !== undefined && intent.exit.mode !== "pct") {

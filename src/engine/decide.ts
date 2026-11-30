@@ -105,6 +105,12 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "futures_not_configured" };
   }
 
+  // 4c'. F3 review HIGH-1 — carry-forward futures are OFF until F7 builds overnight protection (a
+  //      lapsed NRML stop would otherwise be re-armed at its old level with no gap check, or never).
+  if (isFut && symbolConfig.product === "NRML" && settings.futCarryEnabled !== true) {
+    return { type: "SKIP", reason: "fut_carry_disabled" };
+  }
+
   // 4d. The exit spec must be usable: % or points (points: FUT only, for now).
   const exit: ExitSpec | null = exitSpecOf(symbolConfig, isFut);
   if (exit === null) {
