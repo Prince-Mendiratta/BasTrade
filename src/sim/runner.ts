@@ -1,0 +1,341 @@
+// Wave 2 T1 — run the golden day and build the pass/fail report (scripts/sim-run.ts is the CLI).
+//
+// Pass criteria: every scenario's checks, the §6 invariants I1–I7 (+ the inbox I3) on the final state,
+// and a core that never crashed on its own (only S14's deliberate SIGKILL). P1 alerts and core error
+// log lines are REPORTED (several are the expected consequence of an injected fault), not failed on.
+
+import { readFileSync, existsSync } from "node:fs";
+import { SimWorld, IST_DATE } from "./world.ts";
+import { goldenScenarios, resetShared, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type Scenario, type ScenarioCtx } from "./golden.ts";
+import { checkInbox, checkInvariants } from "./invariants.ts";
+import type { FillModel } from "./matching.ts";
+import { percentileSorted } from "../util/percentile.ts";
+
+export interface RunOptions {
+  speed: number;
+  warpSpeed: number;
+  seed: number;
+  orderUpdateShape: "nested" | "flat";
+  fill?: Partial<FillModel>;
+  /** Run only these scenario ids (their dependencies are NOT pulled in automatically). */
+  only?: string[];
+  keepDir?: boolean;
+  /** IST "HH:MM:SS" the day is checked and ended at. Default 15:05:00 (after the square-off). */
+  endAt?: string;
+  /** Extra core env (e.g. ANGEL_USE_ORDER_POLLER=1). */
+  coreEnv?: Record<string, string>;
+  log?: (line: string) => void;
+}
+
+export interface Check {
+  label: string;
+  ok: boolean;
+  detail?: unknown;
+}
+
+export interface ScenarioResult {
+  id: string;
+  golden: string;
+  title: string;
+  ok: boolean;
+  checks: Check[];
+  notes: string[];
+  error?: string;
+}
+
+export interface StageStats {
+  stage: string;
+  n: number;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  maxMs: number | null;
+}
+
+export interface RunReport {
+  ok: boolean;
+  config: Record<string, unknown>;
+  scenarios: ScenarioResult[];
+  invariants: string[];
+  morning: Check[];
+  p1s: Record<string, number>;
+  coreErrors: Record<string, number>;
+  crashes: string[];
+  latencies: { note: string; stages: StageStats[]; webhookClientMs: StageStats };
+  p1Verdict: { unexplained: string[]; missingRequired: string[]; knownFindings: string[] };
+  warnings: string[];
+  counts: { alerts: number; orders: number; trades: number; lostPushes: number; logins: number; coreStarts: number };
+  wallMs: number;
+  dir: string;
+}
+
+const END = "15:05:00";
+
+/** The REST timeouts the core uses (src/broker/smartApiRest.ts defaults), sim ms. */
+const REST_ORDER_TIMEOUT_MS = 3000;
+const REST_READ_TIMEOUT_MS = 5000;
+/** Below this many WALL ms a sim-scaled REST timeout risks firing on a merely busy machine. */
+export const MIN_WALL_TIMEOUT_MS = 50;
+
+/**
+ * KNOWN FINDING F-1 (reported, not fixed in T1 — R3's FeedManager): the LTP watchdog measures "no ticks"
+ * from the last tick / socket open, not from the market open. NSE's pre-open ends 09:08 and nothing
+ * trades until 09:15, so if the watchdog's first market-hours check runs before the first trade tick it
+ * pages ltp_no_ticks + ltp_symbol_stale and forces a reconnect at 09:15:00. A race: some runs see it.
+ * It is allowed ONLY in this 30 s window and always listed in the report.
+ */
+export const MARKET_OPEN_ALLOWANCE = {
+  kinds: ["alert:P1:ltp_no_ticks", "alert:P1:ltp_symbol_stale"],
+  from: "09:15:00",
+  to: "09:15:30",
+  finding: "F-1: the R3 feed watchdog measures across the 09:08–09:15 pre-open gap (src/broker/feedManager.ts watchdogTick)",
+};
+
+export interface P1Row {
+  kind: string;
+  /** Sim epoch ms. */
+  at: number;
+}
+
+const istHms = (ms: number): string => new Date(ms + 5.5 * 3_600_000).toISOString().slice(11, 19);
+const hmsMs = (hms: string): number => {
+  const [h, m, sec] = hms.split(":").map(Number);
+  return ((h ?? 0) * 3600 + (m ?? 0) * 60 + (sec ?? 0)) * 1000;
+};
+const msOfDay = (ms: number): number => (ms + 5.5 * 3_600_000) % 86_400_000;
+const inWindow = (at: number, w: { from: string; to: string }): boolean => msOfDay(at) >= hmsMs(w.from) && msOfDay(at) <= hmsMs(w.to) + 999;
+
+/**
+ * Review — every P1 must be explained by a fault some running scenario injected (its `allowsP1` /
+ * `requiresP1`, kind AND time window), and every `requiresP1` must have fired in its window. The
+ * market-open race (F-1) is listed under knownFindings. Pure.
+ */
+export function p1Verdict(rows: readonly P1Row[], scenarios: readonly Scenario[]): { unexplained: string[]; missingRequired: string[]; knownFindings: string[] } {
+  const allow = scenarios.flatMap((s) => [...(s.allowsP1 ?? []), ...(s.requiresP1 ?? [])]);
+  const unexplained: string[] = [];
+  const knownFindings: string[] = [];
+  for (const r of rows) {
+    if (allow.some((a) => a.kind === r.kind && inWindow(r.at, a))) continue;
+    if (MARKET_OPEN_ALLOWANCE.kinds.includes(r.kind) && inWindow(r.at, MARKET_OPEN_ALLOWANCE)) {
+      knownFindings.push(`${r.kind} @ ${istHms(r.at)}`);
+      continue;
+    }
+    unexplained.push(`${r.kind} @ ${istHms(r.at)}`);
+  }
+  const missingRequired = [
+    ...new Set(scenarios.flatMap((s) => s.requiresP1 ?? []).filter((q) => !rows.some((r) => r.kind === q.kind && inWindow(r.at, q))).map((q) => q.kind)),
+  ].sort();
+  return { unexplained, missingRequired, knownFindings };
+}
+
+function stats(stage: string, xs: number[]): StageStats {
+  const s = [...xs].sort((a, b) => a - b);
+  const r = (v: number | undefined) => (v === undefined ? null : Math.round(v * 1000) / 1000);
+  return { stage, n: s.length, p50Ms: s.length ? r(percentileSorted(s, 0.5)) : null, p95Ms: s.length ? r(percentileSorted(s, 0.95)) : null, maxMs: s.length ? r(s[s.length - 1]) : null };
+}
+
+export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
+  const log = o.log ?? ((l: string) => console.log(l));
+  const wall0 = performance.now();
+  resetShared();
+  const all = goldenScenarios();
+  const scenarios = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
+  const focus = [["09:14", "09:16"] as [string, string], ...scenarios.flatMap((s) => s.focus)];
+  const w = new SimWorld({
+    date: GOLDEN_DATE,
+    start: "08:40",
+    speed: o.speed,
+    warpSpeed: o.warpSpeed,
+    focus,
+    seed: o.seed,
+    symbols: all.flatMap((s) => s.symbols), // every symbol exists, even when a subset runs
+    settings: GOLDEN_SETTINGS,
+    ...(o.fill ? { fill: o.fill } : {}),
+    orderUpdateShape: o.orderUpdateShape,
+    ...(o.coreEnv ? { coreEnv: o.coreEnv } : {}),
+    ...(o.keepDir ? { keepDir: true } : {}),
+  });
+  const results: ScenarioResult[] = [];
+  const morning: Check[] = [];
+  const config = {
+    date: GOLDEN_DATE,
+    clock: w.clock.spec,
+    speed: o.speed,
+    warpSpeed: o.warpSpeed,
+    seed: o.seed,
+    fillModel: w.sim.engine.model,
+    orderUpdateShape: o.orderUpdateShape,
+    exchangeLatencyMs: w.sim.opts.exchangeLatencyMs,
+    priceSource: "scripted golden paths",
+    settings: GOLDEN_SETTINGS,
+    // The sim-scaled REST timeouts in WALL ms at the fastest speed (N1: a sim timeout is STRICTER in wall time).
+    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed), read: REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) },
+    timerResolutionSimMs: { focus: o.speed, warp: o.warpSpeed },
+    capitalConfirmed: GOLDEN_CAPITAL,
+    coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
+    scenarios: scenarios.map((s) => s.id),
+  };
+  let invariants: string[] = [];
+  const warnings: string[] = [];
+  if (REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) < MIN_WALL_TIMEOUT_MS) {
+    warnings.push(`at ${Math.max(o.speed, o.warpSpeed)}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed)).toFixed(1)} ms of wall time: a busy machine can make it fire`);
+  }
+  let p1s: Record<string, number> = {};
+  let p1Rows: P1Row[] = [];
+  const crashes: string[] = [];
+  let latencies: RunReport["latencies"] = { note: "", stages: [], webhookClientMs: stats("webhook (client, wall)", []) };
+  try {
+    log(`[sim-run] booting angel-sim + the core in ${w.dir} (sim ${GOLDEN_DATE} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
+    await w.boot();
+    log(`[sim-run] core ready at ${w.hhmmss()} IST (wall +${((performance.now() - wall0) / 1000).toFixed(1)} s)`);
+
+    // ── the morning: auto-mint at 08:45, the trader's one click (capital) at 09:05 ──
+    await w.sleepUntil("09:00:00");
+    morning.push({ label: "auto-mint at 08:45 minted today's session", ok: w.sim.logins === 1, detail: { logins: w.sim.logins } });
+    await w.sleepUntil("09:05:00");
+    await w.confirmCapital(GOLDEN_CAPITAL);
+    morning.push({ label: "capital confirmed (₹5 L) at 09:05", ok: true });
+    log(`[sim-run] ${w.hhmmss()} session minted, capital confirmed; ${scenarios.length} scenarios armed`);
+
+    // ── the scenarios, concurrently, each on its own script ──
+    await Promise.all(
+      scenarios.map(async (s) => {
+        const r: ScenarioResult = { id: s.id, golden: s.golden, title: s.title, ok: true, checks: [], notes: [] };
+        results.push(r);
+        const ctx: ScenarioCtx = {
+          w,
+          expect: (label, ok, detail) => {
+            r.checks.push({ label, ok, ...(ok ? {} : { detail }) });
+            if (!ok) r.ok = false;
+            log(`  [${w.hhmmss()}] ${ok ? "ok  " : "FAIL"} ${label}${ok ? "" : ` — ${JSON.stringify(detail)}`}`);
+          },
+          note: (line) => {
+            r.notes.push(line);
+            log(`  [${w.hhmmss()}] note ${s.id}: ${line}`);
+          },
+        };
+        try {
+          await s.run(ctx);
+        } catch (e) {
+          r.ok = false;
+          r.error = e instanceof Error ? e.message : String(e);
+          log(`  [${w.hhmmss()}] ERROR ${s.id}: ${r.error}`);
+        }
+      }),
+    );
+
+    await w.sleepUntil(o.endAt ?? END);
+    log(`[sim-run] ${w.hhmmss()} end of day: checking invariants`);
+    const today = IST_DATE(w.now());
+    invariants = w.readDb((db) => [...checkInvariants(db, w.sim, today), ...checkInbox(db, new Date(w.now()), 60)]);
+    p1s = w.readDb((db) => {
+      const out: Record<string, number> = {};
+      for (const r of db.query<{ reason: string; n: number }, []>("SELECT reason, COUNT(*) AS n FROM audit_log WHERE decision = 'P1' GROUP BY reason ORDER BY reason").all()) out[r.reason] = r.n;
+      return out;
+    });
+    p1Rows = w.readDb((db) => db.query<{ ts: string; reason: string }, []>("SELECT ts, reason FROM audit_log WHERE decision = 'P1' ORDER BY id").all().map((r) => ({ kind: r.reason, at: Date.parse(r.ts) })));
+    const eff = w.readDb((db) => db.query<Record<string, unknown>, []>("SELECT max_open_positions, max_daily_loss, total_capital, trading_start, trading_end, last_entry_time, square_off_time, global_paper_mode, kill_switch FROM settings WHERE id = 1").get());
+    (config as Record<string, unknown>).effectiveSettings = eff;
+
+    // ── per-stage latencies (trace µs are SIM µs: ÷ the speed at the time = wall) ──
+    const tr = await w.api("/api/traces?limit=500");
+    const recent = ((await tr.json()) as { traces: { receivedAt: string; outcome: { decision: string | null } | null; durationsUs: Record<string, number | null> }[] }).traces;
+    const keys = ["handler", "decide", "broker", "toFill", "fillToProtected"] as const;
+    const per: Record<string, number[]> = Object.fromEntries(keys.map((k) => [k, []]));
+    for (const t of recent) {
+      const speed = w.clock.speedAt(Date.parse(t.receivedAt));
+      for (const k of keys) {
+        const v = t.durationsUs[k];
+        if (typeof v === "number") per[k]!.push(v / 1000 / speed);
+      }
+    }
+    latencies = {
+      note: "trace stage durations converted to wall ms (sim µs ÷ the clock speed in force); toFill includes angel-sim's exchange latency",
+      stages: keys.map((k) => stats(k, per[k]!)),
+      webhookClientMs: stats("webhook POST → 200 (tv-emulate, wall)", w.alerts.flatMap((a) => a.sends.map((s) => s.latencyMs))),
+    };
+  } catch (e) {
+    crashes.push(`run aborted: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    // The core must still be up (only S14 kills it, and restarts it).
+    if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
+    const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
+    if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+  }
+  const coreErrors: Record<string, number> = {};
+  if (w.core && existsSync(w.core.logFile)) {
+    for (const line of readFileSync(w.core.logFile, "utf8").split("\n")) {
+      if (/uncaught|unhandled/i.test(line) && !line.startsWith("{")) crashes.push(`core: ${line.slice(0, 200)}`);
+      if (!line.startsWith("{")) continue;
+      try {
+        const j = JSON.parse(line) as { level?: string; event?: string };
+        if (j.level === "error") coreErrors[j.event ?? "?"] = (coreErrors[j.event ?? "?"] ?? 0) + 1;
+      } catch {
+        /* not JSON */
+      }
+    }
+  }
+  const counts = {
+    alerts: w.alerts.length,
+    orders: w.sim.orders.length,
+    trades: w.sim.trades.length,
+    lostPushes: w.sim.lostPushes,
+    logins: w.sim.logins,
+    coreStarts: w.core?.starts ?? 0,
+  };
+  await w.shutdown();
+  results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
+  const verdict = p1Verdict(p1Rows, scenarios);
+  const ok =
+    results.every((r) => r.ok) &&
+    morning.every((c) => c.ok) &&
+    invariants.length === 0 &&
+    crashes.length === 0 &&
+    results.length === scenarios.length &&
+    verdict.unexplained.length === 0 &&
+    verdict.missingRequired.length === 0;
+  return { ok, config, scenarios: results, invariants, morning, p1s, p1Verdict: verdict, warnings, coreErrors, crashes, latencies, counts, wallMs: performance.now() - wall0, dir: w.dir };
+}
+
+/** The human report. */
+export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenarios()): string {
+  const L: string[] = [];
+  L.push("");
+  L.push(`══ BasTrade practice session (angel-sim) — ${r.ok ? "PASS" : "FAIL"} ══`);
+  L.push(`config: date ${String(r.config.date)} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`);
+  L.push(`fill model: ${JSON.stringify(r.config.fillModel)} · exchange latency ${String(r.config.exchangeLatencyMs)} ms (sim)`);
+  L.push(`settings (seeded): ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
+  L.push(`settings (in force, from the DB): ${JSON.stringify(r.config.effectiveSettings ?? null)}`);
+  L.push(`timing: REST timeouts at the fastest speed = ${JSON.stringify(r.config.minWallRestTimeoutMs)} wall ms · timer resolution ≈ 1 wall ms = ${JSON.stringify(r.config.timerResolutionSimMs)} sim ms`);
+  L.push(`core env (sim): ${JSON.stringify(r.config.coreEnv)}`);
+  L.push("");
+  for (const c of r.morning) L.push(`  ${c.ok ? "PASS" : "FAIL"}  morning  ${c.label}`);
+  for (const s of r.scenarios) {
+    const t = scenarios.find((x) => x.id === s.id);
+    const failed = s.checks.filter((c) => !c.ok);
+    L.push(`  ${s.ok ? "PASS" : "FAIL"}  ${s.id.padEnd(4)} [golden ${s.golden}] ${t?.title ?? s.title}  (${s.checks.length - failed.length}/${s.checks.length} checks)`);
+    for (const c of failed) L.push(`          ✗ ${c.label} — ${JSON.stringify(c.detail)}`);
+    if (s.error) L.push(`          ✗ error: ${s.error}`);
+  }
+  L.push("");
+  L.push(`invariants I1–I7 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
+  for (const v of r.invariants) L.push(`  ✗ ${v}`);
+  if (r.crashes.length) for (const c of r.crashes) L.push(`  ✗ ${c}`);
+  L.push("");
+  L.push("per-stage latency (wall ms)     n     p50      p95      max");
+  for (const s of [...r.latencies.stages, r.latencies.webhookClientMs]) {
+    const f = (v: number | null) => (v === null ? "—" : v.toFixed(2)).padStart(8);
+    L.push(`  ${s.stage.padEnd(28)} ${String(s.n).padStart(3)} ${f(s.p50Ms)} ${f(s.p95Ms)} ${f(s.maxMs)}`);
+  }
+  L.push(`  (${r.latencies.note})`);
+  L.push("");
+  const p1 = (keys: [string, number][]) => (keys.length === 0 ? "none" : keys.map(([k, n]) => `${k.replace(/^alert:P1:/, "")} ×${n}`).join(", "));
+  L.push(`P1 alerts raised (all): ${p1(Object.entries(r.p1s))}`);
+  L.push(`P1 alerts NOT explained by a scenario's fault + window: ${r.p1Verdict.unexplained.length ? `${r.p1Verdict.unexplained.join(", ")}  ✗ FAIL` : "none"}`);
+  L.push(`known finding at the open (${MARKET_OPEN_ALLOWANCE.finding}): ${r.p1Verdict.knownFindings.length ? r.p1Verdict.knownFindings.join(", ") : "not hit this run"}`);
+  L.push(`required P1 alerts that never fired: ${r.p1Verdict.missingRequired.length ? `${r.p1Verdict.missingRequired.join(", ")}  ✗ FAIL` : "none"}`);
+  for (const x of r.warnings) L.push(`warning: ${x}`);
+  L.push(`core error log lines: ${Object.keys(r.coreErrors).length === 0 ? "none" : Object.entries(r.coreErrors).map(([k, n]) => `${k} ×${n}`).join(", ")}`);
+  L.push(`counts: ${JSON.stringify(r.counts)}`);
+  L.push(`wall time: ${(r.wallMs / 1000).toFixed(1)} s${r.config.keepDir ? ` · kept ${r.dir}` : ""}`);
+  return L.join("\n");
+}
