@@ -61,6 +61,12 @@ describe("protectionOf", () => {
     expect(protectionOf({ ...base, slOrderId: null }, limits)).toMatchObject({ state: "unprotected" });
     expect(protectionOf({ ...base, nakedSince: "2026-12-01T04:29:00Z" }, limits)).toMatchObject({ state: "unprotected" });
   });
+  it("says since when: no stop since naked_since, the gap watch since stop_gap_seen_at, else null", () => {
+    expect(protectionOf({ ...base, nakedSince: "2026-12-01T04:29:00Z" }, limits).since).toBe("2026-12-01T04:29:00Z");
+    expect(protectionOf({ ...base, slOrderId: null }, limits).since).toBeNull();
+    expect(protectionOf({ ...base, stopGapSeenAt: "2026-12-01T04:28:00Z", stopReprices: 1 }, limits).since).toBe("2026-12-01T04:28:00Z");
+    expect(protectionOf(base, limits).since).toBeNull();
+  });
   it("act by hand outranks everything else", () => {
     expect(protectionOf({ ...base, stopGapFlattens: 3, eodState: "squaring", slOrderId: null }, limits).state).toBe("act_by_hand");
   });
