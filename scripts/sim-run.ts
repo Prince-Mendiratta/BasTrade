@@ -18,6 +18,7 @@
 import { writeFileSync } from "node:fs";
 import { runGoldenDay, formatReport, type RunOptions } from "../src/sim/runner.ts";
 import { goldenScenarios } from "../src/sim/golden.ts";
+import { shutdownAllWorlds } from "../src/sim/world.ts";
 
 class UsageError extends Error {}
 
@@ -82,6 +83,14 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
 }
 
 if (import.meta.main) {
+  // Ctrl-C / kill: stop the core child and angel-sim and remove the temp dir (unless --keep).
+  const onSignal = (sig: string): void => {
+    console.error(`sim-run: ${sig} — tearing down`);
+    void shutdownAllWorlds().finally(() => process.exit(130));
+  };
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGHUP", () => onSignal("SIGHUP"));
   try {
     const o = parseSimRunArgs(process.argv.slice(2));
     const r = await runGoldenDay(o);

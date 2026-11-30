@@ -10,9 +10,9 @@
 // (src/sim/guard.ts) checks the core's env before the child is spawned AND inside it (preload).
 
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { AngelSim } from "./angelSim.ts";
@@ -86,6 +86,17 @@ export interface TraceTimeline {
   position: Record<string, unknown> | null;
 }
 
+/** Written into every sim temp dir: who made it (a stray dir in /tmp can be traced to its checkout). */
+export const OWNER_FILE = "OWNER.json";
+
+/** Every world not yet shut down (the CLI's SIGINT / SIGTERM handler tears them all down). */
+const liveWorlds = new Set<SimWorld>();
+
+/** Shut down every live world (best effort; errors are swallowed — this runs on the way out). */
+export async function shutdownAllWorlds(): Promise<void> {
+  await Promise.all([...liveWorlds].map((w) => w.shutdown().catch(() => {})));
+}
+
 export const IST_DATE = (ms: number): string => new Date(ms + 5.5 * 3_600_000).toISOString().slice(0, 10);
 
 /** An OS-picked free loopback port. */
@@ -116,6 +127,11 @@ export class SimWorld {
 
   constructor(readonly opts: WorldOptions) {
     this.dir = mkdtempSync(join(tmpdir(), "bastrade-sim-"));
+    writeFileSync(
+      join(this.dir, OWNER_FILE),
+      JSON.stringify({ pid: process.pid, repoRoot: resolve(import.meta.dir, "..", ".."), argv: process.argv, keep: opts.keepDir === true, createdAt: new Date().toISOString() }, null, 2),
+    );
+    liveWorlds.add(this);
     this.dbPath = join(this.dir, "bastrade.db");
     this.clock = new SimClock(
       buildDaySchedule({ date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) }),
@@ -217,13 +233,25 @@ export class SimWorld {
     await this.core.start();
   }
 
+  /**
+   * Stop the core and angel-sim, then remove the temp dir (unless keepDir). The dir is removed even if
+   * a stop throws; the first error is re-thrown after the cleanup. Idempotent.
+   */
   async shutdown(): Promise<void> {
+    liveWorlds.delete(this);
+    let failure: unknown = null;
     try {
       if (this.core?.running) await this.core.stop(15_000);
-    } finally {
-      await this.sim.stop();
-      if (!this.opts.keepDir) rmSync(this.dir, { recursive: true, force: true });
+    } catch (e) {
+      failure = e;
     }
+    try {
+      await this.sim.stop();
+    } catch (e) {
+      failure ??= e;
+    }
+    if (!this.opts.keepDir) rmSync(this.dir, { recursive: true, force: true });
+    if (failure !== null) throw failure;
   }
 
   // ── the dashboard API (as the trader / the operator) ─────────────────────────────────────

@@ -125,7 +125,7 @@ trader-facing results always state their configuration). It also shows:
 | S16 | 4 | a wrong webhook secret gets 401 and is never decided |
 | S06 | 7 (cap) | 5 positions are open, so the 6th is SKIPped `max_positions` |
 | S12 | 12 | the order-update socket is refused for 70 s (past the 60 s `ORDER_UPDATES_DOWN_ALERT_MS`) while a target fills; the supervisor heals from the book; P1 `order_updates_down` is REQUIRED |
-| S10 | session expiry | the session expires mid-day: ONE re-mint, both sockets swap tokens, the next entry trades |
+| S10 | session expiry | the session expires mid-day (REST token dead, sockets left up): ONE re-mint, both sockets swap to the new token, no handshake refused (`feed_handshake_rejected` is forbidden), the next entry trades |
 | S11 | 9 (feed drop) | the LTP feed is refused for 20 s: a live alert is HELD, then placed once ticks return |
 | S14 | 13 | restart mid-position: the core is SIGKILLed, the stop fills while it is down, and the reboot books `stop_loss` plus the lockout |
 | S07 | capital | an entry costing more than the confirmed capital left is SKIPped `insufficient_capital` |
@@ -233,6 +233,10 @@ F-1 (R3's feed watchdog measured "no ticks" across the 09:08–09:15 pre-open ga
 at the calendar's session open). The golden day therefore allows NO P1 at the open, and the morning
 checks also require a fresh tick (≤ 10 s, LIVE_FRESH_TICK_MS) for every enabled symbol by 09:16
 (read from `GET /api/metrics` → `health.feeds.ltp.symbols`).
+
+Every sim temp dir (`/tmp/bastrade-sim-*`) carries an `OWNER.json` (pid, checkout, command, keep):
+a stray one is either a `--keep` run or a run killed by SIGKILL; `sim-run` removes it on normal exit,
+on a failure, and on SIGINT / SIGTERM / SIGHUP.
 
 The in-suite end-to-end run (`tests/sim/simRun.e2e.test.ts`, ~20 s) is skipped with
 `BASTRADE_SKIP_SIM_E2E=1 bun test` for a quick local loop.

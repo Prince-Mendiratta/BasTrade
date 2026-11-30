@@ -152,8 +152,11 @@ beforeEach(() => {
   db.close();
 });
 afterEach(() => {
-  while (abandoned.length) abandoned.pop()!.close(false);
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    while (abandoned.length) abandoned.pop()!.close(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); // even when a close throws
+  }
 });
 
 const entries = () => api.orders.filter((o) => o.ordertype === "MARKET");
