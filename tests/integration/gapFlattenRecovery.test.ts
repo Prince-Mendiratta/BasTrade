@@ -227,8 +227,12 @@ describe("round 3 HIGH (a) — the supervisor alone sees a terminal flatten in i
     const f = fOrders(id)[0]!;
     expect(f.status).toBe("open");
     f.status = "rejected"; // the exchange rejects it later; no push
-    core.clock.t = at(11);
-    await reconcile({ broker: core.angel, db: core.db, now: () => new Date(core.clock.t), orderManager: core.mgr, supervisor: { ordertagEchoVerified: true, alert: (a) => alerts.push(a), inTradingWindow: (n) => CAL.inMarketHours(n) } });
+    // Supervisor only (no watchdog). R1 defers a row changed within its 30 s grace (the escalation
+    // touched it at 10:05:06), so it acts from 10:05:41 on.
+    for (const sec of [11, 21, 31, 41]) {
+      core.clock.t = at(sec);
+      await reconcile({ broker: core.angel, db: core.db, now: () => new Date(core.clock.t), orderManager: core.mgr, supervisor: { ordertagEchoVerified: true, alert: (a) => alerts.push(a), inTradingWindow: (n) => CAL.inMarketHours(n) } });
+    }
     expect(roles(id)).toContain("S");
   });
 });

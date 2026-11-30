@@ -3068,15 +3068,28 @@ export class OrderManager {
    */
   private gapFlattenInFlight(positionId: number, book?: ReadonlyMap<OrderId, BrokerOrder>): boolean {
     if (exitWatchRepo.gap(this.db, positionId).state !== "flattening") return false;
+    let inFlight = false;
     for (const i of ordersRepo.listForPosition(this.db, positionId)) {
       if (i.role !== "F" || i.filledQty >= i.qty) continue;
-      if (i.state === "intent" || i.state === "unknown") return true;
+      if (i.state === "intent" || i.state === "unknown") {
+        inFlight = true;
+        continue;
+      }
       if (i.state !== "placed") continue;
       const o = book && i.brokerOrderId ? book.get(i.brokerOrderId) : undefined;
-      if (o && o.status !== "open") continue;
-      return true;
+      if (o && o.status !== "open") {
+        // Settled from the book, as the square-off's settle does: record what it filled and mark it
+        // done, so the exit-capacity guard lets the caller (the supervisor) re-arm the stop at once.
+        const filled = o.status === "complete" ? (o.filledQty ?? i.qty) : (o.filledQty ?? 0);
+        if (filled > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, filled, o.avgPrice ?? null, this.now());
+        if (filled < i.qty) {
+          ordersRepo.markDone(this.db, i.id, this.now(), `gap flatten ${o.status} (book)`);
+          continue;
+        }
+      }
+      inFlight = true;
     }
-    return false;
+    return inFlight;
   }
 
   /**
