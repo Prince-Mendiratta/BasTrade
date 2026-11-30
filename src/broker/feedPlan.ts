@@ -91,7 +91,9 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
   for (const e of input.equities) add({ symbol: e.symbol, token: e.token, exchangeType: 1 });
 
   for (const f of input.futures) {
-    const resolveFuture = input.resolver.resolveFuture;
+    // Bound to its resolver: production's DeferredResolver is a class whose methods use `this`.
+    const r = input.resolver;
+    const resolveFuture = r.resolveFuture ? (u: string, d: string, n: number, o: ResolveFutureOptions) => r.resolveFuture!(u, d, n, o) : undefined;
     if (!resolveFuture) {
       problems.push(`${f.symbol}: the instrument master has no futures lookup`);
       continue;
