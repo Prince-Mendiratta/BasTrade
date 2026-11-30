@@ -191,6 +191,8 @@ export interface CoreProtection {
   reason: string;
   stopReprices: number;
   gapFlattens: number;
+  /** Since when (ISO): no stop (naked_since) / the gap watch. null or absent = unknown / n.a. */
+  since?: string | null;
 }
 
 export interface CoreClosedPosition {

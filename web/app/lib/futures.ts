@@ -22,8 +22,11 @@ export interface HintInput {
   targetPoints: number;
   /** Angel's margin for one lot (the core's cache), when known. */
   marginPerLot: number | null;
-  /** The estimate % used when Angel has not quoted (null = the core has it disabled). */
-  fallbackPct: number | null;
+  /**
+   * The estimate % used when Angel has not quoted. null = the core has the estimate DISABLED: no
+   * figure, futures skip until Angel's arrives. undefined (an older core) = the 15% default.
+   */
+  fallbackPct: number | null | undefined;
 }
 
 export interface FuturesHints {
@@ -56,7 +59,7 @@ export function futuresHints(i: HintInput): FuturesHints | null {
   let marginPerLot: number | null = null;
   let marginIsEstimate = false;
   if (i.marginPerLot !== null && i.marginPerLot > 0) marginPerLot = i.marginPerLot;
-  else {
+  else if (i.fallbackPct !== null) {
     const pct = i.fallbackPct ?? DEFAULT_MARGIN_ESTIMATE_PCT;
     marginPerLot = r2((notionalPerLot * pct) / 100);
     marginIsEstimate = true;
@@ -246,8 +249,8 @@ export const PROTECTION_LABELS: Readonly<Record<ProtectionState, { label: string
   entry_working: { label: "Entry working", help: "The entry order has not filled yet; the stop is placed once it fills.", tone: "info" },
   gap_repricing: { label: "Gap: re-pricing stop", help: "The price jumped past the stop without a fill; the stop's limit is being moved.", tone: "warn" },
   exit_in_flight: { label: "Exit in flight", help: "An exit order is working to close this position.", tone: "warn" },
-  unprotected: { label: "No stop working", help: "No working stop right now; the system is putting it back or will close the position.", tone: "urgent" },
-  act_by_hand: { label: "Act by hand", help: "The system has stopped trying. Close it in the Angel app (or place your own stop), then tell Prince.", tone: "urgent" },
+  unprotected: { label: "No stop working", help: "No working stop right now; the system is putting it back, or closes the position if it cannot.", tone: "urgent" },
+  act_by_hand: { label: "Act by hand", help: "The system has stopped trying.", tone: "urgent" },
 };
 
 /** Why an act-by-hand / exit badge is showing (the core's machine reason → words). */
@@ -269,4 +272,29 @@ export function lockoutLabel(key: string): { name: string; isFutures: boolean; d
     return { name: `${u} futures`, isFutures: true, detail: `Every ${u} futures symbol is locked until tomorrow.` };
   }
   return { name: key, isFutures: false, detail: "Locked until tomorrow." };
+}
+
+/** A stop being put back is normal for a few seconds; past this it needs the trader's eyes. */
+export const UNPROTECTED_URGENT_AFTER_MS = 30_000;
+
+/** How long a row has been without a working stop (ms), or null when unknown / not unprotected. */
+export function unprotectedForMs(p: { state: string; since?: string | null }, nowMs: number): number | null {
+  if (p.state !== "unprotected" || !p.since) return null;
+  const t = Date.parse(p.since);
+  return Number.isFinite(t) ? Math.max(0, nowMs - t) : null;
+}
+
+/** Urgent = act by hand, or no stop for longer than UNPROTECTED_URGENT_AFTER_MS. */
+export function protectionIsUrgent(p: { state: string; since?: string | null }, nowMs: number): boolean {
+  if (p.state === "act_by_hand") return true;
+  const ms = unprotectedForMs(p, nowMs);
+  return ms !== null && ms > UNPROTECTED_URGENT_AFTER_MS;
+}
+
+/** What to do about an urgent row, by lane: a PAPER row never sends the trader to the Angel app. */
+export function urgentAction(state: string, mode: "paper" | "live" | null): string {
+  if (mode === "paper") return "Paper trade: no real money at risk. Tell Prince.";
+  return state === "act_by_hand"
+    ? "Close it in the Angel app (or place your own stop), then tell Prince."
+    : "Check it in the Angel app; if it stays without a stop, close it there and tell Prince.";
 }

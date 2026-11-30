@@ -106,12 +106,14 @@ type Errors = Partial<Record<keyof FormState, string>>;
 
 const SPOT_UNDERLYINGS = new Set(["NIFTY", "BANKNIFTY"]);
 
-export function validate(form: FormState, creating: boolean): Errors {
+export function validate(form: FormState, creating: boolean, existing: readonly string[] = []): Errors {
   const errors: Errors = {};
   if (creating) {
     const name = form.symbol.trim();
+    const taken = existing.find((s) => s.toUpperCase() === name.toUpperCase());
     if (name.length === 0) errors.symbol = "Enter the symbol exactly as your TradingView alert sends it.";
     else if (name.length > 32 || /\s/.test(name)) errors.symbol = "One word, up to 32 characters (e.g. RELIANCE or NIFTY1!).";
+    else if (taken) errors.symbol = `${taken} already exists. Use Edit.`;
   }
   for (const key of ["bandLowerPct", "bandUpperPct"] as const) {
     const v = Number(form[key]);
@@ -228,10 +230,13 @@ export function SymbolEditDialog({
   error,
   onSubmit,
   onOpenChange,
+  existingSymbols = [],
 }: {
   open: boolean;
   /** null = add a new symbol. */
   symbol: CoreSymbol | null;
+  /** Names already configured: Add refuses them ("… already exists. Use Edit."). */
+  existingSymbols?: readonly string[];
   pending: boolean;
   error: string | null;
   onSubmit: (cfg: SymbolConfigInput) => void;
@@ -257,7 +262,7 @@ export function SymbolEditDialog({
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const found = validate(form, creating);
+    const found = validate(form, creating, existingSymbols);
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     onSubmit(toConfig(form, symbol?.enabled ?? true));

@@ -75,6 +75,12 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   order_stream_down: L("Order updates down", "The order-update connection is down; the alert waits."),
   tag_sequence_unverified: L("Starting up", "The system is checking today's order tags before live orders; the alert waits."),
   entry_auth_requeued: L("Retrying after login", "Angel refused the order for the login token; it is retried once after re-login."),
+  // The alert inbox's outcomes (alert_inbox.reason; src/execution/alertWorker.ts).
+  placed: L("Order placed", "The alert was accepted and its entry order was sent."),
+  entry_failed: L("Entry failed", "The entry order was sent but failed at the broker, so no position opened.", "Check Angel's order book for the reason (margin, price band, RMS).", "warn"),
+  place_failed: L("Entry not sent", "The entry order could not be placed, so no position opened.", "Check Home → System health; " + TELL_DEV.toLowerCase(), "warn"),
+  reservation_missing: L("Entry not reserved", "The capital reservation for this entry was missing, so nothing was sent.", TELL_DEV, "warn"),
+  entry_unresolved: L("Entry status unknown", "Whether the entry order reached Angel is not known yet; the system keeps checking.", "Check Angel's order book if it does not clear in a few minutes.", "warn"),
   // Webhook rejects (no decision).
   invalid_json: L("Unreadable alert", "The alert message was not valid JSON.", "Check the TradingView alert message.", "warn"),
   invalid_strategy_id: L("Bad strategy id", "The alert's strategy id had characters that are not allowed.", "Check the TradingView alert message.", "warn"),

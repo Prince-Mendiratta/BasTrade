@@ -15,7 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { SideBadge } from "@/components/side-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { ProtectionBadge } from "@/components/positions/protection-badge";
-import { lockoutLabel, PROTECTION_LABELS } from "@/lib/futures";
+import { lockoutLabel, PROTECTION_LABELS, PROTECTION_REASONS, protectionIsUrgent, urgentAction } from "@/lib/futures";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Table,
@@ -143,6 +143,7 @@ export function PositionsView({
   closed,
   lockouts = [],
   futMargin = null,
+  nowMs = Date.now(),
 }: {
   active: CoreActivePosition[];
   closed: CoreClosedPosition[];
@@ -150,8 +151,12 @@ export function PositionsView({
   lockouts?: string[];
   /** Futures margin held per lane and today's budget (null = no futures data from the core). */
   futMargin?: { used: { paper: number; live: number }; budget: number | null } | null;
+  /** The clock for "no stop for more than ~30 s" (tests pin it). */
+  nowMs?: number;
 }) {
-  const needsYou = active.filter((p) => p.protection?.state === "act_by_hand" || p.protection?.state === "unprotected");
+  // Urgent: act by hand, or no stop for > ~30 s. A stop being put back right now is a softer note.
+  const needsYou = active.filter((p) => p.protection !== null && protectionIsUrgent(p.protection, nowMs));
+  const rearming = active.filter((p) => p.protection?.state === "unprotected" && !protectionIsUrgent(p.protection, nowMs));
   const hasFut = active.some((p) => p.kind === "FUT");
   return (
     <div className="flex flex-col gap-6">
@@ -166,11 +171,23 @@ export function PositionsView({
               {needsYou.map((p) => (
                 <li key={p.id ?? p.symbol}>
                   <span className="font-semibold">{p.symbol}</span>
-                  {p.contract ? ` (${p.contract})` : ""}: {PROTECTION_LABELS[p.protection!.state].label}.{" "}
-                  {PROTECTION_LABELS[p.protection!.state].help}
+                  {p.contract ? ` (${p.contract})` : ""}
+                  {p.mode ? ` · ${p.mode === "live" ? "LIVE" : "paper"}` : ""}: {PROTECTION_LABELS[p.protection!.state].label}.{" "}
+                  {PROTECTION_REASONS[p.protection!.reason] ?? PROTECTION_LABELS[p.protection!.state].help}{" "}
+                  <span className="font-medium">{urgentAction(p.protection!.state, p.mode)}</span>
                 </li>
               ))}
             </ul>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {rearming.length > 0 ? (
+        <Alert role="status" className="border-warning/50 bg-warning/10">
+          <AlertTitle>Putting a stop back</AlertTitle>
+          <AlertDescription>
+            {rearming.map((p) => p.symbol).join(", ")}: no working stop for a moment; the system is placing it again. This
+            turns red if it lasts more than 30 seconds.
           </AlertDescription>
         </Alert>
       ) : null}
@@ -243,12 +260,11 @@ export function PositionsView({
               <Table aria-label="Open positions">
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Symbol</TableHead>
+                    <TableHead className="sticky left-0 z-10 bg-card">Symbol</TableHead>
                     <TableHead>Side</TableHead>
                     <TableHead className="text-right">Size</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
-                    <TableHead className="text-right">Stop</TableHead>
-                    <TableHead className="text-right">Target</TableHead>
+                    <TableHead className="text-right">Stop / Target</TableHead>
                     <TableHead className="text-right">Now</TableHead>
                     <TableHead className="text-right">P&amp;L</TableHead>
                     <TableHead>Protection</TableHead>
@@ -261,7 +277,7 @@ export function PositionsView({
                     const pending = p.status === "pending";
                     return (
                       <TableRow key={p.id ?? `${p.symbol}-${i}`}>
-                        <TableCell>
+                        <TableCell className="sticky left-0 z-10 bg-card">
                           <SymbolCell p={p} />
                         </TableCell>
                         <TableCell>
@@ -273,8 +289,18 @@ export function PositionsView({
                         <TableCell className="text-right tabular-nums">
                           {pending ? <span className="text-muted-foreground">≈ {formatInr(p.entryPrice)}</span> : formatInr(p.entryPrice)}
                         </TableCell>
-                        <TableCell className="text-right tabular-nums">{pending ? "—" : formatInr(p.slPrice)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{pending ? "—" : formatInr(p.targetPrice)}</TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {pending ? (
+                            "—"
+                          ) : (
+                            <span className="flex flex-col items-end">
+                              <span title="Stop-loss">{formatInr(p.slPrice)}</span>
+                              <span className="text-xs text-muted-foreground" title="Target">
+                                {formatInr(p.targetPrice)}
+                              </span>
+                            </span>
+                          )}
+                        </TableCell>
                         <TableCell className="text-right tabular-nums">{formatInr(p.ltp)}</TableCell>
                         <TableCell className="text-right">
                           {p.pnlRupees !== null ? (
@@ -289,12 +315,12 @@ export function PositionsView({
                           )}
                         </TableCell>
                         <TableCell>
-                          <ProtectionBadge protection={p.protection} id={`prot-${p.id ?? i}`} />
+                          <ProtectionBadge protection={p.protection} id={`prot-${p.id ?? i}`} nowMs={nowMs} />
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {p.kind === "FUT" ? formatInr(p.capitalCharge) : <span className="text-muted-foreground">—</span>}
                         </TableCell>
-                        <TableCell className="text-muted-foreground tabular-nums">{formatTs(p.openedAt)}</TableCell>
+                        <TableCell className="whitespace-normal text-xs text-muted-foreground tabular-nums">{formatTs(p.openedAt)}</TableCell>
                       </TableRow>
                     );
                   })}
@@ -324,7 +350,7 @@ export function PositionsView({
               <Table aria-label="Closed trades">
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Symbol</TableHead>
+                    <TableHead className="sticky left-0 z-10 bg-card">Symbol</TableHead>
                     <TableHead>Side</TableHead>
                     <TableHead className="text-right">Size</TableHead>
                     <TableHead className="text-right">Entry</TableHead>
@@ -336,7 +362,7 @@ export function PositionsView({
                 <TableBody>
                   {closed.map((p) => (
                     <TableRow key={p.id}>
-                      <TableCell>
+                      <TableCell className="sticky left-0 z-10 bg-card">
                         <SymbolCell p={p} />
                       </TableCell>
                       <TableCell>

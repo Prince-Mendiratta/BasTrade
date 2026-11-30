@@ -6,7 +6,7 @@
 import { ShieldAlert, ShieldCheck, Hourglass, Loader, Hand } from "lucide-react";
 import type { CoreProtection } from "@/server/core-data";
 import { Badge } from "@/components/ui/badge";
-import { PROTECTION_LABELS, PROTECTION_REASONS } from "@/lib/futures";
+import { PROTECTION_LABELS, PROTECTION_REASONS, protectionIsUrgent } from "@/lib/futures";
 import { cn } from "@/lib/utils";
 
 const ICONS = {
@@ -18,9 +18,14 @@ const ICONS = {
   act_by_hand: Hand,
 } as const;
 
-export function ProtectionBadge({ protection, id }: { protection: CoreProtection | null; id?: string }) {
+export function ProtectionBadge({ protection, id, nowMs = Date.now() }: { protection: CoreProtection | null; id?: string; nowMs?: number }) {
   if (!protection) return <span className="text-muted-foreground">—</span>;
-  const info = PROTECTION_LABELS[protection.state];
+  const base = PROTECTION_LABELS[protection.state];
+  // A stop being put back is normal for a moment: amber until it lasts past ~30 s.
+  const info =
+    protection.state === "unprotected" && !protectionIsUrgent(protection, nowMs)
+      ? { ...base, label: "Putting the stop back", tone: "warn" as const }
+      : base;
   const Icon = ICONS[protection.state];
   const why = PROTECTION_REASONS[protection.reason];
   const detail =

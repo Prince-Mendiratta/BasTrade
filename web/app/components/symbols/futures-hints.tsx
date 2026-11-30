@@ -124,15 +124,15 @@ export function FuturesHints(p: FuturesHintsProps) {
       {hints ? (
         <dl className="divide-y divide-border/60">
           <Row label="Contract value" value={formatInr(hints.notional)} sub={`${formatInr(hints.notionalPerLot)} per lot`} />
-          <Row
-            label={hints.marginIsEstimate ? "Margin (estimate)" : "Margin needed"}
-            value={hints.margin !== null ? `${hints.marginIsEstimate ? "≈ " : ""}${formatInr(hints.margin)}` : "—"}
-            sub={
-              hints.marginPerLot !== null
-                ? `${hints.marginIsEstimate ? "≈ " : ""}${formatInr(hints.marginPerLot)} per lot`
-                : undefined
-            }
-          />
+          {hints.margin !== null ? (
+            <Row
+              label={hints.marginIsEstimate ? "Margin (estimate)" : "Margin needed"}
+              value={`${hints.marginIsEstimate ? "≈ " : ""}${formatInr(hints.margin)}`}
+              sub={hints.marginPerLot !== null ? `${hints.marginIsEstimate ? "≈ " : ""}${formatInr(hints.marginPerLot)} per lot` : undefined}
+            />
+          ) : (
+            <Row label="Margin" value="No figure yet" sub="Futures skip until Angel's figure arrives." />
+          )}
           <Row
             label="If the stop-loss is hit"
             value={`− ${formatInr(hints.stop)}`}
@@ -154,7 +154,9 @@ export function FuturesHints(p: FuturesHintsProps) {
         <span>
           {q.margin && q.margin.source === "angel"
             ? `Margin from Angel, updated ${ageText(q.margin.asOf)}.`
-            : `Estimate: ${q.fallbackPct ?? DEFAULT_MARGIN_ESTIMATE_PCT}% of the contract value. Angel's own figure shows once the symbol is enabled and logged in. Live trades always use Angel's figure.`}{" "}
+            : q.fallbackPct === null
+              ? "No margin figure from Angel yet: futures trades skip until it arrives (it is fetched once the symbol is enabled and logged in)."
+              : `Estimate: ${q.fallbackPct ?? DEFAULT_MARGIN_ESTIMATE_PCT}% of the contract value. Angel's own figure shows once the symbol is enabled and logged in. Live trades always use Angel's figure.`}{" "}
           Before costs (about ₹1,000 per lot for a round trip).
         </span>
       </p>

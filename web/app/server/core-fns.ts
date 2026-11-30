@@ -250,7 +250,9 @@ export const saveSymbol = createServerFn({ method: "POST" })
       const v = o[key];
       if (!isFiniteNumber(v) || v < 0) throw new Error(`${key} must be a number >= 0`);
     }
+    if (o.create !== undefined && typeof o.create !== "boolean") throw new Error("create must be a boolean");
     const base: SymbolConfigInput = {
+      ...(o.create === true ? { create: true } : {}),
       symbol: o.symbol.trim(),
       enabled: o.enabled === undefined ? true : Boolean(o.enabled),
       product: o.product,

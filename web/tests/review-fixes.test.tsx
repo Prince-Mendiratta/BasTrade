@@ -202,7 +202,7 @@ describe("L1 — product choice in the edit dialog", () => {
     useSymbols.mockReturnValue({ data: [sym({})], isError: false });
     saveMutate.mockImplementation((_cfg, opts) =>
       opts?.onError?.(
-        new CoreClientError("x", 400, {
+        new CoreClientError("allowShort requires product MIS (shorts are intraday only)", 400, {
           ok: false,
           error: "allowShort requires product MIS (shorts are intraday only)",
         }),

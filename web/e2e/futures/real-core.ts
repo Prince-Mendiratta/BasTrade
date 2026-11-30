@@ -8,7 +8,7 @@
 // FUT symbol, two open paper NIFTY/BANKNIFTY positions (stop working / act by hand), a BANKNIFTY
 // futures lockout, today's Angel session (so the margin cache prices NIFTY from the mock).
 
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { wireApp } from "../../../src/bootstrap.ts";
@@ -28,11 +28,32 @@ if (process.env.BASTRADE_INSTANCE !== "test") {
   process.exit(1);
 }
 
-// Sweep earlier runs' temp DBs (only ours: the bastrade-f6-e2e- prefix in the OS temp dir).
+// Temp dirs are TAGGED: an owner file names this launcher and its pid. A sweep removes only dirs that
+// carry that tag AND whose launcher is gone (a crashed run) — never anything else in the temp dir.
+const PREFIX = "bastrade-f6-e2e-";
+const OWNER = "f6-real-core.owner.json";
+const TOOL = "bastrade-web-e2e-futures-real-core";
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 for (const name of readdirSync(tmpdir())) {
-  if (name.startsWith("bastrade-f6-e2e-")) rmSync(join(tmpdir(), name), { recursive: true, force: true });
+  if (!name.startsWith(PREFIX)) continue;
+  const owner = join(tmpdir(), name, OWNER);
+  if (!existsSync(owner)) continue;
+  try {
+    const o = JSON.parse(readFileSync(owner, "utf8")) as { tool?: string; pid?: number };
+    if (o.tool === TOOL && typeof o.pid === "number" && !alive(o.pid)) rmSync(join(tmpdir(), name), { recursive: true, force: true });
+  } catch {
+    /* not ours / unreadable: leave it */
+  }
 }
-const dir = mkdtempSync(join(tmpdir(), "bastrade-f6-e2e-"));
+const dir = mkdtempSync(join(tmpdir(), PREFIX));
+writeFileSync(join(dir, OWNER), JSON.stringify({ tool: TOOL, pid: process.pid, startedAt: new Date().toISOString() }));
 const dbPath = join(dir, "core.db");
 if (!resolve(dbPath).startsWith(resolve(tmpdir())) || dbPath.includes("BasTrade/data")) {
   console.error(`real-core: refusing DB path ${dbPath}`);

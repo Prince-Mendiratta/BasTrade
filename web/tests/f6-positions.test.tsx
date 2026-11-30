@@ -55,8 +55,8 @@ describe("futures positions", () => {
     render(<PositionsView active={[{ ...FUT, protection: { state: "act_by_hand", reason: "stop_gap_flatten_exhausted", stopReprices: 3, gapFlattens: 3 } }]} closed={[]} />);
     const alert = screen.getByRole("alert");
     expect(within(alert).getByText("1 position needs you")).toBeInTheDocument();
-    expect(alert).toHaveTextContent(/NIFTY1! \(NIFTY29DEC26FUT\): Act by hand/);
-    expect(screen.getByText(/Every exit after the price jumped past the stop failed/)).toBeInTheDocument();
+    expect(alert).toHaveTextContent(/NIFTY1! \(NIFTY29DEC26FUT\) · paper: Act by hand/);
+    expect(screen.getAllByText(/Every exit after the price jumped past the stop failed/).length).toBeGreaterThan(0);
   });
 
   it("a closed FUT row shows lots and points", () => {

@@ -35,6 +35,26 @@ test.describe.serial("futures", () => {
     await shot(page, "f6-positions");
   });
 
+  test("a core refusal crosses the server-function boundary in plain words; Add never overwrites", async ({ page }) => {
+    await page.goto("/symbols");
+    // NIFTY1! has an open position: the core answers 409 { reason: "open_position" }.
+    const row = page.getByRole("table", { name: "Symbol universe" }).getByRole("row", { name: /NIFTY1!/ });
+    await row.getByRole("button", { name: "Promote to Live" }).click();
+    const modal = page.getByRole("alertdialog");
+    await modal.getByRole("button", { name: "Promote to Live" }).click();
+    await expect(modal.getByText("Open position exists — close it first.")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // Add refuses a name that already exists (the core would 409 too: create: true).
+    await page.getByRole("button", { name: "Add symbol" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("radio", { name: "Index future" }).click();
+    await dialog.getByLabel("TradingView symbol").fill("NIFTY1!");
+    await dialog.getByRole("button", { name: "Add symbol" }).click();
+    await expect(dialog.getByText("NIFTY1! already exists. Use Edit.")).toBeVisible();
+    await page.keyboard.press("Escape");
+  });
+
   test("create a FUT symbol: the band reference is required and the ₹ hints follow the lots", async ({ page }) => {
     await page.goto("/symbols");
     await page.getByRole("button", { name: "Add symbol" }).click();

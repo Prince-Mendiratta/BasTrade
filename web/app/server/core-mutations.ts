@@ -42,6 +42,16 @@ export interface SymbolConfigInput {
   slPoints?: number;
   targetPoints?: number;
   rollDaysBeforeExpiry?: number;
+  /** F6 review — the dashboard's Add: the core refuses (409 symbol_exists) to overwrite a symbol. */
+  create?: boolean;
+}
+
+/** What the core says it did (an older core answers only { ok, symbol }). */
+export interface SymbolSaveResult {
+  ok: boolean;
+  symbol: string;
+  created?: boolean;
+  mode?: "paper" | "live";
 }
 
 const FUT_SYMBOL_KEYS = ["kind", "underlying", "lots", "bandRef", "exitMode", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const;
@@ -63,7 +73,7 @@ export async function setSymbolEnabled(
 export async function saveSymbolConfig(
   client: CoreClient,
   cfg: SymbolConfigInput,
-): Promise<{ ok: boolean; symbol: string }> {
+): Promise<SymbolSaveResult> {
   const body: Record<string, unknown> = {
     symbol: cfg.symbol,
     enabled: cfg.enabled,
@@ -77,6 +87,7 @@ export async function saveSymbolConfig(
   if (cfg.kind === "FUT") {
     for (const k of FUT_SYMBOL_KEYS) if (cfg[k] !== undefined) body[k] = cfg[k];
   }
+  if (cfg.create === true) body.create = true;
   return client.post("/api/symbols", body);
 }
 
