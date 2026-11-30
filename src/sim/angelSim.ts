@@ -486,7 +486,7 @@ export class AngelSim extends MockSmartApi {
           this.orderFeed.halfOpen(f.ms ?? 30_000);
           break;
         case "cancel_latency":
-          this.cancelLatency(f.symbol ? (o) => o.symbolname === f.symbol : () => true, f.ms ?? 5_000);
+          this.cancelLatency(f.symbol ? (o) => this.simSymbol(o) === f.symbol : () => true, f.ms ?? 5_000);
           break;
         case "ltp_heal":
           this.ltpFeed.heal();
@@ -560,11 +560,19 @@ export class AngelSim extends MockSmartApi {
     }
   }
 
+  /**
+   * F4 — the sim's price key of an order: equity by its bare symbol (as before); an NFO contract by
+   * its TRADINGSYMBOL (Angel's symbolname for NFO is the underlying, shared by every expiry).
+   */
+  private simSymbol(o: MockOrder): string {
+    return o.exchange === "NFO" ? o.tradingsymbol : o.symbolname;
+  }
+
   private arrive(o: MockOrder): void {
     if (o.status !== "open") return;
     const m = this.meta.get(o.orderid);
     if (m) m.arrived = true;
-    const symbol = o.symbolname;
+    const symbol = this.simSymbol(o);
     const px = this.ltp(symbol);
     const reason = this.engine.validate(this.view(o), px);
     if (reason) {
@@ -599,9 +607,9 @@ export class AngelSim extends MockSmartApi {
 
   private matchOne(o: MockOrder, arrival: boolean, price?: number, at?: number): void {
     if (o.status !== "open") return;
-    const px = price ?? this.ltp(o.symbolname);
+    const px = price ?? this.ltp(this.simSymbol(o));
     if (px === null) return;
-    const tick = this.symbolInfo.get(o.symbolname)?.tick ?? 0.05;
+    const tick = this.symbolInfo.get(this.simSymbol(o))?.tick ?? 0.05;
     const m = this.meta.get(o.orderid);
     const acts = this.engine.step(this.view(o), px, tick, at ?? this.opts.clock.now(), arrival);
     for (const a of acts) {
@@ -649,7 +657,7 @@ export class AngelSim extends MockSmartApi {
         }
         continue;
       }
-      const working = this.orders.filter((o) => o.status === "open" && o.symbolname === symbol);
+      const working = this.orders.filter((o) => o.status === "open" && this.simSymbol(o) === symbol);
       for (const pt of pts) {
         this.ltpNow.set(symbol, pt.price);
         for (const o of working) if (o.status === "open" && this.meta.get(o.orderid)?.arrived === true) this.matchOne(o, false, pt.price, pt.t);

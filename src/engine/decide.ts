@@ -45,6 +45,7 @@ import {
   snapshotOf,
   strictHhmm,
   underlyingOf,
+  lockoutKeyFor,
 } from "./futures.ts";
 import { futuresRiskGate } from "./futuresRisk.ts";
 
@@ -150,7 +151,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   const underlying = underlyingOf(symbolConfig);
   if (
     day.stoppedOutToday.includes(symbolConfig.symbol) ||
-    (isFut && day.stoppedOutToday.includes(underlying))
+    (isFut && day.stoppedOutToday.includes(lockoutKeyFor(underlying)))
   ) {
     return { type: "SKIP", reason: "stopped_out_today" };
   }

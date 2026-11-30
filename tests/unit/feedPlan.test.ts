@@ -80,3 +80,14 @@ describe("F3 feed plan", () => {
     expect(p.subscriptions.map((s) => s.symbol)).toEqual(["NFO:67118"]);
   });
 });
+
+describe("F4 — the feed plan with production's resolver (a class: methods use `this`)", () => {
+  it("a DeferredResolver resolves FUT subscriptions too (no detached method call)", async () => {
+    const { DeferredResolver } = await import("../../src/broker/deferredResolver.ts");
+    const d = new DeferredResolver();
+    d.set(nfoResolver());
+    const p = planFeedSubscriptions({ equities: [], futures: [{ symbol: "NIFTY1!", underlying: "NIFTY", bandRef: "chart_contract" }], held: [], today, resolver: d });
+    expect(p.problems).toEqual([]);
+    expect(p.subscriptions.map((s) => s.symbol)).toEqual(["NFO:58875", "NFO:54749"]);
+  });
+});

@@ -122,6 +122,40 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "stop_gap_state", def: "TEXT" },
   { table: "positions", column: "stop_gap_flattens", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "positions", column: "stop_gap_flatten_intent", def: "INTEGER" },
+  // Wave 2 F4 — futures config (symbols, settings, the day's margin budget) and the pending row's
+  // risk / entry estimate / exit spec. All nullable: NULL = equity / not configured.
+  { table: "symbols", column: "kind", def: "TEXT" },
+  { table: "symbols", column: "underlying", def: "TEXT" },
+  { table: "symbols", column: "lots", def: "INTEGER" },
+  { table: "symbols", column: "exit_mode", def: "TEXT" },
+  { table: "symbols", column: "sl_points", def: "REAL" },
+  { table: "symbols", column: "target_points", def: "REAL" },
+  { table: "symbols", column: "band_ref", def: "TEXT" },
+  { table: "symbols", column: "roll_days_before_expiry", def: "INTEGER" },
+  { table: "settings", column: "fut_leverage_cap", def: "REAL" },
+  { table: "settings", column: "fut_max_risk_per_trade", def: "REAL" },
+  { table: "settings", column: "fut_risk_budget_mode", def: "TEXT" },
+  { table: "settings", column: "fut_last_entry", def: "TEXT" },
+  { table: "settings", column: "fut_expiry_cutoff", def: "TEXT" },
+  { table: "settings", column: "fut_carry_margin_buffer_pct", def: "REAL" },
+  { table: "settings", column: "fut_overnight_gap_pct", def: "REAL" },
+  { table: "settings", column: "fut_margin_max_age_s", def: "REAL" },
+  { table: "settings", column: "fut_max_basis_pct", def: "REAL" },
+  { table: "settings", column: "fut_entry_limit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "fut_exit_limit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "fut_stop_limit_gap_pct", def: "REAL" },
+  { table: "settings", column: "xw_stop_gap_through_s", def: "REAL" },
+  { table: "settings", column: "xw_stop_reprice_attempts", def: "INTEGER" },
+  { table: "settings", column: "xw_stop_flatten_attempts", def: "INTEGER" },
+  { table: "settings", column: "xw_exit_reprice_after_s", def: "REAL" },
+  { table: "settings", column: "xw_exit_reprice_attempts", def: "INTEGER" },
+  { table: "settings", column: "xw_fut_entry_ttl_s", def: "REAL" },
+  { table: "day_state", column: "fut_margin_budget", def: "REAL" },
+  { table: "positions", column: "risk_at_stop", def: "REAL" },
+  { table: "positions", column: "entry_estimate", def: "REAL" },
+  { table: "positions", column: "exit_mode", def: "TEXT" },
+  { table: "positions", column: "sl_points", def: "REAL" },
+  { table: "positions", column: "target_points", def: "REAL" },
   { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
 ];
@@ -181,6 +215,21 @@ function migrate(db: Database): void {
     db.exec(
       "UPDATE positions SET capital_charge = qty * entry_price WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL",
     );
+  }
+  // F4 review low 3 — a futures UNDERLYING's lockout is keyed "FUT:<underlying>" now. A bare row a
+  // pre-fix FUT stop-out wrote is moved to the namespaced key (idempotent). A bare row that is ALSO a
+  // real symbol's own lockout (an equity / FUT config of that exact name stopped out) is kept.
+  if (["inst_kind", "inst_underlying", "exit_reason"].every((c) => posCols.has(c))) {
+    db.exec(`
+      INSERT OR IGNORE INTO day_lockout (date, symbol)
+        SELECT DISTINCT dl.date, 'FUT:' || dl.symbol FROM day_lockout dl
+         WHERE dl.symbol NOT LIKE 'FUT:%'
+           AND EXISTS (SELECT 1 FROM positions p WHERE p.inst_kind = 'FUT' AND p.inst_underlying = dl.symbol AND p.exit_reason = 'stop_loss')`);
+    db.exec(`
+      DELETE FROM day_lockout
+       WHERE symbol NOT LIKE 'FUT:%'
+         AND EXISTS (SELECT 1 FROM day_lockout d2 WHERE d2.date = day_lockout.date AND d2.symbol = 'FUT:' || day_lockout.symbol)
+         AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.symbol = day_lockout.symbol AND p.exit_reason = 'stop_loss')`);
   }
 }
 

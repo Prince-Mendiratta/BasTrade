@@ -36,19 +36,22 @@ import { startObservabilityMaintenance } from "./observability/maintenance.ts";
 import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContracts.ts";
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
-import { ScripMasterRefresher, countEquity } from "./broker/scripMasterRefresh.ts";
+import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
 
 const log = getLogger();
 const resolver = new DeferredResolver();
+/** Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX). */
+const TRADED_EXCHANGES = ["NSE", "NFO"] as const;
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];
 /** R3a — the boot master's row count (the refresh's plausibility baseline). */
 let bootScripRows = 0;
 let bootEquityRows = 0;
+let bootFutRows = 0;
 let scripRefresher: ScripMasterRefresher | null = null;
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
@@ -160,6 +163,7 @@ const drain = makeShutdown({
     wired.shutdownOrderUpdates();
     wired.shutdownLtpFeeds();
     wired.feedManager.stop();
+    wired.margins.stop();
   },
   stopServer: async () => {
     if (server) await server.stop(false);
@@ -203,10 +207,13 @@ await listenFirstBoot({
           await loadInstrumentResolver({
             url: config.angel.instrumentMasterUrl,
             cachePath: config.angel.instrumentMasterCachePath,
+            // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
+            exchanges: TRADED_EXCHANGES,
             onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
             onRows: (rows) => {
               bootScripRows = rows.length;
               bootEquityRows = countEquity(rows, ["NSE"]);
+              bootFutRows = countFutIdx(rows);
               if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
             },
           }),
@@ -223,6 +230,7 @@ await listenFirstBoot({
             scripRefresher = new ScripMasterRefresher({
               url: config.angel.instrumentMasterUrl,
               cachePath: config.angel.instrumentMasterCachePath,
+              exchanges: TRADED_EXCHANGES,
               refreshAt: config.r3a.scripRefreshAt,
               isTradingDay: wired.isTradingDay,
               // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.
@@ -234,6 +242,12 @@ await listenFirstBoot({
                   .all()
                   .map((r) => r.symbol),
               ],
+              // F4 review low 1 — every enabled FUT underlying must still resolve in a new master.
+              requiredFutures: () =>
+                symbolsRepo
+                  .listEnabled(wired.db)
+                  .filter((s) => s.kind === "FUT")
+                  .map((s) => ({ symbol: s.symbol, underlying: s.underlying ?? s.symbol, rollDays: s.rollDaysBeforeExpiry ?? 0 })),
               alert: (kind, payload) => p1(kind, payload),
               apply: (r, rows) => {
                 resolver.set(r);
@@ -241,6 +255,7 @@ await listenFirstBoot({
               },
             });
             scripRefresher.noteCounts(bootScripRows, bootEquityRows);
+            scripRefresher.noteFutures(bootFutRows);
             scripRefresher.start(60_000);
           },
         },
@@ -286,6 +301,7 @@ await listenFirstBoot({
           run: () => {
             wired.sessionManager.start(15_000);
             wired.feedManager.start();
+            wired.margins.start(); // F4 — the futures margin refresh (off the hot path; needs a session)
           },
         },
         {
@@ -293,7 +309,7 @@ await listenFirstBoot({
           run: () => {
             // R3a — only TODAY's session: an earlier day's row carries dead tokens (audit R09-B).
             if (!wired.sessionManager.isValidToday()) return;
-            const subs = feedSubscriptions(wired.db, resolver);
+            const subs = feedSubscriptions(wired.db, resolver, new Date(), { isTradingDay: wired.isTradingDay });
             if (subs.length > 0) {
               wired.connectLtpFeed(subs).catch((e) => log.warn("boot_ltp_feed_failed", { message: safeMsg(e) }));
             }

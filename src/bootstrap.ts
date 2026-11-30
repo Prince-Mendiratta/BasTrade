@@ -14,7 +14,7 @@ import { Database } from "bun:sqlite";
 import type { App, AppDeps } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
-import { settingsRepo, symbolsRepo } from "./store/repositories.ts";
+import { futuresSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
 import { AngelBroker } from "./broker/angel.ts";
@@ -45,9 +45,18 @@ import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
+import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
+import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
+import { snapshotOf } from "./broker/instruments.ts";
+import type { ContractSnapshot } from "./engine/types.ts";
 import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 
 export interface WireConfig {
+  /**
+   * Wave 2 F4 — the PAPER-only futures margin fallback, % of one lot's notional, used while Angel's
+   * margin calculator has given no quote (THE TRADER'S DECISION; default 15). null disables it.
+   */
+  futMarginFallbackPct?: number | null;
   /** sqlite DB path. ":memory:" is allowed for tests. */
   dbPath: string;
   /**
@@ -204,6 +213,8 @@ export interface WiredApp {
   squareOff: SquareOffWatchdog;
   /** F3 review — the exit watchdog (stop gap-through, exit reprice, FUT entry TTL); run by supervisorTick. */
   exitWatchdog: ExitWatchdog;
+  /** Wave 2 F4 — the futures margin-per-lot cache (index.ts starts / stops its refresh timer). */
+  margins: MarginCache;
   squareOffOnce: () => Promise<SquareOffReport>;
   /**
    * R3b review H2 — ONE supervisor-loop tick: the supervisor pass, then the square-off — which runs
@@ -372,7 +383,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
     clientCode: cfg.angel.clientCode,
     session: () => sessionManager.current(),
     // R3a review M2 — enabled symbols ∪ every symbol still holding an open / pending position.
-    subscriptions: () => feedSubscriptions(db, cfg.resolver),
+    subscriptions: () => feedSubscriptions(db, cfg.resolver, now(), { isTradingDay }),
+    // F4 — /api/metrics feed health by enabled symbol (a FUT symbol by its active contract).
+    symbolLabels: () => enabledSymbolLabels(db, cfg.resolver, now(), isTradingDay),
     // WSOrderUpdates is a LIVE-only feed: drive the LIVE broker's emitOrderUpdate (its subscribers
     // include the RoutingBroker's fan-out).
     orderUpdateBroker: live,
@@ -418,18 +431,35 @@ export function wireApp(cfg: WireConfig): WiredApp {
       : {}),
   });
 
+  // Wave 2 F4 — the futures margin per lot, refreshed OFF the hot path (every 5 min, and on every new
+  // session) for every enabled FUT symbol's active contract; the alert worker reads it from memory.
+  // Only with a usable session (no dead-token calls). index.ts starts / stops its timer.
+  let sessionUsable: () => boolean = () => false;
+  const margins = new MarginCache({
+    source: new AngelMarginSource(rest),
+    now: () => now().getTime(),
+    contracts: () => futuresContractsToday(db, cfg.resolver, now(), isTradingDay),
+    alert: (code, payload) => alert(code, payload),
+    ready: () => sessionUsable(),
+    ...(cfg.futMarginFallbackPct !== undefined ? { fallbackPct: cfg.futMarginFallbackPct } : {}),
+  });
+
   // R3a — the SessionManager: today-only validity, single-flight re-mint, the optional auto-mint.
   // Every new session is hot-swapped into the feeds. It never confirms capital.
   const sessionManager: SessionManager = new SessionManager({
     db,
     now,
     login: () => generateSession(rest, cfg.angel.clientCode, cfg.angel.mpin, totp(cfg.angel.totpSecret)),
-    onSession: (session) => feedManager.applySession(session),
+    onSession: (session) => {
+      void margins.refresh(); // F4 — a new session: re-price the futures margin at once
+      return feedManager.applySession(session);
+    },
     alert,
     isTradingDay,
     ...(cfg.session ?? {}),
   });
   sessionManagerRef = sessionManager;
+  sessionUsable = () => sessionManager.isUsable();
 
   /**
    * R3a — a socket's handshake keeps being rejected. Verify the session with ONE authed REST read:
@@ -532,13 +562,15 @@ export function wireApp(cfg: WireConfig): WiredApp {
     tracer,
     // Wave 2 F1 — positions snapshot their contract; follow-ups are placed by its key.
     instruments: cfg.resolver,
+    // Wave 2 F4 — the worker's futures snapshot reads the margin per lot from this cache.
+    futures: { margins },
     ensureLiveEntriesReady,
     ordertagEcho: cfg.ordertagEcho ?? { required: config.liveRequiresOrdertagEcho, verified: config.ordertagEchoVerified },
     // Auto-connect the LTP feed on a successful /api/session. Best-effort and non-blocking —
     // the session route awaits the start of the attempt but the feed connect itself fires
     // and audits its own outcome (decision: ltp_feed_connected / ltp_feed_failed).
     connectLtpFeed,
-    enabledSubscriptions: () => feedSubscriptions(db, cfg.resolver),
+    enabledSubscriptions: () => feedSubscriptions(db, cfg.resolver, now(), { isTradingDay }),
     // Symmetry with G.1 — start the order-update push client on /api/session success too,
     // so a fresh-day workflow (server up → first login) brings BOTH feeds online without
     // a restart. Only wired when the poller fallback is NOT active.
@@ -560,6 +592,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     db,
     orderManager: coreApp.orderManager,
     now,
+    // F4 — the trader's stored watchdog settings (unset → the defaults), re-read every tick.
+    settings: () => exitWatchdogSettingsOf(futuresSettingsRepo.get(db)),
     liveReady: () => sessionManager.isUsable(),
     alert: (a) => {
       log.warn("exit_watchdog_alert", { level: a.level, code: a.code, ...a.payload });
@@ -666,6 +700,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
     squareOff,
     exitWatchdog,
+    margins,
     squareOffOnce: () => squareOff.tick(),
     shutdownLtpFeeds: () => feedManager.stopLtp(),
     sessionManager,
@@ -730,8 +765,11 @@ export function feedSubscriptions(
   db: Database,
   resolver: InstrumentResolver,
   now: Date = new Date(),
-  /** F4 hook (and tests): FUT symbol configs from elsewhere until the store persists `kind`. */
-  opts: { futures?: readonly FutFeedConfig[] } = {},
+  /**
+   * F4: extra FUT configs (tests); `isTradingDay` — F4 review low 2: THE trading-day predicate the
+   * worker uses, so the feed, the margin cache and the worker always pick the same contract.
+   */
+  opts: { futures?: readonly FutFeedConfig[]; isTradingDay?: (isoDate: string) => boolean } = {},
 ): readonly FeedSubscription[] {
   const equities = enabledSubscriptions(db, resolver);
   const stored = symbolsRepo
@@ -767,9 +805,50 @@ export function feedSubscriptions(
     held,
     today: istDateOf(now),
     resolver,
+    ...(opts.isTradingDay ? { resolveOptions: { isTradingDay: opts.isTradingDay } } : {}),
   });
   reportFeedProblems(db, plan.problems);
   return plan.subscriptions;
+}
+
+/**
+ * Wave 2 F4 — the contract each enabled FUT symbol trades today (resolveFuture with its roll days),
+ * deduplicated: what the margin cache keeps priced. Never throws (an unresolvable symbol is skipped).
+ */
+export function futuresContractsToday(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): ContractSnapshot[] {
+  const out = new Map<string, ContractSnapshot>();
+  if (!resolver.resolveFuture) return [];
+  for (const c of symbolsRepo.listEnabled(db)) {
+    if (c.kind !== "FUT") continue;
+    try {
+      const snap = snapshotOf(resolver.resolveFuture(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {}));
+      out.set(`${snap.exchange}:${snap.token}`, snap);
+    } catch {
+      /* not in the master today: the worker SKIPs contract_unresolved */
+    }
+  }
+  return [...out.values()];
+}
+
+/**
+ * F4 — each enabled symbol's feed label for the feed health (equity: itself; FUT: its active
+ * contract's "NFO:<token>", null when it has none today). The same predicate as the worker.
+ */
+export function enabledSymbolLabels(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): { symbol: string; label: string | null }[] {
+  const out: { symbol: string; label: string | null }[] = [];
+  for (const c of symbolsRepo.listEnabled(db)) {
+    if (c.kind !== "FUT") {
+      out.push({ symbol: c.symbol, label: c.symbol });
+      continue;
+    }
+    try {
+      const k = resolver.resolveFuture!(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {});
+      out.push({ symbol: c.symbol, label: `${k.exchange}:${k.symboltoken}` });
+    } catch {
+      out.push({ symbol: c.symbol, label: null });
+    }
+  }
+  return out;
 }
 
 /** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */

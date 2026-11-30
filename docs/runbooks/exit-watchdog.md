@@ -19,3 +19,17 @@ exit reprice after 5 s × 3, futures entry TTL 30 s).
 Unverified on Angel (F0 canary, `docs/runbooks/live-canary.md` §4 item 6): whether a MODIFY of an
 already-triggered SL-L is accepted (if not, each reprice logs `stop_reprice_failed` and the watchdog
 escalates sooner), and whether a CANCEL is accepted inside 15:15–15:20.
+
+## Futures: the margin and risk figures stay at what was reserved
+
+When a futures entry is accepted, BasTrade **reserves** two figures for the position: the exchange
+margin (`capital_charge`, lots × margin per lot) and the ₹ loss if the stop is hit (`riskAtStop`).
+They count against the futures margin budget and the daily loss budget for as long as the position is
+open. They are **not reduced** when:
+
+- the entry fills only partly and the rest is cancelled at the 30 s entry TTL (the position keeps the
+  filled lots, but the budgets still count the full order), or
+- part of the position is closed early (a partial stop or target fill).
+
+This is deliberately conservative: the budgets may show less room than the position really uses, never
+more. The figures are released in full when the position closes.

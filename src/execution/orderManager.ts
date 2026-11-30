@@ -63,6 +63,7 @@ import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
 import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
+import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
   positionsRepo,
@@ -205,6 +206,8 @@ export interface ReserveEntryOptions {
   capitalCharge?: number | null;
   /** The alert_inbox row the entry comes from. */
   inboxId?: number | null;
+  /** Wave 2 F4 — FUT: the LTP the gauntlet sized the entry at (the pending row's entry estimate). */
+  entryEstimate?: number | null;
 }
 
 /** Wave 2 R2 — a committed (write-ahead) entry that has not been sent yet. */
@@ -404,10 +407,9 @@ export class OrderManager {
     if (intent.instrument?.kind === "FUT" && intent.product === "NRML" && this.opts.futCarryEnabled !== true) {
       throw new Error(`reserveEntry: ${intent.symbol} is a carry-forward (NRML) future — disabled until overnight protection (F7); refused`);
     }
-    // F3 — points-mode exits must be placed from intent.exit + the snapshot tick (F4, review L3).
-    // Until then refuse them BEFORE anything is written: the fill handler would use slPct.
-    if (intent.exit !== undefined && intent.exit.mode !== "pct") {
-      throw new Error(`reserveEntry: ${intent.symbol} uses ${intent.exit.mode}-mode exits, which the order manager does not place yet (F4 L3); refused`);
+    // F4 (review L3) — a points-mode exit is placed from the PERSISTED exit spec + the snapshot tick.
+    if (intent.exit !== undefined && intent.exit.mode !== "pct" && intent.exit.mode !== "points") {
+      throw new Error(`reserveEntry: ${intent.symbol} has an unknown exit mode ${String(intent.exit.mode)}; refused`);
     }
     // F1 — the contract this position will trade, frozen now and stored on the row.
     const instrument = intent.instrument ?? this.equitySnapshotFor(intent.symbol);
@@ -459,6 +461,14 @@ export class OrderManager {
         instrument,
         capitalCharge,
         inboxId: opts.inboxId ?? null,
+        // F4 — FUT only: the risk at stop, the entry estimate and the exit spec (equity rows unchanged).
+        ...(instrument?.kind === "FUT"
+          ? {
+              riskAtStop: intent.riskAtStop ?? null,
+              entryEstimate: opts.entryEstimate ?? this.contractQuote(instrument) ?? null,
+              exit: intent.exit ?? { mode: "pct" as const, sl: intent.slPct, target: intent.targetPct },
+            }
+          : {}),
       });
       return { positionId: id, ...this.writeIntent(id, "E", spec, 0) };
     })();
@@ -1194,7 +1204,16 @@ export class OrderManager {
     }
 
     // LONG: stop below / target above the fill. SHORT: stop above / target below (side.ts).
-    const { slLevel, targetLevel } = protectiveLevels(pos.side, fillPrice, pos.slPct, pos.targetPct);
+    // F4 (L3) — a points-mode row derives its levels from its persisted exit spec + the snapshot tick.
+    let levels: { slLevel: number; targetLevel: number };
+    try {
+      levels = this.levelsOf(pos, fillPrice);
+    } catch (e) {
+      auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, symbol: pos.symbol, fillPrice, message: errMsg(e) }), null, "exit_levels_invalid");
+      await this.flatten(pos, fillPrice, "exit_levels_invalid");
+      return;
+    }
+    const { slLevel, targetLevel } = levels;
     // Route every protective order by the POSITION's persisted mode — never a fresh lookup — so
     // a global_paper_mode flip between entry and fill cannot move a live position's protection
     // to paper (leaving it naked at the broker) or a paper position's protection to live.
@@ -1329,12 +1348,12 @@ export class OrderManager {
       // paper capital cannot eat into live's deployed budget.
       if (mode === "paper") {
         dayStateRepo.update(this.db, today, {
-          paperDeployedCapital: day.paperDeployedCapital + qty * fillPrice,
+          paperDeployedCapital: day.paperDeployedCapital + this.notional(pos, qty * fillPrice),
           paperTradesCount: day.paperTradesCount + 1,
         });
       } else {
         dayStateRepo.update(this.db, today, {
-          deployedCapital: day.deployedCapital + qty * fillPrice,
+          deployedCapital: day.deployedCapital + this.notional(pos, qty * fillPrice),
           tradesCount: day.tradesCount + 1,
         });
       }
@@ -1408,8 +1427,12 @@ export class OrderManager {
       const held = this.heldQty(pos);
       if (held <= 0) return res;
       const leg = { symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode };
-      const levels =
-        pos.slPct !== null && pos.targetPct !== null ? protectiveLevels(pos.side, pos.entryPrice, pos.slPct, pos.targetPct) : null;
+      let levels: { slLevel: number; targetLevel: number } | null = null;
+      try {
+        levels = pos.slPct !== null && pos.targetPct !== null ? this.levelsOf(pos, pos.entryPrice) : null;
+      } catch {
+        levels = null;
+      }
       if (legs.stop) {
         const level = pos.slPrice ?? levels?.slLevel;
         let out: FollowUpOutcome;
@@ -1630,7 +1653,7 @@ export class OrderManager {
         .get(positionId);
       const pnl = row?.p ?? null;
       // Reverse exactly what the close subtracted (it clamps at 0); a legacy close: the cost.
-      const cost = row?.d ?? (pos.entryPrice ?? 0) * pos.qty;
+      const cost = row?.d ?? this.notional(pos, (pos.entryPrice ?? 0) * pos.qty);
       const today = this.today();
       const at = this.now();
       let ok = false;
@@ -2105,7 +2128,7 @@ export class OrderManager {
   /** Close an OPEN row (any exit we did not see as a leg fill): capital, P&L + halt when known. */
   private closeOpenRow(pos: PositionRecord, reason: ExitReason, pnl: number | null, flattenOrderId: OrderId | null): void {
     const today = this.today();
-    const cost = (pos.entryPrice ?? 0) * pos.qty;
+    const cost = this.notional(pos, (pos.entryPrice ?? 0) * pos.qty);
     const maxDailyLoss = settingsRepo.get(this.db).maxDailyLoss;
     const closedAt = this.now();
     this.db.transaction(() => {
@@ -2522,8 +2545,8 @@ export class OrderManager {
       }
     }
     const today = this.today();
-    const before = pos.qty * (pos.entryPrice ?? avgPrice);
-    const after = filled * avgPrice;
+    const before = this.notional(pos, pos.qty * (pos.entryPrice ?? avgPrice));
+    const after = this.notional(pos, filled * avgPrice);
     this.db.transaction(() => {
       positionsRepo.growFill(this.db, pos.id, filled, avgPrice);
       const day = dayStateRepo.ensureToday(this.db, today);
@@ -2576,7 +2599,7 @@ export class OrderManager {
     const pnl =
       realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled) +
       others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty), 0);
-    const cost = pos.entryPrice * pos.qty;
+    const cost = this.notional(pos, pos.entryPrice * pos.qty);
     const closedAt = this.now();
     const today = this.today();
 
@@ -2643,7 +2666,7 @@ export class OrderManager {
       // migrate, and have decide() read the lane-specific list — that's a future-batch
       // change (out of scope for Batch K; see plan §K-out-of-scope).
       if (isStopLoss) {
-        lockoutRepo.add(this.db, today, symbol);
+        this.lockOut(today, pos);
       }
     })();
     mark("position.closed", { positionId, side: pos.side, mode: pos.mode, exitReason, exitPrice: exitFill, pnl });
@@ -2809,6 +2832,46 @@ export class OrderManager {
   /** R1 final (L2) — the instrument source's tick for `symbol` (undefined: no source / unknown). */
   // ── F3 review HIGH-2 / HIGH-3 / MEDIUM-6 — the exit watchdog's steps (src/execution/exitWatchdog.ts
   //    decides WHEN; these run under the position lock and decide nothing about time) ─────────────
+
+  /**
+   * F4 (review L3) — a position's protective levels from its fill. A row with a persisted POINTS exit
+   * spec: protectiveLevels(side, fill, spec, the snapshot tick) — never slPct / targetPct. Anything
+   * else: the legacy % form, byte for byte. Throws on an unusable spec (the caller fails closed).
+   */
+  private levelsOf(pos: PositionRecord, fill: number): { slLevel: number; targetLevel: number } {
+    const exit = pos.instrument?.kind === "FUT" ? positionsRepo.exitSpecOf(this.db, pos.id) : null;
+    if (exit && exit.mode === "points") return protectiveLevels(pos.side, fill, exit, pos.instrument?.tickSize);
+    return protectiveLevels(pos.side, fill, pos.slPct!, pos.targetPct!);
+  }
+
+  /**
+   * F4 — what a position adds to / frees from the legacy day_state "deployed" counter. A FUTURES
+   * position holds its MARGIN (capital_charge), counted from the rows (positionsRepo.deployedCapital);
+   * its notional never enters the counter. Equity: the notional, exactly as before.
+   */
+  private notional(pos: PositionRecord, amount: number): number {
+    return pos.instrument?.kind === "FUT" ? 0 : amount;
+  }
+
+  /**
+   * F4 (review M4) — the day lockout after a stop-loss: the symbol, and for a FUTURE its UNDERLYING
+   * too, so every config on that index (another chart, the next contract) is locked out today.
+   */
+  private lockOut(today: string, pos: PositionRecord): void {
+    lockoutRepo.add(this.db, today, pos.symbol);
+    // F4 review low 3 — the underlying under its namespaced key (never a bare name).
+    if (pos.instrument?.kind === "FUT" && pos.instrument.underlying) lockoutRepo.add(this.db, today, lockoutKeyFor(pos.instrument.underlying));
+  }
+
+  /** F4 — the warm LTP of a futures contract by its feed label, or null. */
+  private contractQuote(instrument: ContractSnapshot): number | null {
+    try {
+      const q = this.broker.getLtp(`${instrument.exchange}:${instrument.token}`);
+      return Number.isFinite(q) && q > 0 ? q : null;
+    } catch {
+      return null;
+    }
+  }
 
   /** The FRESH quote of a position's own contract (FUT: its feed label; EQ: the symbol), or undefined. */
   private freshQuote(pos: PositionRecord): number | undefined {
@@ -3104,7 +3167,7 @@ export class OrderManager {
     const priced = ordersRepo.exitFills(this.db, pos.id).reduce((n, f) => n + f.qty, 0);
     const pnl = priced === ordersRepo.exitedQty(this.db, pos.id) ? this.exitPnl(pos, null) : null;
     this.closeOpenRow(pos, "stop_loss", pnl, orderId);
-    lockoutRepo.add(this.db, this.today(), pos.symbol);
+    this.lockOut(this.today(), pos);
     exitWatchRepo.setGapState(this.db, positionId, "done");
     auditRepo.append(this.db, "order", JSON.stringify({ positionId, symbol: pos.symbol, pnl, orderId }), "EXIT", "stop_gap_flatten_closed");
     return true;

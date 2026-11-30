@@ -50,6 +50,13 @@ export interface ScripRefreshDeps {
   current?: InstrumentResolver;
   /** R3a review — the enabled symbols ∪ the open-position (equity) symbols. */
   requiredSymbols?: () => readonly string[];
+  /**
+   * F4 review low 1 — the enabled FUT symbols: each underlying the master IN USE resolves (with its
+   * roll days, today) must still resolve in the new one.
+   */
+  requiredFutures?: () => readonly { symbol: string; underlying: string; rollDays: number }[];
+  /** F4 review low 1 — refuse fewer than this fraction of the previous FUTIDX rows (NFO held). Default 0.9. */
+  minFuturesFraction?: number;
 }
 
 export interface ScripRefreshStatus {
@@ -75,6 +82,8 @@ export class ScripMasterRefresher {
   private lastError: string | null = null;
   private rows: number | null = null;
   private equityRows: number | null = null;
+  /** F4 — the previous master's NFO FUTIDX row count (the futures plausibility baseline). */
+  private futRows: number | null = null;
   private readonly noRefreshAfter: number;
   private readonly minEquityFraction: number;
   private alertedDay: string | null = null;
@@ -95,6 +104,11 @@ export class ScripMasterRefresher {
     } catch {
       this.cacheDay = null;
     }
+  }
+
+  /** F4 — the boot master's FUTIDX row count (the futures baseline). */
+  noteFutures(n: number): void {
+    if (Number.isFinite(n) && n > 0) this.futRows = n;
   }
 
   /** The row count of the master loaded at boot (the plausibility baseline). */
@@ -211,6 +225,32 @@ export class ScripMasterRefresher {
         }
       }
       if (missing.length > 0) throw new Error(`required symbols missing from the new master: ${missing.join(",")}`);
+      // F4 review low 1 — the NFO index futures, when the resolver holds them: some FUTIDX rows, no
+      // fewer than minFuturesFraction of the previous master's, and every enabled FUT underlying the
+      // master in use resolves today still resolves.
+      if (exchanges.includes("NFO")) {
+        const fut = countFutIdx(rows);
+        if (fut === 0) throw new Error("no NFO FUTIDX rows in the new master");
+        const minFut = Math.min(1, Math.max(0, this.deps.minFuturesFraction ?? 0.9));
+        if (this.futRows !== null && fut < this.futRows * minFut) throw new Error(`too few NFO FUTIDX rows: ${fut} vs ${this.futRows} before`);
+        const today = istDate(this.now());
+        const lostFut: string[] = [];
+        for (const f of this.deps.requiredFutures?.() ?? []) {
+          const opts = { isTradingDay: this.isTradingDay };
+          try {
+            this.deps.current?.resolveFuture?.(f.underlying, today, f.rollDays, opts);
+          } catch {
+            continue; // the master in use cannot resolve it either: not a regression
+          }
+          if (!this.deps.current?.resolveFuture) continue;
+          try {
+            resolver.resolveFuture!(f.underlying, today, f.rollDays, opts);
+          } catch {
+            lostFut.push(`${f.symbol} (${f.underlying})`);
+          }
+        }
+        if (lostFut.length > 0) throw new Error(`enabled futures no longer resolve in the new master: ${lostFut.join(",")}`);
+      }
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       this.lastError = why;
@@ -239,11 +279,19 @@ export class ScripMasterRefresher {
     this.cacheMinute = istMinute(now);
     this.rows = rows.length;
     this.equityRows = countEquity(rows, exchanges);
+    if (exchanges.includes("NFO")) this.futRows = countFutIdx(rows);
     this.lastRefreshAt = now.toISOString();
     this.lastError = null;
     log.info("scrip_master_refreshed", { reason, rows: rows.length, ms: Math.round(performance.now() - t0) });
     return "refreshed";
   }
+}
+
+/** F4 — the NFO index-future (FUTIDX) rows of a master. */
+export function countFutIdx(rows: readonly ScripMasterRow[]): number {
+  let n = 0;
+  for (const r of rows) if (r && r.exch_seg === "NFO" && r.instrumenttype === "FUTIDX") n += 1;
+  return n;
 }
 
 export function countEquity(rows: readonly ScripMasterRow[], exchanges: readonly Exchange[]): number {
