@@ -41,6 +41,8 @@ export interface ProtectionInput {
   eodState: string | null;
   /** This row's WORKING exit orders (role F / Q / X, not yet resolved). */
   exits: readonly { role: string; reprices: number }[];
+  /** When the position opened (the `since` fallback when no naked_since is recorded). */
+  openedAt: string | null;
 }
 
 export interface ProtectionView {
@@ -51,7 +53,7 @@ export interface ProtectionView {
   gapFlattens: number;
   /**
    * Since when (ISO): `unprotected` → when the broker was first seen holding it with no working
-   * stop (naked_since; null = unknown); `gap_repricing` → when the LTP first sat past the stop.
+   * stop (naked_since), else the open time; null only when neither is known; `gap_repricing` → when the LTP first sat past the stop.
    * null otherwise. The dashboard waits ~30 s before calling a re-arm urgent.
    */
   since: string | null;
@@ -63,7 +65,9 @@ export function protectionOf(p: ProtectionInput, limits: { stopFlattenAttempts: 
     reason,
     stopReprices: p.stopReprices,
     gapFlattens: p.stopGapFlattens,
-    since: state === "unprotected" ? p.nakedSince : state === "gap_repricing" ? p.stopGapSeenAt : null,
+    // unprotected with no naked_since recorded → the open time: the start is never unknown when it
+    // can be bounded (the dashboard treats a null since as urgent at once).
+    since: state === "unprotected" ? (p.nakedSince ?? p.openedAt) : state === "gap_repricing" ? p.stopGapSeenAt : null,
   });
   if (p.status === "pending") return out("entry_working", "entry_pending");
   if (p.stopGapFlattens >= limits.stopFlattenAttempts) return out("act_by_hand", "stop_gap_flatten_exhausted");
@@ -209,6 +213,7 @@ export function dashboardPositions(db: Database, deps: PositionsViewDeps = {}): 
           stopGapFlattens: r.stop_gap_flattens ?? 0,
           eodState: r.eod_state,
           exits: exits.get(r.id) ?? [],
+          openedAt: r.opened_at,
         },
         limits,
       ),
