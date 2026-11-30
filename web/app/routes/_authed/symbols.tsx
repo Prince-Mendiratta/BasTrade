@@ -13,7 +13,6 @@ import {
   useChangeSymbolMode,
   useChangeSymbolSides,
 } from "@/lib/mutations";
-import { CoreClientError } from "@/lib/core-client-error";
 import type { CoreSymbol } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
@@ -29,29 +28,40 @@ function shortsEffective(s: CoreSymbol | undefined): boolean {
   return s !== undefined && s.allowShort && s.product === "MIS";
 }
 
-/** Turn any thrown mutation error into the message the operator should see. */
-function errorMessage(
+/**
+ * Turn any thrown mutation error into the message the operator should see. Mapped on the MESSAGE:
+ * a CoreClientError's class does not survive the server-function boundary, its message does (the
+ * core client puts the core's `error`, else its `reason`, in it).
+ */
+export function errorMessage(
   err: unknown,
   fallback: string,
   context: "edit" | "sides" | "other" = "other",
+  symbol?: string,
 ): string {
-  if (err instanceof CoreClientError) {
-    const raw = (err.body as { error?: string } | undefined)?.error ?? err.message;
-    if (SHORT_NEEDS_MIS_RE.test(raw)) {
-      return context === "edit"
-        ? "Turn Short off first — shorts are intraday (MIS) only."
-        : "Shorts are intraday (MIS) only — change this symbol's product to MIS first.";
-    }
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (!raw) return fallback;
+  if (SHORT_NEEDS_MIS_RE.test(raw)) {
+    return context === "edit"
+      ? "Turn Short off first — shorts are intraday (MIS) only."
+      : "Shorts are intraday (MIS) only — change this symbol's product to MIS first.";
   }
   // The core's open-position mode-flip block (409 { reason: "open_position" }).
-  if (err instanceof CoreClientError) {
-    const body = err.body as { reason?: string; error?: string } | undefined;
-    if (body?.reason === "open_position") return "Open position exists — close it first.";
-    if (body?.reason) return `Mode change blocked: ${body.reason}`;
-    if (body?.error) return body.error;
-    return err.message;
-  }
-  return err instanceof Error ? err.message : fallback;
+  if (raw === "open_position") return "Open position exists — close it first.";
+  if (raw === "unresolved_order") return "An order for this symbol is still being checked with Angel. Try again in a minute.";
+  if (raw === "symbol_exists") return `${symbol ?? "This symbol"} already exists. Use Edit.`;
+  return friendlySymbolError(raw);
+}
+
+/** The core's futures validation messages, in the trader's words (the raw text otherwise). */
+export function friendlySymbolError(raw: string): string {
+  if (/bandRef is required/i.test(raw)) return "Choose which price your TradingView chart shows (band reference). It is required for futures.";
+  if (/carry-forward|NRML/i.test(raw)) return "Carry-forward (NRML) futures are not available yet. Use intraday (MIS).";
+  if (/lots must be/i.test(raw)) return "Lots must be a whole number from 1 to 100.";
+  if (/underlying required/i.test(raw)) return "Choose the index this future is on.";
+  if (/(slPoints|targetPoints) must be/i.test(raw)) return "Enter the stop-loss and target in index points (more than 0).";
+  if (/rollDaysBeforeExpiry/i.test(raw)) return "The roll days must be a whole number from 0 to 20.";
+  return raw;
 }
 
 function SymbolsPage() {
@@ -65,8 +75,8 @@ function SymbolsPage() {
   // Turning shorts ON for a LIVE symbol asks first (real money, new behaviour).
   const [confirmShort, setConfirmShort] = useState<string | null>(null);
 
-  // Edit-dialog state.
-  const [editing, setEditing] = useState<CoreSymbol | null>(null);
+  // Edit-dialog state: a symbol = edit it; "new" = add one (F6); null = closed.
+  const [editing, setEditing] = useState<CoreSymbol | "new" | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
 
   // Mode-confirm modal state.
@@ -129,12 +139,17 @@ function SymbolsPage() {
 
   function handleSaveEdit(cfg: SymbolConfigInput) {
     setEditError(null);
-    save.mutate(cfg, {
-      onSuccess: () => {
-        toast.success(`${cfg.symbol} updated.`);
+    const creating = editing === "new";
+    // F6 review — Add never overwrites: the core 409s (symbol_exists) when the symbol exists.
+    save.mutate(creating ? { ...cfg, create: true } : cfg, {
+      onSuccess: (res) => {
+        // Worded from what the core says it did (created / updated, and the lane it kept).
+        const verb = res?.created === undefined ? (creating ? "added" : "updated") : res.created ? "added" : "updated";
+        const lane = res?.mode ? ` (${res.mode === "live" ? "LIVE" : "paper"})` : "";
+        toast.success(`${res?.symbol ?? cfg.symbol} ${verb}${lane}.`);
         setEditing(null);
       },
-      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit")),
+      onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit", cfg.symbol)),
     });
   }
 
@@ -165,6 +180,10 @@ function SymbolsPage() {
           symbols={symbols.data}
           onToggleEnabled={handleToggle}
           onEdit={handleEdit}
+          onAdd={() => {
+            setEditError(null);
+            setEditing("new");
+          }}
           onChangeMode={handleRequestMode}
           onChangeSides={handleChangeSides}
           busySymbol={
@@ -182,7 +201,8 @@ function SymbolsPage() {
       {editing ? (
         <SymbolEditDialog
           open={editing !== null}
-          symbol={editing}
+          symbol={editing === "new" ? null : editing}
+          existingSymbols={(symbols.data ?? []).map((x) => x.symbol)}
           pending={save.isPending}
           error={editError}
           onSubmit={handleSaveEdit}

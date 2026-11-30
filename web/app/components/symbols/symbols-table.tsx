@@ -12,9 +12,9 @@
 // Presentational: the route owns the dialog/modal state + mutation hooks and
 // passes these callbacks in.
 
-import { ListChecks, Pencil } from "lucide-react";
+import { ListChecks, Pencil, Plus } from "lucide-react";
 import type { CoreSymbol } from "@/server/core-data";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -152,11 +152,52 @@ function pct(n: number): string {
   return `${formatNumber(n)}%`;
 }
 
+/** Size: shares (EQ) or lots of an index (FUT). */
+function sizeText(s: CoreSymbol): string {
+  if (s.kind === "FUT") return `${formatNumber(s.lots ?? 0)} lot${s.lots === 1 ? "" : "s"}`;
+  return formatNumber(s.qty);
+}
+
+/** Stop / target: % or index points (FUT points mode). */
+function exitsText(s: CoreSymbol): string {
+  if (s.kind === "FUT" && s.exitMode === "points") return `${formatNumber(s.slPoints ?? 0)} / ${formatNumber(s.targetPoints ?? 0)} pts`;
+  return `${pct(s.slPct)} / ${pct(s.targetPct)}`;
+}
+
+const BAND_REF_SHORT: Record<string, string> = { spot: "spot", chart_contract: "near-month", traded: "traded" };
+
+/** The name cell's badges: product (EQ), or the index + "Future" (FUT). */
+function KindBadges({ s }: { s: CoreSymbol }) {
+  if (s.kind === "FUT") {
+    return (
+      <>
+        <Badge variant="secondary" title="Index future, intraday">
+          {s.underlying ?? "?"} FUT
+        </Badge>
+        {s.bandRef ? (
+          <span className="text-xs text-muted-foreground" title="Band reference">
+            band: {BAND_REF_SHORT[s.bandRef] ?? s.bandRef}
+          </span>
+        ) : (
+          <span className="text-xs font-medium text-loss">band not set</span>
+        )}
+      </>
+    );
+  }
+  return (
+    <Badge variant="secondary" title="Product">
+      {s.product}
+    </Badge>
+  );
+}
+
 export interface SymbolsTableProps {
   symbols: CoreSymbol[];
   onToggleEnabled: (symbol: string, enabled: boolean) => void;
   onEdit: (symbol: CoreSymbol) => void;
   onChangeMode: (symbol: string, targetMode: "paper" | "live") => void;
+  /** F6 — open the "Add a symbol" dialog. Omitted → no Add button. */
+  onAdd?: () => void;
   /** Flip one per-side switch. Omitted → the switches are read-only. */
   onChangeSides?: (
     symbol: CoreSymbol,
@@ -171,6 +212,7 @@ export function SymbolsTable({
   onToggleEnabled,
   onEdit,
   onChangeMode,
+  onAdd,
   onChangeSides,
   busySymbol = null,
 }: SymbolsTableProps) {
@@ -183,6 +225,14 @@ export function SymbolsTable({
           Per-symbol trading config ({formatNumber(symbols.length)}). Toggle, edit, or
           flip a symbol's lane.
         </CardDescription>
+        {onAdd ? (
+          <CardAction>
+            <Button size="sm" onClick={onAdd}>
+              <Plus data-icon="inline-start" />
+              Add symbol
+            </Button>
+          </CardAction>
+        ) : null}
       </CardHeader>
       <CardContent>
         {symbols.length === 0 ? (
@@ -207,9 +257,7 @@ export function SymbolsTable({
                 <li key={s.symbol} className="flex flex-col gap-3 rounded-2xl border p-4">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold">{s.symbol}</span>
-                    <Badge variant="secondary" title="Product">
-                      {s.product}
-                    </Badge>
+                    <KindBadges s={s} />
                     <StatusPill enabled={s.enabled} />
                     <ModePill paperMode={s.paperMode} />
                   </div>
@@ -220,12 +268,10 @@ export function SymbolsTable({
                       onChange={(sides) => onChangeSides?.(s, sides)}
                     />
                     <dl className="grid grid-cols-[auto_auto] gap-x-3 gap-y-1 text-sm">
-                      <dt className="text-muted-foreground">Qty</dt>
-                      <dd className="tabular-nums">{formatNumber(s.qty)}</dd>
+                      <dt className="text-muted-foreground">{s.kind === "FUT" ? "Lots" : "Qty"}</dt>
+                      <dd className="tabular-nums">{sizeText(s)}</dd>
                       <dt className="text-muted-foreground">Stop / Target</dt>
-                      <dd className="tabular-nums">
-                        {pct(s.slPct)} / {pct(s.targetPct)}
-                      </dd>
+                      <dd className="tabular-nums">{exitsText(s)}</dd>
                       <dt className="text-muted-foreground">Band − / +</dt>
                       <dd className="tabular-nums">
                         {pct(s.bandLowerPct)} / {pct(s.bandUpperPct)}
@@ -254,7 +300,7 @@ export function SymbolsTable({
                   <TableHead>Status</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Sides</TableHead>
-                  <TableHead className="text-right">Qty</TableHead>
+                  <TableHead className="text-right">Size</TableHead>
                   <TableHead className="text-right">Stop / Target</TableHead>
                   <TableHead className="text-right">Band − / +</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
@@ -270,9 +316,7 @@ export function SymbolsTable({
                         {/* Product sits with the name: it decides whether shorts are possible. */}
                         <div className="flex items-center gap-2">
                           <span className="font-medium">{s.symbol}</span>
-                          <Badge variant="secondary" title="Product">
-                            {s.product}
-                          </Badge>
+                          <KindBadges s={s} />
                         </div>
                       </TableCell>
                       <TableCell>
@@ -288,12 +332,8 @@ export function SymbolsTable({
                           onChange={(sides) => onChangeSides?.(s, sides)}
                         />
                       </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {formatNumber(s.qty)}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {pct(s.slPct)} / {pct(s.targetPct)}
-                      </TableCell>
+                      <TableCell className="text-right tabular-nums">{sizeText(s)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{exitsText(s)}</TableCell>
                       <TableCell className="text-right tabular-nums">
                         {pct(s.bandLowerPct)} / {pct(s.bandUpperPct)}
                       </TableCell>

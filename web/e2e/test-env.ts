@@ -4,11 +4,11 @@
 //
 // SAFETY: this VM also runs the LIVE dashboard (:3000), the LIVE core (:8080)
 // and an unrelated service (:8787). The e2e stack runs its own dev server and a
-// MOCK core (e2e/mock-core.mjs) on separate ports, and refuses those three.
+// MOCK core (e2e/mock-core.mjs) on separate ports, and refuses those (and 80 / 443, Caddy).
 
 import { fileURLToPath } from "node:url";
 
-const FORBIDDEN_PORTS = new Set([3000, 8080, 8787]);
+const FORBIDDEN_PORTS = new Set([80, 443, 3000, 8080, 8787]);
 
 function port(name: string, fallback: number): number {
   const raw = process.env[name];

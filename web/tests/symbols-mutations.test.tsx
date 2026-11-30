@@ -1,3 +1,4 @@
+import { SYMBOL_V2 } from "@/test/fixtures";
 // Tests for the interactive Symbols table (Batch 5): per-row enable/disable,
 // edit (qty / SL% / target% / band%), and the promote-to-live / switch-to-paper
 // action. The table is presentational — it takes the symbols + action callbacks
@@ -11,8 +12,11 @@ import { SymbolsTable } from "@/components/symbols/symbols-table";
 import { SymbolEditDialog } from "@/components/symbols/symbol-edit-dialog";
 import type { CoreSymbol } from "@/server/core-data";
 
+// The dialog's futures panel reads a query (server fn); equity never calls it.
+vi.mock("@/server/core-fns", () => ({}));
+
 const SYMBOLS: CoreSymbol[] = [
-  {
+  { ...SYMBOL_V2,
     symbol: "RELIANCE",
     enabled: true,
     product: "MIS",
@@ -26,7 +30,7 @@ const SYMBOLS: CoreSymbol[] = [
     allowLong: true,
     allowShort: false,
   },
-  {
+  { ...SYMBOL_V2,
     symbol: "INFY",
     enabled: false,
     product: "CNC",

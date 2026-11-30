@@ -16,7 +16,7 @@
 //   • src/server/session.ts   — POST /api/session
 
 import type { CoreClient } from "@/lib/core-client";
-import type { CoreSettings } from "./core-data";
+import type { CoreFuturesSettings, CoreSettings } from "./core-data";
 
 // ── symbols ──────────────────────────────────────────────────────────────────
 
@@ -25,12 +25,36 @@ export interface SymbolConfigInput {
   symbol: string;
   enabled: boolean;
   product: "MIS" | "CNC";
+  /** Shares (EQ). FUT: send 0 — the size is lots × the contract's lot size. */
   qty: number;
   slPct: number;
   targetPct: number;
   bandLowerPct: number;
   bandUpperPct: number;
+  // ── Wave 2 F6 — futures. Sent only with kind FUT (an equity save carries none). The core keeps
+  // the lane (paper / live) and the side switches of an existing symbol.
+  kind?: "EQ" | "FUT";
+  underlying?: string;
+  lots?: number;
+  /** REQUIRED for FUT (no default: the signal chart is the trader's call). */
+  bandRef?: "traded" | "chart_contract" | "spot";
+  exitMode?: "pct" | "points";
+  slPoints?: number;
+  targetPoints?: number;
+  rollDaysBeforeExpiry?: number;
+  /** F6 review — the dashboard's Add: the core refuses (409 symbol_exists) to overwrite a symbol. */
+  create?: boolean;
 }
+
+/** What the core says it did (an older core answers only { ok, symbol }). */
+export interface SymbolSaveResult {
+  ok: boolean;
+  symbol: string;
+  created?: boolean;
+  mode?: "paper" | "live";
+}
+
+const FUT_SYMBOL_KEYS = ["kind", "underlying", "lots", "bandRef", "exitMode", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const;
 
 /** Toggle a symbol on/off — POST /api/symbols/:symbol/enabled { enabled }. */
 export async function setSymbolEnabled(
@@ -49,8 +73,22 @@ export async function setSymbolEnabled(
 export async function saveSymbolConfig(
   client: CoreClient,
   cfg: SymbolConfigInput,
-): Promise<{ ok: boolean; symbol: string }> {
-  return client.post("/api/symbols", cfg);
+): Promise<SymbolSaveResult> {
+  const body: Record<string, unknown> = {
+    symbol: cfg.symbol,
+    enabled: cfg.enabled,
+    product: cfg.product,
+    qty: cfg.qty,
+    slPct: cfg.slPct,
+    targetPct: cfg.targetPct,
+    bandLowerPct: cfg.bandLowerPct,
+    bandUpperPct: cfg.bandUpperPct,
+  };
+  if (cfg.kind === "FUT") {
+    for (const k of FUT_SYMBOL_KEYS) if (cfg[k] !== undefined) body[k] = cfg[k];
+  }
+  if (cfg.create === true) body.create = true;
+  return client.post("/api/symbols", body);
 }
 
 /**
@@ -105,6 +143,10 @@ export interface SettingsPatchInput {
   tradingEnd?: string;
   webhookSecret?: string;
   globalPaperMode?: boolean;
+  /** R3b day-end times, "HH:MM" IST (the core caps the square-offs at 15:08 / 15:13). */
+  lastEntryTime?: string;
+  squareOffTime?: string;
+  futSquareOffTime?: string;
 }
 
 const SETTINGS_KEYS: readonly (keyof SettingsPatchInput)[] = [
@@ -114,6 +156,9 @@ const SETTINGS_KEYS: readonly (keyof SettingsPatchInput)[] = [
   "tradingEnd",
   "webhookSecret",
   "globalPaperMode",
+  "lastEntryTime",
+  "squareOffTime",
+  "futSquareOffTime",
 ];
 
 /**
@@ -142,11 +187,53 @@ export async function setKillSwitch(
   return client.post("/api/kill-switch", { armed });
 }
 
+// ── futures settings (Wave 2 F4 core API) ─────────────────────────────────────────
+
+/** A value sets the key; null clears it ("not set" for a risk value, the default for the rest). */
+export type FuturesSettingsPatch = { [K in keyof CoreFuturesSettings]?: CoreFuturesSettings[K] | null };
+
+/** The keys PUT /api/futures-settings accepts (futCarryEnabled is never settable: F7). */
+export const FUTURES_SETTINGS_KEYS: readonly (keyof CoreFuturesSettings)[] = [
+  "futLeverageCap",
+  "maxRiskPerTrade",
+  "riskBudgetMode",
+  "futLastEntry",
+  "futExpiryCutoff",
+  "futCarryMarginBufferPct",
+  "futOvernightGapPct",
+  "futMarginMaxAgeS",
+  "futMaxBasisPct",
+  "futEntryLimitBufferPct",
+  "futExitLimitBufferPct",
+  "futStopLimitGapPct",
+  "stopGapThroughS",
+  "stopRepriceAttempts",
+  "stopFlattenAttempts",
+  "exitRepriceAfterS",
+  "exitRepriceAttempts",
+  "futEntryTtlS",
+];
+
+/** PUT /api/futures-settings — only the known keys are forwarded (the core refuses unknown ones). */
+export async function updateFuturesSettings(
+  client: CoreClient,
+  patch: FuturesSettingsPatch,
+): Promise<{ ok: boolean; settings: CoreFuturesSettings }> {
+  const body: Record<string, unknown> = {};
+  for (const key of FUTURES_SETTINGS_KEYS) {
+    const v = (patch as Record<string, unknown>)[key];
+    if (v !== undefined) body[key] = v;
+  }
+  return client.put("/api/futures-settings", body);
+}
+
 // ── capital ──────────────────────────────────────────────────────────────────
 
 export interface CapitalConfirmInput {
   amount: number;
   mode: "paper" | "live";
+  /** Wave 2 F4 — today's futures margin budget (₹); omitted = not confirmed today (futures OFF). */
+  futMarginBudget?: number;
 }
 
 /**
@@ -158,7 +245,11 @@ export async function confirmCapital(
   client: CoreClient,
   input: CapitalConfirmInput,
 ): Promise<{ ok: boolean; amount: number; mode: "paper" | "live"; date: string; capitalConfirmed: boolean }> {
-  return client.post("/api/capital", { amount: input.amount, mode: input.mode });
+  return client.post("/api/capital", {
+    amount: input.amount,
+    mode: input.mode,
+    ...(input.futMarginBudget !== undefined ? { futMarginBudget: input.futMarginBudget } : {}),
+  });
 }
 
 // ── session ──────────────────────────────────────────────────────────────────

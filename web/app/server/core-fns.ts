@@ -30,6 +30,10 @@ import {
   fetchTrace,
   fetchLatencyMetrics,
   fetchCoreHealth,
+  fetchFuturesSettings,
+  fetchFuturesQuote,
+  fetchFuturesReport,
+  fetchSystemHealth,
   parseTraceId,
   parseLatencyWindow,
   type CoreStatus,
@@ -43,6 +47,10 @@ import {
   type CoreTraceTimeline,
   type CoreLatencyMetrics,
   type CoreHealth,
+  type CoreFuturesSettings,
+  type CoreFuturesQuote,
+  type CoreFuturesReport,
+  type CoreSystemHealth,
   type ReportFilters,
 } from "./core-data";
 import {
@@ -54,6 +62,9 @@ import {
   setKillSwitch,
   confirmCapital,
   generateSession,
+  updateFuturesSettings,
+  FUTURES_SETTINGS_KEYS,
+  type FuturesSettingsPatch,
   type SymbolConfigInput,
   type SymbolSidesInput,
   type SettingsPatchInput,
@@ -231,21 +242,47 @@ export const saveSymbol = createServerFn({ method: "POST" })
       throw new Error("symbol required");
     }
     if (o.product !== "MIS" && o.product !== "CNC") throw new Error("product must be MIS or CNC");
-    if (!isPositiveInt(o.qty)) throw new Error("qty must be a positive integer");
+    if (o.kind === "FUT") {
+      if (o.qty !== undefined && o.qty !== 0) throw new Error("qty is not used for futures (send 0)");
+      o.qty = 0;
+    } else if (!isPositiveInt(o.qty)) throw new Error("qty must be a positive integer");
     for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
       const v = o[key];
       if (!isFiniteNumber(v) || v < 0) throw new Error(`${key} must be a number >= 0`);
     }
-    return {
+    if (o.create !== undefined && typeof o.create !== "boolean") throw new Error("create must be a boolean");
+    const base: SymbolConfigInput = {
+      ...(o.create === true ? { create: true } : {}),
       symbol: o.symbol.trim(),
       enabled: o.enabled === undefined ? true : Boolean(o.enabled),
       product: o.product,
-      qty: o.qty,
+      qty: o.qty as number,
       slPct: o.slPct as number,
       targetPct: o.targetPct as number,
       bandLowerPct: o.bandLowerPct as number,
       bandUpperPct: o.bandUpperPct as number,
     };
+    if (o.kind !== "FUT") return base;
+    // Wave 2 F6 — a futures symbol: the core is the authority (it refuses a bad combination);
+    // this only stops malformed values before the round-trip.
+    if (typeof o.underlying !== "string" || !/^[A-Z0-9&-]{1,32}$/.test(o.underlying)) throw new Error("underlying required (e.g. NIFTY)");
+    if (!isPositiveInt(o.lots) || o.lots > 100) throw new Error("lots must be a whole number 1–100");
+    if (o.bandRef !== "traded" && o.bandRef !== "chart_contract" && o.bandRef !== "spot") throw new Error("bandRef is required for futures");
+    if (o.exitMode !== "pct" && o.exitMode !== "points") throw new Error("exitMode must be pct or points");
+    const fut: SymbolConfigInput = { ...base, kind: "FUT", underlying: o.underlying, lots: o.lots, bandRef: o.bandRef, exitMode: o.exitMode };
+    if (o.exitMode === "points") {
+      for (const key of ["slPoints", "targetPoints"] as const) {
+        const v = o[key];
+        if (!isFiniteNumber(v) || v <= 0) throw new Error(`${key} must be a positive number of points`);
+        fut[key] = v;
+      }
+    }
+    if (o.rollDaysBeforeExpiry !== undefined) {
+      const v = o.rollDaysBeforeExpiry;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 20) throw new Error("rollDaysBeforeExpiry must be 0–20");
+      fut.rollDaysBeforeExpiry = v;
+    }
+    return fut;
   })
   .handler(async ({ data }) => {
     await requireOperatorSession();
@@ -323,6 +360,12 @@ export const saveSettings = createServerFn({ method: "POST" })
       if (typeof o.globalPaperMode !== "boolean") throw new Error("globalPaperMode must be a boolean");
       patch.globalPaperMode = o.globalPaperMode;
     }
+    // R3b day-end times. The caps (15:08 / 15:13) and their order are the core's to enforce.
+    for (const key of ["lastEntryTime", "squareOffTime", "futSquareOffTime"] as const) {
+      if (o[key] === undefined) continue;
+      if (typeof o[key] !== "string" || !HHMM_RE.test(o[key] as string)) throw new Error(`${key} must be HH:MM (24h)`);
+      patch[key] = o[key] as string;
+    }
     return patch;
   })
   .handler(async ({ data }) => {
@@ -349,7 +392,10 @@ export const postCapital = createServerFn({ method: "POST" })
     const amount = typeof o.amount === "number" ? o.amount : Number(o.amount);
     if (!Number.isFinite(amount) || amount <= 0) throw new Error("Enter a positive amount.");
     if (o.mode !== "paper" && o.mode !== "live") throw new Error("mode must be paper or live");
-    return { amount, mode: o.mode };
+    if (o.futMarginBudget === undefined || o.futMarginBudget === null || o.futMarginBudget === "") return { amount, mode: o.mode };
+    const budget = typeof o.futMarginBudget === "number" ? o.futMarginBudget : Number(o.futMarginBudget);
+    if (!Number.isFinite(budget) || budget <= 0) throw new Error("Enter a positive futures margin budget, or leave it empty.");
+    return { amount, mode: o.mode, futMarginBudget: budget };
   })
   .handler(async ({ data }) => {
     await requireOperatorSession();
@@ -360,4 +406,73 @@ export const postCapital = createServerFn({ method: "POST" })
 export const postSession = createServerFn({ method: "POST" }).handler(async () => {
   await requireOperatorSession();
   return generateSession(getCoreClient());
+});
+
+// ── futures (Wave 2 F6) ─────────────────────────────────────────────────────────────
+
+/** The stored futures settings (only the configured keys). */
+export const getFuturesSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreFuturesSettings> => {
+  await requireOperatorSession();
+  return fetchFuturesSettings(getCoreClient());
+});
+
+/**
+ * Set / clear futures settings. Values are type-checked here (number / HH:MM / daily|off, or null);
+ * the RANGES and cross-field rules are the core's (src/server/futuresSettings.ts), whose 400 message
+ * reaches the page.
+ */
+export const saveFuturesSettings = createServerFn({ method: "POST" })
+  .validator((input: unknown): FuturesSettingsPatch => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    for (const key of FUTURES_SETTINGS_KEYS) {
+      const v = o[key];
+      if (v === undefined) continue;
+      if (v === null) {
+        patch[key] = null;
+        continue;
+      }
+      if (key === "riskBudgetMode") {
+        if (v !== "daily" && v !== "off") throw new Error("riskBudgetMode must be daily or off");
+      } else if (key === "futLastEntry" || key === "futExpiryCutoff") {
+        if (typeof v !== "string" || !HHMM_RE.test(v)) throw new Error(`${key} must be HH:MM (24h)`);
+      } else if (!isFiniteNumber(v)) {
+        throw new Error(`${key} must be a number`);
+      }
+      patch[key] = v;
+    }
+    if (Object.keys(patch).length === 0) throw new Error("nothing to save");
+    return patch as FuturesSettingsPatch;
+  })
+  .handler(async ({ data }) => {
+    await requireOperatorSession();
+    return updateFuturesSettings(getCoreClient(), data);
+  });
+
+/** The contract a new entry on an index would trade, with its lot size, LTP and margin per lot. */
+export const getFuturesQuote = createServerFn({ method: "GET" })
+  .validator((input: unknown): { underlying: string; rollDays: number } => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    const underlying = typeof o.underlying === "string" ? o.underlying.trim().toUpperCase() : "";
+    if (!/^[A-Z0-9&-]{1,32}$/.test(underlying)) throw new Error("underlying required");
+    const rollDays = typeof o.rollDays === "number" && Number.isInteger(o.rollDays) && o.rollDays >= 0 && o.rollDays <= 20 ? o.rollDays : 0;
+    return { underlying, rollDays };
+  })
+  .handler(async ({ data }): Promise<CoreFuturesQuote> => {
+    await requireOperatorSession();
+    return fetchFuturesQuote(getCoreClient(), data.underlying, data.rollDays);
+  });
+
+/** Closed futures trades by index and contract. */
+export const getFuturesReport = createServerFn({ method: "GET" })
+  .validator(asReportFilters)
+  .handler(async ({ data }): Promise<CoreFuturesReport> => {
+    await requireOperatorSession();
+    return fetchFuturesReport(getCoreClient(), data);
+  });
+
+/** Session, price feed per symbol and margin-cache freshness. */
+export const getSystemHealth = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSystemHealth> => {
+  await requireOperatorSession();
+  return fetchSystemHealth(getCoreClient());
 });

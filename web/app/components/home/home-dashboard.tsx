@@ -151,9 +151,12 @@ function StatCard({
 export function HomeDashboard({
   status,
   globalPaperMode,
+  children,
 }: {
   status: CoreStatus;
   globalPaperMode: boolean;
+  /** F6 — extra sections at the end (the route adds the System health panel). */
+  children?: React.ReactNode;
 }) {
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-6">
@@ -261,6 +264,7 @@ export function HomeDashboard({
           />
         </CardContent>
       </Card>
+      {children}
     </div>
   );
 }

@@ -30,13 +30,13 @@ function SetupPage() {
   const session = useGenerateSession();
 
   const [capitalError, setCapitalError] = useState<string | null>(null);
-  const [capitalResult, setCapitalResult] = useState<{ amount: number; mode: "paper" | "live" } | null>(
+  const [capitalResult, setCapitalResult] = useState<{ amount: number; mode: "paper" | "live"; futMarginBudget?: number } | null>(
     null,
   );
   const [sessionStatus, setSessionStatus] = useState<"idle" | "success" | "error">("idle");
   const [sessionMessage, setSessionMessage] = useState<string | null>(null);
 
-  function handleConfirmCapital(vars: { amount: number; mode: "paper" | "live" }) {
+  function handleConfirmCapital(vars: { amount: number; mode: "paper" | "live"; futMarginBudget?: number }) {
     setCapitalError(null);
     capital.mutate(vars, {
       onSuccess: () => {
@@ -91,6 +91,7 @@ function SetupPage() {
           paperCapital={status.data.paperTotalCapital}
           liveCapital={status.data.totalCapital}
           defaultMode={defaultMode}
+          futMarginBudget={status.data.futMarginBudget}
           onConfirm={handleConfirmCapital}
         />
       </div>

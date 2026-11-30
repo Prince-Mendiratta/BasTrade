@@ -13,6 +13,7 @@
 // Do NOT invent fields the core does not send.
 
 import type { CoreClient } from "@/lib/core-client";
+import { CoreClientError } from "@/lib/core-client-error";
 import { LATENCY_WINDOWS } from "@/lib/latency-windows";
 
 // ── status (GET /api/status) ────────────────────────────────────────────────
@@ -53,10 +54,18 @@ export interface CoreStatus {
   latencyP50: number | null;
   /** Rolling webhook latency p95 (ms); null with < 5 samples. */
   latencyP95: number | null;
+  /** Wave 2 F6 — today's confirmed futures margin budget (₹); null = not confirmed today / older core. */
+  futMarginBudget: number | null;
+  /** Wave 2 F6 — margin held by active futures positions, per lane; null on an older core. */
+  futMarginUsed: { paper: number; live: number } | null;
 }
 
 export async function fetchStatus(client: CoreClient): Promise<CoreStatus> {
-  return client.get<CoreStatus>("/api/status");
+  const res = await client.get<Omit<CoreStatus, "futMarginBudget" | "futMarginUsed"> & {
+    futMarginBudget?: number | null;
+    futMarginUsed?: { paper: number; live: number } | null;
+  }>("/api/status");
+  return { ...res, futMarginBudget: res.futMarginBudget ?? null, futMarginUsed: res.futMarginUsed ?? null };
 }
 
 // ── symbols (GET /api/symbols → { symbols: SymbolConfig[] }) ─────────────────
@@ -79,7 +88,25 @@ export interface CoreSymbol {
   allowLong: boolean;
   /** v2 Batch B — SELL alerts may open a SHORT (MIS only). Absent → false (fail-safe). */
   allowShort: boolean;
+  // ── Wave 2 F4 / F6 — index futures (src/engine/types.ts SymbolConfig) ──
+  /** EQ (shares) or FUT (index future, fixed lots). Absent → EQ. */
+  kind: "EQ" | "FUT";
+  /** FUT: the index, e.g. NIFTY. */
+  underlying?: string;
+  /** FUT: fixed lots per trade. */
+  lots?: number;
+  /** pct = slPct / targetPct; points = slPoints / targetPoints (FUT only). Absent → pct. */
+  exitMode: "pct" | "points";
+  slPoints?: number;
+  targetPoints?: number;
+  /** FUT: which price the band guard checks the alert against. REQUIRED for FUT. */
+  bandRef?: BandRef;
+  /** FUT: trading days before expiry when new entries move to the next contract. */
+  rollDaysBeforeExpiry?: number;
 }
+
+/** traded = the contract we trade; chart_contract = the near-month (NIFTY1!); spot = the index. */
+export type BandRef = "traded" | "chart_contract" | "spot";
 
 /** Which way a position faces (positions.side). BUY opens a LONG, SELL opens a SHORT. */
 export type PositionSide = "LONG" | "SHORT";
@@ -88,16 +115,29 @@ function asSide(v: unknown): PositionSide {
   return v === "SHORT" ? "SHORT" : "LONG";
 }
 
+function asMode(v: unknown): "paper" | "live" | null {
+  return v === "paper" || v === "live" ? v : null;
+}
+
+/** A finite number, else null. */
+function num(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
 export async function fetchSymbols(client: CoreClient): Promise<CoreSymbol[]> {
-  const res = await client.get<{ symbols?: Array<Omit<CoreSymbol, "allowLong" | "allowShort"> & {
+  const res = await client.get<{ symbols?: Array<Omit<CoreSymbol, "allowLong" | "allowShort" | "kind" | "exitMode"> & {
     allowLong?: boolean;
     allowShort?: boolean;
+    kind?: "EQ" | "FUT";
+    exitMode?: "pct" | "points";
   }> }>("/api/symbols");
   return (res.symbols ?? []).map((s) => ({
     ...s,
     // Same defaults the core applies to a row that predates the switches.
     allowLong: s.allowLong !== false,
     allowShort: s.allowShort === true,
+    kind: s.kind === "FUT" ? "FUT" : "EQ",
+    exitMode: s.exitMode === "points" ? "points" : "pct",
   }));
 }
 
@@ -118,6 +158,41 @@ export interface CoreActivePosition {
   openedAt: string;
   /** v2 Batch B — LONG or SHORT. A short's stop sits above the entry, its target below. */
   side: PositionSide;
+  // ── Wave 2 F6 (src/server/futuresView.ts). An older core sends none: the defaults below. ──
+  id: number | null;
+  /** open, or pending (the entry is still working). */
+  status: "open" | "pending" | null;
+  mode: "paper" | "live" | null;
+  kind: "EQ" | "FUT";
+  underlying: string | null;
+  /** The traded contract, e.g. NIFTY29DEC26FUT (FUT). */
+  contract: string | null;
+  expiry: string | null;
+  lotSize: number | null;
+  lots: number | null;
+  /** ₹ this position holds: the reserved margin (FUT) or the notional (EQ). */
+  capitalCharge: number | null;
+  /** ₹ loss if the stop fills (reserved at entry). */
+  riskAtStop: number | null;
+  /** The live price of the traded contract; null when the feed has none. */
+  ltp: number | null;
+  /** Unrealised P&L per unit (index points for FUT); null without an LTP. */
+  pnlPoints: number | null;
+  /** Unrealised ₹ P&L; null without an LTP. */
+  pnlRupees: number | null;
+  protection: CoreProtection | null;
+}
+
+export type ProtectionState = "entry_working" | "stop_working" | "gap_repricing" | "exit_in_flight" | "unprotected" | "act_by_hand";
+
+/** The protection badge's input (src/server/futuresView.ts protectionOf). */
+export interface CoreProtection {
+  state: ProtectionState;
+  reason: string;
+  stopReprices: number;
+  gapFlattens: number;
+  /** Since when (ISO): no stop (naked_since) / the gap watch. null or absent = unknown / n.a. */
+  since?: string | null;
 }
 
 export interface CoreClosedPosition {
@@ -132,6 +207,14 @@ export interface CoreClosedPosition {
   closedAt: string | null;
   /** v2 Batch B — LONG or SHORT. `pnl` is the core's signed number for either side. */
   side: PositionSide;
+  // ── Wave 2 F6 ──
+  mode: "paper" | "live" | null;
+  kind: "EQ" | "FUT";
+  underlying: string | null;
+  contract: string | null;
+  lots: number | null;
+  /** Realised P&L per unit (index points for FUT). */
+  pnlPoints: number | null;
 }
 
 export interface CorePositions {
@@ -140,10 +223,39 @@ export interface CorePositions {
 }
 
 export async function fetchPositions(client: CoreClient): Promise<CorePositions> {
-  const res = await client.get<Partial<CorePositions>>("/api/positions");
+  const res = await client.get<{ active?: Array<Partial<CoreActivePosition>>; closed?: Array<Partial<CoreClosedPosition>> }>(
+    "/api/positions",
+  );
   return {
-    active: (res.active ?? []).map((p) => ({ ...p, side: asSide(p.side) })),
-    closed: (res.closed ?? []).map((p) => ({ ...p, side: asSide(p.side) })),
+    active: (res.active ?? []).map((p) => ({
+      ...(p as CoreActivePosition),
+      side: asSide(p.side),
+      id: num(p.id),
+      status: p.status === "pending" ? "pending" : p.status === "open" ? "open" : null,
+      mode: asMode(p.mode),
+      kind: p.kind === "FUT" ? "FUT" : "EQ",
+      underlying: p.underlying ?? null,
+      contract: p.contract ?? null,
+      expiry: p.expiry ?? null,
+      lotSize: num(p.lotSize),
+      lots: num(p.lots),
+      capitalCharge: num(p.capitalCharge),
+      riskAtStop: num(p.riskAtStop),
+      ltp: num(p.ltp),
+      pnlPoints: num(p.pnlPoints),
+      pnlRupees: num(p.pnlRupees),
+      protection: p.protection ?? null,
+    })),
+    closed: (res.closed ?? []).map((p) => ({
+      ...(p as CoreClosedPosition),
+      side: asSide(p.side),
+      mode: asMode(p.mode),
+      kind: p.kind === "FUT" ? "FUT" : "EQ",
+      underlying: p.underlying ?? null,
+      contract: p.contract ?? null,
+      lots: num(p.lots),
+      pnlPoints: num(p.pnlPoints),
+    })),
   };
 }
 
@@ -181,6 +293,12 @@ export interface CoreSettings {
   paperTotalCapital: number;
   /** Whether a webhook secret is configured (the value itself is redacted). */
   webhookSecretSet: boolean;
+  /** R3b — "HH:MM" IST: no new equity entry after this. */
+  lastEntryTime?: string;
+  /** R3b — "HH:MM" IST: our own square-off of intraday equity (capped 15:08). */
+  squareOffTime?: string;
+  /** R3b — "HH:MM" IST: our own square-off of intraday futures (capped 15:13). */
+  futSquareOffTime?: string;
 }
 
 export async function fetchSettings(client: CoreClient): Promise<CoreSettings> {
@@ -509,4 +627,180 @@ export function parseLatencyWindow(input: unknown): number {
       ? (input as { windowSec: unknown }).windowSec
       : undefined;
   return LATENCY_WINDOWS.some((w) => w.sec === raw) ? (raw as number) : DEFAULT_WINDOW_SEC;
+}
+
+// ── futures (Wave 2 F4 core API, F6 dashboard) ───────────────────────────────────
+// Confirmed against src/server/futuresSettings.ts, src/store/repositories.ts
+// (FuturesStoredSettings), src/server/futuresView.ts and src/server/reports.ts.
+
+/**
+ * The STORED futures settings (GET /api/futures-settings → { settings }). Only CONFIGURED keys are
+ * present: an absent risk key = "not set" (futures stay OFF); an absent policy / watchdog key = the
+ * code default.
+ */
+export interface CoreFuturesSettings {
+  futLeverageCap?: number;
+  maxRiskPerTrade?: number;
+  riskBudgetMode?: "daily" | "off";
+  futLastEntry?: string;
+  futExpiryCutoff?: string;
+  futCarryMarginBufferPct?: number;
+  futOvernightGapPct?: number;
+  futMarginMaxAgeS?: number;
+  futMaxBasisPct?: number;
+  futEntryLimitBufferPct?: number;
+  futExitLimitBufferPct?: number;
+  futStopLimitGapPct?: number;
+  stopGapThroughS?: number;
+  stopRepriceAttempts?: number;
+  stopFlattenAttempts?: number;
+  exitRepriceAfterS?: number;
+  exitRepriceAttempts?: number;
+  futEntryTtlS?: number;
+}
+
+export async function fetchFuturesSettings(client: CoreClient): Promise<CoreFuturesSettings> {
+  const res = await client.get<{ settings?: CoreFuturesSettings }>("/api/futures-settings");
+  return res.settings ?? {};
+}
+
+/** GET /api/futures-quote — the contract a NEW entry on the index would trade today. */
+export type CoreFuturesQuote =
+  | {
+      ok: true;
+      underlying: string;
+      contract: { tradingsymbol: string; expiry: string | null; lotSize: number; tickSize: number; label: string };
+      /** The contract's live price; null when the feed has none (not subscribed yet). */
+      ltp: number | null;
+      spotLtp: number | null;
+      /** bandRef "spot" works only for indices whose spot price is fed (NIFTY, BANKNIFTY). */
+      spotSupported: boolean;
+      /** Angel's margin for ONE lot from the core's cache; null when not quoted yet. */
+      margin: { perLot: number; asOf: string; source: "angel" | "fallback" } | null;
+      /** The paper-only estimate (% of one lot's notional); null = disabled. */
+      fallbackPct: number | null;
+    }
+  | { ok: false; error: "contract_unresolved" | "unavailable" };
+
+export async function fetchFuturesQuote(client: CoreClient, underlying: string, rollDays: number): Promise<CoreFuturesQuote> {
+  const qs = new URLSearchParams({ underlying, rollDays: String(rollDays) });
+  try {
+    return await client.get<CoreFuturesQuote>(`/api/futures-quote?${qs.toString()}`);
+  } catch (e) {
+    if (e instanceof CoreClientError && e.status === 404) return { ok: false, error: "contract_unresolved" };
+    if (e instanceof CoreClientError && e.status === 503) return { ok: false, error: "unavailable" };
+    throw e;
+  }
+}
+
+/** One group of GET /api/reports/futures (closed FUT trades by underlying + contract + lane). */
+export interface CoreFuturesReportRow {
+  underlying: string;
+  contract: string;
+  expiry: string | null;
+  mode: "paper" | "live";
+  trades: number;
+  wins: number;
+  losses: number;
+  lots: number;
+  grossPnl: number;
+  /** Σ per-unit P&L in index points. */
+  pointsPnl: number;
+}
+
+export interface CoreFuturesReport {
+  rows: CoreFuturesReportRow[];
+  byUnderlying: Array<Omit<CoreFuturesReportRow, "contract" | "expiry" | "mode">>;
+}
+
+export async function fetchFuturesReport(client: CoreClient, filters: ReportFilters): Promise<CoreFuturesReport> {
+  const params = new URLSearchParams();
+  if (filters.from) params.set("from", filters.from);
+  if (filters.to) params.set("to", filters.to);
+  if (filters.mode) params.set("mode", filters.mode);
+  const qs = params.toString();
+  try {
+    const res = await client.get<Partial<CoreFuturesReport>>(`/api/reports/futures${qs ? `?${qs}` : ""}`);
+    return { rows: res.rows ?? [], byUnderlying: res.byUnderlying ?? [] };
+  } catch (e) {
+    // A core without the futures report (pre-F6) answers 404: show nothing rather than fail the page.
+    if (e instanceof CoreClientError && e.status === 404) return { rows: [], byUnderlying: [] };
+    throw e;
+  }
+}
+
+// ── system health (GET /api/metrics → health.{session, feeds, margins}) ───────────
+
+/** src/broker/sessionManager.ts SessionStatus (the fields the panel uses). */
+export interface CoreSessionHealth {
+  state: "valid" | "none" | "stale" | "minting";
+  generatedAt: string | null;
+  autoMint: boolean;
+  /** Bad credentials stopped automatic logins today: only a manual Generate Session works. */
+  manualOnly: boolean;
+  lastError: string | null;
+  attemptsToday: number;
+  nextAttemptAt: string | null;
+}
+
+export interface CoreFeedSymbolHealth {
+  /** The feed label (equity: the symbol; FUT: "NFO:<token>"); null = no contract today. */
+  label: string | null;
+  tickAgeMs: number | null;
+  stale: boolean;
+}
+
+export interface CoreFeedsHealth {
+  ltpState: string;
+  orderUpdatesState: string;
+  bySymbol: Record<string, CoreFeedSymbolHealth>;
+}
+
+export interface CoreMarginsHealth {
+  maxAgeS: number;
+  fallbackPct: number | null;
+  contracts: Array<{
+    contract: string;
+    underlying: string;
+    expiry: string | null;
+    lotSize: number;
+    perLot: number | null;
+    asOf: string | null;
+    ageS: number | null;
+    source: "angel" | "fallback" | null;
+    fresh: boolean;
+  }>;
+}
+
+export interface CoreSystemHealth {
+  session: CoreSessionHealth | null;
+  feeds: CoreFeedsHealth | null;
+  margins: CoreMarginsHealth | null;
+}
+
+/** The health sections of /api/metrics (a 1 h trace window keeps the call cheap). */
+export async function fetchSystemHealth(client: CoreClient): Promise<CoreSystemHealth> {
+  const res = await client.get<{
+    health?: {
+      session?: CoreSessionHealth & { error?: string };
+      feeds?: {
+        ltp?: { state?: string; bySymbol?: Record<string, CoreFeedSymbolHealth> };
+        orderUpdates?: { state?: string };
+        error?: string;
+      };
+      margins?: CoreMarginsHealth & { error?: string };
+    };
+  }>("/api/metrics?window=3600");
+  const h = res.health;
+  const session = h?.session && !h.session.error ? h.session : null;
+  const feeds =
+    h?.feeds && !h.feeds.error
+      ? {
+          ltpState: h.feeds.ltp?.state ?? "none",
+          orderUpdatesState: h.feeds.orderUpdates?.state ?? "none",
+          bySymbol: h.feeds.ltp?.bySymbol ?? {},
+        }
+      : null;
+  const margins = h?.margins && !h.margins.error && Array.isArray(h.margins.contracts) ? h.margins : null;
+  return { session, feeds, margins };
 }

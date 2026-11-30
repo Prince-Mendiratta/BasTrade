@@ -21,11 +21,13 @@ import {
   toggleKillSwitch,
   postCapital,
   postSession,
+  saveFuturesSettings,
 } from "@/server/core-fns";
 import type {
   SymbolConfigInput,
   SettingsPatchInput,
   CapitalConfirmInput,
+  FuturesSettingsPatch,
 } from "@/server/core-mutations";
 
 // ── symbols ──────────────────────────────────────────────────────────────────
@@ -96,6 +98,17 @@ export function useToggleKillSwitch() {
       // The kill switch shows on both Settings and the Home status strip.
       void qc.invalidateQueries({ queryKey: ["settings"] });
       void qc.invalidateQueries({ queryKey: ["status"] });
+    },
+  });
+}
+
+/** Set / clear futures settings (Wave 2 F6). */
+export function useSaveFuturesSettings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (patch: FuturesSettingsPatch) => saveFuturesSettings({ data: patch }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["futures-settings"] });
     },
   });
 }

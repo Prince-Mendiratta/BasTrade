@@ -31,6 +31,8 @@ const modeMutate = vi.fn();
 vi.mock("@/lib/queries", () => ({
   useSymbols: () => useSymbols(),
   useSettings: () => useSettings(),
+  // F6 — Settings reads the stored last futures entry for the day-end card.
+  useFuturesSettings: () => ({ data: {} }),
 }));
 vi.mock("@/lib/mutations", () => {
   const idle = () => ({ mutate: vi.fn(), isPending: false, variables: undefined });
@@ -72,6 +74,8 @@ function sym(over: Partial<CoreSymbol>): CoreSymbol {
     paperSlippageTicks: 1,
     allowLong: true,
     allowShort: false,
+    kind: "EQ",
+    exitMode: "pct",
     ...over,
   };
 }
@@ -198,7 +202,7 @@ describe("L1 — product choice in the edit dialog", () => {
     useSymbols.mockReturnValue({ data: [sym({})], isError: false });
     saveMutate.mockImplementation((_cfg, opts) =>
       opts?.onError?.(
-        new CoreClientError("x", 400, {
+        new CoreClientError("allowShort requires product MIS (shorts are intraday only)", 400, {
           ok: false,
           error: "allowShort requires product MIS (shorts are intraday only)",
         }),

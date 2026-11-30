@@ -16,7 +16,7 @@ const PASSWORD = process.env.CORE_DASHBOARD_PASSWORD ?? "e2e-core-password";
 const COOKIE = "bt_session=e2e-mock-session";
 
 // Refuse the production ports outright (live dashboard, live core, unrelated service).
-if ([3000, 8080, 8787].includes(PORT)) {
+if ([80, 443, 3000, 8080, 8787].includes(PORT)) {
   console.error(`mock-core: refusing to bind production port ${PORT}`);
   process.exit(1);
 }

@@ -39,6 +39,9 @@ import { percentile } from "../util/percentile.ts";
 import type { TraceRecorder } from "../observability/trace.ts";
 import { getLastClockHealth } from "../observability/clock.ts";
 import { parseInclude, parseWindowSec, traceMetrics } from "./traces.ts";
+import { dashboardPositions, futMarginUsed, futuresQuote } from "./futuresView.ts";
+import type { InstrumentResolver } from "../broker/instruments.ts";
+import type { MarginCache } from "../broker/marginCache.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -46,6 +49,11 @@ export interface DashboardDeps {
   now: () => Date;
   /** v2 Batch A — when present, /api/metrics adds per-stage trace percentiles. */
   tracer?: TraceRecorder;
+  /**
+   * Wave 2 F6 — read-only futures sources for the dashboard: the contract resolver (the symbol
+   * editor's quote) and the margin cache. Absent → /api/futures-quote answers 503.
+   */
+  futures?: { resolver?: InstrumentResolver; margins?: MarginCache; isTradingDay?: (isoDate: string) => boolean };
 }
 
 const PRODUCTS: readonly Product[] = ["MIS", "CNC"];
@@ -80,19 +88,26 @@ function parseSymbolConfig(
   if (symbol.length === 0) return { error: "symbol required" };
   // Wave 2 F4 — an index future: lots (qty is ignored), MIS only, its own fields (parseFutFields).
   if (raw.kind !== undefined && raw.kind !== "FUT" && raw.kind !== "EQ") return { error: "kind must be FUT (or absent / EQ for equity)" };
-  const isFut = raw.kind === "FUT";
+  const existing = existingFor(symbol);
+  // Wave 2 F6 — an OMITTED kind keeps the stored one (a new symbol: equity). Changing the kind takes
+  // an explicit `kind`: before, an edit without it (the legacy form, an older client) was read as
+  // equity and the upsert cleared every FUT column.
+  const kind = (raw.kind as "FUT" | "EQ" | undefined) ?? existing?.kind ?? "EQ";
+  const isFut = kind === "FUT";
   if (!isFut && !isPositiveInt(raw.qty)) return { error: "qty must be a positive integer" };
   if (isFut && raw.qty !== undefined && !(typeof raw.qty === "number" && Number.isInteger(raw.qty) && raw.qty >= 0)) {
     return { error: "qty is ignored for futures (lots × the contract's lot size); omit it or send 0" };
   }
   // F3 review HIGH-1 — say WHY a carry-forward future is refused (NRML is refused for every
   // symbol by the product check below; equity never had it).
-  if (raw.kind === "FUT" && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
+  if (isFut && raw.product === "NRML") return { error: FUT_CARRY_DISABLED_ERROR };
   if (isFut && raw.product !== "MIS") return { error: "product must be MIS for futures (intraday; carry-forward is F7)" };
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }
-  const fut = parseFutFields(raw, isFut);
+  // F6 — editing a stored FUT symbol: each FUT field the body omits keeps its stored value.
+  const futSource = isFut && existing?.kind === "FUT" ? { ...storedFutFields(existing), ...definedOnly(raw) } : raw;
+  const fut = parseFutFields(futSource, isFut);
   if ("error" in fut) return fut;
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
     if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
@@ -102,7 +117,6 @@ function parseSymbolConfig(
       return { error: `${key} must be a boolean` };
     }
   }
-  const existing = existingFor(symbol);
   const allowLong = (raw.allowLong as boolean | undefined) ?? existing?.allowLong ?? true;
   const allowShort = (raw.allowShort as boolean | undefined) ?? existing?.allowShort ?? false;
   const product = raw.product as Product;
@@ -112,16 +126,40 @@ function parseSymbolConfig(
       symbol,
       enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
       product,
-      qty: isFut ? ((raw.qty as number | undefined) ?? 0) : (raw.qty as number),
+      // FUT: qty is unused (lots × lot size). An edit that inherited the kind keeps the stored qty
+      // rather than a share count a legacy form sent.
+      qty: isFut ? ((raw.kind === "FUT" ? (raw.qty as number | undefined) : existing?.qty) ?? 0) : (raw.qty as number),
       slPct: raw.slPct as number,
       targetPct: raw.targetPct as number,
       bandLowerPct: raw.bandLowerPct as number,
       bandUpperPct: raw.bandUpperPct as number,
       allowLong,
       allowShort,
+      // Wave 2 F6 — the LANE is never set by this route (only POST /api/symbols/:symbol/mode, with
+      // its open-position guard and audit row). An edit keeps the stored paper flag and slippage;
+      // before, they were dropped and the upsert wrote paper_mode = 0 (every edit went LIVE). A new
+      // symbol starts on paper: promoting it is an explicit, confirmed step.
+      paperMode: existing ? existing.paperMode === true : true,
+      ...(existing?.paperSlippageTicks !== undefined ? { paperSlippageTicks: existing.paperSlippageTicks } : {}),
       ...fut.fields,
     },
   };
+}
+
+/** Wave 2 F6 — a stored FUT symbol's futures fields, as body keys (absent ones omitted). */
+function storedFutFields(c: SymbolConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of ["underlying", "lots", "bandRef", "exitMode", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const) {
+    if (c[k] !== undefined && c[k] !== null) out[k] = c[k];
+  }
+  return out;
+}
+
+/** The body keys that carry a value (undefined ones dropped, so they cannot mask a stored value). */
+function definedOnly(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) if (v !== undefined) out[k] = v;
+  return out;
 }
 
 /**
@@ -153,6 +191,13 @@ function parseFutFields(raw: Record<string, unknown>, isFut: boolean): { fields:
       const v = raw[k];
       if (!(typeof v === "number" && Number.isFinite(v) && v > 0)) return { error: `${k} must be a positive number of index points` };
       fields[k] = v;
+    }
+  } else {
+    // F6 — pct mode ignores points (exitSpecOf); valid ones are kept so a switch back to points
+    // without re-sending them finds the earlier values.
+    for (const k of ["slPoints", "targetPoints"] as const) {
+      const v = raw[k];
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) fields[k] = v;
     }
   }
   if (raw.rollDaysBeforeExpiry !== undefined) {
@@ -296,10 +341,20 @@ export async function handleDashboardApi(
     if (method === "POST") {
       const raw = await readJson(req);
       if (!raw) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      // Wave 2 F6 review — `create: true` (the dashboard's "Add a symbol") must never overwrite an
+      // existing symbol: 409 symbol_exists. Without it the route is the usual upsert.
+      if (raw.create !== undefined && typeof raw.create !== "boolean") {
+        return Response.json({ ok: false, error: "create must be a boolean" }, { status: 400 });
+      }
       const parsed = parseSymbolConfig(raw, (sym) => symbolsRepo.get(db, sym));
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      const existed = symbolsRepo.get(db, parsed.cfg.symbol) !== undefined;
+      if (raw.create === true && existed) {
+        return Response.json({ ok: false, error: "symbol_exists", symbol: parsed.cfg.symbol }, { status: 409 });
+      }
       symbolsRepo.upsert(db, parsed.cfg);
-      return Response.json({ ok: true, symbol: parsed.cfg.symbol });
+      // The response says what happened, so the dashboard words it from the core.
+      return Response.json({ ok: true, symbol: parsed.cfg.symbol, created: !existed, mode: parsed.cfg.paperMode === true ? "paper" : "live" });
     }
     return Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 });
   }
@@ -564,14 +619,28 @@ export async function handleDashboardApi(
       stoppedOutToday: lockoutRepo.listSymbols(db, today),
       latencyP50,
       latencyP95,
+      // Wave 2 F6 — today's confirmed futures margin budget (null = not confirmed today) and the
+      // margin the active FUT positions hold, per lane.
+      futMarginBudget: dayStateRepo.futMarginBudget(db, today),
+      futMarginUsed: futMarginUsed(db),
     });
   }
 
   // ── positions ────────────────────────────────────────────────────────────
   if (pathname === "/api/positions" && method === "GET") {
-    return Response.json({
-      active: positionsRepo.getActive(db),
-      closed: positionsRepo.getRecentClosed(db, 50),
+    // Wave 2 F6 — the legacy OpenPosition / ClosedPosition keys plus id, lane, contract, lots,
+    // margin held, LTP-based P&L and the protection state (src/server/futuresView.ts).
+    return Response.json(dashboardPositions(db, { getLtp: (label) => broker.getLtp(label) }));
+  }
+
+  // ── Wave 2 F6 — the contract a NEW futures entry would trade (the symbol editor's ₹ hints) ──
+  if (pathname === "/api/futures-quote" && method === "GET") {
+    return futuresQuote(new URL(req.url), {
+      ...(deps.futures?.resolver ? { resolver: deps.futures.resolver } : {}),
+      ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}),
+      ...(deps.futures?.isTradingDay ? { isTradingDay: deps.futures.isTradingDay } : {}),
+      getLtp: (label) => broker.getLtp(label),
+      now,
     });
   }
 

@@ -26,17 +26,20 @@ export default defineConfig({
     {
       name: "setup",
       testMatch: /auth\.setup\.ts$/,
+      testIgnore: /[\\/]futures[\\/]/,
     },
     // 2) Unauthenticated specs (login page, protected-route redirect).
     {
       name: "logged-out",
       testMatch: /\.guest\.spec\.ts$/,
+      testIgnore: /[\\/]futures[\\/]/,
       use: { ...devices["Desktop Chrome"] },
     },
     // 3) Authenticated specs reuse the saved storage state.
     {
       name: "chromium",
-      testIgnore: /\.guest\.spec\.ts$/,
+      // e2e/futures/** runs in its own stack (playwright.futures.config.ts: a real core on a temp DB).
+      testIgnore: [/\.guest\.spec\.ts$/, /[\\/]futures[\\/]/],
       use: { ...devices["Desktop Chrome"], storageState: STORAGE_STATE },
       dependencies: ["setup"],
     },

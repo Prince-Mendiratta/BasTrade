@@ -1,3 +1,4 @@
+import { SYMBOL_V2 } from "@/test/fixtures";
 // Integration test for the Reports page wiring. We mock the query hooks and the
 // CSV server fn (no network / no Start runtime), render just the page component,
 // and assert: the strategy table + charts render, switching to the System tab
@@ -36,7 +37,7 @@ import { Route } from "@/routes/_authed/reports";
 const ReportsPage = Route.options.component as () => ReactNode;
 
 const SYMBOLS: CoreSymbol[] = [
-  {
+  { ...SYMBOL_V2,
     symbol: "RELIANCE",
     enabled: true,
     product: "MIS",

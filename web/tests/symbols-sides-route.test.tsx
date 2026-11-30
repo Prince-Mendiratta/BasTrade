@@ -44,6 +44,8 @@ function sym(over: Partial<CoreSymbol>): CoreSymbol {
     paperSlippageTicks: 1,
     allowLong: true,
     allowShort: false,
+    kind: "EQ",
+    exitMode: "pct",
     ...over,
   };
 }
@@ -101,7 +103,7 @@ describe("Symbols route — Long / Short", () => {
   it("shows the core's reason when it refuses", async () => {
     sidesMutate.mockImplementation((_vars, opts) =>
       opts?.onError?.(
-        new CoreClientError("x", 400, { ok: false, error: "allowShort requires product MIS (shorts are intraday only)" }),
+        new CoreClientError("allowShort requires product MIS (shorts are intraday only)", 400, { ok: false, error: "allowShort requires product MIS (shorts are intraday only)" }),
       ),
     );
     render(<SymbolsPage />);

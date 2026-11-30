@@ -13,6 +13,7 @@
 // excluded from P&L rows (no realised P&L yet) and only appear in the system report's
 // openPositionsSnapshot.
 
+import { futuresBreakdown } from "./futuresView.ts";
 import type { Database } from "bun:sqlite";
 import { positionsRepo, auditRepo } from "../store/repositories.ts";
 import type { StrategySummaryRow } from "../store/repositories.ts";
@@ -387,6 +388,11 @@ export function handleReportsApi(req: Request, deps: ReportsDeps): Response | nu
       });
     }
     return Response.json({ rows, bySide: summariseBySide(rows) });
+  }
+
+  // Wave 2 F6 — closed FUT trades by underlying and contract (roll grouping is F8's).
+  if (pathname === "/api/reports/futures") {
+    return Response.json(futuresBreakdown(deps.db, { from: filters.from, to: filters.to, ...(filters.mode ? { mode: filters.mode } : {}) }));
   }
 
   return new Response("Not found", { status: 404 });

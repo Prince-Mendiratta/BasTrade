@@ -2,6 +2,7 @@
 // server data module). The core reports every duration in MICROSECONDS (µs);
 // these turn them into the ms / s and trader words the screen shows.
 
+import { describeReason } from "@/lib/trader-labels";
 import type {
   CoreClockHealth,
   CoreRecentTrace,
@@ -43,30 +44,10 @@ export function alertSide(action: string | null | undefined): PositionSide | nul
   return null;
 }
 
-/** Why an alert did not trade, in the trader's words (engine SkipReason + webhook rejects). */
-const REASON_LABELS: Record<string, string> = {
-  bad_secret: "Wrong webhook secret",
-  invalid_json: "Unreadable alert",
-  invalid_strategy_id: "Bad strategy id",
-  bad_action: "Not BUY or SELL",
-  duplicate: "Duplicate alert",
-  symbol_not_allowed: "Symbol not set up",
-  short_requires_mis: "Shorts are MIS only",
-  side_not_allowed: "Side switched off",
-  stopped_out_today: "Stopped out today",
-  capital_not_confirmed: "Capital not confirmed",
-  kill_switch_off: "Kill switch off",
-  outside_hours: "Outside trading hours",
-  position_exists: "Already in a position",
-  max_positions: "Max positions reached",
-  daily_loss_halt: "Daily loss limit hit",
-  outside_price_band: "Outside price band",
-  insufficient_capital: "Not enough capital",
-};
-
+/** Why an alert did not trade, in the trader's words — from THE labels map (lib/trader-labels.ts). */
 export function reasonLabel(reason: string | null | undefined): string | null {
   if (!reason) return null;
-  return REASON_LABELS[reason] ?? reason;
+  return describeReason(reason)?.label ?? reason;
 }
 
 export type OutcomeTone = "placed" | "skipped" | "rejected" | "error" | "pending";

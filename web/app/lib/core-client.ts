@@ -141,10 +141,13 @@ export function createCoreClient(opts: CoreClientOptions): CoreClient {
 
     if (!res.ok) {
       const body = await safeJson(res);
-      const message =
-        (body && typeof body === "object" && "error" in body && typeof body.error === "string"
-          ? body.error
-          : `core request failed (${res.status})`);
+      // The MESSAGE is what survives the server-function boundary (the class does not), so it
+      // carries the core's `error`, else its `reason` (e.g. 409 { reason: "open_position" }).
+      const field = (k: "error" | "reason"): string | null =>
+        body && typeof body === "object" && k in body && typeof (body as Record<string, unknown>)[k] === "string"
+          ? ((body as Record<string, unknown>)[k] as string)
+          : null;
+      const message = field("error") ?? field("reason") ?? `core request failed (${res.status})`;
       throw new CoreClientError(message, res.status, body);
     }
     return res;

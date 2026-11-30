@@ -1,3 +1,4 @@
+import { ACTIVE_V2, CLOSED_V2 } from "@/test/fixtures";
 // Render tests for the Positions & Log screen. The presentational PositionsView
 // and ActivityLog take fetched data so they render synchronously. We assert: the
 // open + closed tables show the fields the core actually sends, P&L tone, empty
@@ -14,7 +15,7 @@ import type {
 } from "@/server/core-data";
 
 const ACTIVE: CoreActivePosition[] = [
-  {
+  { ...ACTIVE_V2,
     symbol: "RELIANCE",
     qty: 10,
     entryPrice: 2900.5,
@@ -27,7 +28,7 @@ const ACTIVE: CoreActivePosition[] = [
 ];
 
 const CLOSED: CoreClosedPosition[] = [
-  {
+  { ...CLOSED_V2,
     id: 7,
     symbol: "INFY",
     qty: 5,
@@ -39,7 +40,7 @@ const CLOSED: CoreClosedPosition[] = [
     openedAt: "2026-06-14T04:00:00.000Z",
     closedAt: "2026-06-14T05:30:00.000Z",
   },
-  {
+  { ...CLOSED_V2,
     id: 6,
     symbol: "TATAMOTORS",
     qty: 8,

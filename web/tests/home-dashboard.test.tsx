@@ -1,3 +1,4 @@
+import { STATUS_V2 } from "@/test/fixtures";
 // Home screen render tests. The presentational HomeDashboard takes already-fetched
 // data (status + global mode) so it renders synchronously with no network. We
 // assert the mode banner state, the SEPARATE paper/live P&L cards, deployed
@@ -8,7 +9,7 @@ import { render, screen, within } from "@testing-library/react";
 import { HomeDashboard } from "@/components/home/home-dashboard";
 import type { CoreStatus } from "@/server/core-data";
 
-const STATUS: CoreStatus = {
+const STATUS: CoreStatus = { ...STATUS_V2,
   sessionValid: true,
   capitalConfirmed: true,
   killSwitch: true,

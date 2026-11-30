@@ -13,5 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["src", "tests", "types", "scripts"]
+  "include": ["src", "tests", "types", "scripts", "web/e2e/futures/real-core.ts"]
 }

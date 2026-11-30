@@ -29,6 +29,9 @@
     "e2e",
     "vite.config.ts",
     "vitest.config.ts",
-    "playwright.config.ts"
-  ]
+    "playwright.config.ts",
+    "playwright.futures.config.ts"
+  ],
+  // The futures e2e core launcher runs under bun and imports the core: the root tsconfig checks it.
+  "exclude": ["e2e/futures/real-core.ts"]
 }
