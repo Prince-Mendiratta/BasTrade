@@ -12,7 +12,9 @@ author/maintain the TradingView indicators that *generate* the signals.
 - `docs/specs/trading-decisions.md` — the trading rules signed off by the end user (the trader).
 
 ## Locked rules (v2: long + short)
-Equity only · entry-only · **BUY opens a LONG, SELL opens a SHORT** (SELL never closes a long; TradingView
+Equity + **index futures** (fixed lots, **intraday MIS only** — carry-forward/NRML is hard-disabled until F7;
+futures entries are LIMIT and stops SL-L because algo MARKET is refused on NFO; see `docs/plans/2026-11-28-v2-wave2.md`
+Futures) · entry-only · **BUY opens a LONG, SELL opens a SHORT** (SELL never closes a long; TradingView
 never sends exits) · per-symbol `allowLong` (default on) / `allowShort` (default **off**) · **shorts MIS only** ·
 MIS + CNC longs · fixed shares/symbol · **MARKET** entry (order types live ONLY in `src/execution/orderPolicy.ts`) ·
 SL 1% / target 2% (per symbol; a short's stop is above the fill, target below) · exits only via SL/target
