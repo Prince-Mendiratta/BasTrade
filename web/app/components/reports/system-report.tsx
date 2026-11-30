@@ -6,6 +6,7 @@
 // report.notes[]. We render those verbatim as small grey notes so the operator is
 // never misled into thinking a filtered number is lane-pure.
 
+import { ReasonText } from "@/components/reason-text";
 import { Download, Info, Inbox } from "lucide-react";
 import type { CoreSystemReport } from "@/server/core-data";
 import {
@@ -156,7 +157,9 @@ export function SystemReport({
                 <TableBody>
                   {reasons.map(([reason, n]) => (
                     <TableRow key={reason}>
-                      <TableCell className="font-mono text-xs">{reason}</TableCell>
+                      <TableCell>
+                        <ReasonText reason={reason} showAction={false} />
+                      </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatNumber(n)}
                       </TableCell>

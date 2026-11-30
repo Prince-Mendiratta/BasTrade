@@ -1,9 +1,10 @@
 // Activity log table for the Positions screen. Renders the core's audit rows
 // (auditRepo.getRecent → AuditRow): timestamp, type, decision, and reason. The
-// `decision` is SKIP / PLACE / etc. and `reason` carries the SkipReason for a
-// skipped signal — both are shown verbatim so the operator sees exactly why a
-// signal was acted on or dropped.
+// `decision` is SKIP / PLACE / P1 / etc. and `reason` carries the SkipReason or the
+// raised alert (`alert:P1:<kind>`). F6: the reason shows in the trader's words with
+// what to do (lib/trader-labels.ts), above the raw code.
 
+import { ReasonText } from "@/components/reason-text";
 import { ScrollText } from "lucide-react";
 import type { CoreLogEntry } from "@/server/core-data";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -24,7 +25,8 @@ import { formatNumber, formatTs } from "@/lib/format";
 function DecisionBadge({ decision }: { decision: string | null }) {
   if (!decision) return <span className="text-muted-foreground">—</span>;
   const d = decision.toUpperCase();
-  const isSkip = d.includes("SKIP") || d.includes("REJECT");
+  const isSkip = d.includes("SKIP") || d.includes("REJECT") || d === "HOLD";
+  const isAlert = d === "P1";
   const isPlace = d.includes("PLACE");
   return (
     <Badge
@@ -33,6 +35,7 @@ function DecisionBadge({ decision }: { decision: string | null }) {
         "font-medium uppercase",
         isPlace && "border-profit/40 text-profit",
         isSkip && "border-warning/50 text-warning",
+        isAlert && "border-transparent bg-loss text-white",
       )}
     >
       {decision}
@@ -87,8 +90,8 @@ export function ActivityLog({ entries }: { entries: CoreLogEntry[] }) {
                     <TableCell>
                       <DecisionBadge decision={e.decision} />
                     </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
-                      {e.reason ?? "—"}
+                    <TableCell className="max-w-md">
+                      <ReasonText reason={e.reason} />
                     </TableCell>
                   </TableRow>
                 ))}

@@ -1,0 +1,244 @@
+// THE trader-facing labels map (Wave 2 F6). Every reason the core writes to the activity log —
+// why an alert did not trade (SKIP), why it is waiting (HOLD), and every alert the system raises
+// (`alert:P1:<kind>` / `alert:P2:<kind>`) — in plain English, with what to do about it.
+//
+// Sources of truth: src/engine/types.ts (SkipReason), src/execution/alertWorker.ts (extra SKIP /
+// HOLD reasons), and the P1/P2 emitters in src/execution, src/broker, src/index.ts, with the
+// runbooks docs/runbooks/exit-watchdog.md and docs/runbooks/square-off.md. A kind that is not here
+// still shows (its raw code), so a new core reason is never hidden — add it here.
+
+export type LabelTone = "info" | "warn" | "urgent";
+
+export interface TraderLabel {
+  /** Short label for a badge or table cell. */
+  label: string;
+  /** What it means, one sentence. */
+  meaning: string;
+  /** What to do, or null when nothing is needed. */
+  action: string | null;
+  /** info = the rules did their job; warn = look at it; urgent = act now. */
+  tone: LabelTone;
+}
+
+const L = (label: string, meaning: string, action: string | null = null, tone: LabelTone = "info"): TraderLabel => ({
+  label,
+  meaning,
+  action,
+  tone,
+});
+
+const CHECK_ANGEL = "Check the position in the Angel app.";
+const TELL_DEV = "Tell Prince.";
+
+// ── Why an alert did not trade (SKIP), or is waiting (HOLD) ─────────────────────────
+
+export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
+  // The engine's rules (src/engine/types.ts SkipReason).
+  bad_secret: L("Wrong webhook secret", "The alert did not carry the right secret, so it was ignored.", "Check the secret in the TradingView alert matches Settings.", "warn"),
+  bad_action: L("Not BUY or SELL", "The alert said something other than BUY or SELL.", "Check the TradingView alert message.", "warn"),
+  duplicate: L("Duplicate alert", "The same alert (symbol, side and bar) already arrived once."),
+  symbol_not_allowed: L("Symbol not set up", "This symbol is not on the Symbols page, or it is switched off.", "Add or enable it on Symbols if you want it traded."),
+  short_requires_mis: L("Shorts are MIS only", "A SELL on a delivery (CNC) symbol. Shorts are intraday only."),
+  side_not_allowed: L("Side switched off", "This symbol's Long or Short switch is off for this side."),
+  stopped_out_today: L("Stopped out today", "This symbol (or, for futures, this index) hit its stop-loss today, so no new entry until tomorrow."),
+  capital_not_confirmed: L("Capital not confirmed", "Today's capital has not been confirmed yet.", "Confirm today's capital on Setup.", "warn"),
+  kill_switch_off: L("Kill switch off", "The kill switch is disarmed, so every new entry is blocked.", "Arm it on Settings when you want trading back.", "warn"),
+  outside_hours: L("Outside trading hours", "The alert came outside the entry window (or on a market holiday)."),
+  position_exists: L("Already in a position", "There is already an open trade on this symbol (or this index, for futures)."),
+  max_positions: L("Max positions reached", "The maximum number of open positions is already in use."),
+  daily_loss_halt: L("Daily loss limit hit", "Today's losses reached the daily max-loss, so trading stopped for the day."),
+  outside_price_band: L("Outside price band", "The alert price was too far from the live price, so it was not trusted."),
+  insufficient_capital: L("Not enough capital", "The trade would use more capital than is left today."),
+  // Futures (Wave 2 F2–F4).
+  futures_not_configured: L("Futures are OFF", "Futures settings or today's futures margin budget are not set, so futures do not trade.", "Fill in the Futures page and the futures margin budget on Setup.", "warn"),
+  invalid_exit_config: L("Stop/target not usable", "This symbol's stop-loss or target is missing or zero.", "Fix the stop and target on Symbols.", "warn"),
+  contract_unresolved: L("No futures contract", "No tradeable contract was found for this index today.", "Check the index name on Symbols; " + TELL_DEV.toLowerCase(), "warn"),
+  expiry_cutoff: L("Expiry-day cut-off", "The contract expires today and it is past the expiry-day cut-off time."),
+  band_ref_unavailable: L("No reference price", "The price the band is checked against (spot or chart contract) had no live price.", "Check the feed on Home → System health.", "warn"),
+  band_ref_invalid: L("Band reference not allowed", "An equity symbol has a futures band reference.", "Re-save the symbol on Symbols.", "warn"),
+  margin_unavailable: L("No margin figure", "Angel's margin per lot was missing or too old, so the futures trade was not sized.", "Check Home → System health (margin). If it stays, " + TELL_DEV.toLowerCase(), "warn"),
+  insufficient_margin: L("Margin budget used up", "This trade needs more margin than is left in today's futures margin budget."),
+  notional_cap: L("Leverage cap reached", "This trade would take total futures exposure past the leverage cap."),
+  risk_per_trade: L("Too much risk per trade", "The loss at the stop would be more than the max ₹ risk per trade.", "Use fewer lots or a tighter stop, or raise the limit on Futures."),
+  risk_budget: L("Daily risk budget used", "Today's losses plus the risk of open trades plus this one would pass the daily max-loss."),
+  fut_carry_disabled: L("Carry-forward is off", "Overnight (NRML) futures are not built yet; only intraday (MIS) futures trade."),
+  // Extra SKIP reasons the alert worker writes.
+  stale: L("Alert too old", "The alert arrived too late to act on safely."),
+  no_session: L("Not logged in to Angel", "There is no Angel session today.", "Generate the session on Setup.", "warn"),
+  live_blocked_echo_unverified: L("Live blocked (safety check)", "Live orders stay off until the order-tag check is proven on the live canary.", TELL_DEV, "warn"),
+  // HOLD — waiting, retried automatically.
+  ltp_cold: L("Waiting for a price", "No live price yet for this symbol; the alert is retried."),
+  ltp_unhealthy: L("Price feed stale", "The live price is too old; the alert waits for a fresh one."),
+  session_stale: L("Angel session old", "The Angel session is from an earlier day.", "Generate the session on Setup.", "warn"),
+  session_reminting: L("Re-logging in to Angel", "The Angel session is being renewed; the alert waits."),
+  session_dead: L("Angel login stopped", "Automatic logins have stopped for today.", "Generate the session on Setup.", "urgent"),
+  order_stream_down: L("Order updates down", "The order-update connection is down; the alert waits."),
+  tag_sequence_unverified: L("Starting up", "The system is checking today's order tags before live orders; the alert waits."),
+  entry_auth_requeued: L("Retrying after login", "Angel refused the order for the login token; it is retried once after re-login."),
+  // Webhook rejects (no decision).
+  invalid_json: L("Unreadable alert", "The alert message was not valid JSON.", "Check the TradingView alert message.", "warn"),
+  invalid_strategy_id: L("Bad strategy id", "The alert's strategy id had characters that are not allowed.", "Check the TradingView alert message.", "warn"),
+  payload_too_large: L("Alert too large", "The alert message was too long.", "Check the TradingView alert message.", "warn"),
+  settings_missing: L("Settings missing", "The core has no settings row.", TELL_DEV, "urgent"),
+};
+
+// ── Alerts the system raises (alert:P1:<kind> / alert:P2:<kind>) ────────────────────
+
+const ACT_BY_HAND = "Close it by hand in the Angel app (or place your own stop), then tell Prince.";
+
+export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
+  // Start-up, session, feeds, margin.
+  boot_not_ready: L("Core not ready", "The core started but is not deciding alerts yet.", TELL_DEV, "urgent"),
+  scrip_master_stale: L("Old instrument list", "Angel's instrument list could not be downloaded; yesterday's copy is in use.", TELL_DEV, "warn"),
+  scrip_master_refresh_failed: L("Instrument list not refreshed", "Today's instrument list failed its checks; the old one is kept and retried.", TELL_DEV, "warn"),
+  margin_refresh_failed: L("Margin figures not updating", "Angel's margin per lot could not be fetched for a futures contract.", "Futures may skip with 'No margin figure'. " + TELL_DEV, "warn"),
+  feed_handshake_rejected: L("Price feed refused", "Angel refused the live price connection for a reason other than the login.", TELL_DEV, "urgent"),
+  feed_subscription_problem: L("Price not subscribed", "A contract or reference price could not be added to the live feed.", TELL_DEV, "warn"),
+  ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
+  ltp_symbol_stale: L("Price stale for a symbol", "One symbol has had no price for a while.", "Check Home → System health.", "warn"),
+  order_updates_down: L("Order updates down", "The connection that reports fills is down.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  session_credentials_rejected: L("Angel login rejected", "Angel rejected the login details; automatic logins stopped for today.", "Fix the MPIN / TOTP, then Generate Session on Setup.", "urgent"),
+  session_mint_failed: L("Angel login failed", "An automatic login failed; it will retry.", null, "warn"),
+  session_auth_error: L("Angel session problem", "Angel refused the session and no automatic re-login will run.", "Generate the session on Setup.", "urgent"),
+  session_remint_exhausted: L("Re-logins used up", "Today's automatic re-logins are used up.", "Generate the session on Setup if trading stops.", "urgent"),
+  session_rejected_after_mint: L("New session refused", "Angel refused a session right after it was made; retrying after a pause.", null, "warn"),
+  session_mint_stuck: L("Angel login stuck", "A login has been running for over 30 seconds.", TELL_DEV, "warn"),
+  no_session: L("No Angel session", "It is past 09:10 and there is no Angel session today.", "Generate the session on Setup.", "urgent"),
+  session_mint_attempts_exhausted: L("Logins used up", "Today's automatic login attempts are used up.", "Generate the session on Setup.", "urgent"),
+  // Alert worker.
+  alert_stale: L("Alert too old", "An alert arrived too late and was not traded."),
+  fired_at_skew: L("Clock looks wrong", "Several alerts looked late only by TradingView's time stamp.", TELL_DEV, "warn"),
+  live_refused_session_stale: L("Live refused: not logged in", "A live entry was refused because there is no Angel session today.", "Generate the session on Setup before 09:15.", "urgent"),
+  fut_margin_unavailable: L("Futures skipped: no margin", "A futures alert was skipped because the margin per lot was missing or old.", "Check Home → System health (margin).", "warn"),
+  fut_margin_fallback_live_blocked: L("Estimated margin refused for live", "The paper-only margin estimate reached a live entry; it was refused.", TELL_DEV, "urgent"),
+  live_blocked_echo_unverified: L("Live blocked (safety check)", "Live orders stay off until the order-tag check is proven.", TELL_DEV, "warn"),
+  entry_auth_requeued: L("Entry retried after login", "Angel refused an entry for the login token; it is retried once."),
+  // Exit watchdog (docs/runbooks/exit-watchdog.md).
+  exit_watchdog_error: L("Exit watchdog error", "One exit-watchdog step failed.", TELL_DEV, "urgent"),
+  entry_ttl_cancel_unproven: L("Old entry not cancelled", "A futures entry past its time limit could not be proven cancelled.", "Check Angel's order book; cancel it by hand if it is still working.", "urgent"),
+  stop_gapped_through: L("Price jumped past the stop", "The market moved past the stop without filling it; the system sent an exit.", "Watch it fill.", "warn"),
+  stop_gap_flatten_failed: L("Exit after a gap failed", "That exit was refused; the stop and target were put back.", "Check why Angel refused it (price band, margin).", "urgent"),
+  stop_gap_flatten_exhausted: L("ACT BY HAND: stop not working", "Every exit attempt after the price jumped past the stop failed. The position is effectively unprotected.", ACT_BY_HAND, "urgent"),
+  stop_gap_unpriceable: L("No price to exit at", "No live price to place the exit at; the stop and target stay.", "Check the price feed on Home → System health.", "urgent"),
+  exit_reprice_exhausted: L("ACT BY HAND: exit not filling", "An exit order was repriced the maximum number of times and is still not filled.", "Close it by hand before Angel's cut-off (equity 15:10, F&O 15:20).", "urgent"),
+  // Square-off (docs/runbooks/square-off.md).
+  squareoff_error: L("Square-off error", "The day-end square-off failed to run.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  squareoff_no_session: L("Square-off: not logged in", "No Angel session at square-off time, so no live exit can be sent.", "Generate the session, or close by hand in the Angel app.", "urgent"),
+  eod_late: L("Late paper square-off", "A paper intraday position from an earlier day was closed now."),
+  squareoff_entry_cancel_unproven: L("Square-off: entry not cancelled", "A working entry could not be proven cancelled at square-off.", CHECK_ANGEL, "urgent"),
+  squareoff_entry_unresolved: L("Square-off: entry unknown", "An entry has no Angel order id yet at square-off.", CHECK_ANGEL, "warn"),
+  squareoff_missed: L("Square-off missed", "The system was down at square-off time; Angel's own square-off will close it.", CHECK_ANGEL, "urgent"),
+  squareoff_stuck: L("Square-off exit not filling", "A square-off exit is still working a minute after it was sent.", CHECK_ANGEL, "urgent"),
+  squareoff_cancel_unproven: L("Square-off: cancel not proven", "A stop/target cancel could not be proven; the stop stays and nothing new is sent.", CHECK_ANGEL, "warn"),
+  squareoff_stop_possibly_gone: L("Square-off: stop may be gone", "The stop was cancelled and then the order book could not be read.", CHECK_ANGEL, "urgent"),
+  squareoff_target_possibly_gone: L("Square-off: target may be gone", "The target was cancelled and then the order book could not be read.", CHECK_ANGEL, "warn"),
+  squareoff_entry_possibly_gone: L("Square-off: entry may be gone", "The rest of an entry was cancelled and then the order book could not be read.", CHECK_ANGEL, "warn"),
+  squareoff_leg_possibly_gone: L("Square-off: an order may be gone", "An older stop/target was cancelled and then the order book could not be read.", CHECK_ANGEL, "warn"),
+  squareoff_book_unreadable: L("Square-off: order book unreadable", "Angel's order book could not be read, so this round did nothing.", null, "warn"),
+  squareoff_unresolved: L("Square-off: result unknown", "Whether the square-off exit reached Angel is unknown.", CHECK_ANGEL, "urgent"),
+  squareoff_failed: L("Square-off refused", "The square-off exit was refused; the stop was put back and it will retry.", null, "warn"),
+  squareoff_gave_up: L("ACT BY HAND: square-off gave up", "The square-off failed 3 times. The stop stays; Angel's own square-off is the backstop (₹20 per order).", "Close it by hand in the Angel app before Angel's cut-off.", "urgent"),
+  expiry_contract_open: L("Expiring contract still open", "A position is still open in a contract that expires today.", "Close it by hand before 15:15.", "urgent"),
+  calendar_coverage_low: L("Holiday calendar running out", "The NSE holiday list ends within 30 days.", TELL_DEV, "warn"),
+  squareoff_unpriced: L("Square-off: no price", "No price to send the futures square-off at; the stop stays, it retries.", "Check the price feed.", "warn"),
+  squareoff_not_held: L("Already closed by hand", "The square-off found the position already closed (you closed it)."),
+  squareoff_stop_rearmed: L("Stop put back", "After a failed square-off round, the stop was put back."),
+  squareoff_stop_not_rearmed: L("Stop NOT put back", "After a failed square-off round, the stop could not be put back.", ACT_BY_HAND, "urgent"),
+  squareoff_missed_stop_rearmed: L("Stop put back (missed square-off)", "After a missed square-off, a position without a stop got its stop back.", CHECK_ANGEL, "warn"),
+  squareoff_missed_stop_not_rearmed: L("No stop (missed square-off)", "After a missed square-off, the stop could not be put back.", ACT_BY_HAND, "urgent"),
+  squareoff_fill_no_price: L("Square-off price unknown", "A squared-off trade was booked without a price, so its P&L is blank.", "Take the price from the contract note."),
+  mis_overnight_eod_unpriced: L("Closed by Angel overnight", "Angel squared off an intraday position while the system was down; P&L is blank.", "Take the price from that day's contract note.", "warn"),
+  // Supervisor.
+  tradebook_unreadable: L("Trade book unreadable", "Angel's trade book could not be read.", null, "warn"),
+  positions_unreadable: L("Positions unreadable", "Angel's position book could not be read.", CHECK_ANGEL, "urgent"),
+  holdings_unreadable: L("Holdings unreadable", "Angel's holdings could not be read.", null, "warn"),
+  entry_unresolved_no_echo: L("Entry status unknown", "An entry order could not be matched in Angel's order book.", CHECK_ANGEL, "urgent"),
+  entry_unknown_evidence: L("Entry status unknown", "An entry is missing but Angel holds more than expected.", CHECK_ANGEL, "urgent"),
+  pending_entry_missing_but_held: L("Entry vanished but held", "An entry order disappeared while Angel holds unexplained quantity.", CHECK_ANGEL, "urgent"),
+  positions_unreadable_skip: L("Positions skipped", "Open positions were not checked this round (position book unreadable).", null, "warn"),
+  mixed_account_hold: L("Your own trades in this symbol", "You have manual trades in this symbol today, so the system will not protect against them.", CHECK_ANGEL, "urgent"),
+  fut_entry_block_hold: L("Futures stop waits for 15:20", "A futures stop must be put back inside Angel's 15:15–15:20 order block; it waits.", CHECK_ANGEL, "urgent"),
+  rearm_failed: L("Stop failed, position closed", "Putting the stop/target back failed, so the position was closed."),
+  rearm_held: L("Stop not put back yet", "The stop was not put back because it may already have filled.", CHECK_ANGEL, "urgent"),
+  position_partially_exited_externally: L("Part closed outside the system", "Angel holds less than expected (part was closed elsewhere).", CHECK_ANGEL, "urgent"),
+  position_book_contradicted: L("Angel's books disagree", "The position book says flat but the trade book does not.", CHECK_ANGEL, "urgent"),
+  flat_uncorroborated_cancel: L("Looks closed: orders cancelled", "Angel shows the position flat; our stop and target were cancelled.", CHECK_ANGEL, "warn"),
+  flat_uncorroborated: L("Looks closed, not confirmed", "Angel shows the position flat but nothing confirms it.", CHECK_ANGEL, "urgent"),
+  naked_hold_escalation: L("No stop on a position", "A position has had no working stop for too long.", ACT_BY_HAND, "urgent"),
+  naked_deadline_flatten: L("Closed: no stop", "A position without a stop for too long was closed.", null, "warn"),
+  naked_deadline_stop_adopted: L("Stop found and kept", "A matching stop was found at the deadline and kept."),
+  protect_failed_unsettled_stale: L("Old failed trade unsettled", "A closed trade from an earlier day could not be settled.", "Check it against the broker statement.", "warn"),
+  order_resurrected: L("Order still working", "An order marked done is still working at Angel; it is tracked again.", null, "warn"),
+  resurrect_failed: L("Order tracking error", "Re-tracking a working order failed.", TELL_DEV, "urgent"),
+  excess_unknown_resolve_failed: L("Order check failed", "Checking an unknown order failed.", TELL_DEV, "warn"),
+  flatten_working: L("Exit still working", "One of our exit orders is still working with no owner; it is left alone.", CHECK_ANGEL, "warn"),
+  orphan_order_reducing: L("Old order left alone", "An old order of ours would reduce a held position, so it is not cancelled.", CHECK_ANGEL, "warn"),
+  orphan_order_cancelled: L("Old order cancelled", "A stale order of ours was cancelled."),
+  orphan_order_cancel_failed: L("Old order cancel failed", "Cancelling a stale order failed.", CHECK_ANGEL, "urgent"),
+  manual_order: L("Manual order seen", "A working order that is not ours (manual) was seen; it is never touched."),
+  late_leg_adopted: L("Late order adopted", "A late stop/target was adopted as the position's own."),
+  surplus_exit_cancelled: L("Extra exit cancelled", "An older stop/target would exceed the held quantity; cancelled."),
+  stray_shape_cancelled: L("Extra exit cancelled", "An untagged order that looked like an extra exit was cancelled.", null, "warn"),
+  orphan_position: L("Unknown position at Angel", "Angel holds quantity the system cannot explain.", CHECK_ANGEL, "urgent"),
+  orphan_protect_no_ltp: L("Unknown position: no price", "No price to protect an unexplained position.", CHECK_ANGEL, "urgent"),
+  row_reopened_held: L("Position re-opened", "A position we thought closed is still held at Angel; protection was put back.", CHECK_ANGEL, "urgent"),
+  intent_stale_in_flight: L("Order status unknown", "An order has been in an unknown state for too long.", CHECK_ANGEL, "urgent"),
+  supervisor_row_error: L("Position check error", "Checking one position failed.", TELL_DEV, "urgent"),
+  // Order manager, broker, store.
+  exit_capacity_refused: L("Exit refused (too large)", "An exit would sell more than is held, so it was not sent.", CHECK_ANGEL, "urgent"),
+  superseded_exit_filled: L("Old exit filled", "An older exit order filled; the remaining orders were resized."),
+  late_entry_fill_unflattened: L("Late fill not closed", "An entry filled after the position was closed, with no price to close it.", ACT_BY_HAND, "urgent"),
+  late_entry_fill_flattened: L("Late fill closed", "An entry filled after the position was closed; it was closed again.", null, "warn"),
+  stop_evidence_hold: L("Stop not placed: may have filled", "The stop was not placed because Angel shows the quantity already gone.", CHECK_ANGEL, "urgent"),
+  stop_unresolved_hold: L("Stop status unknown", "Whether the stop reached Angel is unknown.", CHECK_ANGEL, "urgent"),
+  leg_oversized: L("Order larger than held", "A stop/target could not be reduced to the held quantity.", CHECK_ANGEL, "urgent"),
+  flatten_failed_held: L("Exit failed, still held", "Closing a position failed while Angel still holds it.", ACT_BY_HAND, "urgent"),
+  stray_order_cancel_failed: L("Stray order cancel failed", "Cancelling an unknown order of ours failed.", CHECK_ANGEL, "urgent"),
+  stray_order_watch: L("Unknown order watched", "An order of ours could not be resolved; it is being watched.", null, "warn"),
+  flatten_resent: L("Exit re-sent", "An exit that never reached Angel was sent again.", null, "warn"),
+  flatten_absent_not_resent: L("Exit not needed", "An exit never reached Angel, but the position is no longer held."),
+  flatten_recheck_unreadable: L("Exit check failed", "An exit never reached Angel and the position could not be re-checked.", CHECK_ANGEL, "urgent"),
+  partial_exit_modify_unknown: L("Resize result unknown", "After a part-exit, resizing the stop/target had an unknown result.", CHECK_ANGEL, "urgent"),
+  partial_exit_stop_oversized: L("Stop larger than held", "After a part-exit, the stop could not be resized.", CHECK_ANGEL, "urgent"),
+  partial_exit_target_oversized: L("Target larger than held", "After a part-exit, the target could not be resized.", CHECK_ANGEL, "warn"),
+  partial_exit_target_replaced: L("Target replaced", "After a part-exit, the target was replaced at the remaining quantity."),
+  partial_exit_stop_replaced: L("Stop replaced", "After a part-exit, the stop was replaced at the remaining quantity."),
+  partial_exit_target_missing: L("Target missing", "After a part-exit, the target could not be replaced; the stop still covers it.", null, "warn"),
+  partial_exit_stop_unresolved: L("Stop status unknown", "After a part-exit, whether the new stop reached Angel is unknown.", CHECK_ANGEL, "urgent"),
+  partial_exit_unprotected: L("Stop failed, position closed", "After a part-exit, the stop could not be replaced, so the position was closed.", null, "warn"),
+  flatten_refused_hold: L("Exit refused, held", "An exit was refused because another exit may be working.", CHECK_ANGEL, "warn"),
+  flatten_failed_hold: L("Exit failed, held", "Closing a not-yet-filled entry failed; it is being watched.", CHECK_ANGEL, "urgent"),
+  entry_unpriced_flattened: L("Entry closed: no price", "An entry filled without a usable price, so it was closed.", null, "warn"),
+  flatten_priced_stale: L("Exit priced on an old price", "A futures exit was priced on the last (old) price.", CHECK_ANGEL, "warn"),
+  exit_above_freeze: L("Exit above the freeze limit", "A futures exit was larger than the exchange's per-order limit.", CHECK_ANGEL, "urgent"),
+  ordertag_mismatch: L("Order does not match", "An Angel order carries our tag but a different contract, side or size.", TELL_DEV, "urgent"),
+  duplicate_broker_order_id: L("Duplicate Angel order id", "Two of our orders got the same Angel order id.", TELL_DEV, "urgent"),
+};
+
+/** A raw `alert:P1:<kind>` / `alert:P2:<kind>` reason → its level and kind, else null. */
+export function parseAlertReason(reason: string | null | undefined): { level: "P1" | "P2"; kind: string } | null {
+  const m = /^alert:(P1|P2):([a-z0-9_]+)$/.exec(reason ?? "");
+  return m ? { level: m[1] as "P1" | "P2", kind: m[2]! } : null;
+}
+
+/** The label of a SKIP / HOLD / reject reason; an unknown code is shown as itself. */
+export function reasonInfo(reason: string): TraderLabel {
+  return REASON_LABELS[reason] ?? L(reason, "A reason this dashboard does not know yet.", null, "warn");
+}
+
+/** The label of a raised alert's kind; an unknown kind is shown as itself. */
+export function alertInfo(kind: string): TraderLabel {
+  return ALERT_LABELS[kind] ?? L(kind, "An alert this dashboard does not know yet.", "Check the core log.", "warn");
+}
+
+/**
+ * Any audit-log reason → its trader label: `alert:P1:<kind>` → the alert map; a plain code → the
+ * reason map; `mode_changed:…`-style operator notes and nulls → null (shown as they are).
+ */
+export function describeReason(reason: string | null | undefined): (TraderLabel & { level?: "P1" | "P2" }) | null {
+  if (!reason) return null;
+  const alert = parseAlertReason(reason);
+  if (alert) return { ...alertInfo(alert.kind), level: alert.level };
+  if (REASON_LABELS[reason]) return REASON_LABELS[reason]!;
+  return null;
+}
