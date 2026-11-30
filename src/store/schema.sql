@@ -253,7 +253,9 @@ CREATE TABLE IF NOT EXISTS paper_orders (
   lot_size      INTEGER,
   validity      TEXT,
   trade_date    TEXT,
-  marketable    INTEGER
+  marketable    INTEGER,
+  -- F3 review MEDIUM-5: an SL-L whose trigger was hit (it then behaves as a LIMIT); NULL = not yet.
+  triggered_at  TEXT
 );
 
 -- Wave 2 R1a: write-ahead order intents (audit 05 §4.2). One row per PHYSICAL order, committed

@@ -125,6 +125,9 @@ interface OrderBookRow {
   ordertag?: string;
   triggerprice?: string | number;
   price?: string | number;
+  /** F3 review HIGH-2 — STOPLOSS_LIMIT / STOPLOSS_MARKET / LIMIT / MARKET. */
+  ordertype?: string;
+  variety?: string;
 }
 
 /** SmartAPI getHolding row (portfolio) — the fields the supervisor consumes. Unverified live. */
@@ -557,6 +560,10 @@ export class AngelBroker implements Broker {
       if (Number.isFinite(px) && px > 0) out.limitPrice = px;
       const filled = r.filledshares === undefined ? NaN : Number(r.filledshares);
       if (Number.isFinite(filled) && filled >= 0) out.filledQty = filled;
+      // F3 review HIGH-2 — keep the raw status; a working stop says whether its trigger was hit.
+      if (typeof r.orderstatus === "string") out.rawStatus = r.orderstatus;
+      const isStop = (r.ordertype ?? "").startsWith("STOPLOSS") || r.variety === "STOPLOSS";
+      if (isStop && status === "open") out.triggered = (r.orderstatus ?? "").toLowerCase() !== "trigger pending";
       return out;
     });
   }

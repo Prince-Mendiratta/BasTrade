@@ -402,6 +402,11 @@ export class PaperBroker implements Broker {
       if (o.triggerPrice !== null) out.triggerPrice = o.triggerPrice;
       if (o.limitPrice !== null) out.limitPrice = o.limitPrice;
       out.filledQty = o.status === "complete" ? o.qty : 0;
+      // F3 review HIGH-2 / MEDIUM-5 — Angel's raw wording: a working stop is "trigger pending"
+      // until its trigger is hit (an SL-M fills then; an SL-L shows "open" while its limit works).
+      const isStop = o.type === "STOPLOSS_LIMIT" || o.type === "STOPLOSS_MARKET";
+      out.rawStatus = o.status === "open" && isStop && o.triggeredAt === null ? "trigger pending" : o.status;
+      if (isStop && o.status === "open") out.triggered = o.triggeredAt !== null;
       return out;
     });
   }
@@ -453,6 +458,15 @@ export class PaperBroker implements Broker {
     if (nfo) this.lapseDayOrders(this.now());
     const open = nfo ? paperOrdersRepo.listOpenByKey(this.db, "NFO", nfo[1]!) : paperOrdersRepo.listOpen(this.db, symbol);
     for (const order of open) {
+      // F3 review MEDIUM-5 — an SL-L's trigger, once hit, is remembered (it is a LIMIT from then on).
+      if (order.type === "STOPLOSS_LIMIT" && order.triggeredAt === null && order.triggerPrice !== null) {
+        const hit = order.side === "BUY" ? price >= order.triggerPrice : price <= order.triggerPrice;
+        if (hit) {
+          const at = this.now();
+          paperOrdersRepo.markTriggered(this.db, order.id, at);
+          order.triggeredAt = at.toISOString();
+        }
+      }
       const fillPrice = this.crossingFillPrice(order, price);
       if (fillPrice === null) continue;
       await this.executeFill(order, fillPrice);
@@ -492,12 +506,13 @@ export class PaperBroker implements Broker {
     }
     if (order.type === "STOPLOSS_LIMIT") {
       if (order.triggerPrice === null || order.limitPrice === null) return null;
-      if (isBuy) {
-        if (price < order.triggerPrice || price > order.limitPrice) return null;
-        return Math.min(Math.max(order.triggerPrice, price) + slippage, order.limitPrice);
-      }
-      if (price > order.triggerPrice || price < order.limitPrice) return null;
-      return Math.max(Math.min(order.triggerPrice, price) - slippage, order.limitPrice);
+      // F3 review MEDIUM-5 — untriggered: nothing (onTick records the trigger before this runs).
+      // Triggered: a LIMIT on the book — it fills on ANY tick that reaches its limit (a bounce back
+      // through the trigger included), at the market ∓ slippage, never worse than the limit. On the
+      // trigger tick itself this equals the old in-band rule (min/max with the trigger = the LTP).
+      if (order.triggeredAt === null) return null;
+      if (isBuy) return price <= order.limitPrice ? Math.min(price + slippage, order.limitPrice) : null;
+      return price >= order.limitPrice ? Math.max(price - slippage, order.limitPrice) : null;
     }
     return null;
   }

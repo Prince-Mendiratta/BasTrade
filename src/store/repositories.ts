@@ -2153,6 +2153,7 @@ interface PaperOrderRow {
   validity?: string | null;
   trade_date?: string | null;
   marketable?: number | null;
+  triggered_at?: string | null;
 }
 
 export interface PaperOrderRecord {
@@ -2182,6 +2183,8 @@ export interface PaperOrderRecord {
   tradeDate: string | null;
   /** Wave 2 F3 — NFO LIMIT only: crossed at placement (fills at the market, capped by the limit). */
   marketable: boolean | null;
+  /** F3 review MEDIUM-5 — an SL-L whose trigger was hit (ISO); null = not yet. */
+  triggeredAt: string | null;
 }
 
 export interface InsertPaperOrderInput {
@@ -2230,6 +2233,7 @@ function toPaperOrderRecord(row: PaperOrderRow): PaperOrderRecord {
     validity: row.validity === "DAY" ? "DAY" : null,
     tradeDate: row.trade_date ?? null,
     marketable: row.marketable === null || row.marketable === undefined ? null : row.marketable === 1,
+    triggeredAt: row.triggered_at ?? null,
   };
 }
 
@@ -2317,6 +2321,11 @@ export const paperOrdersRepo = {
       )
       .all(today, closed ? 1 : 0, today)
       .map(toPaperOrderRecord);
+  },
+
+  /** F3 review MEDIUM-5 — record that an open SL-L's trigger was hit (first time only). */
+  markTriggered(db: Database, id: string, at: Date): void {
+    db.query("UPDATE paper_orders SET triggered_at = ? WHERE id = ? AND status = 'open' AND triggered_at IS NULL").run(at.toISOString(), id);
   },
 
   /** Wave 2 F3 — open → lapsed (one-shot). True iff this call lapsed the row. */

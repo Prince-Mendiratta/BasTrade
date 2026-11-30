@@ -114,6 +114,8 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "paper_orders", column: "validity", def: "TEXT" },
   { table: "paper_orders", column: "trade_date", def: "TEXT" },
   { table: "paper_orders", column: "marketable", def: "INTEGER" },
+  // F3 review MEDIUM-5 — when a paper SL-L's trigger was hit.
+  { table: "paper_orders", column: "triggered_at", def: "TEXT" },
 ];
 
 /**

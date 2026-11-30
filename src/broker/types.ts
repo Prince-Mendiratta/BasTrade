@@ -241,6 +241,17 @@ export interface BrokerOrder {
   filledQty?: number;
   /** R1 review — when the broker accepted the order (epoch ms), when reported. */
   placedAtMs?: number;
+  /**
+   * F3 review HIGH-2 — the broker's own status string (Angel: "trigger pending", "open", "complete",
+   * "cancelled", …). `status` normalises "trigger pending" and "open" both to "open".
+   */
+  rawStatus?: string;
+  /**
+   * F3 review HIGH-2 — a WORKING stop order only: false while it waits for its trigger ("trigger
+   * pending"), true once the trigger was hit and its limit is on the book unfilled ("open") — an
+   * SL-L the market gapped through. Absent for other orders / states.
+   */
+  triggered?: boolean;
 }
 
 /**
