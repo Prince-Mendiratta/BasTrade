@@ -41,12 +41,13 @@ interface Row {
 }
 
 /**
- * F3 — does DB row `r` hold the broker's net row `n`? Equity: by symbol (as before). NFO: by contract
+ * F3 — does DB row `r` hold the broker's net row `n`? Equity: by symbol (as before). NFO / MCX: by contract
  * (exchange + token) — Angel names an NFO row by its underlying ("NIFTY"), our row by the alert
  * symbol ("NIFTY1!"), and every expiry shares the underlying.
  */
 function holds(r: Row, n: { symbol: string; token: string; exchange?: string }): boolean {
-  return n.exchange === "NFO" ? r.inst_exchange === "NFO" && r.inst_token === n.token : r.symbol === n.symbol;
+  // MCX M7 — an MCX contract likewise (Angel's symbolname is the commodity; ours "MCX:<ticker>").
+  return isDerivativeExchange(n.exchange) ? r.inst_exchange === n.exchange && r.inst_token === n.token : r.symbol === n.symbol;
 }
 
 export function checkInvariants(db: Database, api: MockSmartApi, today: string): string[] {
