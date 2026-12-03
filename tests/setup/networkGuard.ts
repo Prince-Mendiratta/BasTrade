@@ -11,6 +11,7 @@
 // opened:
 //   • production: bastrade.princem.si (+ subdomains), 20.219.30.202 (incl. ::ffff:-mapped);
 //   • Angel One: *.angelone.in, *.angelbroking.com;
+//   • R4 alerting: *.telegram.org, hc-ping.com, *.healthchecks.io (tests use local mock servers);
 //   • the VM's local services: :8080 / :80 / :443 on any local address (the core and Caddy), and
 //     :3000 (the dashboard) / :8787 (an unrelated service) on any host.
 // Loopback on any other port is allowed: tests run their own servers on OS-picked ports.

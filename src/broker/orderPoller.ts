@@ -32,8 +32,10 @@ export interface PollableBroker {
 export interface OrderPollerDeps {
   broker: PollableBroker;
   intervalMs?: number;
-  /** Test hook: called whenever the poller catches an exception (logs only in prod). */
+  /** Called whenever the poller catches an exception (index.ts: log + the R4 failure pager). */
   onError?: (e: unknown) => void;
+  /** R4 review HIGH-1 — called after every successful poll (ends a failure episode). */
+  onSuccess?: () => void;
 }
 
 /**
@@ -45,6 +47,7 @@ export class OrderPoller {
   private readonly broker: PollableBroker;
   private readonly intervalMs: number;
   private readonly onError: (e: unknown) => void;
+  private readonly onSuccess: (() => void) | undefined;
   private readonly emitted = new Map<string, BrokerOrderStatus | string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
@@ -52,6 +55,7 @@ export class OrderPoller {
   constructor(deps: OrderPollerDeps) {
     this.broker = deps.broker;
     this.intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
+    this.onSuccess = deps.onSuccess;
     this.onError = deps.onError ?? ((e) => {
       getLogger().error("order_poller_error", {
         message: e instanceof Error ? e.message : String(e),
@@ -67,6 +71,7 @@ export class OrderPoller {
       if (this.polling) return;
       this.polling = true;
       this.pollOnce()
+        .then(() => this.onSuccess?.())
         .catch((e) => this.onError(e))
         .finally(() => {
           this.polling = false;
