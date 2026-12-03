@@ -6,7 +6,9 @@
 //   • release_damaged the `current` release is missing node_modules / runtime / build output, or a
 //                     shared link dangles (e.g. an outside cleanup deleted node_modules).
 // State (to avoid re-alerting every 10 min) lives in <root>/shared/ops-state/disk.json.
-// Exit: 0 healthy · 1 a check failed (alert raised) · 2 usage.
+// <root>: --root (the unit passes it), else $BASTRADE_ROOT (the unit sets it too), else ~/bastrade.
+// Exit: 0 healthy · 1 a check failed (alert raised; the unit counts it as success) · 2 usage, or
+// <root>/shared missing: a wrong root is a FAILED unit, never a quiet "success".
 
 import { statfs } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
@@ -24,6 +26,7 @@ async function main(): Promise<number> {
     return 0;
   }
   const root = rootFrom(a);
+  if (!existsSync(join(root, "shared"))) throw new UsageError(`${join(root, "shared")} does not exist — wrong root? (--root, or BASTRADE_ROOT in the unit)`);
   const env = sharedEnv(root);
   const shared = join(root, "shared");
   const minGb = int(a, "min-free-gb", Number(env.ops.DISK_MIN_FREE_GB ?? process.env.DISK_MIN_FREE_GB ?? 50) || 50, 1);

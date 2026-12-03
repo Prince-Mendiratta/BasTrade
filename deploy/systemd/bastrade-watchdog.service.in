@@ -3,10 +3,14 @@
 # on readiness failures in market hours (the core's own `marketHours`); says when it recovers. It
 # works when the core is dead.
 #
-# TEMPLATE ONLY — R4 never installs it. R5's runbook installs it with bastrade-watchdog.timer.
-# It runs as prince; the restart uses `sudo -n systemctl restart bastrade.service`, covered by the
-# sudoers line in R5's runbook. Because of sudo it gets NO NoNewPrivileges and no ProtectSystem=strict
+# TEMPLATE: its user and root placeholders are filled in by scripts/ops/render-units.ts (every release build
+# renders it into <release>/units/). Install it with bastrade-watchdog.timer per
+# docs/runbooks/deploy.md §9.
+# It runs as @USER@; the restart uses `sudo -n systemctl restart bastrade.service`, covered by the
+# sudoers line in the runbook. Because of sudo it gets NO NoNewPrivileges and no ProtectSystem=strict
 # (sudo is setuid and writes its timestamps under /run); the rest of the sandbox matches R5's units.
+# The maintenance flag it obeys is @ROOT@/shared/MAINTENANCE (from BASTRADE_ROOT below — the deploy
+# tools resolve the same file), unless BASTRADE_MAINTENANCE_FILE in shared/.env moves it for both.
 # Docs: docs/runbooks/alerts.md
 
 [Unit]
@@ -16,14 +20,15 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=prince
-WorkingDirectory=/home/prince/bastrade/current
+User=@USER@
+WorkingDirectory=@ROOT@/current
 # PORT (the core's port), TELEGRAM_*, BASTRADE_INSTANCE, NSE_HOLIDAYS from the core's env file.
-EnvironmentFile=/home/prince/bastrade/shared/.env
+EnvironmentFile=@ROOT@/shared/.env
+Environment=BASTRADE_ROOT=@ROOT@
 Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 # The failure counters live here (state.json); systemd keeps it writable.
 StateDirectory=bastrade-watchdog
-ExecStart=/home/prince/bastrade/current/runtime/bun scripts/health-watchdog.ts --unit bastrade.service
+ExecStart=@ROOT@/current/runtime/bun scripts/health-watchdog.ts --unit bastrade.service
 TimeoutStartSec=20
 ProtectHome=read-only
 PrivateTmp=true

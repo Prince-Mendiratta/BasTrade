@@ -40,6 +40,11 @@ describe("no hard-coded prince in the tooling", () => {
   const walk = (d: string): string[] =>
     readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === "node_modules" ? [] : walk(join(d, e.name))) : [join(d, e.name)]));
 
+  // /home/prince itself, not /home/prince-dev (a different user's home, fine as an example).
+  const PRINCE_HOME = /\/home\/prince(?![\w-])/;
+  // The one allowed mention: the render's guard against it (scripts/ops/lib/units.ts).
+  const GUARD = 'export const LEGACY_HOME = "/home/prince/";';
+
   test("scripts/ and src/ name no /home/prince path (code and comments alike)", () => {
     const hits: string[] = [];
     for (const f of [...walk(join(REPO, "scripts")), ...walk(join(REPO, "src"))]) {
@@ -47,10 +52,11 @@ describe("no hard-coded prince in the tooling", () => {
       readFileSync(f, "utf8")
         .split("\n")
         .forEach((l, i) => {
-          if (l.includes("/home/prince")) hits.push(`${f.slice(REPO.length + 1)}:${i + 1}: ${l.trim()}`);
+          if (PRINCE_HOME.test(l) && l.trim() !== GUARD) hits.push(`${f.slice(REPO.length + 1)}:${i + 1}: ${l.trim()}`);
         });
     }
     expect(hits).toEqual([]);
+    expect(readFileSync(join(REPO, "scripts", "ops", "lib", "units.ts"), "utf8")).toContain(GUARD);
   });
 
   test("deploy/ (outside parked/) names no /home/prince path and no User=prince", () => {
@@ -58,7 +64,7 @@ describe("no hard-coded prince in the tooling", () => {
     for (const f of walk(join(REPO, "deploy"))) {
       if (f.includes(`${join(REPO, "deploy", "parked")}/`)) continue;
       const t = readFileSync(f, "utf8");
-      if (t.includes("/home/prince") || /^User=prince\b/m.test(t)) hits.push(f.slice(REPO.length + 1));
+      if (PRINCE_HOME.test(t) || /^User=prince$/m.test(t)) hits.push(f.slice(REPO.length + 1));
     }
     expect(hits).toEqual([]);
   });

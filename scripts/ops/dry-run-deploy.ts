@@ -15,8 +15,8 @@
 // Exit: 0 both scenarios behaved · 1 otherwise.
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { openDb, closeDb } from "../../src/store/db.ts";
 import { nseCalendar } from "../../src/util/calendar.ts";
@@ -28,6 +28,7 @@ import { waitHealthy } from "./lib/health.ts";
 import { makeWritable, readCurrent } from "./lib/releases.ts";
 import { auditAlertSink, composeSinks, stderrAlertSink } from "./lib/alert.ts";
 import { fileLog, parseArgs, bool } from "./lib/cli.ts";
+import { LEGACY_HOME } from "./lib/units.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const FORBIDDEN_PORTS = new Set([80, 443, 3000, 8080, 8787]);
@@ -61,6 +62,27 @@ function cwdOf(pid: number | null): string {
     return readlinkSync(`/proc/${pid}/cwd`);
   } catch {
     return "(unknown)";
+  }
+}
+
+/** current/units/: rendered for this root and user — User=, BASTRADE_ROOT, paths under the root, nothing of another home. */
+function checkReleaseUnits(root: string, user: string): { ok: boolean; detail: string } {
+  const dir = join(root, "current", "units");
+  try {
+    const names = readdirSync(dir).filter((f) => f.endsWith(".service"));
+    const bad: string[] = [];
+    for (const n of names) {
+      const t = readFileSync(join(dir, n), "utf8");
+      const lines = t.split("\n");
+      if (!lines.includes(`User=${user}`)) bad.push(`${n}: User=`);
+      if (!lines.includes(`Environment=BASTRADE_ROOT=${root}`)) bad.push(`${n}: BASTRADE_ROOT`);
+      if (!lines.some((l) => l.startsWith(`ExecStart=${root}/current/runtime/`))) bad.push(`${n}: ExecStart`);
+      if (/@[A-Z][A-Z0-9_]*@/.test(t) || (!`${root}/`.startsWith(LEGACY_HOME) && t.includes(LEGACY_HOME))) bad.push(`${n}: leftover`);
+    }
+    const ok = names.length === 5 && bad.length === 0;
+    return { ok, detail: `${names.length} services in ${dir} for user ${user}${bad.length ? ` — BAD: ${bad.join(", ")}` : " — User=, BASTRADE_ROOT and ExecStart all under the root"}` };
+  } catch (e) {
+    return { ok: false, detail: `${dir}: ${e instanceof Error ? e.message : String(e)}` };
   }
 }
 
@@ -144,13 +166,14 @@ async function main(): Promise<number> {
   const nodeBin = realpathSync(Bun.which("node") ?? "/usr/bin/node");
   const npmCli = defaultNpmCli(nodeBin);
   const coreDb = join(shared, "data", "bastrade.db");
+  const me = userInfo().username;
   const deps = (ref: string, preflight: DeployDeps["preflight"]): DeployDeps => ({
     root,
     now: () => new Date(),
     calendar: nseCalendar(),
     log,
     source: { resolve: () => resolveDeploySource({ repo: clone, ref }), export: (s, dest) => exportTree(clone, s, dest) },
-    builder: realBuilder({ bunBin: process.execPath, nodeBin, npmCli }),
+    builder: realBuilder({ bunBin: process.execPath, nodeBin, npmCli, units: { user: me, root } }),
     preflight,
     services,
     health: {
@@ -176,6 +199,9 @@ async function main(): Promise<number> {
     const one = await deploy(deps("dryrun-good", pre), bool(a, "skip-tests") ? { emergency: false, skipTestsReason: "dry run --skip-tests" } : { emergency: false });
     results.push({ scenario: "1. deploy the current commit", out: one, ms: Math.round(performance.now() - t), coreCwd: cwdOf(services.pid("core")), webCwd: cwdOf(services.pid("web")) });
     ok &&= one.status === "deployed";
+    // The release carries its systemd units, rendered for THIS root and user (never installed here).
+    const unitsCheck = checkReleaseUnits(root, me);
+    ok &&= unitsCheck.ok;
 
     // 2. A broken dashboard: must fail the health gate and roll back to release 1 on its own.
     t = performance.now();
@@ -197,6 +223,7 @@ async function main(): Promise<number> {
       if (r.out.health) console.log(`   health: core ${r.out.health.core.detail} via ${r.out.health.core.via}; web ${r.out.health.web?.detail}`);
     }
     console.log(`current → ${readCurrent(root)}`);
+    console.log(`units: ${unitsCheck.detail}`);
     console.log(`final health: core ${final.core.detail}, web ${final.web?.detail}`);
     console.log(`ports: core ${corePort}, web ${webPort}; root ${root}`);
     console.log(`history:\n${readFileSync(join(root, "logs", "history.jsonl"), "utf8").trim()}`);

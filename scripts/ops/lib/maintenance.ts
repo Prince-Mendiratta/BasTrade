@@ -1,6 +1,8 @@
 // R5 × R4 — the maintenance flag. While the file exists, R4's watchdog (scripts/health-watchdog.ts)
 // does nothing: it does not restart the core and does not page. Agreed path:
-// /home/prince/bastrade/shared/MAINTENANCE, overridable with BASTRADE_MAINTENANCE_FILE (both sides).
+// <root>/shared/MAINTENANCE, overridable with BASTRADE_MAINTENANCE_FILE (both sides). <root> is
+// $BASTRADE_ROOT (every unit sets it), else ~/bastrade: ONE definition, in root.ts, which the
+// watchdog imports too.
 //
 // The deployer and rollback hold it from just before they stop or restart a service until their
 // health gate (or the automatic rollback) has finished. The flag is removed in a finally block, by an
@@ -14,25 +16,43 @@
 // token=… (the token lets release() remove only its own flag). A manual flag (`echo reason > …`) has
 // no pid= and is only subject to the age page.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { hostname, userInfo } from "node:os";
 import { readEnvFile } from "./services.ts";
+import { maintenancePath } from "./root.ts";
 
-export function maintenancePath(root: string, env: Record<string, string | undefined> = process.env): string {
-  return env.BASTRADE_MAINTENANCE_FILE?.trim() || join(root, "shared", "MAINTENANCE");
-}
+export { maintenancePath };
 
 /**
  * THE flag path the ops tools use — ONE source shared with R4's watchdog (review-r5 LOW): the
  * watchdog's unit loads shared/.env (EnvironmentFile), so the tools read BASTRADE_MAINTENANCE_FILE
  * from shared/.env too, and ONLY from there. ops.env and the calling shell are deliberately ignored:
  * an override in one place but not the other would split the flag in two.
+ *
+ * The watchdog finds <root> in BASTRADE_ROOT, which its unit sets — but systemd lets EnvironmentFile
+ * override Environment=, so a BASTRADE_ROOT in shared/.env naming ANOTHER root would move the
+ * watchdog's flag away from ours. That is refused here, before any deploy or rollback acts.
  */
 export function maintenanceFileFor(root: string, _ignoredShellEnv: Record<string, string | undefined> = process.env): string {
-  return maintenancePath(root, readEnvFile(join(root, "shared", ".env")));
+  const env = readEnvFile(join(root, "shared", ".env"));
+  const named = env.BASTRADE_ROOT?.trim();
+  if (named && canonical(named) !== canonical(root)) {
+    throw new Error(
+      `${join(root, "shared", ".env")} sets BASTRADE_ROOT=${named}, but this root is ${root}: the watchdog would look for the maintenance flag under the other root. Remove that line (the units set BASTRADE_ROOT themselves).`,
+    );
+  }
+  return maintenancePath(root, env);
 }
+
+const canonical = (p: string): string => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p.replace(/\/+$/, "");
+  }
+};
 
 export interface MaintenanceHold {
   path: string;
