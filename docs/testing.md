@@ -23,6 +23,11 @@ no test can reach production, Angel One, or the VM's live services on :8080 / :3
 
 Run the core suite twice **only** in `test:release`. Everywhere else, once is enough.
 
+Playwright needs the browser build its version expects. If `test:web -- --e2e` fails with
+"Executable doesn't exist at …/ms-playwright/chromium_headless_shell-NNNN", run this once:
+`cd web && npx playwright install chromium`. On 2026-12-03 this VM's cache held build 1243, but
+Playwright 1.60 wants 1223.
+
 ## What changed → what to run
 
 `test:quick` applies the first rows automatically and prints which files it chose and why. When it
