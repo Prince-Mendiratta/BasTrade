@@ -49,6 +49,7 @@ const bar = (hhmm: string) => ist(`${hhmm}:00`).toISOString().replace(".000Z", "
 const RESOLVER = buildResolver([
   { token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" },
   { token: "11536", symbol: "TCS-EQ", name: "TCS", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" },
+  { token: "1594", symbol: "INFY-EQ", name: "INFY", exch_seg: "NSE", tick_size: "5.000000", expiry: "", strike: "-1.000000", lotsize: "1", instrumenttype: "" },
 ]);
 
 const V3: SymbolConfig = {
@@ -535,15 +536,48 @@ describe("v3 signals — MockBroker", () => {
     expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(1);
   });
 
-  it("L4: an EXIT when the broker is already flat (closed by hand in the app) sends no close: SKIP exit_broker_flat + P2", async () => {
-    await openLong();
-    brokerFlat = true;
+  // ── Review L4 (re-check HIGH) — the broker-holds check runs BEFORE any leg is touched ───────────────
+
+  /** MockBroker's own positions book (not the DB-derived stand-in of beforeEach). */
+  const realPositions = () => {
+    broker.listOpenPositions = MockBroker.prototype.listOpenPositions.bind(broker);
+  };
+
+  it("L4: a truly flat account (closed by hand): no close sent, the legs left INTACT, P1 exit_broker_flat", async () => {
+    const pos = await openLong();
+    realPositions();
+    broker.setNetPositions([]); // a readable, empty book: Angel shows nothing held
     clock = ist("10:05:00");
     expect(await alert({ action: "EXIT", barTime: bar("10:00") })).toMatchObject({ decision: "SKIP", reason: "exit_broker_flat" });
     expect(flattens()).toHaveLength(0);
-    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P2:exit_broker_flat")).toBe(true);
-    // Never a stop re-armed against a flat account (it could open a reverse position).
-    expect(broker.getOrders().filter((o) => o.purpose === "stop" && o.status === "OPEN")).toHaveLength(0);
+    expect(broker.getOrders().find((o) => o.id === pos.sl_order_id)!.status).toBe("OPEN");
+    expect(rows(db)[0]).toMatchObject({ status: "open", sl_order_id: pos.sl_order_id, eod_state: null });
+    expect(p1s(db)).toContain("alert:P1:exit_broker_flat");
+  });
+
+  it("L4: one data:null positions read is UNKNOWN, never flat — the normal close runs", async () => {
+    await openLong();
+    realPositions();
+    broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
+    broker.nullNextPositionReads(1);
+    clock = ist("10:05:00");
+    expect((await alert({ action: "EXIT", barTime: bar("10:00") })).decision).toBe("EXIT");
+    expect(flattens()).toHaveLength(1);
+    expect(p1s(db)).not.toContain("alert:P1:exit_broker_flat");
+  });
+
+  it("L4: a carried CNC long (not in the day's positions, only in holdings) is held — the EXIT closes it", async () => {
+    symbolsRepo.upsert(db, { ...V3, symbol: "INFY", product: "CNC", allowShort: false });
+    broker.setLtp("INFY", 1500);
+    const r0 = await alert({ symbol: "INFY", price: 1500, action: "BUY", barTime: bar("09:55") });
+    await broker.markFilled(r0.entryOrderId!, 1500);
+    realPositions();
+    broker.setNetPositions([]); // bought on an earlier day: not in today's position book
+    broker.setHoldings([{ symbol: "INFY", qty: 10, product: "CNC" }]);
+    clock = ist("10:05:00");
+    expect((await alert({ symbol: "INFY", price: 1500, action: "EXIT", barTime: bar("10:00") })).decision).toBe("EXIT");
+    expect(flattens()).toHaveLength(1);
+    expect(p1s(db)).not.toContain("alert:P1:exit_broker_flat");
   });
 
   it("_DLY: a delayed-chart EXIT still closes (P2 delayed_data_exit); a delayed reversal closes, then refuses the new side", async () => {
