@@ -44,6 +44,13 @@ import type { SupervisorAlert } from "./supervisor.ts";
 export const DEFAULT_EQ_ENTRY_TTL_S = 30;
 /** Review — the stop gap-through step's own timer (ms): a gapped SL-L is seen within 2 s. */
 export const DEFAULT_FAST_STOPS_MS = 2_000;
+/**
+ * Review nit — a fast pass that READ the book and found nothing to do for a stop (its order is not
+ * working, or a kept stop's limit cannot move) waits these delays before reading again for the same
+ * stop (the last repeats): it must not take Angel's ~1/s order-book slot every 2 s, overnight included.
+ * Reset when the outcome or the stop's order id changes.
+ */
+export const FAST_STOPS_BACKOFF_MS: readonly number[] = Object.freeze([10_000, 30_000]);
 
 export interface ExitWatchdogSettings {
   /** The LTP must stay beyond an SL-L's trigger this long before its limit is repriced. */
@@ -158,6 +165,8 @@ export class ExitWatchdog {
     return report;
   }
 
+  /** Review nit — per position: the stop it read for, the outcome, the backoff step and when to read again. */
+  private readonly fastBackoff = new Map<number, { lane: PositionMode; sl: string | null; key: string; step: number; nextAt: number }>();
   private fastTimer: ReturnType<typeof setInterval> | null = null;
   private fastPass: Promise<void> | null = null;
   private fastRetired = false;
@@ -215,18 +224,41 @@ export class ExitWatchdog {
    */
   private async stops(lane: PositionMode, s: ExitWatchdogSettings, blocked: boolean, report: ExitWatchdogReport, fast = false): Promise<void> {
     const rows = this.db
-      .query<{ id: number }, [string]>(
+      .query<{ id: number; sl: string | null }, [string]>(
         fast
-          ? `SELECT p.id FROM positions p JOIN orders o ON o.broker_order_id = p.sl_order_id
+          ? `SELECT p.id, p.sl_order_id AS sl FROM positions p JOIN orders o ON o.broker_order_id = p.sl_order_id
               WHERE p.status = 'open' AND p.mode = ? AND o.kind = 'STOPLOSS_LIMIT' AND COALESCE(p.stop_gap_state, '') <> 'flattening' ORDER BY p.id`
-          : `SELECT p.id FROM positions p LEFT JOIN orders o ON o.broker_order_id = p.sl_order_id
+          : `SELECT p.id, p.sl_order_id AS sl FROM positions p LEFT JOIN orders o ON o.broker_order_id = p.sl_order_id
               WHERE p.status = 'open' AND p.mode = ? AND (o.kind = 'STOPLOSS_LIMIT' OR p.stop_gap_state = 'flattening') ORDER BY p.id`,
       )
       .all(lane);
-    for (const { id } of rows) {
+    // Forget this lane's rows that left the list (closed, no SL-L any more, mid-escalation).
+    if (fast) for (const [id, b] of this.fastBackoff) if (b.lane === lane && !rows.some((r) => r.id === id)) this.fastBackoff.delete(id);
+    for (const { id, sl } of rows) {
+      const nowMs = this.now().getTime();
+      const b = fast ? this.fastBackoff.get(id) : undefined;
+      if (b && b.sl === sl && nowMs < b.nextAt) continue; // backed off: the last read found nothing to do
       const out = await this.mgr.checkGappedStop(id, { gapThroughS: s.stopGapThroughS, maxAttempts: s.stopRepriceAttempts, flattenAttempts: s.stopFlattenAttempts, blocked });
+      if (fast) this.noteFastOutcome(id, lane, sl, out, nowMs);
       this.recordGap(id, lane, out, report);
     }
+  }
+
+  /**
+   * Review nit — a read that found nothing to do (the stop's order is not working, or a kept stop's
+   * limit cannot move) backs the fast pass off for this stop: 10 s, then 30 s, …; anything else (or a
+   * different stop / outcome) resets it.
+   */
+  private noteFastOutcome(id: number, lane: PositionMode, sl: string | null, out: GapStep, nowMs: number): void {
+    const idle = out.kind === "not_working" || (out.kind === "exhausted" && !out.repriced);
+    if (!idle) {
+      this.fastBackoff.delete(id);
+      return;
+    }
+    const key = out.kind === "not_working" ? `not_working:${out.status ?? "unreadable"}` : "exhausted";
+    const prev = this.fastBackoff.get(id);
+    const step = prev && prev.sl === sl && prev.key === key ? Math.min(prev.step + 1, FAST_STOPS_BACKOFF_MS.length - 1) : 0;
+    this.fastBackoff.set(id, { lane, sl, key, step, nextAt: nowMs + FAST_STOPS_BACKOFF_MS[step]! });
   }
 
   private recordGap(positionId: number, lane: PositionMode, out: GapStep, report: ExitWatchdogReport): void {

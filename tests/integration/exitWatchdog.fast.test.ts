@@ -96,6 +96,61 @@ describe("tickStops — the stop gap-through step alone", () => {
   });
 });
 
+describe("review nit — the fast pass backs off book reads that find nothing to do (2 s → 10 s → 30 s)", () => {
+  const bookReads = () => api.hits.filter((h) => h.path.endsWith("/getOrderBook")).length;
+  it("a stop past its trigger whose order is NOT working: read at 6 s, then 10 s later, then every 30 s — not every 2 s", async () => {
+    const { sl } = await openLong();
+    api.get(sl).status = "cancelled"; // gone at the broker (e.g. overnight); the DB still points at it
+    core.ticks.px.set(S, 2450);
+    api.hits.length = 0;
+    const readsAt: number[] = [];
+    for (let s = 0; s <= 80; s += 2) {
+      core.clock.t = at("10:05", s);
+      const before = bookReads();
+      await wd.tickStops();
+      if (bookReads() > before) readsAt.push(s);
+    }
+    expect(readsAt).toEqual([6, 16, 46, 76]);
+    expect(modifies()).toHaveLength(0);
+  });
+
+  it("a NEW stop (re-armed: another order id) resets the backoff at once", async () => {
+    const { id, sl } = await openLong();
+    api.get(sl).status = "cancelled";
+    core.ticks.px.set(S, 2450);
+    for (const s of [0, 6, 8]) {
+      core.clock.t = at("10:05", s);
+      await wd.tickStops();
+    }
+    // The supervisor re-arms the stop: a working SL-L with a new id (the LTP is still past its trigger).
+    await core.mgr.rearm(id, { stop: true, target: false });
+    const sl2 = positionsRepo.getById(core.db, id)!.slOrderId!;
+    expect(sl2).not.toBe(sl);
+    api.triggered.add(sl2);
+    api.hits.length = 0;
+    core.clock.t = at("10:05", 10);
+    await wd.tickStops(); // not skipped: the stop changed → acts on it (reads the book, then modifies)
+    expect(modifies()).toHaveLength(1);
+  });
+
+  it("a kept stop whose limit cannot move (exhausted, nothing to modify) is backed off too", async () => {
+    const { id } = await openLong();
+    core.db.query("UPDATE positions SET stop_gap_flattens = 3 WHERE id = ?").run(id); // every flatten used up
+    core.ticks.px.set(S, 2450);
+    const readsAt: number[] = [];
+    for (let s = 0; s <= 50; s += 2) {
+      core.clock.t = at("10:05", s);
+      const before = bookReads();
+      await wd.tickStops();
+      if (bookReads() > before) readsAt.push(s);
+    }
+    // 6 s: read + the kept stop's limit moved (a modify re-arms the gap clock); 12 s: read, nothing to
+    // move → backed off: 22 s, then every 30 s.
+    expect(readsAt).toEqual([6, 12, 22, 52].filter((x) => x <= 50));
+    expect(modifies()).toHaveLength(1);
+  });
+});
+
 describe("the fast timer", () => {
   it("runs tickStops on its interval; never overlaps; stop is final; idle waits for a pass in flight", async () => {
     let calls = 0;

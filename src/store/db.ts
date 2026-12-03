@@ -198,13 +198,20 @@ const INDEX_MIGRATIONS: string[] = [
   "CREATE INDEX IF NOT EXISTS idx_positions_inbox_id ON positions(inbox_id) WHERE inbox_id IS NOT NULL",
 ];
 
+/**
+ * Equity order-type swap (review) — on the run that ADDS positions.order_policy (inside its
+ * transaction): every existing EQUITY row was opened under the legacy MARKET / SL-M types, so it is
+ * recorded 'market_slm' (FUT / NFO rows always trade LIMIT / SL-L and keep NULL). Afterwards a NULL
+ * means "no recorded policy" and uses the CURRENT setting. The F1 instrument columns precede this one
+ * in COLUMN_MIGRATIONS, so they exist here.
+ */
+function backfillOrderPolicy(db: Database): void {
+  db.exec(
+    "UPDATE positions SET order_policy = 'market_slm' WHERE order_policy IS NULL AND COALESCE(inst_kind, '') <> 'FUT' AND COALESCE(inst_exchange, '') <> 'NFO'",
+  );
+}
+
 function migrate(db: Database): void {
-  // Equity order-type swap (review) — was positions.order_policy missing before this run? Then every
-  // existing equity row was opened under the legacy MARKET / SL-M types: record that once, below.
-  const hadOrderPolicy = db
-    .query<{ name: string }, []>("PRAGMA table_info(positions)")
-    .all()
-    .some((r) => r.name === "order_policy");
   for (const { table, column, def } of COLUMN_MIGRATIONS) {
     const cols = db
       .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
@@ -213,7 +220,18 @@ function migrate(db: Database): void {
     if (!cols.includes(column)) {
       // ALTER TABLE ADD COLUMN cannot be parameterized; identifiers/def come from the
       // hardcoded list above (no user input), so string interpolation is safe here.
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      const add = (): void => void db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      // Equity order-type swap (review nit) — positions.order_policy is added TOGETHER with its
+      // backfill, in ONE transaction: a crash between them would leave legacy rows NULL, and NULL
+      // now means "the current setting" (limit_sll), not the MARKET / SL-M they were opened with.
+      if (table === "positions" && column === "order_policy") {
+        db.transaction(() => {
+          add();
+          backfillOrderPolicy(db);
+        })();
+      } else {
+        add();
+      }
     }
   }
   // Indexes after columns: they may reference columns the loop above just added.
@@ -227,14 +245,6 @@ function migrate(db: Database): void {
   if (["capital_charge", "qty", "entry_price", "status"].every((c) => posCols.has(c))) {
     db.exec(
       "UPDATE positions SET capital_charge = qty * entry_price WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL",
-    );
-  }
-  // Equity order-type swap (review) — the column was just added: backfill 'market_slm' on every
-  // existing EQUITY row (FUT / NFO rows always trade LIMIT / SL-L and keep NULL). Only on the run that
-  // adds the column: afterwards a NULL means "no recorded policy" and uses the CURRENT setting.
-  if (!hadOrderPolicy && ["order_policy", "inst_kind", "inst_exchange"].every((c) => posCols.has(c))) {
-    db.exec(
-      "UPDATE positions SET order_policy = 'market_slm' WHERE order_policy IS NULL AND COALESCE(inst_kind, '') <> 'FUT' AND COALESCE(inst_exchange, '') <> 'NFO'",
     );
   }
   // F4 review low 3 — a futures UNDERLYING's lockout is keyed "FUT:<underlying>" now. A bare row a

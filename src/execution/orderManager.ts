@@ -336,6 +336,8 @@ export type GapStep =
   | { kind: "unresolved"; reason: string; why: string }
   | { kind: "flatten_failed"; message: string; rearmed: number; attempt: number }
   | { kind: "exhausted"; flattens: number; repriced: boolean }
+  /** The stop's order was read from the book and is not working (or nothing is held): nothing to do here. */
+  | { kind: "not_working"; status: string | null }
   | { kind: "unpriceable"; message: string };
 
 /** Round 3 — gap flattens per position before the stop is simply kept (THE TRADER'S DECISION). */
@@ -2938,7 +2940,7 @@ export class OrderManager {
       if (now.getTime() - Date.parse(st.seenAt) < opts.gapThroughS * 1000) return { kind: "watching" };
       if (opts.blocked) return { kind: "blocked" };
       const o = await this.readOrder(pos.mode, pos.slOrderId);
-      if (!o || o.status !== "open" || this.heldQty(pos) <= 0) return { kind: "none" }; // the fill handler / supervisor own it
+      if (!o || o.status !== "open" || this.heldQty(pos) <= 0) return { kind: "not_working", status: o?.status ?? null }; // the fill handler / supervisor own it
 
       const leg = { symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
       let exit: OrderSpec | undefined;

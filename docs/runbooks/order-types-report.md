@@ -234,3 +234,10 @@ insert rows protected by SL-M legs and expect a MARKET square-off. Those rows ar
 `market_slm`, which is what the migration does to a pre-swap row; with NULL they would follow the
 current setting.
 
+## Review round 2 (review-ot at fc5415f: APPROVED_WITH_NITS)
+
+| Nit | Fix | Test |
+|---|---|---|
+| The `order_policy` ALTER and its backfill UPDATE were separate steps; a crash between them would leave legacy rows NULL, which now means `limit_sll`. | `src/store/db.ts`: the column is added and backfilled in ONE transaction (`backfillOrderPolicy`). A failed backfill rolls the column back, and the next boot does both. | `orderSettings`: with a trigger that aborts every UPDATE, `openDb` throws and the column is NOT there; after the trigger is dropped, the row is backfilled `market_slm`. |
+| The 2 s stop pass re-read the book every 2 s, indefinitely and overnight, when a stop's LTP was past its trigger but its order was not working (or a kept stop's limit could not move). | `checkGappedStop` reports `not_working` for that case. The fast pass backs off per stop: 10 s, then every 30 s (`FAST_STOPS_BACKOFF_MS`). The backoff resets when the outcome or the stop's order id changes. The 15 s tick is unchanged. | `exitWatchdog.fast`: book reads at 6, 16, 46, 76 s instead of every 2 s; a re-armed stop (new id) is acted on at once; an exhausted kept stop with nothing to move backs off too. |
+

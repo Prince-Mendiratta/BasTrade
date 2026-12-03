@@ -9,6 +9,11 @@ reprice stay on the 15 s tick. So a gapped stop is:
 - repriced about 5–7 s after the gap;
 - flattened about 20–28 s after it;
 - and an entry TTL acts within 15 s after it expires.
+
+When the fast pass reads the book for a stop and finds nothing to do, it backs off for that stop:
+10 s, then every 30 s. This happens when the stop's order is no longer working, or a kept stop's limit
+cannot move. It resets as soon as the stop or the outcome changes, so it never holds Angel's ~1/s
+order-book slot (overnight included).
 The live lane needs a usable Angel session. It never sends or modifies a live order in SmartAPI's
 15:15–15:20 entry block, and never reprices a square-off within 60 s of its deadline.
 

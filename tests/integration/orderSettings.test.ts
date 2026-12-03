@@ -79,6 +79,33 @@ describe("review — the column migration backfills 'market_slm' on existing equ
   });
 });
 
+describe("review nit — the order_policy ALTER and its backfill are ONE transaction", () => {
+  it("a backfill that fails rolls the column back too (never a column with legacy rows left NULL = limit_sll); the next boot does both", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bastrade-ot-mig-tx-"));
+    try {
+      const path = join(dir, "old.db");
+      const d = openDb(path);
+      settingsRepo.ensureDefault(d);
+      const eq = positionsRepo.insertPending(d, { symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2 });
+      d.exec("ALTER TABLE positions DROP COLUMN order_policy");
+      // A crash stand-in: any UPDATE of positions aborts.
+      d.exec("CREATE TRIGGER no_update BEFORE UPDATE ON positions BEGIN SELECT RAISE(ABORT, 'simulated crash'); END");
+      d.close();
+      expect(() => openDb(path)).toThrow(/simulated crash/);
+      const raw = new (require("bun:sqlite").Database)(path);
+      const cols = raw.query("PRAGMA table_info(positions)").all().map((r: { name: string }) => r.name);
+      expect(cols).not.toContain("order_policy"); // rolled back with the failed backfill
+      raw.exec("DROP TRIGGER no_update");
+      raw.close();
+      const d2 = openDb(path);
+      expect(positionsRepo.getById(d2, eq)!.orderPolicy).toBe("market_slm");
+      d2.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("order settings — validation (parseOrderSettings)", () => {
   it("accepts the switch values, the bounds, and null (clear)", () => {
     expect(parseOrderSettings({ orderPolicy: "market_slm" }, {})).toEqual({ partial: { orderPolicy: "market_slm" } });
