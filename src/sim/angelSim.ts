@@ -33,7 +33,7 @@ import type { ScripMasterRow } from "../broker/instruments.ts";
 export const SCRIP_MASTER_PATH = "/OpenAPI_File/files/OpenAPIScripMaster.json";
 const QUOTE_PATH = "/rest/secure/angelbroking/market/v1/quote/";
 const LOGIN_NAME = "loginByPassword";
-const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3 };
+const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3, MCX: 5 }; // MCX M3b: mcx_fo
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const IST_MS = 5.5 * 3_600_000;
 
