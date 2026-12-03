@@ -241,10 +241,15 @@ flag can never split in two.
   `key=value` lines are `reason=`, `pid=`, `started=` (ISO), `host=`, `user=` and `token=`.
 - They remove it in a `finally` block once the health gate, the stability window or the automatic
   rollback is done, and also on exit and on `^C` / SIGTERM / **SIGHUP** (an SSH drop).
-- A `kill -9` or an OOM kill cannot be caught. For that, R4's watchdog applies two rules (requested
-  from R4; see `docs/runbooks/alerts.md` once merged):
-  - **ignore a flag whose `pid=` is dead** on this host;
-  - **page when any flag is older than 30 min** (`BASTRADE_MAINTENANCE_MAX_MIN`).
+- A `kill -9` or an OOM kill cannot be caught. For that, R4's watchdog applies these rules (confirmed
+  by R4 and implemented on its side; see its `docs/runbooks/alerts.md`):
+  - **a flag whose `pid=` is dead is ignored**, with a log line. This applies only when `host=` is
+    absent or names this host; EPERM counts as alive;
+  - **any flag older than 30 min pages P1 `maintenance_stale`.** The age comes from `started=`, or
+    the file's mtime. The limit is `BASTRADE_MAINTENANCE_MAX_MIN` (alias `MAINTENANCE_MAX_MIN`). It
+    re-pages every 10 min, and the flag stays honoured while it pages;
+  - a manual flag (no `pid=`, even a bare `echo reason > MAINTENANCE`) gets only the age page;
+  - an unreadable flag that is present is honoured, without a page.
 - Run deploys and rollbacks in **tmux**, so an SSH drop does not interrupt them at all.
 - A flag that already exists belongs to someone else, for example an operator's planned stop. The
   tools leave it exactly as it is: they never take it over and never delete it.

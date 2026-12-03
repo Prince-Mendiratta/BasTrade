@@ -21,9 +21,11 @@ was merged in at 23a91b2 and again at 806c47a. Not pushed.
 5. **The maintenance flag** `/home/prince/bastrade/shared/MAINTENANCE`, agreed with R4. Deploy and
    rollback hold it while they stop or restart services, so R4's watchdog never restarts a core
    stopped on purpose. The file is `key=value` lines (`reason`, `pid`, `started`, `host`, `user`,
-   `token`). It is released on exit and on SIGINT / SIGTERM / SIGHUP. Requested from R4 for the cases
-   that cannot be caught (`kill -9`, OOM): ignore a flag whose pid is dead, and page if any flag is
-   older than 30 min.
+   `token`). It is released on exit and on SIGINT / SIGTERM / SIGHUP. For the cases that cannot be caught
+   (`kill -9`, OOM), R4's watchdog (confirmed and implemented by R4):
+   - ignores a flag whose pid is dead on this host;
+   - pages P1 `maintenance_stale` when any flag is older than 30 min (`BASTRADE_MAINTENANCE_MAX_MIN`;
+     re-paged every 10 min).
 6. **The first-migration runbook,** simplified: the units change **only their paths**.
 7. **The disk-free alert** (P1 `disk_low` below 50 GB; the disk is ~76 % full) plus a
    current-release integrity check (P1 `release_damaged`).
@@ -79,7 +81,7 @@ the real paths or Azure.
 |---|---|---|
 | CRITICAL-1: in the parked Caddy template, `handle` sorting ran `/webhook*` (403) before `@tradingview`, so every alert would have been refused | the blocks are wrapped in `route { }` (written order); each ends in a responder; the README notes the bug and that the template was never run on real traffic | `ops.templates`: the TradingView route precedes the 403 in the **adapted JSON** (and `/health/live` precedes `/health/*`) |
 | HIGH: R4's watchdog restarts a core stopped on purpose | the maintenance flag `shared/MAINTENANCE` (agreed with R4): deploy and rollback hold it across stop / restart / health / stability; every manual runbook step sets it first; the full rollback disables the watchdog FIRST | `ops.maintenance`; `ops.deploy` "the maintenance flag" (5 tests) |
-| HIGH: SIGHUP / `kill -9` / OOM leaves the flag behind | released on SIGINT / SIGTERM / **SIGHUP** and on exit; the flag is `key=value` with `pid=` and `started=` so R4's watchdog can ignore a dead pid and page after 30 min (requested from R4); runbooks say run deploys in tmux | `ops.maintenance`: the format, plus a real child process killed with SIGHUP / SIGINT / SIGTERM leaves no flag |
+| HIGH: SIGHUP / `kill -9` / OOM leaves the flag behind | released on SIGINT / SIGTERM / **SIGHUP** and on exit; the flag is `key=value` with `pid=` and `started=` so R4's watchdog ignores a dead pid and pages `maintenance_stale` after 30 min (confirmed and implemented by R4); runbooks say run deploys in tmux | `ops.maintenance`: the format, plus a real child process killed with SIGHUP / SIGINT / SIGTERM leaves no flag |
 | HIGH: a failed `rollback --restore-db` left both services stopped, silently | a failure after the stop restarts both services on the release that was running, waits for health, raises P1 `rollback_failed` (`why` / `fix`), returns `failed` | `ops.deploy` "HIGH: a --restore-db that fails after stopping…" (sabotaged snapshot → services back, alert, flag gone) |
 | MED: the first migration left the originals usable (old DB, old `.env` with live credentials) | step 5 renames `bastrade.db{,-wal,-shm}`, `auth.db{,-wal,-shm}` and both old `.env` to `*.pre-r5` after the snapshots; the step rollbacks (5, 7) and the full rollback rename them back | runbook (manual procedure) |
 | MED: step 5's rollback left `-wal`/`-shm`, so a retry could corrupt | the rollback removes `{,-wal,-shm}` and checks for strays; `snapshotSqlite` refuses a destination with a stray `-wal`/`-shm` | `ops.snapshot` "refuses a destination with a stray -wal / -shm" |
@@ -351,5 +353,5 @@ versioning and soft delete. It also covers the container, the lifecycle policy, 
 4. **No retry on `/webhook` in Caddy** (that template is parked). An alert during a deploy restart
    (~1–3 s) gets a 502 and **may be lost**: TradingView's retries are not reliably documented. Deploys
    run only outside the quiet windows.
-5. **R4 to confirm** the watchdog rules for a stale flag: ignore a flag whose `pid=` is dead, and page
-   `maintenance_overdue` after 30 min.
+5. **The stale-flag rules: settled.** R4 confirmed and implemented them: it ignores a flag whose pid is
+   dead (same host only), and pages P1 `maintenance_stale` after 30 min, re-paging every 10 min.
