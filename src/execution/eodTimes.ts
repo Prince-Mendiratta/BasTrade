@@ -54,8 +54,22 @@ export function latestSquareOffTime(segment: EodSegment, marginS: number = DEFAU
   return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }
 
+/**
+ * MCX M2 — the arithmetic of latestSquareOffTime for ANY deadline (IST "HH:MM"): the deadline minus
+ * the margin, rounded DOWN to a whole minute and strictly before that instant. Equal to
+ * latestSquareOffTime(segment, m) for the EQ / FUT deadlines (tested); used for the per-date MCX
+ * deadline (src/util/segmentTimes.ts latestSquareOffTimeFor).
+ */
+export function latestBeforeDeadline(deadline: string, marginS: number = DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S): string {
+  const [h, m] = deadline.split(":").map(Number) as [number, number];
+  const margin = Number.isFinite(marginS) ? Math.max(0, marginS) : DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S; // a NaN margin → the default
+  const limitS = (h * 60 + m) * 60 - margin - 1;
+  const min = Math.floor(limitS / 60);
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+}
+
 /** SmartAPI's order-entry block end (Angel's F&O intraday auto square-off). */
-const SMARTAPI_ENTRY_BLOCK_UNTIL = "15:20";
+export const SMARTAPI_ENTRY_BLOCK_UNTIL = "15:20";
 
 /**
  * True inside SmartAPI's order-entry block, [15:15, 15:20) IST: no order of ours can be placed then.
