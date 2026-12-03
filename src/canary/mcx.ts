@@ -234,15 +234,22 @@ export function mcxBlackout(now: Date): string | null {
   return null;
 }
 
-const LOT_MULTIPLE_RE = /lot\s*size|\blots?\b|multiple/i;
+/** Lot-specific wording only: "multiple(s) of (the) lot(s)" or "lot size" / "lotsize". */
+const LOT_MULTIPLE_RE = /multiples? of (the )?lots?\b|lot\s*size/i;
+/** A tick-size rejection ("price should be multiple of tick size") is never the lot-size one. */
+const TICK_RE = /tick/i;
 
 /**
  * Review H1 — is this rejection POSITIVELY the "quantity is not a multiple of the lot size" one? Only
- * that rejection proves the quantity is in units; any other (a rate limit, an RMS rule, a blip)
- * proves nothing. Angel's error code for it is not yet known: the text decides.
+ * that rejection proves the quantity is in units; any other (a rate limit, an RMS rule, a blip, a
+ * tick error, "multiple sessions", "max lots") proves nothing. "multiple" or "lots" alone does not
+ * count. Angel's error code for it is not documented (research 02 §2 and 09 §1 cite only the text,
+ * "Quantity is not a multiple of the Lot size"), so the text decides; add the code once a real
+ * capture shows it.
  */
 export function isLotMultipleRejection(r: { message?: string | undefined; text?: string | undefined }): boolean {
-  return LOT_MULTIPLE_RE.test(`${r.message ?? ""} ${r.text ?? ""}`);
+  const t = `${r.message ?? ""} ${r.text ?? ""}`;
+  return LOT_MULTIPLE_RE.test(t) && !TICK_RE.test(t);
 }
 
 /** One lot in the unit the probe settled: units → lotsize, lots → 1. */
