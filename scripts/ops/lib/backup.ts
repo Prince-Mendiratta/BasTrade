@@ -150,7 +150,14 @@ export async function runBackup(deps: BackupDeps, opts: BackupOptions): Promise<
     const fail = async (msg: string): Promise<void> => {
       result.errors.push(`${src.label}: ${msg}`);
       deps.log("backup_failed", { label: src.label, error: msg });
-      await deps.alert("backup_failed", { label: src.label, db: src.path, error: msg, target: deps.target?.describe() ?? null });
+      await deps.alert("backup_failed", {
+        why: `${src.label} DB backup failed: ${msg}`,
+        fix: "Trading is not affected. See docs/runbooks/backups.md: check the SAS in shared/ops.env (expired?), disk space and logs/backup.log.",
+        label: src.label,
+        db: src.path,
+        error: msg,
+        target: deps.target?.describe() ?? null,
+      });
     };
     if (!existsSync(src.path)) {
       if (src.required) await fail(`database ${src.path} does not exist`);

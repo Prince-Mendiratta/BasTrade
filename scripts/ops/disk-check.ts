@@ -54,7 +54,15 @@ async function main(): Promise<number> {
   const v = diskVerdict(free, minGb * GB, state, Date.now());
   const freeGb = free === null ? null : Math.round((free / GB) * 10) / 10;
   const usedPct = free !== null && total ? Math.round((1 - free / total) * 1000) / 10 : null;
-  if (v.alert) await alert("disk_low", { path, freeGb, minFreeGb: minGb, usedPct });
+  if (v.alert)
+    await alert("disk_low", {
+      why: `${freeGb ?? "?"} GB free on ${path} (the floor is ${minGb} GB; ${usedPct ?? "?"} % used)`,
+      fix: "Free space: `journalctl --disk-usage`, old recordings in shared/data/recordings, other projects' files. The trading DB needs room to write.",
+      path,
+      freeGb,
+      minFreeGb: minGb,
+      usedPct,
+    });
   if (v.resolved) log("disk_ok_again", { path, freeGb });
   if (v.level === "low") failed = true;
   mkdirSync(stateDir, { recursive: true });
@@ -68,7 +76,12 @@ async function main(): Promise<number> {
     const missing = releaseIntegrity(dir);
     if (missing.length) {
       failed = true;
-      await alert("release_damaged", { release: dir, missing });
+      await alert("release_damaged", {
+        why: `the running release ${dir} is missing: ${missing.join(", ")}`,
+        fix: "Do NOT restart the services (they would not start). Redeploy or roll back from a healthy release: docs/runbooks/deploy.md.",
+        release: dir,
+        missing,
+      });
     }
   }
   console.log(`disk ${freeGb ?? "?"} GB free (floor ${minGb} GB, used ${usedPct ?? "?"} %): ${v.level}; release: ${failed && v.level === "ok" ? "DAMAGED" : "ok"}`);

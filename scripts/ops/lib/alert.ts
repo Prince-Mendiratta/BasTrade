@@ -10,7 +10,16 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 
 export type Severity = "P1" | "P2";
-export type AlertSink = (kind: string, payload: Record<string, unknown>, severity?: Severity) => Promise<void>;
+
+/**
+ * Every alert kind scripts/ops raises. Each has a trader label in web/app/lib/trader-labels.ts
+ * (ALERT_LABELS), which R4's Notifier uses on the phone. R4 shows only known detail keys from the
+ * payload, so every payload carries `why` (what happened) and `fix` (what to do).
+ */
+export const OPS_ALERT_KINDS = ["backup_failed", "restore_drill_failed", "disk_low", "release_damaged", "deploy_failed", "rollback_failed"] as const;
+export type OpsAlertKind = (typeof OPS_ALERT_KINDS)[number];
+
+export type AlertSink = (kind: OpsAlertKind, payload: Record<string, unknown>, severity?: Severity) => Promise<void>;
 
 /** stderr (→ journald), one JSON line. */
 export const stderrAlertSink: AlertSink = async (kind, payload, severity = "P1") => {

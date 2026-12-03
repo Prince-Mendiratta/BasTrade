@@ -66,7 +66,13 @@ async function main(): Promise<number> {
     if (rep.mode === "structural") console.log("  (structural only: the full drill needs Prince's private key — see the runbook)");
   }
   if (!rep.ok && onServer && cfg) {
-    await opsAlert(cfg.coreDb, "restore-drill")("restore_drill_failed", { mode: rep.mode, problems: rep.items.flatMap((i) => i.problems.map((p) => `${i.label}: ${p}`)) });
+    const problems = rep.items.flatMap((i) => i.problems.map((p) => `${i.label}: ${p}`));
+    await opsAlert(cfg.coreDb, "restore-drill")("restore_drill_failed", {
+      why: `the ${rep.mode} restore drill failed: ${problems.join("; ").slice(0, 400)}`,
+      fix: "Trading is not affected. See docs/runbooks/backups.md §4; check logs/backup.log and that tonight's backup succeeds.",
+      mode: rep.mode,
+      problems,
+    });
   }
   return rep.ok ? 0 : 1;
 }

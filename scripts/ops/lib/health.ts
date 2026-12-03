@@ -55,12 +55,15 @@ export async function checkCore(url: string, o: Pick<HealthOptions, "expectInsta
   const base = url.replace(/\/+$/, "");
   try {
     const ready = await getJson(f, `${base}/health/ready`);
-    if (ready.status !== 404) {
+    // 404: a pre-R4 core. 403: R4's loopback guard refused us (it should not from 127.0.0.1) —
+    // both fall back to /health. Anything else (200 / 503) is /health/ready's verdict.
+    if (ready.status !== 404 && ready.status !== 403) {
       const b = ready.body;
       const inst = instanceProblem(b, o.expectInstance);
       if (inst) return { ok: false, via: "/health/ready", detail: inst };
       const isReady = ready.status === 200 && b !== null && b.ready !== false && (b.ready === true || b.status === "ready" || b.status === "ok" || b.ok === true);
-      return { ok: isReady, via: "/health/ready", detail: isReady ? "ready" : `/health/ready → ${ready.status} ${JSON.stringify(b)?.slice(0, 200)}` };
+      const reasons = Array.isArray(b?.reasons) && b.reasons.length ? ` (${(b.reasons as unknown[]).join(", ")})` : "";
+      return { ok: isReady, via: "/health/ready", detail: isReady ? "ready" : `/health/ready → ${ready.status}${reasons || ` ${JSON.stringify(b)?.slice(0, 200)}`}` };
     }
     const h = await getJson(f, `${base}/health`);
     const b = h.body;

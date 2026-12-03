@@ -296,7 +296,13 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
       const m = await migrateOnCopy(finalDir, pre.core, pre.dir);
       if (!m.ok) {
         deps.log("migrate_copy_failed", { release: name, error: m.error });
-        await deps.alert?.("deploy_failed", { release: name, stage: "migration on a copy", error: m.error });
+        await deps.alert?.("deploy_failed", {
+          why: `deploy of ${name} stopped: the migration failed on a copy of the DB (nothing was switched)`,
+          fix: "Nothing to undo; the old version is still running. See logs/deploy.log and docs/runbooks/deploy.md.",
+          release: name,
+          stage: "migration on a copy",
+          error: m.error,
+        });
         return { status: "failed", release: name, previous, message: `the migration failed on a copy of the DB (nothing switched): ${m.error}` };
       }
       deps.log("migrate_copy_ok", { release: name, ms: m.ms, tables: m.tables });
@@ -314,7 +320,15 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
 
     // ── auto-rollback ──
     markRelease(deps.root, name, FAILED_MARKER, { reason: "health gate", core: h.core, web: h.web });
-    await deps.alert?.("deploy_failed", { release: name, stage: "health gate", core: h.core.detail, web: h.web?.detail ?? null, rollbackTo: previous });
+    await deps.alert?.("deploy_failed", {
+      why: `deploy of ${name} failed the health gate (${healthProblem(h)})${previous ? `; rolling back to ${previous}` : "; no previous release"}`,
+      fix: previous ? "Watch for a rollback_failed alert; if none comes, the old version is back. See docs/runbooks/deploy.md." : "First deploy: follow docs/runbooks/first-migration.md (rollback).",
+      release: name,
+      stage: "health gate",
+      core: h.core.detail,
+      web: h.web?.detail ?? null,
+      rollbackTo: previous,
+    });
     if (!previous) {
       return {
         status: "failed",
@@ -328,13 +342,25 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
     const back = await switchAndCheck(deps, previous);
     appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: healthProblem(h) });
     if (!back.ok) {
-      await deps.alert?.("rollback_failed", { from: name, to: previous, core: back.core.detail, web: back.web?.detail ?? null });
+      await deps.alert?.("rollback_failed", {
+        why: `automatic rollback from ${name} to ${previous} ALSO failed its health check (${healthProblem(back)})`,
+        fix: "ACT NOW: check the positions in the Angel app; then `rollback.ts --list` / `--to` (docs/runbooks/deploy.md §5).",
+        from: name,
+        to: previous,
+        core: back.core.detail,
+        web: back.web?.detail ?? null,
+      });
       return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous} (${healthProblem(back)}). ACT NOW.`, health: back };
     }
     return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${healthProblem(h)}); rolled back to ${previous}`, health: h };
   } catch (e) {
     deps.log("deploy_failed", { error: errText(e) });
-    await deps.alert?.("deploy_failed", { stage: "build", error: errText(e) });
+    await deps.alert?.("deploy_failed", {
+      why: `deploy stopped before the switch: ${errText(e).split("\n")[0]}`,
+      fix: "Nothing to undo; the old version is still running. See logs/deploy.log.",
+      stage: "build",
+      error: errText(e),
+    });
     return { status: "failed", message: errText(e) };
   } finally {
     if (buildDir && existsSync(buildDir)) {
@@ -428,7 +454,14 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
     const h = await switchAndCheck(deps, sel.name);
     appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
     if (!h.ok) {
-      await deps.alert?.("rollback_failed", { from: current, to: sel.name, core: h.core.detail, web: h.web?.detail ?? null });
+      await deps.alert?.("rollback_failed", {
+        why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,
+        fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` and try another release (docs/runbooks/deploy.md §5).",
+        from: current,
+        to: sel.name,
+        core: h.core.detail,
+        web: h.web?.detail ?? null,
+      });
       return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
     }
     return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
