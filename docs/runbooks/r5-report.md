@@ -48,11 +48,11 @@ their libs. Their tests still run in `bun test`, so they do not rot.
 
 | Check | Result |
 |---|---|
-| `bun test --parallel` from the root | **2962 pass, 1 skip, 0 fail** (2963 tests, 244 files, with R4 merged), at 15fcfd1 |
+| `bun test --parallel=4` from the root | **2967 pass, 1 skip, 0 fail** (2968 tests, 244 files), at 65bf581 |
 | Typecheck (`tsc --noEmit`) | clean |
 | Web vitest (`web/`: `npm ci` with fnm's node 24.16.0, then `vitest run`) for the label change | 45 files, **388 passed** (final commit) |
 | The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 168 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 169 tests, 18 files |
-| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 15fcfd1, 290 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 187 s + typecheck 8 s, health gate, then a 30 s stability window. Deploy 2 `ROLLED_BACK` in 50 s: "the web process exited (it crashed on start)" was caught at once by the liveness probe. The maintenance flag and the in-flight marker were both gone at the end |
+| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 65bf581, 324 s. Deploy 1 `DEPLOYED`: pre-flight `bun test --timeout 20000` 207 s + typecheck 7 s, health gate, 30 s stability window. Deploy 2 `ROLLED_BACK` in 47 s: the web process exited, caught by the liveness probe |
 
 ### 1.1 The dry run
 
@@ -113,6 +113,16 @@ the real paths or Azure.
 | A pre-flight failure under heavy load (load average 26): the rig's 4 s health deadline was too tight for slow starts | the health gate takes an optional liveness probe (`alive`), so a child process that exited fails AT ONCE and names the service. The deadline can then be generous (rig 20 s); a broken release now fails in seconds, not at the deadline | `ops.health` "liveness probe" |
 | A failed pre-flight showed only the tail of the output | `runStep` reports the `(fail)` / `error:` / `Expected` / `Received` lines from anywhere in the output, plus the tail | `ops.build` |
 | The snapshot fixture was slow under disk load (100 single-row fsyncs) | one transaction for the fixture's rows (they stay in the WAL) | `ops.snapshot` |
+
+**Round 5 (review-r5: APPROVED_WITH_NITS at 9304e5b):**
+
+| Item | Fix | Test |
+|---|---|---|
+| MED (a): recovery ran before the window check, so it could switch / restart at 10:00 | recovery acts only where a deploy would be allowed (outside the quiet windows, or `--emergency --reason`). Otherwise the deploy / rollback is refused (exit 3) with the `deploy.ts --recover --emergency` hint, and nothing is changed | `ops.deploy` "(a) inside the window…" |
+| MED (b): recovery did not check that the processes run `current` | recovery restarts both units (holding the flag) before its gate; a release still running is never pruned (`releasesInUse` reads `/proc/<pid>/cwd`) | `ops.deploy` "(b)…" ×2, "a release a service is still running is never pruned" |
+| LOW: serial pre-flight timed out at 5 s on a loaded VM | pre-flight runs `bun test --timeout 20000`; the runbook says step 2 may need a retry | `ops.build` |
+| LOW: step 5's `diff` could print a changed secret | step 3 records `sha256sum` of the original env files; step 5 runs `sha256sum -c` (OK / FAILED only) | (runbook) |
+| LOW: the full-rollback copy-back wording | move the restored original (and its `-wal`/`-shm`) aside before `snapshot-db.ts` | (runbook) |
 
 ### 1.3 Test table
 
