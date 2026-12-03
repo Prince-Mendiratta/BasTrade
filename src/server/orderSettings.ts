@@ -20,9 +20,9 @@ import {
   type EquityOrderSettings,
 } from "../execution/orderPolicy.ts";
 import { ORDER_SETTINGS_COLUMNS, type OrderSettingsUpdate, type OrderStoredSettings } from "../store/repositories.ts";
+import { DEFAULT_EQ_ENTRY_TTL_S, type ExitWatchdogSettings } from "../execution/exitWatchdog.ts";
 
-/** Proposed default — THE TRADER DECIDES: an equity LIMIT entry still working after 30 s is cancelled. */
-export const DEFAULT_EQ_ENTRY_TTL_S = 30;
+export { DEFAULT_EQ_ENTRY_TTL_S };
 /** The TTL bounds (s): > 0 and ≤ 600, as the futures entry TTL. */
 const EQ_ENTRY_TTL_MAX_S = 600;
 
@@ -85,4 +85,9 @@ export function effectiveOrderSettings(stored: OrderStoredSettings): Required<Or
     eqStopLimitGapPct: s.stopLimitGapPct,
     eqEntryTtlS: stored.eqEntryTtlS ?? DEFAULT_EQ_ENTRY_TTL_S,
   };
+}
+
+/** The exit-watchdog setting stored here (only when configured; unset → the watchdog default). */
+export function eqWatchdogSettingsOf(stored: OrderStoredSettings): Partial<ExitWatchdogSettings> {
+  return stored.eqEntryTtlS !== undefined ? { eqEntryTtlS: stored.eqEntryTtlS } : {};
 }

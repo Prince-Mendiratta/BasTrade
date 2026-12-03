@@ -2,16 +2,18 @@
 // lanes). It decides WHEN; the OrderManager steps (checkGappedStop / repriceExit / expireEntry) run
 // under the position lock and go through the usual guards.
 //
-//   1. FUT entry TTL (MEDIUM-6). A futures LIMIT entry still working futEntryTtlS after it was placed
+//   1. LIMIT entry TTL (MEDIUM-6; equity since the Dec 2026 order-type swap). A LIMIT entry still
+//      working after its TTL — futEntryTtlS for a future, eqEntryTtlS for an equity limit_sll entry —
 //      is cancelled (proven): nothing filled → closed 'unfilled' (the reservation is released);
-//      part-filled → the filled lots are kept and protected, the remainder cancelled.
+//      part-filled → the filled quantity is kept and protected, the remainder cancelled. A MARKET
+//      entry (legacy equity) is never expired.
 //   2. Stop gap-through (HIGH-2). Angel shows a triggered SL-L as plain "open", so a stop the market
 //      gapped through looks like a working stop. When the contract's LTP has stayed beyond an SL-L's
 //      trigger for stopGapThroughS, its limit is modified to the policy's marketable exit price (the
 //      quote ∓ the exit buffer, inside the exchange's 2% SL-L gap), at most stopRepriceAttempts times;
 //      then the target and the stop are cancelled (proven) and ONE LIMIT flatten goes out — P1
 //      stop_gapped_through — booked as a stop-loss (lockout) when it fills. Kind-agnostic: any SL-L
-//      stop (equity too, once an SL-L policy lands); an SL-M is never touched.
+//      stop (equity limit_sll too); an SL-M (legacy equity) is never touched.
 //   3. Exit reprice (HIGH-3). A working square-off (Q) or flatten (F) LIMIT that the market has left
 //      behind (no longer marketable) for exitRepriceAfterS is modified to the fresh quote ∓ the exit
 //      buffer, at most exitRepriceAttempts times; then P1 exit_reprice_exhausted (once).
@@ -29,6 +31,9 @@ import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S, inSmartApiEntryBlock, squareOffWin
 import { DEFAULT_STOP_FLATTEN_ATTEMPTS, type GapStep, type OrderManager } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
+/** Proposed default — THE TRADER DECIDES: an equity LIMIT entry still working after 30 s is cancelled. */
+export const DEFAULT_EQ_ENTRY_TTL_S = 30;
+
 export interface ExitWatchdogSettings {
   /** The LTP must stay beyond an SL-L's trigger this long before its limit is repriced. */
   stopGapThroughS: number;
@@ -45,11 +50,13 @@ export interface ExitWatchdogSettings {
   exitRepriceAttempts: number;
   /** A futures LIMIT entry still working this long after it was placed is cancelled. */
   futEntryTtlS: number;
+  /** An equity LIMIT entry (limit_sll) still working this long after it was placed is cancelled. */
+  eqEntryTtlS: number;
   /** LIVE: no square-off reprice within this many seconds of the segment's deadline. */
   deadlineMarginS: number;
 }
 
-/** Proposed defaults — THE TRADER DECIDES (gap-through 5 s, 3 + 3 reprices, entry TTL 30 s). */
+/** Proposed defaults — THE TRADER DECIDES (gap-through 5 s, 3 + 3 reprices, entry TTLs 30 s). */
 export const DEFAULT_EXIT_WATCHDOG_SETTINGS: Readonly<ExitWatchdogSettings> = Object.freeze({
   stopGapThroughS: 5,
   stopRepriceAttempts: 3,
@@ -57,6 +64,7 @@ export const DEFAULT_EXIT_WATCHDOG_SETTINGS: Readonly<ExitWatchdogSettings> = Ob
   exitRepriceAfterS: 5,
   exitRepriceAttempts: 3,
   futEntryTtlS: 30,
+  eqEntryTtlS: DEFAULT_EQ_ENTRY_TTL_S,
   deadlineMarginS: DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S,
 });
 
@@ -119,18 +127,19 @@ export class ExitWatchdog {
     return report;
   }
 
-  /** 1. FUT LIMIT entries past their TTL (pending rows, and open rows with a working remainder). */
+  /** 1. LIMIT entries past their TTL (pending rows, and open rows with a working remainder); FUT and equity. */
   private async entries(lane: PositionMode, s: ExitWatchdogSettings, report: ExitWatchdogReport): Promise<void> {
     const rows = this.db
-      .query<{ id: number }, [string]>(
-        `SELECT id FROM positions WHERE mode = ? AND inst_kind = 'FUT'
+      .query<{ id: number; kind: string | null }, [string]>(
+        `SELECT id, inst_kind AS kind FROM positions WHERE mode = ?
            AND (status = 'pending' OR (status = 'open' AND qty < COALESCE(entry_qty, qty))) ORDER BY id`,
       )
       .all(lane);
-    for (const { id } of rows) {
+    for (const { id, kind } of rows) {
       const e = ordersRepo.latestForRole(this.db, id, "E");
       if (!e || e.kind !== "LIMIT" || e.state !== "placed") continue;
-      if (this.now().getTime() - Date.parse(e.createdAt) < s.futEntryTtlS * 1000) continue;
+      const ttlS = kind === "FUT" ? s.futEntryTtlS : s.eqEntryTtlS;
+      if (this.now().getTime() - Date.parse(e.createdAt) < ttlS * 1000) continue;
       const out = await this.mgr.expireEntry(id);
       if (out === "closed" || out === "opened" || out === "kept") report.entriesExpired += 1;
       if (out === "unproven") this.alert("P1", "entry_ttl_cancel_unproven", { positionId: id, lane });
