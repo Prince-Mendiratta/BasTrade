@@ -1457,6 +1457,12 @@ export class OrderManager {
   ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
     return this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
+      // A close (role Q: the square-off, or a v3 EXIT / reversal) or a gap flatten that went IN FLIGHT
+      // since the caller decided owns this row's protection now: a stop or target next to it would only
+      // be refused by the exit-capacity guard (P1 noise). The caller's verdict predates the lock — the
+      // supervisor can judge a row naked in the gap between a round's proven stop cancel and its exit
+      // order. If that exit later fails, its failure path re-arms (or the next pass sees it naked).
+      if (this.squareOffInFlight(positionId) || this.gapFlattenInFlight(positionId)) return { rearmed: 0, flattened: false, held: null };
       const since = (id: string | null | undefined): boolean => {
         if (!id || !opts.snapshotAt) return false;
         const i = ordersRepo.getByBrokerOrderId(this.db, id);
