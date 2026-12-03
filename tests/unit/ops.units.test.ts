@@ -203,6 +203,18 @@ describe("render-units.ts (the operator's CLI)", () => {
     expect(r.out).toContain("daemon-reload");
   });
 
+  test("the rendered dir holds EVERY installed file (5 units, 2 timers, 2 drop-ins); grep finds no placeholder and no /home/prince/ in it", () => {
+    const out = join(tmp(), "units");
+    expect(run(["--user", "prince-dev", "--root", "/home/prince-dev/bastrade", "--out", out]).code).toBe(0);
+    const walk = (d: string, pre = ""): string[] =>
+      readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name), `${pre}${e.name}/`) : [`${pre}${e.name}`]));
+    expect(walk(out).sort()).toEqual([...SERVICES, ...VERBATIM].sort());
+    // The runbook's own check, verbatim: it must print nothing (grep exits 1 = no line matched; 2 = an error).
+    const g = Bun.spawnSync(["grep", "-rnE", "@(USER|ROOT)@|/home/prince/", out], { stdout: "pipe", stderr: "pipe" });
+    expect(`${g.stdout.toString()}${g.stderr.toString()}`).toBe("");
+    expect(g.exitCode).toBe(1);
+  });
+
   test("usage errors exit 2 and write nothing", () => {
     const base = tmp();
     expect(run(["--user", USER, "--root", ROOT]).code).toBe(2); // no --out

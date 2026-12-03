@@ -259,7 +259,7 @@ ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*            # only *.pre
 
 ```bash
 ln -s releases/$REL $R/current                       # first time: a plain symlink
-cd $R/current/units && systemd-analyze verify --man=no *.service *.timer && echo VERIFIED && cd -   # silent + VERIFIED, else stop
+(cd $R/current/units && systemd-analyze verify --man=no *.service *.timer && echo VERIFIED)   # silent + VERIFIED, else stop
 diff $PRE/etc/bastrade.service $R/current/units/bastrade.service   # only User= (if $U is not prince), WorkingDirectory,
                                                                   # EnvironmentFile, ExecStart, Environment=BASTRADE_ROOT (+ comments)
 sudo install -m 0644 $R/current/units/bastrade.service /etc/systemd/system/bastrade.service
@@ -309,7 +309,7 @@ reads `*.conf` there, and renaming keeps it for the rollback.
 sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5
 sudo install -m 0644 $R/current/units/bastrade-web.service /etc/systemd/system/bastrade-web.service
 sudo systemctl daemon-reload
-systemctl cat bastrade-web | grep -E '^# /|^User|WorkingDirectory|EnvironmentFile|ExecStart'
+systemctl cat bastrade-web | grep -E '^# /|^User=|^WorkingDirectory=|^Environment|^ExecStart='
 #   must show ONLY /etc/systemd/system/bastrade-web.service (plus R4's r4-alerting.conf if installed),
 #   User=$U, WorkingDirectory=$R/current/web, EnvironmentFile=$R/shared/web.env,
 #   Environment=BASTRADE_ROOT=$R, ExecStart=$R/current/runtime/node server.mjs
