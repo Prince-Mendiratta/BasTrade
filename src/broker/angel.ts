@@ -35,11 +35,11 @@ import type {
   OrderUpdate,
   OrderUpdateHandler,
 } from "./types.ts";
-import type { InstrumentKey, Product } from "../engine/types.ts";
+import type { InstrumentKey, Product, QtyUnit } from "../engine/types.ts";
 import { BrokerError, type SmartApiRest } from "./smartApiRest.ts";
 import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
-import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
+import { assertMcxOrder, assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
 import { auditRepo, ordersRepo, positionsRepo } from "../store/repositories.ts";
 import { isDerivativeExchange, isInstrumentExchange } from "../market/segment.ts";
 import { getLogger } from "../observability/logger.ts";
@@ -245,11 +245,7 @@ export class AngelBroker implements Broker {
   /** The SmartAPI order payload for a spec (see placeOrder) and the broker-held prices. */
   private buildPayload(spec: OrderSpec): { payload: Record<string, string>; out: PlacedOrder } {
     assertWellFormedSpec(spec);
-    // MCX M1 — no MCX order is sent until MCX M6's checks exist (quantity unit, lot multiple, max order
-    // size, accepted order types): unchecked, a stored-snapshot MCX spec would go out as-is. Fail closed.
-    if (spec.instrument?.exchange === "MCX") throw mcxNotEnabled(spec);
     const inst = this.instrumentFor(spec);
-    if (inst.exchange === "MCX") throw mcxNotEnabled(spec);
     const trigger = needsTrigger(spec)
       ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.triggerRounding ?? "nearest")
       : undefined;
@@ -278,6 +274,17 @@ export class AngelBroker implements Broker {
       if (limit !== undefined) prices.limit = limit;
       // Review LOW-7 — an exit above the freeze goes out as-is (never blocked locally), paged.
       if (assertNfoOrder(spec, facts, prices).exitAboveFreeze) noteExitAboveFreeze(this.db, spec, facts.freezeQty!);
+    }
+    // MCX M6 — MCX (the spec's key OR the resolved contract): LIMIT / SL-L only, INTRADAY only, the
+    // quantity in the snapshot's unit (a whole number of lots, below MCX's maximum order size), every
+    // price on the contract tick — BEFORE sending. The payload is NFO's shape with exchange "MCX"
+    // (02 §2: verified fields; quantity in units and SL-L acceptance pending the MCX canary).
+    if (inst.exchange === "MCX" || spec.instrument?.exchange === "MCX") {
+      const facts = { exchange: inst.exchange, ...mcxFactsOf(inst, spec) };
+      const prices: { trigger?: number; limit?: number } = {};
+      if (trigger !== undefined) prices.trigger = trigger;
+      if (limit !== undefined) prices.limit = limit;
+      if (assertMcxOrder(spec, facts, prices).exitAboveFreeze) noteExitAboveFreeze(this.db, spec, facts.freezeQty!);
     }
     const payload: Record<string, string> = {
       variety: needsTrigger(spec) ? "STOPLOSS" : "NORMAL",
@@ -314,6 +321,8 @@ export class AngelBroker implements Broker {
       if (!(key.tradingsymbol && key.tickSize && key.tickSize > 0)) return null;
       const s: TradedInstrument = { tradingsymbol: key.tradingsymbol, symboltoken: key.token, tickSize: key.tickSize, exchange: key.exchange };
       if (key.lotSize !== undefined) s.lotSize = key.lotSize;
+      // MCX M6 — the stored quantity unit (an MCX order without one is refused by assertMcxOrder).
+      if (key.qtyUnit !== undefined) s.qtyUnit = key.qtyUnit;
       return s;
     };
     if (this.resolver.byKey) {
@@ -339,6 +348,14 @@ export class AngelBroker implements Broker {
         throw new BrokerError(
           "INSTRUMENT_MISMATCH",
           `AngelBroker: ${key.exchange}:${key.token} has lot size ${c.lotSize} in the master, the spec says ${key.lotSize}`,
+        );
+      }
+      // MCX M6 — the same for the quantity unit: a snapshot whose unit disagrees with the spec table's
+      // would send the wrong quantity (×lotsize, or ÷lotsize).
+      if (c.exchange === "MCX" && key.qtyUnit !== undefined && key.qtyUnit !== c.qtyUnit) {
+        throw new BrokerError(
+          "INSTRUMENT_MISMATCH",
+          `AngelBroker: ${key.exchange}:${key.token} counts quantity in ${c.qtyUnit ?? "an unknown unit"} per the master, the spec says ${key.qtyUnit}`,
         );
       }
       return c;
@@ -645,8 +662,22 @@ export class AngelBroker implements Broker {
   }
 }
 
-/** F3 — the contract an order trades, with the NFO facts the adapter validates against. */
-type TradedInstrument = Instrument & { lotSize?: number; freezeQty?: number };
+/** F3 — the contract an order trades, with the NFO / MCX facts the adapter validates against. */
+type TradedInstrument = Instrument & { lotSize?: number; freezeQty?: number; qtyUnit?: QtyUnit | null };
+
+/**
+ * MCX M6 — the lot size, quantity unit and maximum order size of an MCX order: the master's (byKey),
+ * else the spec's stored snapshot (lot size, unit); the freeze quantity comes from the master only.
+ */
+function mcxFactsOf(inst: TradedInstrument, spec: OrderSpec): { lotSize?: number; qtyUnit?: QtyUnit | null; freezeQty?: number; tickSize?: number } {
+  const out: { lotSize?: number; qtyUnit?: QtyUnit | null; freezeQty?: number; tickSize?: number } = { tickSize: inst.tickSize };
+  const lot = inst.lotSize ?? spec.instrument?.lotSize;
+  if (lot !== undefined) out.lotSize = lot;
+  const unit = inst.qtyUnit !== undefined ? inst.qtyUnit : spec.instrument?.qtyUnit;
+  if (unit !== undefined) out.qtyUnit = unit;
+  if (inst.freezeQty !== undefined) out.freezeQty = inst.freezeQty;
+  return out;
+}
 
 /** A read's explicit timeout as SmartApiRest.post options (absent → the client's default). */
 function timeoutOf(opts: ReadOpts): { timeoutMs?: number } {
@@ -661,14 +692,6 @@ function timeoutOf(opts: ReadOpts): { timeoutMs?: number } {
 function rowKey(r: { exchange?: string; symboltoken?: string }): InstrumentKey | undefined {
   if (!r.symboltoken || !isInstrumentExchange(r.exchange)) return undefined;
   return { exchange: r.exchange, token: r.symboltoken };
-}
-
-/** MCX M1 — the refusal of an MCX order (MCX M6 replaces it with assertMcxOrder). */
-function mcxNotEnabled(spec: OrderSpec): BrokerError {
-  return new BrokerError(
-    "MCX_NOT_ENABLED",
-    `AngelBroker: MCX orders are not enabled yet (no MCX order checks until MCX M6); refused ${spec.purpose} ${spec.side} ${spec.qty} ${spec.symbol}`,
-  );
 }
 
 /** Map SmartAPI's free-form orderstatus string to the normalised BrokerOrderStatus enum. */

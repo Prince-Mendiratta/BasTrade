@@ -5,7 +5,14 @@
 
 import type { Settings } from "../engine/types.ts";
 import { FUTURES_SETTINGS_COLUMNS, type FuturesSettingsUpdate, type FuturesStoredSettings } from "../store/repositories.ts";
-import { DEFAULT_FUTURES_ORDER_SETTINGS, validateFuturesOrderSettings, type FuturesOrderSettings } from "../execution/orderPolicy.ts";
+import {
+  DEFAULT_FUTURES_ORDER_SETTINGS,
+  DEFAULT_MCX_ORDER_SETTINGS,
+  validateFuturesOrderSettings,
+  validateMcxOrderSettings,
+  type FuturesOrderSettings,
+  type McxOrderSettings,
+} from "../execution/orderPolicy.ts";
 import type { ExitWatchdogSettings } from "../execution/exitWatchdog.ts";
 import { validateEodOrder } from "../execution/eodTimes.ts";
 
@@ -37,6 +44,11 @@ const CHECKS: { [K in keyof FuturesStoredSettings]-?: Check } = {
   exitRepriceAfterS: num(0, 300),
   exitRepriceAttempts: int(1, 10),
   futEntryTtlS: num(0, 600),
+  // MCX M6 — the MCX bounds are checked together below (validateMcxOrderSettings).
+  mcxEntryLimitBufferPct: num(-Infinity, Infinity),
+  mcxExitLimitBufferPct: num(-Infinity, Infinity),
+  mcxStopLimitGapPct: num(-Infinity, Infinity),
+  mcxEntryTtlS: num(0, 600),
 };
 
 /** Validate a PUT body against the current stored values; returns the update or an error. */
@@ -70,6 +82,8 @@ export function parseFuturesSettings(
     stopLimitGapPct: (merged.futStopLimitGapPct as number | undefined) ?? DEFAULT_FUTURES_ORDER_SETTINGS.stopLimitGapPct,
   });
   if (policyError) return { error: policyError };
+  const mcxPolicyError = validateMcxOrderSettings(mcxOrderSettingsOf(merged as FuturesStoredSettings));
+  if (mcxPolicyError) return { error: mcxPolicyError };
   const eod = validateEodOrder({ futLastEntry: merged.futLastEntry as string | undefined, futSquareOffTime: settings.futSquareOffTime }, squareOffDeadlineMarginS);
   if (eod) return { error: eod };
   return { partial: partial as FuturesSettingsUpdate };
@@ -84,10 +98,19 @@ export function orderSettingsOf(stored: FuturesStoredSettings): FuturesOrderSett
   };
 }
 
+/** MCX M6 — the MCX order-policy settings from the stored ones (unset keys → DEFAULT_MCX_ORDER_SETTINGS; never NFO's). */
+export function mcxOrderSettingsOf(stored: FuturesStoredSettings): McxOrderSettings {
+  return {
+    entryLimitBufferPct: stored.mcxEntryLimitBufferPct ?? DEFAULT_MCX_ORDER_SETTINGS.entryLimitBufferPct,
+    exitLimitBufferPct: stored.mcxExitLimitBufferPct ?? DEFAULT_MCX_ORDER_SETTINGS.exitLimitBufferPct,
+    stopLimitGapPct: stored.mcxStopLimitGapPct ?? DEFAULT_MCX_ORDER_SETTINGS.stopLimitGapPct,
+  };
+}
+
 /** The exit-watchdog settings from the stored ones (only the configured keys; the rest default). */
 export function exitWatchdogSettingsOf(stored: FuturesStoredSettings): Partial<ExitWatchdogSettings> {
   const out: Partial<ExitWatchdogSettings> = {};
-  for (const k of ["stopGapThroughS", "stopRepriceAttempts", "stopFlattenAttempts", "exitRepriceAfterS", "exitRepriceAttempts", "futEntryTtlS"] as const) {
+  for (const k of ["stopGapThroughS", "stopRepriceAttempts", "stopFlattenAttempts", "exitRepriceAfterS", "exitRepriceAttempts", "futEntryTtlS", "mcxEntryTtlS"] as const) {
     const v = stored[k];
     if (v !== undefined) out[k] = v;
   }

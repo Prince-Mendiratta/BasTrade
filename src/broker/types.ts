@@ -6,7 +6,7 @@
  * only trading intent.
  */
 
-import type { InstrumentKey, PositionSide, Product } from "../engine/types.ts";
+import type { InstrumentKey, PositionSide, Product, QtyUnit } from "../engine/types.ts";
 
 /**
  * R1a review M6 — options for a broker READ. `timeoutMs` overrides the REST read timeout (the
@@ -26,6 +26,11 @@ export interface InstrumentRef extends InstrumentKey {
    */
   kind?: "FUT";
   lotSize?: number;
+  /**
+   * MCX M6 — MCX only (absent on every NSE / NFO spec, so their specs stay byte-identical): what the
+   * order quantity counts, from the position's snapshot. assertMcxOrder refuses an MCX order without it.
+   */
+  qtyUnit?: QtyUnit | null;
 }
 
 export interface ReadOpts {

@@ -127,6 +127,8 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   mcx_calendar_config_ignored: L("MCX calendar setting ignored", "One or more MCX calendar settings (holidays, closing times, option-expiry days) were ignored, so MCX trades on the built-in calendar for those dates.", TELL_DEV, "urgent"),
   mcx_calendar_config_issue: L("MCX calendar setting to check", "An MCX calendar setting overrides MCX's own list (or MCX is off and a setting has a problem): check it is intended.", TELL_DEV, "warn"),
   mcx_checks_error: L("MCX daily checks failed", "One of the daily MCX checks could not run.", TELL_DEV, "warn"),
+  paper_mcx_lapse_failed: L("Paper MCX orders not expired", "The MCX closing time could not be read, so today's paper MCX orders were not expired at the MCX close; they expire before the next day's first price.", TELL_DEV, "warn"),
+  feed_exchange_unsupported: L("Symbol has no price feed", "An enabled symbol's contract is on an exchange the live feed cannot subscribe, so it gets no price and cannot trade.", TELL_DEV, "urgent"),
   ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
   ltp_symbol_stale: L("Price stale for a symbol", "One symbol has had no price for a while.", "Check Home → System health.", "warn"),
   order_updates_down: L("Order updates down", "The connection that reports fills is down.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),

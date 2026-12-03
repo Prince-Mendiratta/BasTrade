@@ -67,6 +67,14 @@
 // live; re-arming them at the next open is F7's. lapseDayOrders runs on the supervisor tick and
 // before every NFO tick is evaluated (restart catch-up). Equity paper orders are unchanged.
 //
+// ── MCX commodity futures — MCX M6 ──────────────────────────────────────────────────────
+// An MCX spec (spec.instrument.exchange "MCX") takes the NFO path with MCX's checks (assertMcxOrder:
+// LIMIT / SL-L only, MIS only, the quantity in the snapshot's unit, below MCX's maximum order size, on
+// the tick): keyed by its contract ("MCX:<token>" ticks fill it — never a same-numbered NSE / NFO
+// token), rounded to and slipping by the SNAPSHOT's tick, DAY validity. Its DAY orders lapse at THAT
+// date's MCX close (23:30 / 23:55; segmentProfile MCX_FUT.dayOrderLapse), not at the NSE / F&O close:
+// a paper MCX stop is still working at 15:45 and lapses at the MCX close.
+//
 // ── Restart durability ──────────────────────────────────────────────────────────────────
 // All in-flight orders live in paper_orders. A fresh PaperBroker against the same DB
 // continues to fill them on the next tick.
@@ -88,28 +96,31 @@ import type {
   ProtectiveOrderResult,
   TickSource,
 } from "./types.ts";
-import type { InstrumentKey, Product } from "../engine/types.ts";
+import type { InstrumentKey, Product, QtyUnit } from "../engine/types.ts";
 import {
   auditRepo,
   paperOrdersRepo,
   settingsRepo,
   type PaperOrderRecord,
 } from "../store/repositories.ts";
-import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
+import { assertMcxOrder, assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
 import { BrokerError } from "./smartApiRest.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { istDate, istHHMM } from "../util/calendar.ts";
-import { isDerivativeExchange, isInstrumentExchange, segmentOf } from "../market/segment.ts";
+import { isDerivativeExchange, isInstrumentExchange, segmentOf, type Segment } from "../market/segment.ts";
+import { getLogger } from "../observability/logger.ts";
 import { DAY_ORDER_SEGMENTS, segmentProfile } from "../market/segmentProfile.ts";
 
-/** The feed label of an NFO contract ("NFO:58875" — src/broker/feedPlan.ts). */
-const NFO_LABEL_RE = /^NFO:(\d+)$/;
+/** The feed label of a futures contract ("NFO:58875", MCX M6 — "MCX:576264"; src/broker/feedPlan.ts). */
+const CONTRACT_LABEL_RE = /^(NFO|MCX):(\d+)$/;
 
 /** Wave 2 F3 — what the instrument master says about a contract (freeze qty, lot size, tick). */
 export interface PaperContractFacts {
   freezeQty?: number;
   lotSize?: number;
   tickSize?: number;
+  /** MCX M6 — what the order quantity counts (the master's MCX contract carries it). */
+  qtyUnit?: QtyUnit | null;
 }
 
 export interface PaperBrokerDeps {
@@ -131,6 +142,12 @@ export interface PaperBrokerDeps {
    * NFO ENTRY then fails closed (freeze unknown), exactly as on the live adapter.
    */
   contractFacts?: (key: InstrumentKey) => PaperContractFacts | undefined;
+  /**
+   * MCX M6 review — when a segment's working DAY orders lapse on an IST date (HH:MM, or null = unknown).
+   * Default: the segment profile's dayOrderLapse (NFO: nfoCloseTime; MCX: that date's MCX close). Tests
+   * inject a failing one.
+   */
+  dayOrderLapseOf?: (seg: Segment, date: string) => string | null;
 }
 
 export class PaperBroker implements Broker {
@@ -140,6 +157,9 @@ export class PaperBroker implements Broker {
   private readonly tickSizeFor: (symbol: string) => number;
   private readonly now: () => Date;
   private readonly contractFacts: ((key: InstrumentKey) => PaperContractFacts | undefined) | undefined;
+  private readonly dayOrderLapseOf: (seg: Segment, date: string) => string | null;
+  /** MCX M6 review — the IST date the MCX lapse-time failure was last paged (P2 once a day per process). */
+  private mcxLapseFailedOn: string | null = null;
   private readonly orderUpdateHandlers: OrderUpdateHandler[] = [];
   private unsubscribeTick: () => void;
 
@@ -150,6 +170,7 @@ export class PaperBroker implements Broker {
     this.tickSizeFor = deps.tickSizeFor;
     this.now = deps.now ?? (() => new Date());
     this.contractFacts = deps.contractFacts;
+    this.dayOrderLapseOf = deps.dayOrderLapseOf ?? ((seg, date) => segmentProfile(seg).dayOrderLapse(date));
 
     // Subscribe to ticks. The handler is async (it awaits each order-update fan-out so
     // tests can await a single tick → fill chain deterministically), but onTick callers
@@ -178,11 +199,10 @@ export class PaperBroker implements Broker {
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
-    // MCX M1 — routed by the spec's SEGMENT: NSE_FUT is today's NFO path; MCX is refused until MCX M6
-    // (no MCX checks, tick or fills yet: it used to fall onto the equity path and never fill).
+    // MCX M1 — routed by the spec's SEGMENT: NSE_FUT is today's NFO path; MCX M6 — MCX_FUT takes the
+    // same contract-keyed path with MCX's checks (it used to fall onto the equity path and never fill).
     const seg = segmentOf(spec.instrument);
-    if (seg === "MCX_FUT") throw mcxNotEnabled(spec);
-    if (seg === "NSE_FUT") return this.placeNfo(spec);
+    if (seg === "NSE_FUT" || seg === "MCX_FUT") return this.placeContract(spec);
     // Equity order-type swap — a LIMIT crossed when placed (an equity limit_sll entry, flatten or
     // square-off) is MARKETABLE: it takes the market (± slippage, capped at its limit) on the next
     // tick, as on NFO. A target never is; anything else on a cold feed rests AT its limit.
@@ -210,10 +230,11 @@ export class PaperBroker implements Broker {
     return out;
   }
 
-  /** Wave 2 F3 — check, round to the snapshot tick and store an NFO order (see the header). */
-  private placeNfo(spec: OrderSpec): PlacedOrder {
-    const { tick, lotSize, trigger, limit } = this.checkNfo(spec);
-    const marketable = spec.kind === "LIMIT" ? spec.purpose !== "target" && this.crossedNow(spec.side, limit!, `NFO:${spec.instrument!.token}`) : null;
+  /** Wave 2 F3 — check, round to the snapshot tick and store a futures order (NFO; MCX M6 — MCX too). */
+  private placeContract(spec: OrderSpec): PlacedOrder {
+    const { tick, lotSize, trigger, limit } = this.checkContract(spec);
+    const exchange = spec.instrument!.exchange;
+    const marketable = spec.kind === "LIMIT" ? spec.purpose !== "target" && this.crossedNow(spec.side, limit!, `${exchange}:${spec.instrument!.token}`) : null;
     const id = this.allocateId();
     const now = this.now();
     paperOrdersRepo.insert(this.db, {
@@ -226,7 +247,7 @@ export class PaperBroker implements Broker {
       triggerPrice: trigger ?? null,
       limitPrice: limit ?? null,
       placedAt: now,
-      exchange: "NFO",
+      exchange,
       symboltoken: spec.instrument!.token,
       ordertag: spec.ordertag ?? null,
       tickSize: tick,
@@ -251,17 +272,37 @@ export class PaperBroker implements Broker {
     }
   }
 
-  /** The live adapter's NFO checks + the snapshot-tick rounding. Throws a BrokerError. */
-  private checkNfo(spec: OrderSpec): { tick: number; lotSize: number; trigger?: number; limit?: number } {
+  /** The live adapter's NFO (MCX M6 — or MCX) checks + the snapshot-tick rounding. Throws a BrokerError. */
+  private checkContract(spec: OrderSpec): { tick: number; lotSize: number; trigger?: number; limit?: number } {
     const ref = spec.instrument!;
+    const mcx = ref.exchange === "MCX";
     const facts = this.contractFacts?.({ exchange: ref.exchange, token: ref.token });
     const tick = ref.tickSize ?? facts?.tickSize;
-    if (tick === undefined || !(tick > 0)) throw new BrokerError("NFO_TICK_UNKNOWN", `PaperBroker: no tick for NFO:${ref.token}`);
+    if (tick === undefined || !(tick > 0)) throw new BrokerError(mcx ? "MCX_TICK_UNKNOWN" : "NFO_TICK_UNKNOWN", `PaperBroker: no tick for ${ref.exchange}:${ref.token}`);
     if (facts?.lotSize !== undefined && ref.lotSize !== undefined && facts.lotSize !== ref.lotSize) {
-      throw new BrokerError("INSTRUMENT_MISMATCH", `PaperBroker: NFO:${ref.token} has lot size ${facts.lotSize} in the master, the spec says ${ref.lotSize}`);
+      throw new BrokerError("INSTRUMENT_MISMATCH", `PaperBroker: ${ref.exchange}:${ref.token} has lot size ${facts.lotSize} in the master, the spec says ${ref.lotSize}`);
+    }
+    if (mcx && facts?.qtyUnit !== undefined && ref.qtyUnit !== undefined && facts.qtyUnit !== ref.qtyUnit) {
+      throw new BrokerError("INSTRUMENT_MISMATCH", `PaperBroker: MCX:${ref.token} counts quantity in ${facts.qtyUnit ?? "an unknown unit"} per the master, the spec says ${ref.qtyUnit}`);
     }
     const trigger = needsTrigger(spec) ? roundToTickDirected(spec.triggerPrice!, tick, spec.triggerRounding ?? "nearest") : undefined;
     const limit = needsLimit(spec) ? roundToTickDirected(spec.limitPrice!, tick, spec.limitRounding ?? "nearest") : undefined;
+    if (mcx) {
+      const lot = ref.lotSize ?? facts?.lotSize;
+      const unit = ref.qtyUnit !== undefined ? ref.qtyUnit : facts?.qtyUnit;
+      const mcxFacts: { exchange: string; tickSize: number; lotSize?: number; qtyUnit?: QtyUnit | null; freezeQty?: number } = { exchange: ref.exchange, tickSize: tick };
+      if (lot !== undefined) mcxFacts.lotSize = lot;
+      if (unit !== undefined) mcxFacts.qtyUnit = unit;
+      if (facts?.freezeQty !== undefined) mcxFacts.freezeQty = facts.freezeQty;
+      const prices: { trigger?: number; limit?: number } = {};
+      if (trigger !== undefined) prices.trigger = trigger;
+      if (limit !== undefined) prices.limit = limit;
+      if (assertMcxOrder(spec, mcxFacts, prices).exitAboveFreeze) noteExitAboveFreeze(this.db, spec, mcxFacts.freezeQty!);
+      const out: { tick: number; lotSize: number; trigger?: number; limit?: number } = { tick, lotSize: lot! };
+      if (trigger !== undefined) out.trigger = trigger;
+      if (limit !== undefined) out.limit = limit;
+      return out;
+    }
     const nfoFacts: { lotSize?: number; freezeQty?: number } = {};
     if (ref.lotSize !== undefined) nfoFacts.lotSize = ref.lotSize;
     if (facts?.freezeQty !== undefined) nfoFacts.freezeQty = facts.freezeQty;
@@ -289,10 +330,34 @@ export class PaperBroker implements Broker {
     let n = 0;
     for (const seg of DAY_ORDER_SEGMENTS) {
       const profile = segmentProfile(seg);
-      const close = profile.dayOrderLapse(today);
+      const close = seg === "MCX_FUT" ? this.mcxLapseTime(today) : this.dayOrderLapseOf(seg, today); // NFO: a throw propagates, as before
       for (const exchange of profile.exchanges) n += this.lapseExpired(today, close !== null && hhmm >= close, exchange);
     }
     return n;
+  }
+
+  /**
+   * MCX M6 — MCX's close comes from its calendar (M2). Should that throw, today's MCX orders are not
+   * lapsed (they lapse before the next day's first tick: an earlier trade date needs no close) and a P2
+   * paper_mcx_lapse_failed is paged once per IST day — the NFO lapse never fails with it. Only MCX's
+   * failure is caught here; NFO's propagates exactly as before M6.
+   */
+  private mcxLapseTime(today: string): string | null {
+    try {
+      return this.dayOrderLapseOf("MCX_FUT", today);
+    } catch (e) {
+      if (this.mcxLapseFailedOn !== today) {
+        this.mcxLapseFailedOn = today;
+        const message = e instanceof Error ? e.message : String(e);
+        getLogger().warn("paper_mcx_lapse_failed", { date: today, message });
+        try {
+          auditRepo.append(this.db, "error", JSON.stringify({ date: today, message, effect: "today's paper MCX DAY orders are not lapsed at the close; they lapse before the next day's first tick" }), "P2", "alert:P2:paper_mcx_lapse_failed");
+        } catch {
+          /* the log line stands */
+        }
+      }
+      return null;
+    }
   }
 
   private lapseExpired(today: string, closed: boolean, exchange: string): number {
@@ -345,10 +410,9 @@ export class PaperBroker implements Broker {
   async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
     const seg = segmentOf(spec.instrument);
-    if (seg === "MCX_FUT") throw mcxNotEnabled(spec); // MCX M1 — as placeOrder
-    if (seg === "NSE_FUT") {
-      // F3 — the same checks and snapshot-tick rounding as a placement.
-      const { trigger, limit } = this.checkNfo(spec);
+    if (seg === "NSE_FUT" || seg === "MCX_FUT") {
+      // F3 — the same checks and snapshot-tick rounding as a placement (MCX M6: MCX's checks).
+      const { trigger, limit } = this.checkContract(spec);
       if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, trigger ?? null, limit ?? null)) {
         throw new BrokerError("PAPER_NOT_WORKING", `PaperBroker: cannot modify ${orderId} (not open)`);
       }
@@ -488,11 +552,11 @@ export class PaperBroker implements Broker {
    * after we already filled an order does NOT re-emit.
    */
   private async onTick(symbol: string, price: number): Promise<void> {
-    // F3 — a contract label ("NFO:<token>") fills that contract's orders; a DAY order whose session
-    // is over lapses first (restart catch-up), so a stale stop can never fill on a new day's tick.
-    const nfo = NFO_LABEL_RE.exec(symbol);
-    if (nfo) this.lapseDayOrders(this.now());
-    const open = nfo ? paperOrdersRepo.listOpenByKey(this.db, "NFO", nfo[1]!) : paperOrdersRepo.listOpen(this.db, symbol);
+    // F3 — a contract label ("NFO:<token>"; MCX M6 — "MCX:<token>") fills that contract's orders; a DAY
+    // order whose session is over lapses first (restart catch-up), so a stale stop never fills on a new day's tick.
+    const contract = CONTRACT_LABEL_RE.exec(symbol);
+    if (contract) this.lapseDayOrders(this.now());
+    const open = contract ? paperOrdersRepo.listOpenByKey(this.db, contract[1]!, contract[2]!) : paperOrdersRepo.listOpen(this.db, symbol);
     for (const order of open) {
       // F3 review MEDIUM-5 — an SL-L's trigger, once hit, is remembered (it is a LIMIT from then on).
       if (order.type === "STOPLOSS_LIMIT" && order.triggeredAt === null && order.triggerPrice !== null) {
@@ -514,8 +578,9 @@ export class PaperBroker implements Broker {
    * it does not. Side-aware for every order type — see the slippage table in the header.
    */
   private crossingFillPrice(order: PaperOrderRecord, price: number): number | null {
-    // F3 — an NFO order slips by its snapshot's tick (equity: the resolver's tick, as before).
-    const tickSize = order.exchange === "NFO" && order.tickSize !== null && order.tickSize > 0 ? order.tickSize : this.tickSizeFor(order.symbol);
+    // F3 — an NFO (MCX M6 — or MCX) order slips by its snapshot's tick (equity: the resolver's tick, as before).
+    const contract = order.exchange === "NFO" || order.exchange === "MCX";
+    const tickSize = contract && order.tickSize !== null && order.tickSize > 0 ? order.tickSize : this.tickSizeFor(order.symbol);
     const slippage = this.slippageTicksFor(order.symbol) * tickSize;
     const isBuy = order.side === "BUY";
     if (order.type === "MARKET") {
@@ -631,11 +696,3 @@ function formatHHMMUtcAsIst(d: Date): string {
   return `${hh}:${mm}`;
 }
 
-
-/** MCX M1 — paper refuses MCX like the live adapter (no MCX checks, tick or fills until MCX M6). */
-function mcxNotEnabled(spec: OrderSpec): BrokerError {
-  return new BrokerError(
-    "MCX_NOT_ENABLED",
-    `PaperBroker: MCX orders are not enabled yet (MCX M6); refused ${spec.purpose} ${spec.side} ${spec.qty} ${spec.symbol}`,
-  );
-}

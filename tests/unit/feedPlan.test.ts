@@ -23,7 +23,7 @@ describe("F3 feed plan", () => {
 
   it("an equity-only book is unchanged: symbol labels, exchangeType 1", () => {
     const p = planFeedSubscriptions({ equities: [{ symbol: "RELIANCE", token: "2885" }], futures: [], held: [], today, resolver });
-    expect(p).toEqual({ subscriptions: [{ symbol: "RELIANCE", token: "2885", exchangeType: 1 }], problems: [], alarms: [] });
+    expect(p).toEqual({ subscriptions: [{ symbol: "RELIANCE", token: "2885", exchangeType: 1 }], problems: [], alarms: [], unsupported: [] });
   });
 
   it("FUT bandRef traded: the active (Dec) and the next (Jan) contract on exchangeType 2", () => {

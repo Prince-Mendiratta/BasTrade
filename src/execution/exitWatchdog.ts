@@ -88,6 +88,8 @@ export interface ExitWatchdogSettings {
   exitRepriceAttempts: number;
   /** A futures LIMIT entry still working this long after it was placed is cancelled. */
   futEntryTtlS: number;
+  /** MCX M6 — the same for an MCX LIMIT entry (its own setting; the trader decides). */
+  mcxEntryTtlS: number;
   /** An equity LIMIT entry (limit_sll) still working this long after it was placed is cancelled. */
   eqEntryTtlS: number;
   /** LIVE: no square-off reprice within this many seconds of the segment's deadline. */
@@ -102,6 +104,7 @@ export const DEFAULT_EXIT_WATCHDOG_SETTINGS: Readonly<ExitWatchdogSettings> = Ob
   exitRepriceAfterS: 5,
   exitRepriceAttempts: 3,
   futEntryTtlS: 30,
+  mcxEntryTtlS: 30,
   eqEntryTtlS: DEFAULT_EQ_ENTRY_TTL_S,
   deadlineMarginS: DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S,
 });
@@ -251,8 +254,9 @@ export class ExitWatchdog {
     for (const { id, kind, exchange } of rows) {
       const e = ordersRepo.latestForRole(this.db, id, "E");
       if (!e || e.kind !== "LIMIT" || e.state !== "placed") continue;
-      // MCX M1 — by the row's SEGMENT: NSE equity uses the equity TTL, every futures segment the futures one.
-      const ttlS = segmentOf({ kind, exchange }) === "NSE_EQ" ? s.eqEntryTtlS : s.futEntryTtlS;
+      // MCX M1 — by the row's SEGMENT: NSE equity uses the equity TTL, NFO the futures one (MCX M6: MCX its own).
+      const seg = segmentOf({ kind, exchange });
+      const ttlS = seg === "NSE_EQ" ? s.eqEntryTtlS : seg === "MCX_FUT" ? s.mcxEntryTtlS : s.futEntryTtlS;
       if (this.now().getTime() - Date.parse(e.createdAt) < ttlS * 1000) continue;
       const out = await this.mgr.expireEntry(id);
       if (out === "closed" || out === "opened" || out === "kept") report.entriesExpired += 1;

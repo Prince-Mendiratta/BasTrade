@@ -52,6 +52,9 @@ export interface MockTrade {
   symboltoken?: string;
 }
 
+/** F3 / MCX M6 — a futures contract (NFO, MCX): keyed by exchange + token; Angel's symbolname is the underlying. */
+const isContract = (exchange: unknown): boolean => exchange === "NFO" || exchange === "MCX";
+
 const ok = (data: unknown): Response => Response.json({ status: true, message: "SUCCESS", errorcode: "", data });
 
 /** Why an order changed (angel-sim pushes an order update for each). */
@@ -155,7 +158,7 @@ export class MockSmartApi {
     this.trades.push({
       orderid: o.orderid, ordertag: o.ordertag, tradingsymbol: o.tradingsymbol, symbolname: o.symbolname,
       transactiontype: o.transactiontype, producttype: o.producttype, fillsize: q, fillprice: price,
-      ...(o.exchange === "NFO" ? { exchange: o.exchange, symboltoken: o.symboltoken } : {}),
+      ...(isContract(o.exchange) ? { exchange: o.exchange, symboltoken: o.symboltoken } : {}),
     });
     this.changed(o, "filled");
   }
@@ -235,7 +238,7 @@ export class MockSmartApi {
     const m = new Map<string, { symbol: string; token: string; product: string; qty: number; exchange: string; tradingsymbol: string }>();
     for (const t of this.trades) {
       const o = this.get(t.orderid);
-      const key = o.exchange === "NFO" ? `NFO:${o.symboltoken}|${t.producttype}` : `${t.symbolname}|${t.producttype}`;
+      const key = isContract(o.exchange) ? `${o.exchange}:${o.symboltoken}|${t.producttype}` : `${t.symbolname}|${t.producttype}`;
       const cur = m.get(key) ?? { symbol: t.symbolname, token: o.symboltoken, product: t.producttype, qty: 0, exchange: o.exchange, tradingsymbol: o.tradingsymbol };
       cur.qty += t.transactiontype === "BUY" ? t.fillsize : -t.fillsize;
       m.set(key, cur);
@@ -302,8 +305,8 @@ export class MockSmartApi {
       case "getPosition":
         return ok(
           [...this.net().values()].map((n) =>
-            n.exchange === "NFO"
-              ? { tradingsymbol: n.tradingsymbol, symbolname: n.symbol, symboltoken: n.token, exchange: "NFO", netqty: String(n.qty), producttype: n.product }
+            isContract(n.exchange)
+              ? { tradingsymbol: n.tradingsymbol, symbolname: n.symbol, symboltoken: n.token, exchange: n.exchange, netqty: String(n.qty), producttype: n.product }
               : { tradingsymbol: `${n.symbol}-EQ`, symbolname: n.symbol, symboltoken: n.token, exchange: "NSE", netqty: String(n.qty), producttype: n.product },
           ),
         );
@@ -335,7 +338,7 @@ export class MockSmartApi {
       ordertag: typeof body.ordertag === "string" ? body.ordertag : undefined,
       tradingsymbol: String(body.tradingsymbol),
       // F3 — Angel's symbolname for an NFO contract is its UNDERLYING ("NIFTY29DEC26FUT" → "NIFTY").
-      symbolname: body.exchange === "NFO" ? String(body.tradingsymbol).replace(/\d{2}[A-Z]{3}\d{2}FUT$/, "") : String(body.tradingsymbol).replace(/-EQ$/, ""),
+      symbolname: isContract(body.exchange) ? String(body.tradingsymbol).replace(/\d{2}[A-Z]{3}\d{2}FUT$/, "") : String(body.tradingsymbol).replace(/-EQ$/, ""),
       symboltoken: String(body.symboltoken),
       exchange: String(body.exchange),
       transactiontype: body.transactiontype === "SELL" ? "SELL" : "BUY",
