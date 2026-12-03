@@ -15,6 +15,7 @@ import {
   isMcxConfigKey,
   keyMatchesAlert,
   parseAlertExchange,
+  tickerAllowed,
   symbolExchangeOfKey,
 } from "../../src/market/alertExchange.ts";
 import { isDelayedExchange } from "../../src/engine/signals.ts";
@@ -109,6 +110,21 @@ describe("no fall-back across exchanges", () => {
     expect(keyMatchesAlert("MCX:CRUDEOIL1!", "NSE")).toBe(false);
     // An MCX alert never reaches a bare row (and configKeyOf never produces one).
     expect(keyMatchesAlert("CRUDEOIL1!", "MCX")).toBe(false);
+  });
+});
+
+describe("tickerAllowed — a ':' only in an MCX alert's ticker (review 3)", () => {
+  it("a non-MCX ticker with ':' could spell an MCX key: refused; an MCX one is harmless (MCX:MCX:…)", () => {
+    for (const ex of [null, "NSE", "BSE", "NSE_DLY"]) {
+      expect(tickerAllowed("MCX:CRUDEOIL1!", ex)).toBe(false);
+      expect(tickerAllowed("NSE:RELIANCE", ex)).toBe(false);
+      expect(tickerAllowed("RELIANCE", ex)).toBe(true);
+      expect(tickerAllowed("NIFTY1!", ex)).toBe(true);
+    }
+    for (const ex of ["MCX", "MCX_DLY"]) {
+      expect(tickerAllowed("CRUDEOIL1!", ex)).toBe(true);
+      expect(tickerAllowed("MCX:CRUDEOIL1!", ex)).toBe(true);
+    }
   });
 });
 

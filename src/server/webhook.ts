@@ -50,7 +50,7 @@ import { getTracer, type TraceRecorder, type Trace } from "../observability/trac
 import { runWithTrace } from "../observability/traceContext.ts";
 import { guardTrace, newTraceSafe } from "../observability/traceGuard.ts";
 import type { Signal } from "../engine/types.ts";
-import { configKeyOf, parseAlertExchange } from "../market/alertExchange.ts";
+import { configKeyOf, parseAlertExchange, tickerAllowed } from "../market/alertExchange.ts";
 
 export type { LiveReadiness };
 
@@ -493,14 +493,26 @@ export function createApp(deps: AppDeps): App {
     // v3 (review L5) — `exchange` fails closed: present but unreadable → 400, nothing stored (a delayed
     // chart must never slip through as an unreadable value). MCX M5 — and present but not one we know
     // (NSE / BSE / MCX, optionally _DL / _DLY): an exchange we do not trade is never read as one we do.
-    const rawExchange = (body as Record<string, unknown> | null)?.exchange;
+    // Review — the one new way a live alert can be dropped, so it is diagnosable: the (clipped) exchange
+    // and symbol go into a sampled warn and the trace mark.
+    const rawBody = body as Record<string, unknown> | null;
+    const rawExchange = rawBody?.exchange;
     if (parseAlertExchange(rawExchange).kind === "invalid") {
-      trace.mark("webhook.parsed", { error: "invalid_exchange" });
-      log.warn("webhook_invalid_exchange", {});
+      const seen = { exchange: clip(typeof rawExchange === "string" ? rawExchange : JSON.stringify(rawExchange) ?? String(rawExchange)), symbol: clip(rawBody?.symbol) };
+      trace.mark("webhook.parsed", { error: "invalid_exchange", ...seen });
+      if (junkLog.allow("webhook_invalid_exchange")) log.warn("webhook_invalid_exchange", seen);
       return reject(400, "invalid_exchange");
     }
 
     const signal = parseSignal(body, strategyId);
+    // MCX M5 review — a ':' in a non-MCX ticker would spell an MCX key and burn the real MCX alert's
+    // idempotency key: refused before anything is stored (TradingView's {{ticker}} has none).
+    if (!tickerAllowed(signal.symbol, signal.exchange)) {
+      const seen = { exchange: clip(signal.exchange), symbol: clip(signal.symbol) };
+      trace.mark("webhook.parsed", { error: "invalid_symbol", ...seen });
+      if (junkLog.allow("webhook_invalid_symbol")) log.warn("webhook_invalid_symbol", seen);
+      return reject(400, "invalid_symbol");
+    }
     // MCX M5 — the CONFIG KEY: "MCX:<ticker>" for an MCX alert, else the ticker (today's key, byte for
     // byte). It is the inbox row's symbol and the idempotency key's head; the worker never falls back.
     const configKey = configKeyOf(signal.symbol, signal.exchange);

@@ -788,10 +788,16 @@ export class AlertWorker {
       return skip("no_session");
     }
 
-    /** Assemble the engine inputs and decide — synchronous from the first read to the return. */
+    /**
+     * Assemble the engine inputs and decide — synchronous from the first read to the return. MCX M5
+     * review: the FIRST decide reuses the calendar gate's symbol row (read in the same synchronous run,
+     * no await between); a decide made again after the readiness await re-reads it (fresh).
+     */
+    let cfgFromGate: SymbolConfig | undefined | null = calCfg;
     const evaluate = () => {
       const settings = settingsRepo.get(db);
-      const symbolConfig = symbolsRepo.get(db, row.symbol);
+      const symbolConfig = cfgFromGate !== null ? cfgFromGate : symbolsRepo.get(db, row.symbol);
+      cfgFromGate = null;
       const at = now();
       const today = istDate(at); // R24 — the IST trading date
       const isFut = symbolConfig?.kind === "FUT";

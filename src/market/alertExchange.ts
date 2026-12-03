@@ -61,6 +61,16 @@ export function symbolExchangeOfKey(key: string): "MCX" | undefined {
 }
 
 /**
+ * MCX M5 review — a ':' is allowed in an MCX alert's ticker only (where it can only make a key no row
+ * has). In any other alert it would let the bare ticker spell an MCX key ("MCX:CRUDEOIL1!") and burn
+ * the real MCX alert's idempotency key: the webhook refuses it (400 invalid_symbol) before storing.
+ * TradingView's `{{ticker}}` never contains one.
+ */
+export function tickerAllowed(symbol: string, exchange: string | null | undefined): boolean {
+  return isMcxAlertExchange(exchange) || !symbol.includes(":");
+}
+
+/**
  * No fall-back: an "MCX:" key may only be reached by an MCX alert, and a bare key only by a non-MCX one.
  * False → the alert is refused (symbol_not_allowed), whatever row the key would have found.
  */

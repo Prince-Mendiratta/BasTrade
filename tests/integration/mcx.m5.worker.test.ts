@@ -16,7 +16,7 @@
 //   • v3 EXIT / reversal on an MCX symbol: an MCX EXIT closes the MCX position (in the MCX evening,
 //     up to M2's latestSquareOff); the close needs no entry gate.
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
@@ -155,12 +155,25 @@ describe("MCX M5 — routing by exchange, gates shut", () => {
     // No bare CRUDEOIL1! row: the bare alert has nothing to reach.
     expect(await alert(fetch, { symbol: "CRUDEOIL1!", barTime: bar(DATE, "09:55") })).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
     expect(await alert(fetch, { symbol: "CRUDEOIL1!", exchange: "NSE", barTime: bar(DATE, "09:50") })).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
-    // The literal MCX key without an MCX exchange: refused, although the row exists.
-    const lit = await alert(fetch, { symbol: "MCX:CRUDEOIL1!", barTime: bar(DATE, "09:45") });
-    expect(lit).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
-    expect(inboxRepo.get(db, lit.id)!.symbol).toBe("MCX:CRUDEOIL1!");
-    expect(await alert(fetch, { symbol: "MCX:CRUDEOIL1!", exchange: "NSE", barTime: bar(DATE, "09:40") })).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
-    expect(await alert(fetch, { symbol: "MCX:CRUDEOIL1!", exchange: "BSE_DLY", barTime: bar(DATE, "09:35") })).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
+    // The literal MCX key without an MCX exchange: the webhook refuses it (400 invalid_symbol, review 3;
+    // tests/integration/mcx.m5.webhook.test.ts) — it never reaches the worker.
+    for (const exchange of [undefined, "NSE", "BSE_DLY"]) {
+      const res = await fetch(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: SECRET, symbol: "MCX:CRUDEOIL1!", price: 5_500, action: "BUY", barTime: bar(DATE, "09:45"), ...(exchange ? { exchange } : {}) }) }));
+      expect(res.status).toBe(400);
+    }
+    expect(entries()).toHaveLength(0);
+  });
+
+  it("the worker's backstop: inbox rows whose key and exchange disagree (written before M5, replayed on boot) SKIP symbol_not_allowed", async () => {
+    clock = at(DATE, "10:00");
+    const { a } = app();
+    const row = (symbol: string, exchange: string | null, barTime: string) =>
+      inboxRepo.insert(db, { traceId: `t-${barTime}`, idemKey: `${symbol}:BUY:${barTime}`, receivedAt: clock, receivedUs: null, sourceIp: null, body: "{}", symbol, action: "BUY", barTime, price: 5_500, strategyId: "kk-v9", firedAt: null, exchange }).id;
+    const bareKeyMcxAlert = row("CRUDEOIL1!", "MCX", bar(DATE, "09:55")); // pre-M5: an MCX alert keyed bare
+    const mcxKeyBareAlert = row("MCX:CRUDEOIL1!", null, bar(DATE, "09:50")); // pre-M5: a bare alert whose ticker is the MCX key
+    a.worker.notify();
+    await a.worker.idle();
+    for (const id of [bareKeyMcxAlert, mcxKeyBareAlert]) expect(inboxRepo.get(db, id)).toMatchObject({ state: "done", decision: "SKIP", reason: "symbol_not_allowed" });
     expect(entries()).toHaveLength(0);
   });
 
@@ -187,6 +200,34 @@ describe("MCX M5 — routing by exchange, gates shut", () => {
     expect(nse.symbol).toBe("RELIANCE");
     expect(nse.orders).toHaveLength(1);
     expect(bare).toEqual(nse);
+  });
+});
+
+describe("MCX M5 review 2 — the symbol row is read once per decision", () => {
+  it("the calendar gate's row is reused by the first decide: ONE symbolsRepo.get per alert", async () => {
+    clock = at(DATE, "10:00");
+    settingsRepo.update(db, { killSwitch: false }); // decided SKIP kill_switch_off: no order path involved
+    const { a, fetch } = app();
+    await a.worker.idle();
+    const spy = spyOn(symbolsRepo, "get");
+    try {
+      expect(await alert(fetch, { symbol: "RELIANCE", exchange: "NSE", price: 2_500, barTime: bar(DATE, "09:55") })).toMatchObject({ decision: "SKIP", reason: "kill_switch_off" });
+      expect(spy.mock.calls.filter((c) => c[1] === "RELIANCE")).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("…but a decision made AGAIN after the readiness wait re-reads it (a symbol disabled meanwhile is not traded)", async () => {
+    clock = at(DATE, "10:00");
+    const { fetch } = app({
+      ensureLiveEntriesReady: async () => {
+        symbolsRepo.upsert(db, { ...RELIANCE, enabled: false });
+        return { ready: true as const };
+      },
+    });
+    expect(await alert(fetch, { symbol: "RELIANCE", exchange: "NSE", price: 2_500, barTime: bar(DATE, "09:55") })).toMatchObject({ decision: "SKIP", reason: "symbol_not_allowed" });
+    expect(entries()).toHaveLength(0);
   });
 });
 

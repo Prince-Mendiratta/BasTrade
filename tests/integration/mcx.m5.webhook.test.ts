@@ -15,6 +15,8 @@ import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
 import { angelSessionRepo, dayStateRepo, inboxRepo } from "../../src/store/repositories.ts";
 import { countCommits } from "../helpers/commitCounter.ts";
+import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
+import { TraceRecorder, type TraceEventRow } from "../../src/observability/trace.ts";
 
 const SECRET = "m5-secret";
 const NOW = new Date("2026-12-09T04:30:00.000Z"); // Wed 10:00 IST
@@ -113,6 +115,52 @@ describe("MCX M5 — the webhook keys an alert by its exchange", () => {
     expect(keys(db)).toEqual([]);
     const ok = await post(alert({ exchange: "MCX" }));
     expect(((await ok.json()) as { accepted: boolean }).accepted).toBe(true);
+  });
+
+  it("review 3: a ':' in a NON-MCX ticker is 400 invalid_symbol, stored nowhere — a bare alert can never burn an MCX idempotency key", async () => {
+    for (const body of [alert({ symbol: "MCX:CRUDEOIL1!" }), alert({ symbol: "MCX:CRUDEOIL1!", exchange: "NSE" }), alert({ symbol: "NSE:RELIANCE", exchange: "NSE" }), alert({ symbol: "MCX:CRUDEOIL1!", exchange: "BSE_DLY" })]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error: "invalid_symbol" });
+    }
+    expect(inboxCount(db)).toBe(0);
+    expect(keys(db)).toEqual([]);
+    // The real MCX alert of that bar is then accepted under its key (nothing was burned).
+    const ok = (await (await post(alert({ exchange: "MCX" }))).json()) as { accepted: boolean };
+    expect(ok.accepted).toBe(true);
+    expect(keys(db)).toEqual([`MCX:CRUDEOIL1!:BUY:${BAR}`]);
+    // An MCX alert's own ticker is never rewritten: a ':' there only makes a key no row has (harmless).
+    expect((await post(alert({ exchange: "MCX", symbol: "MCX:CRUDEOIL1!" }))).status).toBe(200);
+  });
+
+  it("review 1: a 400 invalid_exchange is diagnosable — a rate-limited warn and the trace mark carry the (clipped) exchange and symbol", async () => {
+    const lines: string[] = [];
+    const prev = getLogger();
+    setLogger(new Logger({ sink: { write: (l: string) => lines.push(l) } }));
+    const tdb = openDb(":memory:");
+    seed(tdb);
+    const tracer = new TraceRecorder({ db: tdb, flushIntervalMs: 0 });
+    const tapp = createApp({ broker: new MockBroker(), db: tdb, now: () => NOW, tracer, inbox: { autoStart: false }, auth: { password: "pw", sessionSecret: "s".repeat(32) } });
+    try {
+      const send = (exchange: unknown, symbol = "CRUDEOIL1!") =>
+        tapp.fetch(new Request("http://localhost/webhook", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(alert({ exchange, symbol })) }));
+      const first = await send("NFO");
+      expect(first.status).toBe(400);
+      for (let i = 0; i < 8; i++) await send("X".repeat(100), "Y".repeat(100));
+      const warns = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.event === "webhook_invalid_exchange");
+      expect(warns[0]).toMatchObject({ level: "warn", exchange: "NFO", symbol: "CRUDEOIL1!" });
+      expect(warns.length).toBeLessThanOrEqual(5); // sampled like every unauthenticated reject
+      expect(String(warns[1]!.exchange).length).toBeLessThanOrEqual(64); // clipped
+      expect(String(warns[1]!.symbol).length).toBeLessThanOrEqual(64);
+      tracer.flush();
+      const traceId = first.headers.get("x-trace-id")!;
+      const parsed = tdb.query<TraceEventRow, [string]>("SELECT * FROM trace_events WHERE trace_id = ? AND stage = 'webhook.parsed'").get(traceId);
+      expect(JSON.parse(parsed!.attrs!)).toMatchObject({ error: "invalid_exchange", exchange: "NFO", symbol: "CRUDEOIL1!" });
+    } finally {
+      setLogger(prev);
+      await tapp.worker.stop(1000);
+      tdb.close();
+    }
   });
 
   it("still ONE commit per alert on the MCX path (audit + inbox + key)", async () => {
