@@ -161,7 +161,8 @@ and never saw it.
 angel-sim now keeps NSE/NFO ticking 15:30–15:45 on the MCX days; NFO trades to 15:45 from 7 Dec
 anyway. **If Angel's real equity feed goes silent at 15:30:00**, production with only NSE equity
 subscribed would page `ltp_no_ticks` / `ltp_symbol_stale` at about 15:30:15 every day. Worth one look
-at a live 15:30.
+at a live 15:30. **On the Monday watch list:** the move runbook (`2026-12-05-move-to-prince-dev.md`, M7)
+says to watch for `ltp_no_ticks` around 15:30, as the feed may go silent at the new 15:30 stock close.
 
 **F4 (semantics, for the K-list).** A square-off the exchange refuses is not "missed". It gives up
 after `DEFAULT_SQUAREOFF_ATTEMPTS` (3) rounds at about 23:01, re-arms the stop, and leaves the row to
