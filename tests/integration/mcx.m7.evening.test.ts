@@ -106,12 +106,21 @@ describe("the live MCX square-off", () => {
     expect(started).toEqual([id]);
   });
 
-  it("past the MCX deadline (23:39:01 = 23:40 − the 60 s margin): the missed branch, no round, the stop NOT re-armed (Angel's RMS owns it)", async () => {
+  it("past the MCX deadline (23:39:01 = 23:40 − the 60 s margin): the missed branch, no round; the stop is still put back before Angel's 23:40 cut-off (as NSE equity's)", async () => {
     const rearmed: number[] = [];
-    insertMcxRow(db, { openedAt: ist(DAY, "10:00").toISOString() });
+    const id = insertMcxRow(db, { openedAt: ist(DAY, "10:00").toISOString() });
     await new SquareOffWatchdog({ db, orderManager: stubManager(started, rearmed), now: () => ist(DAY, "23:39", "01"), liveReady: () => true, alert: (a) => void alerts.push(a), lanes: ["live"], mcxLive: () => true }).tick();
     expect(started).toEqual([]);
     expect(alerts.find((a) => a.code === "squareoff_missed")?.payload).toMatchObject({ segment: "MCX", deadline: "23:40" });
+    expect(rearmed).toEqual([id]);
+  });
+
+  it("from Angel's cut-off (23:40:30) the missed branch does NOT re-arm the stop: Angel refuses fresh intraday orders, its RMS owns the row", async () => {
+    const rearmed: number[] = [];
+    insertMcxRow(db, { openedAt: ist(DAY, "10:00").toISOString() });
+    await new SquareOffWatchdog({ db, orderManager: stubManager(started, rearmed), now: () => ist(DAY, "23:40", "30"), liveReady: () => true, alert: (a) => void alerts.push(a), lanes: ["live"], mcxLive: () => true }).tick();
+    expect(started).toEqual([]);
+    expect(codes()).toContain("squareoff_missed");
     expect(rearmed).toEqual([]);
   });
 
