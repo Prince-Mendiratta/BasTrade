@@ -80,7 +80,7 @@ describe("v3 EXIT on MCX — the MCX session up to M2's latestSquareOff, whateve
 
 describe("v3 reversal on MCX — the close half like an EXIT; the NEW side through every MCX gate", () => {
   it("GO SHORT on an open long at 20:00 → REVERSE (even with MCX switched off: the close reduces risk)", () => {
-    const rev = { type: "REVERSE", close: closeOf, to: "SHORT" };
+    const rev = { type: "REVERSE", close: closeOf, to: "SHORT" } as const;
     expect(v3({ signal: { action: "SELL" }, open: [crudeLong()] })).toStrictEqual(rev);
     expect(v3({ signal: { action: "SELL" }, open: [crudeLong()], settings: { mcxEnabled: false } })).toStrictEqual(rev);
   });
