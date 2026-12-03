@@ -88,19 +88,28 @@ export SNAP=$MOVE/tool/scripts/ops/snapshot-db.ts  # extracted from $TAG in step
 
 **Who runs what.** Run every step in tmux.
 
-- **[prince]** = as `prince`.
-- **[prince-dev]** = as `prince-dev`.
-- **[sudo]** = typed or approved by Prince, as `prince` with sudo.
+- **[prince]** = as `prince`, **the only sudoer**. Every `sudo` in this runbook is a [prince] step,
+  typed or approved by Prince:
+  - `install` / `cp` into `/etc/systemd/system`;
+  - `systemctl daemon-reload`, `enable` / `disable --now`;
+  - `mv`, `rm`, `find`, `chown` under `$R` or another home.
+- **[prince-dev]** = as `prince-dev`. Its sudo rule (`/etc/sudoers.d/prince-dev-bastrade`, checked with
+  `sudo -l -U prince-dev`) allows ONLY these, which is what `deploy.ts`, `rollback.ts` and the watchdog
+  call:
+  - `systemctl start|stop|restart` of the four `.service` names;
+  - the bare `restart|stop bastrade|bastrade-web`.
+
+  Never give a [prince-dev] step any other `sudo`.
 
 **`prince` cannot enter `/home/prince-dev`** (mode 750). So everything that reads or writes under
-`$R` is either **[prince-dev]** or **[sudo]**:
+`$R` is either **[prince-dev]** or **[prince]** with `sudo`:
 
 - **[prince-dev]:**
   - the maintenance flag (write and `rm`);
   - `ln -s … $R/current`;
   - the env file edits;
   - every check that reads `$R`.
-- **[sudo]:** moving and removing files there.
+- **[prince], with sudo:** moving and removing files there.
 - **Globs:** a glob under `$R` typed in `prince`'s shell is expanded by `prince`, who cannot list
   `$R`. Such checks therefore use `sudo find` (the pattern stays quoted).
 
@@ -124,7 +133,7 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
 
    Then, **after** the lead names the freeze SHA (Friday by 15:30 IST), tag that SHA as `$TAG`
    (`prod-v3-20261205`) and push the tag. Nothing is tagged before then.
-2. **Runtimes for building. [sudo]** Copied, not downloaded. The core has no native modules; better-sqlite3 comes from the release's `npm ci`.
+2. **Runtimes for building. [prince]** Copied, not downloaded. The core has no native modules; better-sqlite3 comes from the release's `npm ci`.
    ```bash
    sudo install -d -o prince-dev -g prince-dev /home/prince-dev/.bun/bin /home/prince-dev/.local/node
    sudo install -m 755 -o prince-dev -g prince-dev /home/prince/.bun/bin/bun /home/prince-dev/.bun/bin/bun
@@ -139,7 +148,7 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
 3. **Git identity for `prince-dev`. [prince-dev]**
    - It has no `~/.gitconfig`. Set `user.name` and `user.email` to match how Prince wants BasTrade commits signed.
    - This depends on open decision 1.
-4. **Claude login. [Prince, once]**
+4. **Claude login. [prince] (Prince, once)**
    - Run `sudo -iu prince-dev`, then `claude`, then `/login` with the account to reuse.
    - Do not copy a credential file: Claude refresh tokens are single-use, so two copies break each other (the header of the brain's `apps/claude-usage-collector/claude-use.sh`).
 5. **Claude settings BasTrade sessions rely on.** Prince's user-level settings, MCP servers (Playwright for the dashboard e2e) and skills live in his `~/.claude`. The lead lists which ones BasTrade needs, and those are copied.
@@ -292,7 +301,7 @@ $BUNP $SNAP $AUTHDB               $MOVE/auth.db
 sha256sum $OLD/.env $WEB/.env > $MOVE/env.sha256
 ```
 
-**[sudo]**
+**[prince]**
 
 ```bash
 sudo install -m 600 -o prince-dev -g prince-dev $MOVE/core.db $PRE/core.db
@@ -318,19 +327,19 @@ grep -c '^TELEGRAM_' $R/shared/.env; grep -E '^(PORT|BIND_HOST|RECORDER_ENABLED)
 No `BASTRADE_MAINTENANCE_FILE` stopgap is needed: the watchdog's default is `$R/shared/MAINTENANCE`,
 from `BASTRADE_ROOT`.
 
-- **Rollback:** **[sudo]** `sudo rm -f $R/shared/.env $R/shared/web.env`.
+- **Rollback:** **[prince]** `sudo rm -f $R/shared/.env $R/shared/web.env`.
 
 ### Step 4 — the flag, stop the services (DOWNTIME STARTS), the quiet copies
 
 ```bash
-# [sudo] ONLY if step 3 listed a bastrade-watchdog timer: it was installed from the OLD templates,
+# [prince] ONLY if step 3 listed a bastrade-watchdog timer: it was installed from the OLD templates,
 #        so it watches /home/prince/bastrade/shared/MAINTENANCE, not $FLAG. Stop it for the move:
 sudo systemctl stop bastrade-watchdog.timer
 
 # [prince-dev] the flag (prince cannot write into $R)
 printf 'reason=move to prince-dev + release layout\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
 
-# [sudo]
+# [prince]
 sudo systemctl stop bastrade-web
 sudo systemctl stop bastrade            # drains (≤ 20 s), flushes the recorder, checkpoints the WAL
 systemctl is-active bastrade bastrade-web   # inactive inactive
@@ -341,7 +350,7 @@ $BUNP $SNAP $AUTHDB               $MOVE/auth-stopped.db
 ```
 
 - **Rollback:**
-  1. **[sudo]** `sudo systemctl start bastrade && sudo systemctl start bastrade-web` (and restart the
+  1. **[prince]** `sudo systemctl start bastrade && sudo systemctl start bastrade-web` (and restart the
      old watchdog timer if you stopped it).
   2. **[prince-dev]** `rm -f $FLAG`.
 
@@ -351,11 +360,11 @@ $BUNP $SNAP $AUTHDB               $MOVE/auth-stopped.db
 # [prince] the original env files must not have changed since step 3 (prints only OK / FAILED)
 sha256sum -c $MOVE/env.sha256
 
-# [sudo] nothing may be at the DB destinations yet: no copy, no stray -wal/-shm. Root does the
+# [prince] nothing may be at the DB destinations yet: no copy, no stray -wal/-shm. Root does the
 #        matching, because prince's shell cannot list $R. Must print NOTHING:
 sudo find $R/shared/data $R/shared/web-data -maxdepth 1 \( -name 'bastrade.db*' -o -name 'auth.db*' \)
 
-# [sudo] install the quiet copies taken in step 4; the scrip cache; the recordings (same disk: a rename)
+# [prince] install the quiet copies taken in step 4; the scrip cache; the recordings (same disk: a rename)
 sudo install -m 600 -o prince-dev -g prince-dev $MOVE/core-stopped.db $R/shared/data/bastrade.db
 sudo install -m 600 -o prince-dev -g prince-dev $MOVE/auth-stopped.db $R/shared/web-data/auth.db
 [ -f $OLD/data/scripmaster.json ] && sudo install -m 644 -o prince-dev -g prince-dev $OLD/data/scripmaster.json $R/shared/data/scripmaster.json
@@ -371,14 +380,14 @@ ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*     # only *.pre-r5 (an
 
 - **Rollback:**
   ```bash
-  # [sudo] the recordings back to prince
+  # [prince] the recordings back to prince
   sudo test -d $R/shared/data/recordings && sudo mv -T $R/shared/data/recordings $OLD/data/recordings && sudo chown -R prince:prince $OLD/data/recordings
   # [prince] the originals back
   for f in $OLD/data/bastrade.db $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm \
            $AUTHDB $AUTHDB-wal $AUTHDB-shm $OLD/.env $WEB/.env; do
     [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"
   done
-  # [sudo] remove the copies WITH their -wal/-shm; then the find must print NOTHING
+  # [prince] remove the copies WITH their -wal/-shm; then the find must print NOTHING
   sudo rm -f $R/shared/data/bastrade.db{,-wal,-shm} $R/shared/web-data/auth.db{,-wal,-shm}
   sudo find $R/shared/data $R/shared/web-data -maxdepth 1 \( -name 'bastrade.db*' -o -name 'auth.db*' \)
   ```
@@ -394,7 +403,7 @@ grep -rnE '@(USER|ROOT)@|/home/prince/' $PRE/rendered                           
 diff $PRE/etc/bastrade.service $PRE/rendered/bastrade.service
 #   only User=prince → prince-dev, WorkingDirectory, EnvironmentFile, ExecStart, + Environment=BASTRADE_ROOT (+ comments)
 
-# [sudo]
+# [prince]
 sudo install -m 0644 $PRE/rendered/bastrade.service /etc/systemd/system/bastrade.service
 sudo systemctl daemon-reload
 sudo systemctl start bastrade
@@ -410,7 +419,7 @@ systemctl show -p User -p Environment bastrade       # User=prince-dev … BASTR
 included:
 
 ```bash
-# [sudo]
+# [prince]
 sudo install -m 0644 -t /etc/systemd/system $PRE/rendered/bastrade-alert@.service $PRE/rendered/bastrade-watchdog.service $PRE/rendered/bastrade-watchdog.timer
 sudo install -D -m 0644 $PRE/rendered/bastrade.service.d/r4-alerting.conf     /etc/systemd/system/bastrade.service.d/r4-alerting.conf
 sudo install -D -m 0644 $PRE/rendered/bastrade-web.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
@@ -432,7 +441,7 @@ that `shared/.env`, which the unit also loads, sets neither `BASTRADE_ROOT` nor
 Enable `bastrade-watchdog.timer` only **after step 7**. Until then the flag keeps the watchdog quiet.
 
 - **Rollback:**
-  1. **[sudo]**
+  1. **[prince]**
      ```bash
      sudo systemctl stop bastrade
      sudo install -m 0644 $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service
@@ -445,7 +454,7 @@ Enable `bastrade-watchdog.timer` only **after step 7**. Until then the flag keep
 ### Step 7 — the dashboard: retire the drop-in, install the rendered unit, start it
 
 ```bash
-# [sudo]
+# [prince]
 sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5
 sudo install -m 0644 $PRE/rendered/bastrade-web.service /etc/systemd/system/bastrade-web.service
 sudo systemctl daemon-reload
@@ -467,19 +476,19 @@ Log in through the public URL; the operator password is unchanged. When both ser
 
 ```bash
 rm -f $FLAG                                            # [prince-dev] the watchdog may act again
-sudo systemctl enable --now bastrade-watchdog.timer    # [sudo] only if installed in step 6
+sudo systemctl enable --now bastrade-watchdog.timer    # [prince] only if installed in step 6
 ```
 
 **DOWNTIME ENDS.**
 
 - **Rollback** (the dashboard only; the core stays on the release):
-  1. **[sudo]**
+  1. **[prince]**
      ```bash
      sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true
      sudo systemctl stop bastrade-web
      ```
   2. **[prince]** Rename `$AUTHDB{,-wal,-shm}` and `$WEB/.env` back from `*.pre-r5`, as R5 step 7.
-  3. **[sudo]**
+  3. **[prince]**
      ```bash
      sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
      sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
@@ -506,7 +515,7 @@ ls $FLAG 2>/dev/null || echo "no flag left behind"
 ### Step 9 — the disk check, from the rendered set
 
 ```bash
-# [sudo]
+# [prince]
 sudo install -m 0644 -t /etc/systemd/system $PRE/rendered/bastrade-disk-check.service $PRE/rendered/bastrade-disk-check.timer
 grep -E '^(User|Environment|ExecStart)=' /etc/systemd/system/bastrade-disk-check.service   # User=prince-dev, BASTRADE_ROOT=$R, … --root $R
 sudo systemctl daemon-reload && sudo systemctl enable --now bastrade-disk-check.timer
@@ -537,7 +546,7 @@ systemctl show -p Environment bastrade-watchdog     # BASTRADE_ROOT=/home/prince
 ```
 
 **[prince-dev] The equity order policy in force**, set per the canary gate (M0.7). The dashboard
-does not show it (as of `feat/v2` c0c0b5b): read it from the core's API. The password goes through
+does not show it (as of `feat/v2` 2b27869): read it from the core's API. The password goes through
 the environment, never the command line:
 
 ```bash
@@ -568,6 +577,7 @@ rm -f $J
 These must print nothing:
 
 ```bash
+# [prince]
 sudo find /proc/[0-9]*/cwd /proc/[0-9]*/exe -maxdepth 0 -lname '/home/prince/BasTrade*' 2>/dev/null
 sudo find /proc/[0-9]*/fd -lname '/home/prince/BasTrade*' 2>/dev/null | head
 ```
@@ -578,6 +588,7 @@ sudo find /proc/[0-9]*/fd -lname '/home/prince/BasTrade*' 2>/dev/null | head
   for it to exit.
 
 ```bash
+# [prince]
 test ! -e /home/prince-dev/BasTrade && sudo mv -T /home/prince/BasTrade /home/prince-dev/BasTrade
 test ! -e /home/prince-dev/bastrade-backups && sudo mv -T /home/prince/bastrade-backups /home/prince-dev/bastrade-backups
 sudo chown -R prince-dev:prince-dev /home/prince-dev/BasTrade /home/prince-dev/bastrade-backups
@@ -587,15 +598,15 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
 - **Check:** compare `git worktree list` and each worktree's `git status --short` with `$MOVE/worktrees.txt` and `$MOVE/status.txt`, which now sit under `/home/prince-dev/bastrade-backups/move/`.
 - **Re-runnable:** it is the same filesystem, so `mv -T` is atomic; `chown -R` and `worktree repair` can run again safely.
 - **Rollback:**
-  1. Run it in reverse with the same guards: `test ! -e` on the target, `sudo mv -T` back,
-     `chown -R prince:prince`.
+  1. **[prince]** Run it in reverse with the same guards: `test ! -e` on the target, `sudo mv -T`
+     back, `chown -R prince:prince`.
   2. Then `git worktree repair` as `prince`.
 
   Production does not depend on this tree any more, so this rollback does not touch the services.
 
 ## M6. Saturday: memory and the repo's own text
 
-1. **[sudo]** Copy the lead session's memory under the new project key:
+1. **[prince]** Copy the lead session's memory under the new project key:
    ```bash
    sudo install -d -o prince-dev -g prince-dev /home/prince-dev/.claude/projects/-home-prince-dev-BasTrade
    sudo cp -a /home/prince/.claude/projects/-home-prince-BasTrade/memory /home/prince-dev/.claude/projects/-home-prince-dev-BasTrade/
@@ -657,7 +668,8 @@ Switch with M4's `PUT /api/order-settings {"orderPolicy":"market_slm"}`.
 
 The new core migrates the DB the first time it starts (step 6). **"Same v2 schema, DB compatible"
 no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql` at `23a91b2`
-(`prod-v2-20261203`) and at `feat/v2` c0c0b5b, and the old code's INSERTs. Then a round trip under
+(`prod-v2-20261203`) and at `feat/v2` c0c0b5b (`src/store/` is unchanged at 2b27869), and the old
+code's INSERTs. Then a round trip under
 `/tmp`:
 1. a v2 DB made by 23a91b2;
 2. migrated by c0c0b5b, which wrote a v3 symbol, an `eq_order_policy` and a `limit_sll` /
@@ -708,7 +720,7 @@ no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql
 
 | Way back | Code | DB | Trades since |
 |---|---|---|---|
-| **Code-only, keep the DB** (the default) | 23a91b2 in the OLD layout: R5's full rollback below (undo M5 first if it ran) | The migrated DB, **copied back** over the restored original (R5's note; as [sudo], with `$SNAP`, then `chown prince:prince`). 23a91b2 runs on it, as above | **kept** |
+| **Code-only, keep the DB** (the default) | 23a91b2 in the OLD layout: R5's full rollback below (undo M5 first if it ran) | The migrated DB, **copied back** over the restored original (R5's note; as [prince], with `$SNAP`, then `chown prince:prince`). 23a91b2 runs on it, as above | **kept** |
 | **Full rollback with the original DB** | 23a91b2, old layout | `$OLD/data/bastrade.db` (the `*.pre-r5` original from step 5, never migrated; the same as `$MOVE/core-stopped.db`) | **lost**: everything since Saturday's cutover |
 | **`rollback.ts --restore-db`** (release layout) | An older RELEASE in `$R/releases`. All are `$TAG` builds, so not 23a91b2 | `shared/backups/predeploy/<current>/core.db`: the snapshot taken just before the CURRENT release went live (deploy.md §5). It is already migrated | **lost**: every trade, fill, P&L and capital confirm since that snapshot |
 
@@ -725,9 +737,9 @@ no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql
 
 1. **Before M5** (the checkout not moved): use R5's full rollback, with this runbook's paths and these
    changes:
-   - **[sudo]** the watchdog timer goes FIRST, as R5 says;
+   - **[prince]** the watchdog timer goes FIRST, as R5 says;
    - **[prince-dev]** writes and removes `$FLAG`;
-   - **[sudo]** moves the recordings back:
+   - **[prince]** moves the recordings back:
      `sudo mv -T $R/shared/data/recordings $OLD/data/recordings && sudo chown -R prince:prince $OLD/data/recordings`;
    - **[prince]** renames the `*.pre-r5` originals back.
 
@@ -736,7 +748,7 @@ no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql
 3. **In both cases**, the data written after the cutover lives in `$R/shared/`. Whether to copy it
    back is **Rolling the code back** above. R5's note on copying it back applies, with two changes:
    - `prince` reads it only through `sudo`;
-   - **[sudo]** makes the copy: `snapshot-db.ts` run by root, with `$SNAP`, then `chown prince:prince`.
+   - **[prince]** makes the copy: `snapshot-db.ts` run by root, with `$SNAP`, then `chown prince:prince`.
 
 ## Open points for the lead session
 
@@ -750,6 +762,6 @@ no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql
 4. ~~The GitHub key.~~ **Decided:** the personal key stays (see Decided).
 5. **The STOPLOSS_LIMIT probe (M0.7) has no script.** Someone must place it through SmartAPI on
    Friday by 14:30 IST. Otherwise the canary gate fails by default, and Monday trades `market_slm`.
-6. **The dashboard does not show the equity order policy** (as of c0c0b5b). M4 and M7 read it from
+6. **The dashboard does not show the equity order policy** (as of `feat/v2` 2b27869). M4 and M7 read it from
    `/api/order-settings`. If the freeze SHA adds it to the dashboard, check it there too.
 7. **The freeze SHA and `$TAG`:** the lead names them Friday by 15:30 IST. M0.1 waits for that.
