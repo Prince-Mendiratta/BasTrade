@@ -4,13 +4,16 @@ import { toast } from "sonner";
 import { SettingsView } from "@/components/settings/settings-view";
 import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
-import { useFuturesSettings, useMcxOverview, useSettings, useSymbols } from "@/lib/queries";
+import { useFuturesSettings, useMcxOverview, useOrderSettings, useSettings, useSymbols } from "@/lib/queries";
+import { OrderTypesCard } from "@/components/settings/order-types-card";
+import { friendlyOrderError, ORDER_POLICY_LABELS, switchMessage } from "@/lib/order-types";
+import type { EquityOrderPolicy } from "@/server/core-data";
 import { DayEndCard, friendlyEodError } from "@/components/settings/day-end-card";
 import { McxSettingsCard } from "@/components/settings/mcx-settings-card";
 import { shortsLiveLine } from "@/components/symbols/mode-change-modal";
-import { useSaveFuturesSettings, useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
+import { useSaveFuturesSettings, useSaveOrderSettings, useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
 import { friendlyMcxError, isMcxKey } from "@/lib/mcx";
-import type { FuturesSettingsPatch, SettingsPatchInput } from "@/server/core-mutations";
+import type { FuturesSettingsPatch, OrderSettingsPatch, SettingsPatchInput } from "@/server/core-mutations";
 
 export const Route = createFileRoute("/_authed/settings")({
   component: SettingsPage,
@@ -41,6 +44,11 @@ function SettingsPage() {
   const [mcxError, setMcxError] = useState<string | null>(null);
   const [confirmMcxOn, setConfirmMcxOn] = useState(false);
   const mcxLive = (symbols.data ?? []).filter((s) => isMcxKey(s.symbol) && s.enabled && !s.paperMode).map((s) => s.symbol);
+  // The equity order types (docs/runbooks/order-types.md): the switch and the LIMIT buffers / TTL.
+  const orderSettings = useOrderSettings();
+  const saveOrders = useSaveOrderSettings();
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+  const [confirmPolicy, setConfirmPolicy] = useState<EquityOrderPolicy | null>(null);
 
   // A pending dangerous toggle awaiting confirmation. `kind` selects the copy +
   // which mutation to fire on confirm. Only the dangerous DIRECTION is confirmed
@@ -60,6 +68,20 @@ function SettingsPage() {
     saveSettings.mutate(patch, {
       onSuccess: () => toast.success("Settings saved."),
       onError: (e) => setRulesError(msg(e, "Could not save settings.")),
+    });
+  }
+
+  function handleSaveOrders(patch: OrderSettingsPatch, done?: string) {
+    setOrdersError(null);
+    saveOrders.mutate(patch, {
+      onSuccess: () => {
+        toast.success(done ?? "Order prices saved.");
+        setConfirmPolicy(null);
+      },
+      onError: (e) => {
+        setOrdersError(friendlyOrderError(msg(e, "Could not save the order settings.")));
+        setConfirmPolicy(null);
+      },
     });
   }
 
@@ -177,6 +199,14 @@ function SettingsPage() {
             error={eodError}
             onSave={handleSaveEod}
           />
+          <OrderTypesCard
+            data={orderSettings.data ?? null}
+            saving={saveOrders.isPending}
+            switching={saveOrders.isPending}
+            error={ordersError}
+            onSave={(p) => handleSaveOrders(p)}
+            onSwitch={(to) => setConfirmPolicy(to)}
+          />
           {futures.data ? (
             <McxSettingsCard
               settings={futures.data}
@@ -191,6 +221,20 @@ function SettingsPage() {
           ) : null}
         </div>
       ) : null}
+
+      <ConfirmModal
+        open={confirmPolicy !== null}
+        title={confirmPolicy ? `Switch to ${ORDER_POLICY_LABELS[confirmPolicy].short}?` : "Switch order types?"}
+        message={confirmPolicy ? switchMessage(confirmPolicy) : ""}
+        confirmLabel="Switch"
+        pending={saveOrders.isPending}
+        onConfirm={() => {
+          if (confirmPolicy) handleSaveOrders({ orderPolicy: confirmPolicy }, `Order types: ${ORDER_POLICY_LABELS[confirmPolicy].short}.`);
+        }}
+        onOpenChange={(open) => {
+          if (!open) setConfirmPolicy(null);
+        }}
+      />
 
       <ConfirmModal
         open={confirmMcxOn}

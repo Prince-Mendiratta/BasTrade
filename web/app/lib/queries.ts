@@ -26,6 +26,7 @@ import {
   getFuturesSettings,
   getFuturesQuote,
   getMcxOverview,
+  getOrderSettings,
   getFuturesReport,
   getSystemHealth,
 } from "@/server/core-fns";
@@ -251,6 +252,19 @@ export function useFuturesSettings() {
 
 export function useFuturesQuote(underlying: string, rollDays: number, mcx?: { ticker?: string }) {
   return useQuery(futuresQuoteQueryOptions(underlying, rollDays, mcx));
+}
+
+/** The equity order types (Settings card, Home line). */
+export function orderSettingsQueryOptions() {
+  return queryOptions({
+    queryKey: ["order-settings"] as const,
+    queryFn: () => getOrderSettings(),
+    staleTime: CONFIG_STALE_MS,
+  });
+}
+
+export function useOrderSettings() {
+  return useQuery(orderSettingsQueryOptions());
 }
 
 /** `enabled` false = idle (e.g. the symbol dialog on shares or an index future). */

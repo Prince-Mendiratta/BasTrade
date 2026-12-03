@@ -159,10 +159,13 @@ function StatCard({
 export function HomeDashboard({
   status,
   globalPaperMode,
+  orderTypes,
   children,
 }: {
   status: CoreStatus;
   globalPaperMode: boolean;
+  /** The equity order types in force ("Order types: LIMIT + stop-limit"); null / absent = not known. */
+  orderTypes?: { line: string; fallback: boolean } | null;
   /** F6 — extra sections at the end (the route adds the System health panel). */
   children?: React.ReactNode;
 }) {
@@ -255,6 +258,11 @@ export function HomeDashboard({
           <CardDescription>
             {status.date} · {status.nowIst} IST
           </CardDescription>
+          {orderTypes ? (
+            <p data-testid="order-types" className={cn("text-sm", orderTypes.fallback ? "font-medium text-loss" : "text-muted-foreground")}>
+              {orderTypes.line}
+            </p>
+          ) : null}
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-3">
           <ReadinessRow

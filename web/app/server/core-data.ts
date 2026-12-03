@@ -808,6 +808,38 @@ export interface CoreFuturesSettings {
   mcxMarginBudget?: number;
 }
 
+// ── equity order types (GET /api/order-settings; docs/runbooks/order-types.md) ─────
+
+/** limit_sll = LIMIT entry + stop-limit (default); market_slm = MARKET + stop-market (the fallback). */
+export type EquityOrderPolicy = "limit_sll" | "market_slm";
+
+/** The stored equity order settings: only the configured keys (absent = the code default). */
+export interface CoreOrderStoredSettings {
+  orderPolicy?: EquityOrderPolicy;
+  eqEntryBufferPct?: number;
+  eqExitBufferPct?: number;
+  eqStopLimitGapPct?: number;
+  eqEntryTtlS?: number;
+}
+
+export interface CoreOrderSettings {
+  settings: CoreOrderStoredSettings;
+  /** Every value as it is in force (the defaults filled in). */
+  effective: Required<CoreOrderStoredSettings>;
+}
+
+/** GET /api/order-settings; null on a core without it (404). */
+export async function fetchOrderSettings(client: CoreClient): Promise<CoreOrderSettings | null> {
+  try {
+    const res = await client.get<Partial<CoreOrderSettings>>("/api/order-settings");
+    if (!res.effective) return null;
+    return { settings: res.settings ?? {}, effective: res.effective };
+  } catch (e) {
+    if (e instanceof CoreClientError && e.status === 404) return null;
+    throw e;
+  }
+}
+
 export async function fetchFuturesSettings(client: CoreClient): Promise<CoreFuturesSettings> {
   const res = await client.get<{ settings?: CoreFuturesSettings }>("/api/futures-settings");
   return res.settings ?? {};

@@ -33,6 +33,7 @@ import {
   fetchFuturesSettings,
   fetchFuturesQuote,
   fetchMcxOverview,
+  fetchOrderSettings,
   fetchFuturesReport,
   fetchSystemHealth,
   parseTraceId,
@@ -51,6 +52,7 @@ import {
   type CoreFuturesSettings,
   type CoreFuturesQuote,
   type CoreMcxOverview,
+  type CoreOrderSettings,
   type CoreFuturesReport,
   type CoreSystemHealth,
   type ReportFilters,
@@ -65,7 +67,9 @@ import {
   confirmCapital,
   generateSession,
   updateFuturesSettings,
+  updateOrderSettings,
   FUTURES_SETTINGS_KEYS,
+  type OrderSettingsPatch,
   type FuturesSettingsPatch,
   type SymbolConfigInput,
   type SymbolSidesInput,
@@ -510,3 +514,41 @@ export const getSystemHealth = createServerFn({ method: "GET" }).handler(async (
   await requireOperatorSession();
   return fetchSystemHealth(getCoreClient());
 });
+
+// ── equity order types (docs/runbooks/order-types.md) ─────────────────────────────────
+
+/** The equity order types and their LIMIT / SL-L settings (stored + in force); null on an older core. */
+export const getOrderSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreOrderSettings | null> => {
+  await requireOperatorSession();
+  return fetchOrderSettings(getCoreClient());
+});
+
+/**
+ * Switch the equity order types and / or set / clear the buffers and TTL. Values are type-checked here;
+ * the RANGES are the core's (src/server/orderSettings.ts), whose 400 reaches the page. The core audits it.
+ */
+export const saveOrderSettings = createServerFn({ method: "POST" })
+  .validator((input: unknown): OrderSettingsPatch => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    for (const key of ["orderPolicy", "eqEntryBufferPct", "eqExitBufferPct", "eqStopLimitGapPct", "eqEntryTtlS"] as const) {
+      const v = o[key];
+      if (v === undefined) continue;
+      if (v === null) {
+        patch[key] = null;
+        continue;
+      }
+      if (key === "orderPolicy") {
+        if (v !== "limit_sll" && v !== "market_slm") throw new Error('orderPolicy must be "limit_sll" or "market_slm"');
+      } else if (!isFiniteNumber(v)) {
+        throw new Error(`${key} must be a number`);
+      }
+      patch[key] = v;
+    }
+    if (Object.keys(patch).length === 0) throw new Error("nothing to save");
+    return patch as OrderSettingsPatch;
+  })
+  .handler(async ({ data }) => {
+    await requireOperatorSession();
+    return updateOrderSettings(getCoreClient(), data);
+  });
