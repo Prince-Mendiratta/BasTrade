@@ -5,8 +5,8 @@ import { describe, it, expect } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { LATENCY_LANE, SPAWNED_ENTRIES, allCoreTestFiles } from "../../scripts/test-lib.ts";
-import { classify, codeTokens, importClosure } from "../../scripts/test-affected.ts";
+import { LATENCY_LANE, SPAWNED_ENTRIES, SPAWNS_SYSTEM_ONLY, SPAWN_NOT_CALLED, allCoreTestFiles, bunDiscoveredTestFiles, defaultWorkers, maxWorkers } from "../../scripts/test-lib.ts";
+import { classify, importClosure, sameCode, testsMentioning } from "../../scripts/test-affected.ts";
 import { planCore } from "../../scripts/test-core.ts";
 import { TEST_TMPFS_ROOT } from "../setup/tmpfs.ts";
 
@@ -41,13 +41,45 @@ describe("tiers (scripts/test-lib.ts)", () => {
     for (const f of LATENCY_LANE) expect(batch).not.toContain(f);
   });
 
-  it("every test that spawns a child process declares what it spawns (test:quick's mapping layer)", () => {
-    const spawning = allCoreTestFiles().filter((f) => /Bun\.spawn\(|spawnSync\(|child_process["']/.test(readFileSync(join(ROOT, f), "utf8")));
-    expect(spawning.length).toBeGreaterThan(0);
-    for (const f of spawning) expect({ f, declared: f in SPAWNED_ENTRIES }).toEqual({ f, declared: true });
+  it("allCoreTestFiles() is exactly the set `bun test` discovers (*.test.*, *_test.*, *.spec.*, …)", async () => {
+    expect(await bunDiscoveredTestFiles()).toEqual(allCoreTestFiles());
+  }, 60_000);
+
+  it("every test whose import closure spawns repo code declares what it spawns (test:quick's mapping layer)", () => {
+    const SPAWNS = /Bun\.spawn\(|Bun\.spawnSync\(|spawnSync\(|child_process["']/;
+    const spawner = new Map<string, boolean>();
+    const spawns = (f: string): boolean => {
+      if (!spawner.has(f)) spawner.set(f, !SPAWNS_SYSTEM_ONLY.includes(f) && SPAWNS.test(readFileSync(join(ROOT, f), "utf8")));
+      return spawner.get(f)!;
+    };
+    let seen = 0;
+    for (const t of allCoreTestFiles()) {
+      const via = [...importClosure([t])].filter(spawns);
+      if (via.length === 0) continue;
+      seen += 1;
+      const ok = t in SPAWNED_ENTRIES || t in SPAWN_NOT_CALLED;
+      expect({ t, via, declaredOrExempt: ok }).toEqual({ t, via, declaredOrExempt: true });
+    }
+    expect(seen).toBeGreaterThan(3);
     for (const [test, entries] of Object.entries(SPAWNED_ENTRIES)) {
       expect(existsSync(join(ROOT, test))).toBe(true);
       for (const e of entries) expect(existsSync(join(ROOT, e))).toBe(true);
+    }
+    for (const t of Object.keys(SPAWN_NOT_CALLED)) expect(existsSync(join(ROOT, t))).toBe(true);
+  });
+
+  it("the worker default is load-aware: within [2, min(8, cores/2)], and BASTRADE_TEST_WORKERS overrides it", () => {
+    const prev = process.env.BASTRADE_TEST_WORKERS;
+    try {
+      delete process.env.BASTRADE_TEST_WORKERS;
+      const n = defaultWorkers();
+      expect(n).toBeGreaterThanOrEqual(2);
+      expect(n).toBeLessThanOrEqual(maxWorkers());
+      process.env.BASTRADE_TEST_WORKERS = "3";
+      expect(defaultWorkers()).toBe(3);
+    } finally {
+      if (prev === undefined) delete process.env.BASTRADE_TEST_WORKERS;
+      else process.env.BASTRADE_TEST_WORKERS = prev;
     }
   });
 
@@ -57,20 +89,28 @@ describe("tiers (scripts/test-lib.ts)", () => {
   });
 });
 
-describe("test:quick classification (scripts/test-affected.ts)", () => {
+describe("test:quick classification (scripts/test-affected.ts) — when in doubt it runs", () => {
   const live = { exists: true, commentOnly: false };
-  it("docs, web, suite-global, core and data files", () => {
-    expect(classify("docs/testing.md", live)).toBe("docs");
-    expect(classify("README.md", live)).toBe("docs");
-    expect(classify("pine/scripts/s1.pine", live)).toBe("docs");
+  it("web, suite-global and core code by path; EVERYTHING else is mention-scanned (docs, *.pine, fixtures, schema.sql)", () => {
     expect(classify("web/app/routes/index.tsx", live)).toBe("web");
     expect(classify("package.json", live)).toBe("core-global");
     expect(classify("tests/unit/bunfig.toml", live)).toBe("core-global");
     expect(classify("tests/setup/testEnv.ts", live)).toBe("core-global");
     expect(classify("src/engine/decide.ts", live)).toBe("core");
     expect(classify("tests/helpers/futures.ts", live)).toBe("core");
-    expect(classify("src/store/schema.sql", live)).toBe("data");
-    expect(classify("tests/fixtures/canary/dry-run-nfo.json", live)).toBe("data");
+    for (const f of ["docs/testing.md", "README.md", "script.pine", "pine/scripts/s1.pine", "src/store/schema.sql", "tests/fixtures/canary/dry-run-nfo.json"]) {
+      expect({ f, kind: classify(f, live) }).toEqual({ f, kind: "data" });
+    }
+    expect(classify("tests/timings.json", live)).toBe("docs"); // the scheduling seed: read by no test
+  });
+
+  it("the mention scan finds tests that READ a doc, a pine script or a fixture (in code, not in comments)", () => {
+    const tests = allCoreTestFiles();
+    expect(testsMentioning("tests/fixtures/backtest/eq-golden.md", tests)).toContain("tests/unit/backtest.eq.golden.test.ts");
+    expect(testsMentioning("docs/specs/tradingview-alert-setup.md", tests)).toContain("tests/contract/alertContract.test.ts");
+    expect(testsMentioning("src/store/schema.sql", tests).length).toBeGreaterThan(50); // via src/store/db.ts
+    const unread = ["docs", ["nobody", "reads", "this"].join("-") + ".md"].join("/"); // built at run time: not a mention itself
+    expect(testsMentioning(unread, tests)).toEqual([]);
   });
 
   it("a deleted core module runs everything; a comment-only edit runs nothing", () => {
@@ -79,13 +119,23 @@ describe("test:quick classification (scripts/test-affected.ts)", () => {
     expect(classify("web/app/x.tsx", { exists: true, commentOnly: true })).toBe("noop");
   });
 
-  it("codeTokens ignores comments and whitespace but not code, strings, regexes or templates", () => {
-    const same = (a: string, b: string) => JSON.stringify(codeTokens(a)) === JSON.stringify(codeTokens(b));
-    expect(same("const a = 1; // one", "/** doc */\nconst a  =  1; /* other */")).toBe(true);
-    expect(same("const a = 1;", "const a = 2;")).toBe(false);
-    expect(same('const s = "// not a comment";', 'const s = "// changed";')).toBe(false);
-    expect(same("const r = /a\\/\\/b/;", "const r = /a\\/\\/c/;")).toBe(false); // `//` inside a regex is code
-    expect(same("const t = `x ${a} // y`;", "const t = `x ${a} // z`;")).toBe(false);
-    expect(same("type T = { a: string };", "type T = { a: number };")).toBe(false); // types still typecheck
+  it("comment-only means the same AST: comments and whitespace are free, code / ASI / directives / parse errors are not", () => {
+    // comment / whitespace only → the same code
+    expect(sameCode("const a = 1; // one", "/** doc */\nconst a  =  1; /* other */")).toBe(true);
+    // code, strings, regexes, templates, types
+    expect(sameCode("const a = 1;", "const a = 2;")).toBe(false);
+    expect(sameCode('const s = "// not a comment";', 'const s = "// changed";')).toBe(false);
+    expect(sameCode("const r = /a\\/\\/b/;", "const r = /a\\/\\/c/;")).toBe(false); // `//` inside a regex is code
+    expect(sameCode("const t = `x ${a} // y`;", "const t = `x ${a} // z`;")).toBe(false);
+    expect(sameCode("type T = { a: string };", "type T = { a: number };")).toBe(false); // types still typecheck
+    // ASI: the same tokens, a different program
+    expect(sameCode("function f(x: number) { return (x); }", "function f(x: number) { return\n(x); }")).toBe(false);
+    expect(sameCode("let x = 1, y = 2;\nx\n++y;", "let x = 1, y = 2;\nx++\ny;")).toBe(false);
+    // directive comments are code
+    expect(sameCode("// @ts-expect-error\nconst a: number = 'x';", "const a: number = 'x';")).toBe(false);
+    expect(sameCode("// @ts-ignore\nf();", "// @ts-nocheck\nf();")).toBe(false);
+    expect(sameCode('/// <reference types="bun-types" />\nf();', "f();")).toBe(false);
+    // a parse error on either side → not provably comment-only
+    expect(sameCode("const a = ;", "const a = ; // x")).toBe(false);
   });
 });

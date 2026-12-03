@@ -200,13 +200,18 @@ describe("SkipCoordinator (the driver's half)", () => {
     f[SLOT.CORE_BEAT] = clock.wallNow() - BEAT_STALE_MS - 50; // the core stops beating
     await Bun.sleep(10);
     const frozenAt = clock.now();
-    await Bun.sleep(150); // 1.5 sim s if the time still flowed
+    const STALL_MS = 400; // 4 sim s if the time still flowed
+    await Bun.sleep(STALL_MS);
     expect(clock.now() - frozenAt).toBeLessThanOrEqual(LEASE_AHEAD_WALL_MS * 10 + 1);
     const beatAgain = setInterval(() => (f[SLOT.CORE_BEAT] = clock.wallNow()), 2);
     try {
+      const t = performance.now();
       await Bun.sleep(50);
       const resumed = clock.now() - frozenAt;
-      expect(resumed).toBeLessThan(150 * 10); // the stall was NOT caught up
+      // the stall was NOT caught up: only the resume window flowed (generous: even a 300 ms late
+      // wake-up on a loaded machine stays well under the 4 s a catch-up would add)
+      expect(resumed).toBeLessThanOrEqual((performance.now() - t) * 10 + LEASE_AHEAD_WALL_MS * 10 + 50);
+      expect(resumed).toBeLessThan(STALL_MS * 10);
       expect(resumed).toBeGreaterThan(0); // and the time flows again
       expect(coord.stats().freezes).toBeGreaterThanOrEqual(1);
     } finally {

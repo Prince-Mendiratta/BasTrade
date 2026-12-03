@@ -27,7 +27,7 @@ describe("webhook latency budget (file DB, WAL + synchronous=FULL)", () => {
   it(`request → 200 is ONE commit and fast; receipt → entry ack stays far inside TradingView's 3 s (${N} alerts)`, async () => {
     const prev = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    const dir = mkdtempSync(join(diskTmpdir(), "bastrade-r2-lat-")) // the real disk: the fsync IS the budget;
+    const dir = mkdtempSync(join(diskTmpdir(), "bastrade-r2-lat-")); // the real disk: the fsync IS the budget
     try {
       const db = openDb(join(dir, "lat.db"));
       expect(db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()!.journal_mode).toBe("wal");

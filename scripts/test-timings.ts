@@ -17,7 +17,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allCoreTestFiles, bunTestCmd, defaultWorkers, REPO_ROOT, run, secs, summarize, TIMINGS_FILE } from "./test-lib.ts";
+import { allCoreTestFiles, bunTestCmd, countsText, defaultWorkers, REPO_ROOT, run, secs, summarize, TIMINGS_FILE } from "./test-lib.ts";
 import { planCore } from "./test-core.ts";
 import { sweepTestTmpfs } from "../tests/setup/tmpfs.ts";
 
@@ -93,7 +93,7 @@ if (import.meta.main) {
   const sorted = Object.entries(files).sort((a, b) => b[1] - a[1]);
   const sum = sorted.reduce((s, [, v]) => s + v, 0);
   console.log(`\n── core suite timings (${serial ? "serial" : `${workers} workers + serial latency lane`}) ──`);
-  for (const p of phases) console.log(`  ${p.code === 0 ? "PASS" : "FAIL"}  ${p.name.padEnd(24)} ${secs(p.wallMs).padStart(8)}  ${p.summary.files} files, ${p.summary.pass} pass, ${p.summary.fail} fail`);
+  for (const p of phases) console.log(`  ${p.code === 0 ? "PASS" : "FAIL"}  ${p.name.padEnd(24)} ${secs(p.wallMs).padStart(8)}  ${countsText(p.summary)}`);
   console.log(`  wall ${secs(wall)} · sum of per-file times ${secs(sum)} · ${sorted.length} files`);
   console.log(`\n  slowest ${top} files (wall ms each; the first is the parallel critical path)`);
   for (const [f, ms] of sorted.slice(0, top)) console.log(`  ${secs(ms).padStart(8)}  ${((100 * ms) / Math.max(1, sum)).toFixed(1).padStart(5)} %  ${f}`);

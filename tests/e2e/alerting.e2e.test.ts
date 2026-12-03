@@ -10,7 +10,6 @@
 
 import { describe, it, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { wireApp } from "../../src/bootstrap.ts";
 import { buildResolver, type ScripMasterRow } from "../../src/broker/instruments.ts";
@@ -21,6 +20,7 @@ import { TradingCalendar } from "../../src/util/calendar.ts";
 import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
 import { percentile } from "../../src/util/percentile.ts";
 import { startMockTelegram } from "../helpers/mockAlerting.ts";
+import { diskTmpdir } from "../helpers/tmp.ts";
 
 const TOKEN = "123456789:AAFakeFakeFakeFakeFakeFakeFakeFake00"; // invented
 const N = 150;
@@ -30,7 +30,9 @@ describe("alerting e2e (production wiring, mock Telegram)", () => {
   it("P1 → one Telegram message; a repeat is deduped; a 500 is retried; webhook latency unchanged", async () => {
     const prevLog = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    const dir = mkdtempSync(join(tmpdir(), "bastrade-r4-e2e-"));
+    // the real disk (test-infra): part 4 compares webhook latency on a WAL+FULL file DB, and part B
+    // needs the notifier to keep retrying for the run's (fsync-bound) duration — on tmpfs it is over too soon
+    const dir = mkdtempSync(join(diskTmpdir(), "bastrade-r4-e2e-"));
     const tg = startMockTelegram();
     const clock = new Date("2026-12-03T03:42:00.000Z"); // Thu 09:12 IST: past the 09:10 no-session alarm
     const wired = wireApp({

@@ -9,8 +9,10 @@
 // SkipCoordinator is the ONLY writer of the offset. Every SimClock reads it on each now(), so both
 // processes switch to the new time at the same instant (one aligned 8-byte store).
 //
-// WHEN IT JUMPS — only when NOTHING is in flight, and only up to the EARLIEST pending timer of either
-// process, so no timer ever fires early and none is skipped (each fires exactly at its due sim time):
+// WHEN IT JUMPS — only when nothing it can SEE is in flight, and only up to the EARLIEST pending timer
+// of either process, so no timer ever fires early and none is skipped (each fires at its due sim
+// time). "Nothing in flight" is what the instrumented operations below report; an async operation
+// they do not cover (an untracked native callback) is caught only by the two settle turns:
 //   • the driver: no tracked request in flight (its dashboard/webhook fetches, response bodies read
 //     inside), no hold (boot, a core (re)start or stop), and its activity counter stable across two
 //     event-loop turns;
@@ -231,8 +233,10 @@ export function installSkipAgent(clock: SimClock, shm: SkipShm, real: { setInter
     }
   };
 
-  // timers: a fire is activity (before its callback runs)
+  // timers: a fire is activity (before its callback runs), and so is arming one — the idle
+  // publication (with its nextDue) is then redone before any jump can be decided on it
   clock.onFire = activity;
+  clock.onArm = activity;
 
   // outbound HTTP (angel-sim REST, the scrip master) and every body read
   const realFetch = globalThis.fetch;
@@ -386,6 +390,7 @@ export class SkipCoordinator {
     if (!this.stopped) return;
     this.stopped = false;
     this.clock.onFire = () => this.activity();
+    this.clock.onArm = () => this.activity();
     ensureDriverSignal();
     activeCoordinators.add(this);
     this.grantLease();
@@ -400,6 +405,7 @@ export class SkipCoordinator {
   stop(): void {
     this.stopped = true;
     this.clock.onFire = null;
+    this.clock.onArm = null;
     activeCoordinators.delete(this);
     if (this.poll) clearInterval(this.poll);
     if (this.recheck) clearTimeout(this.recheck);

@@ -3,9 +3,11 @@
 // `--parallel` runs files in worker processes and (with the default --isolate) gives each FILE a
 // fresh global, so the preload must re-install the guard per file, per worker. This test proves it
 // end to end: it writes 6 probe test files, runs them with `bun test --parallel=3` from the repo root
-// (the same bunfig.toml preload every run uses), and each probe tries production and the live core
-// port. The guard's inner fetch is swapped for a recorder first, so a regressed guard reaches the
-// recorder, never the network: the probe must see "Network blocked in tests" and an empty recorder.
+// (the same bunfig.toml preload every run uses), and each probe tries production, Angel and the
+// VM's live ports through fetch, the global WebSocket, the `ws` client, node:http(s) and
+// Bun.connect. The guard's inner implementations are swapped for recorders first, so a regressed
+// guard reaches a recorder, never the network: the probe must see "Network blocked in tests" every
+// time and empty recorders.
 // The outer test then checks the probes ran in ≥ 2 distinct worker processes and all failed closed.
 
 import { describe, it, expect } from "bun:test";
@@ -17,23 +19,38 @@ const ROOT = resolve(import.meta.dir, "..", "..");
 const PROBES = 6;
 
 const PROBE = `import { test, expect } from "bun:test";
+import http from "node:http";
+import https from "node:https";
+import WsClient from "ws";
 const g = globalThis as unknown as Record<symbol, unknown>;
-test("a blocked host fails closed in this worker", async () => {
+const WRAPPED = Symbol.for("bastrade.networkGuard.wrapped");
+test("a blocked host fails closed in this worker: fetch, WebSocket, ws, node:http(s), Bun.connect", async () => {
   expect(g[Symbol.for("bastrade.networkGuard")]).toBe(true);
-  expect((globalThis.fetch as unknown as Record<symbol, unknown>)[Symbol.for("bastrade.networkGuard.wrapped")]).toBe(true);
+  for (const api of [globalThis.fetch, globalThis.WebSocket, WsClient, http.request, https.get, Bun.connect] as unknown[]) {
+    expect((api as Record<symbol, unknown>)[WRAPPED]).toBe(true); // a guard wrapper: the raw API is never reached directly
+  }
+  // Every inner implementation is a RECORDER while we probe: a regressed guard reaches it, never the network.
   const inner = g[Symbol.for("bastrade.networkGuard.inner")] as Record<string, unknown>;
   const reached: string[] = [];
-  const prev = inner.fetch;
-  inner.fetch = async (u: unknown) => {
-    reached.push(String(u));
-    return new Response("stub");
-  };
+  const keys = ["fetch", "WebSocket", "ws", "httpRequest", "httpsGet", "bunConnect"];
+  const saved = Object.fromEntries(keys.map((k) => [k, inner[k]]));
+  const record = (k: string) =>
+    function (this: unknown, ...a: unknown[]) {
+      reached.push(k + " " + String(a[0] && typeof a[0] === "object" && "hostname" in (a[0] as object) ? (a[0] as { hostname: string }).hostname : a[0]));
+      return k === "fetch" ? Promise.resolve(new Response("stub")) : {};
+    };
+  for (const k of keys) inner[k] = record(k);
   try {
     await expect(fetch("https://bastrade.princem.si/health")).rejects.toThrow("Network blocked in tests");
     await expect(fetch("https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getOrderBook")).rejects.toThrow("Network blocked in tests");
     await expect(fetch("http://127.0.0.1:8080/health")).rejects.toThrow("Network blocked in tests");
+    expect(() => new WebSocket("wss://smartapisocket.angelone.in/smart-stream")).toThrow("Network blocked in tests");
+    expect(() => new WsClient("wss://smartapisocket.angelone.in/smart-stream")).toThrow("Network blocked in tests");
+    expect(() => http.request("http://127.0.0.1:3000/")).toThrow("Network blocked in tests");
+    expect(() => https.get("https://bastrade.princem.si/")).toThrow("Network blocked in tests");
+    expect(() => Bun.connect({ hostname: "20.219.30.202", port: 443, socket: { data() {} } })).toThrow("Network blocked in tests");
   } finally {
-    inner.fetch = prev;
+    for (const k of keys) inner[k] = saved[k];
   }
   expect(reached).toEqual([]);
   await Bun.sleep(100); // stay busy so the files spread over the workers

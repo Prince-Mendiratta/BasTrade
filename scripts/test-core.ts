@@ -4,18 +4,20 @@
 //
 //   bun scripts/test-core.ts                     # typecheck ‖ parallel batch, then the latency lane
 //   bun scripts/test-core.ts --repeat 2          # the batch + lane twice (the flake check: test:release)
-//   bun scripts/test-core.ts --no-typecheck --workers 4 --verbose
+//   bun scripts/test-core.ts --workers 4                    # a shared VM with many agents: fewer workers
+//   bun scripts/test-core.ts --no-typecheck --verbose
 //   bun scripts/test-core.ts tests/unit          # only files under these paths (the lane still applies)
 //
 // Phases:
 //   1. typecheck (`tsc --noEmit --incremental`) CONCURRENTLY with
 //   2. the parallel batch: every core test file except the latency lane, `bun test --parallel=N`
-//      (N = BASTRADE_TEST_WORKERS, else min(8, cores/2)), slowest files first (tests/timings.json);
+//      (N = --workers / BASTRADE_TEST_WORKERS, else load-aware: min(8, cores/2, max(2, cores − load
+//      average))), slowest files first (tests/timings.json), a 15 s default per-test timeout;
 //   3. the latency lane (scripts/test-lib.ts LATENCY_LANE), serially, after the batch.
 // Every worker preloads the network guard and the tmpfs temp dirs (bunfig.toml → tests/setup/).
 // Exit 0 only if every phase passed. Output: a summary; a failing phase's full output.
 
-import { LATENCY_LANE, allCoreTestFiles, bunTestCmd, coreTypecheckCmd, defaultWorkers, run, secs, summarize, type RunResult } from "./test-lib.ts";
+import { LATENCY_LANE, allCoreTestFiles, bunTestCmd, countsText, coreTypecheckCmd, defaultWorkers, run, secs, summarize, workersNote, type RunResult } from "./test-lib.ts";
 import { sweepTestTmpfs } from "../tests/setup/tmpfs.ts";
 
 export interface CoreOptions {
@@ -68,7 +70,7 @@ export async function runCore(files: readonly string[], o: Pick<CoreOptions, "ty
   if (batch.length > 0) {
     const r = await run(bunTestCmd(batch, { parallel: o.workers }), { quiet });
     const s = summarize(r.output);
-    phases.push({ name: `batch (${o.workers} workers)`, result: r, ok: r.code === 0, detail: `${s.files} files, ${s.pass} pass, ${s.fail} fail` });
+    phases.push({ name: `batch (${o.workers} workers)`, result: r, ok: r.code === 0, detail: `${countsText(s)} · ${workersNote(o.workers)}` });
   }
   if (tsc) {
     const r = await tsc;
@@ -77,7 +79,7 @@ export async function runCore(files: readonly string[], o: Pick<CoreOptions, "ty
   if (lane.length > 0) {
     const r = await run(bunTestCmd(lane, { timings: false }), { quiet });
     const s = summarize(r.output);
-    phases.push({ name: "latency lane (serial)", result: r, ok: r.code === 0, detail: `${s.files} files, ${s.pass} pass, ${s.fail} fail` });
+    phases.push({ name: "latency lane (serial)", result: r, ok: r.code === 0, detail: countsText(s) });
   }
   return phases;
 }

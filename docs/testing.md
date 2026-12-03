@@ -4,6 +4,9 @@ Every small change used to run everything: the serial core suite twice (~2 min e
 the web tests and both golden days (~7 + ~9 min). Now there are **tiers**. Pick the smallest tier the
 table below allows, and run the bigger ones only where it says so.
 
+The measurements behind this page (before and after, the slowest files, what is left serial) are in
+[`docs/testing-report.md`](testing-report.md).
+
 All core tiers run from the repo root. They keep the suite-wide **network guard** active in every
 parallel worker (tests/setup/networkGuard.ts, proven by tests/unit/networkGuard.parallel.test.ts):
 no test can reach production, Angel One, or the VM's live services on :8080 / :3000 / :8787.
@@ -12,40 +15,59 @@ no test can reach production, Angel One, or the VM's live services on :8080 / :3
 
 | Script | What it runs | Typical wall time | When |
 |---|---|---|---|
-| `bun run test:quick` | What your change can affect: the core typecheck (incremental) and `bun test --changed` (parallel) plus a mapping layer; the web lane only if `web/` changed. It prints the plan. | 3–12 s | While coding, as often as you like. |
+| `bun run test:quick` | What your change can affect: the core typecheck (incremental), `bun test --changed` (parallel), a mapping layer and a mention scan. It adds the web lane if `web/` or `src/server/` changed. It prints the plan. **When in doubt it runs.** | 0–12 s | While coding, as often as you like. |
 | `bun run test:unit` | `tests/unit` only, in parallel. | ~1 s | A quick sanity pass on pure logic. |
-| `bun run test:core` | The **whole** core suite **once**: typecheck ‖ every test file in parallel, then the serial latency lane. | 15–20 s (up to ~27 s when the VM is busy) | Before every commit you hand over. Before every merge into `feat/v2`. |
+| `bun run test:core` | The **whole** core suite **once**: typecheck ‖ every test file in parallel, then the serial latency lane. | ~19 s at 8 workers, ~29 s at 4 (239 files) | Before every commit you hand over. Before every merge into `feat/v2`. |
 | `bun run test:web` | Web typecheck + Vitest. Add `-- --e2e` for both Playwright suites. | ~15 s (+ Playwright) | Any change under `web/`. Playwright uses fixed ports 47613–47616 (`E2E_*_PORT` to override), so run only one Playwright suite at a time on this VM. |
 | `bun run test:sims` | Both golden days (equity + futures) **concurrently**, on the skip-idle sim clock. | ~1 min (was 7 + 9 min) | When the table says so (order flow, timing, session/feeds, square-off, the sim, the scrip master). |
 | `bun run test:sims:stress` | Both golden days **under load**: the core suite runs in parallel, back to back, until the days end. `-- --pairs 3` runs 3 pairs (6 sims) at once. Zero unexplained P1s required. | ~2 min | After a change to the sim clock or to anything timing-related; part of `test:release`. |
-| `bun run test:release` | `test:core` **×2** (the flake check) → `test:web --e2e` → `test:sims:stress`, one after another. | ~4 min + Playwright | Before every production deploy. Nightly. |
+| `bun run test:release` | One after another: `test:core` **×2** (the flake check), `tests/e2e` once more **on the real disk** (`BASTRADE_TEST_TMPFS=0`, so fsync and commit-count regressions show), `test:web --e2e`, `test:sims:stress`. | ~5 min + Playwright | Before every production deploy. |
+| `bun run test:nightly` | `test:release`, plus both golden days in the REFERENCE mode (`--clock warp`), which the skip clock must match. | ~15 min | Nightly. |
 | `bun run test:timings` | The core suite with a per-file and per-test timing report. `-- --write` refreshes `tests/timings.json`. | ~25 s | When the suite feels slow, or after adding slow tests. |
 | `bun test` | Plain Bun: the whole core suite, serially, in one process (tmpfs and the guard still apply). | ~70 s (was ~130 s) | Still works (the deploy pre-flight may use it). Prefer `test:core`. |
 
 Run the core suite twice **only** in `test:release`. Everywhere else, once is enough.
 
-Playwright needs the browser build its version expects. If `test:web -- --e2e` fails with
-"Executable doesn't exist at …/ms-playwright/chromium_headless_shell-NNNN", run this once:
-`cd web && npx playwright install chromium`. On 2026-12-03 this VM's cache held build 1243, but
-Playwright 1.60 wants 1223.
+**Playwright's browsers.** Playwright needs the browser build its version expects, in the per-user
+cache `~/.cache/ms-playwright`.
+- It worked on 30 Nov: F6 ran 23 browser tests. On 3 Dec the cache held build 1243, but
+  Playwright 1.60 wants 1223, so this week's machine-wide cleanup probably removed it.
+- If `test:web -- --e2e` fails with "Executable doesn't exist at
+  …/ms-playwright/chromium_headless_shell-NNNN", reinstall from `web/`:
+  `cd web && npx playwright install chromium`.
+- The cache is global to the user. Agents: don't install it yourselves; ask the lead or Prince.
+
+## A shared VM with many agents
+
+The worker count is **load-aware** by default: min(8, cores / 2, max(2, cores − the 1-minute load
+average)). With ~6 agents each running 8 workers plus sims, this VM reached a load average of 28,
+and slow tests timed out. Now each run takes only the cores that are free. To pin the count,
+use `BASTRADE_TEST_WORKERS=4 bun run test:core` or `bun scripts/test-core.ts --workers 4`. The
+summary line says how many workers ran and why. Parallel runs also use a 15 s default per-test
+timeout instead of Bun's 5 s; a test that sets its own timeout keeps it. Override the default with
+`BASTRADE_TEST_TIMEOUT_MS`.
 
 ## What changed → what to run
 
 `test:quick` applies the first rows automatically and prints which files it chose and why. When it
-says "golden days: run `bun run test:sims`", do that before you hand over.
+says "golden days: run `bun run test:sims`" or "run `bun run test:web -- --e2e`", do that before you
+hand over. When in doubt, it runs more.
 
 | You changed | Run | Notes |
 |---|---|---|
-| Docs or comments only (`*.md`, `docs/`, `pine/`, comment/whitespace edits in code) | nothing | `test:quick` compares the parsed token streams, so it says "nothing to run". |
+| Comments or whitespace only, in code | nothing | `test:quick` proves it: the same AST, the same directive comments (`@ts-…`, `///`), and no parse error. Otherwise it runs. |
+| Docs, `*.pine`, fixtures, contracts, any other non-code file | `test:quick` | The mention scan runs every test that reads the file. Some tests read `docs/specs/…`, `README.md`, `script.pine` and fixtures. It says "nothing" only when nothing does. |
 | `web/**` only | `test:web` | Add `-- --e2e` if you changed routes, flows, the core client or a Playwright spec. |
 | A test file or a test helper only | `test:quick` | It selects the tests that import the helper. |
 | **A new test** | Run it **alone ×5**: `bun test ./tests/…/x.test.ts --rerun-each=5`. Then `test:core`. | It catches order and timing flakiness before it reaches everyone. |
-| `src/engine/**`, `src/store/**`, `src/observability/**`, `src/util/**`, `src/server/**` (dashboard API), `src/backtest/**`, `src/canary/**`, `scripts/**` | `test:core` | |
+| `src/engine/**`, `src/store/**` (no migration), `src/observability/**`, `src/util/**`, `src/backtest/**`, `src/canary/**`, `src/notify/**`, `scripts/**` | `test:core` | |
+| The core's API: `src/server/**` | `test:core` + `test:web -- --e2e` | The dashboard consumes it; `test:quick` adds the web lane. |
 | Order flow: `src/execution/**` (order manager, exits, square-off, reconciler, supervisor) | `test:core` + `test:sims` | |
 | Session, feeds, order updates, the scrip master: `src/broker/**` | `test:core` + `test:sims` | |
 | Process wiring and timing: `src/index.ts`, `src/bootstrap.ts`, `src/server/webhook.ts`, `lifecycle.ts`, `session.ts` | `test:core` + `test:sims` | |
 | The sim: `src/sim/**`, `scripts/sim-run.ts`, `scripts/angel-sim.ts`, `scripts/tv-emulate.ts` | `test:core` + `test:sims` | |
-| A DB migration (`src/store/schema.sql`, `db.ts` migrations) | `test:core` + `test:sims` | The real core boots on it in the sim. |
+| A DB migration (`src/store/schema.sql`, `src/store/db.ts`) | `test:core` + `test:sims` | The real core boots on it in the sim. |
+| **Anything else** in `src/`, e.g. `src/config.ts`, `src/dashboard/**` | `test:core` | The catch-all. `src/dashboard/app.js` is served from disk; `test:quick`'s mention scan finds its readers. |
 | `package.json`, `bun.lock`, `tsconfig.json`, any `bunfig.toml`, `tests/setup/**` | `test:core` (+ `test:web` for web deps) | `test:quick` runs the whole core suite for these. |
 | A production deploy | `test:release` | |
 
@@ -57,15 +79,16 @@ says "golden days: run `bun run test:sims`", do that before you hand over.
   lines) into the report. A new test also gets its ×5 solo run.
 - **The lead, before merging into `feat/v2`:** `bun run test:core` on the merged tree. Add `test:web`
   if the merge touches `web/`, and `test:sims` if anything in the merge is in a `test:sims` row.
-- **Before a production deploy, and nightly:** `bun run test:release`.
+- **Before a production deploy:** `bun run test:release`. **Nightly:** `bun run test:nightly`.
 
 ## How the core suite runs (`test:core`)
 
 1. **The typecheck** (`tsc --noEmit --incremental`, ~2 s warm, ~6 s cold) runs alongside step 2.
-2. **The parallel batch:** every core test file except the latency lane, in
-   `bun test --parallel=N` (N = `BASTRADE_TEST_WORKERS`, else min(8, cores / 2): the VM is shared,
-   and 12 workers measured no faster than 8). Each file runs in a fresh global (`--isolate`, Bun's
-   default with `--parallel`). The slowest files start first (`tests/timings.json`).
+2. **The parallel batch:** every core test file except the latency lane, in `bun test --parallel=N`.
+   N is load-aware (see "A shared VM with many agents"); 12 workers measured no faster than 8. Each
+   file runs in a fresh global (`--isolate`, Bun's default with `--parallel`; `--no-isolate`
+   measured only 2% faster). The slowest files start first (`tests/timings.json`). The default
+   per-test timeout is 15 s.
 3. **The latency lane**, serially, after the batch: the tests whose assertion is a wall-clock
    budget (`scripts/test-lib.ts` `LATENCY_LANE`). They are not measured against 8 busy workers.
 
@@ -86,9 +109,10 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
   from each other, but tests within one file share a global.
 - **Timing budgets:** a p50/p95 or µs-overhead ceiling goes in the latency lane (`LATENCY_LANE` in
   `scripts/test-lib.ts`). Use `diskTmpdir()` only if the fsync is part of the budget.
-- **Child processes:** a test that `Bun.spawn`s code must list it in `SPAWNED_ENTRIES` in
-  `scripts/test-lib.ts`, so `test:quick` selects it when that code changes.
-  `tests/unit/testInfra.test.ts` enforces this.
+- **Child processes:** a test whose import closure spawns repo code (directly, or through e.g.
+  `src/sim/coreProcess.ts`) must list what it spawns in `SPAWNED_ENTRIES` in `scripts/test-lib.ts`,
+  so `test:quick` selects it when that code changes. If it never calls the spawner, list it in
+  `SPAWN_NOT_CALLED` with the reason instead. `tests/unit/testInfra.test.ts` enforces this.
 - **Real sleeps:** wait for a condition, not for a fixed time. A fixed sleep slows every run, and
   under load it is either too short (a flake) or too long (wasted time).
 
@@ -97,18 +121,22 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
 1. **The changes:** `git diff --name-only <base>` plus untracked files. `<base>` is `HEAD` by default.
    With `--base feat/v2` it is the merge-base, so you get what this branch changed.
 2. **Each file is classified:**
-   - docs → nothing;
-   - a comment- or whitespace-only edit → nothing;
+   - a comment- or whitespace-only code edit → nothing. "Comment-only" must be PROVEN: the same AST
+     (node kinds, so an ASI change like `return (x)` → `return⏎(x)` counts), the same directive
+     comments (`@ts-…`, `///`, `@jsx`, lint pragmas), and no parse error on either side;
    - `web/` → the web lane;
    - a suite-global file → the whole core suite;
-   - core code → Bun's `--changed` import-graph selection;
-   - any other file (fixtures, contracts, `schema.sql`) → the tests that mention it, directly or
-     through a module they import.
+   - core code → Bun's `--changed` import-graph selection; `src/server/**` also adds the web lane;
+   - EVERY other file (docs, `*.pine`, fixtures, contracts, `schema.sql`, static assets) → the
+     **mention scan**: the tests that name the file in code, directly or through a module they
+     import. Comments don't count: the scan reads transpiled code. It says nothing only if nothing
+     mentions the file.
 3. **The mapping layer** adds what an import graph cannot see:
    - **Child processes.** The sim e2e runs `src/index.ts` as a child process, so a change anywhere
-     in the core's import closure selects it. The same goes for `live-canary`, the lock holder and
-     the clock preload.
-   - **Data files** that are read with `fs`.
+     in the core's import closure selects it. The same goes for `live-canary`, the MCX probe, the
+     crash hook, the lock holder and the clock preload.
+   - **Core files no test imports**, such as `src/dashboard/app.js`, which is served from disk, also
+     get the mention scan.
 4. **It runs** the core typecheck alongside the selected files in parallel. Selected latency-lane
    files run in the parallel batch here, which trades rigour for speed; `test:core` still runs them
    serially. Then it runs the web lane.
@@ -149,12 +177,16 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
 `docs/runbooks/practice-session.md`.
 
 - **`--clock skip` (the default): skip idle stretches.** The clock JUMPS over time in which nothing
-  can happen. It jumps only when both processes are provably idle, and only up to the earliest
-  pending timer of either process, so no timer fires early and none is skipped. "Provably idle"
-  means:
+  can happen. It jumps only when both processes report idle, and only up to the earliest pending
+  timer of either process, so no timer fires early and none is skipped. "Idle" means what the
+  instrumentation can see:
   - no request, response body, socket handshake, child process or file write is in flight;
   - every socket message has been received;
-  - both event loops have settled.
+  - no timer was armed or fired since the last idle report;
+  - both event loops have settled for two turns.
+
+  An async operation outside that list (an untracked native callback) is covered only by the
+  settle turns. It is not proven idle.
 
   While anything is in flight, time FLOWS. In skip mode it flows at ONE speed, the focus speed
   (10×), all day. The idle stretches are jumped anyway, so the warp speed only ever applied while
@@ -167,8 +199,9 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
   `positions_unreadable` at random times): in the old mode, a 150 ms stall at 100× was 15 s of sim
   time with no ticks. The report's `skip-idle clock` line counts the freezes. The P1 rules are
   unchanged. Details are in `src/sim/skipClock.ts`.
-- **`--clock warp`: the old mode.** Fast-forward only: 10× in the focus windows, 100× between them.
-  It has no lease, so it still flakes under load. A futures run failed that way on a busy VM.
+- **`--clock warp`: the old mode, and the REFERENCE.** Fast-forward only: 10× in the focus windows,
+  100× between them. `test:nightly` runs it so the skip clock keeps matching it. It has no lease, so
+  it still flakes under load. A futures run failed that way on a busy VM.
 - **`--days equity,futures`** runs both days concurrently, each in its own process tree with its own
   ports and temp dir. `test:sims` is exactly that.
 - **The in-suite sim e2e** (`tests/sim/simRun.e2e.test.ts`, part of `test:core`) runs a short day on

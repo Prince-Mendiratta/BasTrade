@@ -21,7 +21,7 @@
 // machine this loaded can miss).
 
 import { basename, dirname, extname, join } from "node:path";
-import { LATENCY_LANE, REPO_ROOT, allCoreTestFiles, bunTestCmd, defaultWorkers, secs } from "./test-lib.ts";
+import { LATENCY_LANE, REPO_ROOT, allCoreTestFiles, bunTestCmd, maxWorkers, secs } from "./test-lib.ts";
 
 const argv = process.argv.slice(2);
 const stress = argv.includes("--stress");
@@ -74,7 +74,8 @@ const loader = (async () => {
   const lane = new Set(LATENCY_LANE);
   const files = allCoreTestFiles().filter((f) => !lane.has(f));
   while (!done) {
-    const p = Bun.spawn(bunTestCmd(files, { parallel: defaultWorkers() }), { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
+    // the full worker count on purpose (not the load-aware default): this IS the load
+    const p = Bun.spawn(bunTestCmd(files, { parallel: maxWorkers() }), { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
     loadProc = p;
     children.add(p);
     const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -105,7 +106,7 @@ const lp = loadProc as ReturnType<typeof Bun.spawn> | null;
 lp?.kill("SIGTERM");
 await loader;
 
-console.log(`\n══ test:sims${stress ? " --stress" : ""} (${pairs} × equity+futures${stress ? ` + the core suite in parallel, ${defaultWorkers()} workers, back to back` : ""}) ══`);
+console.log(`\n══ test:sims${stress ? " --stress" : ""} (${pairs} × equity+futures${stress ? ` + the core suite in parallel, ${maxWorkers()} workers, back to back` : ""}) ══`);
 for (const r of results) {
   console.log(`  ${r.code === 0 ? "PASS" : "FAIL"}  pair ${r.k}: ${r.days.join(" · ")}`);
   for (const u of r.unexplained) if (!/: none$/.test(u)) console.log(`          unexplained P1s — ${u}`);

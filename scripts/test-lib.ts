@@ -2,8 +2,8 @@
 // are in docs/testing.md. Nothing here touches the network: it only spawns `bun test`, `tsc` and
 // npm in this checkout.
 
-import { readdirSync, statSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 
 export const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -21,6 +21,10 @@ export const LATENCY_LANE: readonly string[] = [
   "tests/integration/trace.overhead.test.ts", // tracing adds < 100 µs (median, paired)
   "tests/integration/recorder.overhead.test.ts", // the raw recorder adds < 10 µs / < 200 µs (median, paired)
 ];
+// Not in the lane: tests/e2e/alerting.e2e.test.ts (R4). It runs on the REAL disk (diskTmpdir: its
+// notifier must keep retrying for an fsync-bound webhook run), but its latency check is RELATIVE
+// (alerting on vs off, both in the same run), so contention hits both halves alike. It is 10 s of
+// mostly waiting, which the parallel batch absorbs and the serial lane would not.
 
 /**
  * Tests that run code as a CHILD PROCESS (Bun.spawn), which `bun test --changed` cannot see through
@@ -31,10 +35,33 @@ export const SPAWNED_ENTRIES: Readonly<Record<string, readonly string[]>> = {
   // the REAL core on the sim clock: src/index.ts + the clock preload
   "tests/sim/simRun.e2e.test.ts": ["src/index.ts", "src/sim/clockPreload.ts"],
   "tests/sim/clock.test.ts": ["src/sim/clockPreload.ts"],
+  // R4: the real core with a preload that crashes it on cue
+  "tests/e2e/crashHook.e2e.test.ts": ["src/index.ts"],
   "tests/integration/canary.dryRun.test.ts": ["scripts/live-canary.ts"],
   "tests/integration/inbox.capital.review.test.ts": ["tests/helpers/lockHolder.ts"],
+  // M2: the MCX margin probe and the live canary's MCX dry run
+  "tests/integration/mcxCli.test.ts": ["scripts/mcx-margin-probe.ts", "scripts/live-canary.ts"],
+  // the skip clock's core-side agent, in a child process (it patches that process's globals)
+  "tests/sim/skipAgent.test.ts": ["tests/fixtures/skipAgentChild.ts"],
   // `bun test --parallel` over generated probe files: the preloads are what it exercises
   "tests/unit/networkGuard.parallel.test.ts": ["tests/setup/networkGuard.ts", "tests/setup/testEnv.ts"],
+  // `bun test` lists every test file, to check allCoreTestFiles() against Bun's own discovery
+  "tests/unit/testInfra.test.ts": ["tests/setup/networkGuard.ts", "tests/setup/testEnv.ts"],
+};
+
+/**
+ * Modules that spawn ONLY system binaries, never repo code: importing them does not make a test a
+ * child-process test (tests/unit/testInfra.test.ts follows every test's import closure).
+ */
+export const SPAWNS_SYSTEM_ONLY: readonly string[] = [
+  "src/observability/clock.ts", // timedatectl / chronyc (the clock-health check)
+];
+
+/** Tests whose import closure holds a repo-code spawner they never call — and why. */
+export const SPAWN_NOT_CALLED: Readonly<Record<string, string>> = {
+  "tests/sim/world.test.ts": "constructs SimWorld (temp dir, scrip master, OWNER file) but never boots the core",
+  "tests/sim/worldScripMaster.test.ts": "constructs SimWorld to read its scrip master rows; never boots the core",
+  "tests/sim/cli.test.ts": "parses the sim-run / angel-sim arguments only",
 };
 
 /** Changes here can alter EVERY test (preloads, runner config, deps): run the whole core suite. */
@@ -50,17 +77,44 @@ export const CORE_GLOBAL_FILES: readonly RegExp[] = [
 /** The committed per-file durations that make --parallel start the slowest files first. */
 export const TIMINGS_FILE = "tests/timings.json";
 
+/** The most workers we ever start by default: half the cores, capped at 8 (12 measured no faster). */
+export function maxWorkers(): number {
+  return Math.max(2, Math.min(8, Math.floor(availableParallelism() / 2)));
+}
+
 /**
- * Parallel workers: BASTRADE_TEST_WORKERS, else half the cores capped at 8 (this VM is shared:
- * 8 of 16 cores measured as fast as 12 — the slowest file is the critical path past 8).
+ * Parallel workers: BASTRADE_TEST_WORKERS (or a script's --workers), else LOAD-AWARE:
+ * min(8, cores/2, max(2, cores − load average)). This VM is shared: with ~6 agents each running
+ * 8 workers plus sims the load average reached 28, and slow tests timed out. Each run now takes only
+ * the cores that are free (2 at the least).
  */
 export function defaultWorkers(): number {
   const env = Number(process.env.BASTRADE_TEST_WORKERS);
   if (Number.isInteger(env) && env > 0) return env;
-  return Math.max(2, Math.min(8, Math.floor(availableParallelism() / 2)));
+  const free = Math.floor(availableParallelism() - (loadavg()[0] ?? 0));
+  return Math.max(2, Math.min(maxWorkers(), free));
 }
 
-/** Every core test file, repo-relative, sorted. */
+/** "N workers" plus why, for the summaries. */
+export function workersNote(n: number): string {
+  const why = process.env.BASTRADE_TEST_WORKERS ? "BASTRADE_TEST_WORKERS" : `load ${(loadavg()[0] ?? 0).toFixed(1)} on ${availableParallelism()} cores`;
+  return `${n} workers, ${why}`;
+}
+
+/**
+ * The default per-test (and hook) timeout in a parallel run: 15 s instead of Bun's 5 s
+ * (BASTRADE_TEST_TIMEOUT_MS overrides). A loaded VM stretches the slow file-DB and sim tests;
+ * a test that sets its own timeout keeps it. A hung test now fails after 15 s, not 5.
+ */
+export function parallelTimeoutMs(): number {
+  const env = Number(process.env.BASTRADE_TEST_TIMEOUT_MS);
+  return Number.isInteger(env) && env > 0 ? env : 15_000;
+}
+
+/** Bun's test-file name patterns: *.test.*, *_test.*, *.spec.*, *_spec.* (js/jsx/ts/tsx). */
+export const TEST_FILE = /(\.|_)(test|spec)\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/;
+
+/** Every core test file, repo-relative, sorted (tests/unit/testInfra.test.ts checks it against Bun's own list). */
 export function allCoreTestFiles(): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
@@ -68,11 +122,25 @@ export function allCoreTestFiles(): string[] {
       const p = join(dir, name);
       if (statSync(p).isDirectory()) {
         if (name !== "fixtures" && name !== "node_modules") walk(p);
-      } else if (name.endsWith(".test.ts")) out.push(relative(REPO_ROOT, p));
+      } else if (TEST_FILE.test(name)) out.push(relative(REPO_ROOT, p));
     }
   };
   walk(join(REPO_ROOT, "tests"));
   return out.sort();
+}
+
+/** The test files `bun test` itself discovers from the repo root (listed via a no-match filter + junit). */
+export async function bunDiscoveredTestFiles(): Promise<string[]> {
+  const dir = mkdtempSync(join(tmpdir(), "bastrade-list-"));
+  const out = join(dir, "list.xml");
+  try {
+    await run([process.execPath, "test", `--parallel=${defaultWorkers()}`, "-t", "^\\b\\B$", "--reporter=junit", `--reporter-outfile=${out}`], { quiet: true });
+    if (!existsSync(out)) return [];
+    const xml = readFileSync(out, "utf8");
+    return [...new Set([...xml.matchAll(/<testsuite name="([^"]+)" file="([^"]+)"/g)].map((m) => m[2]!).filter((f) => TEST_FILE.test(f)))].sort();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export interface RunResult {
@@ -115,17 +183,22 @@ export function coreTypecheckCmd(): string[] {
 /** `bun test` over explicit files (./-prefixed so each is an exact path, not a substring filter). */
 export function bunTestCmd(files: readonly string[], opts: { parallel?: number; timings?: boolean; extra?: string[] } = {}): string[] {
   const cmd = [process.execPath, "test"];
-  if (opts.parallel && opts.parallel > 1) cmd.push(`--parallel=${opts.parallel}`);
+  if (opts.parallel && opts.parallel > 1) cmd.push(`--parallel=${opts.parallel}`, `--timeout=${parallelTimeoutMs()}`);
   if (opts.timings !== false) cmd.push(`--timings=${TIMINGS_FILE}`);
   cmd.push(...(opts.extra ?? []));
   cmd.push(...files.map((f) => (f.startsWith("./") || f.startsWith("/") ? f : `./${f}`)));
   return cmd;
 }
 
-/** "Ran N tests across M files" / pass / fail counts from bun test output. */
-export function summarize(output: string): { pass: number; fail: number; files: number } {
+/** "Ran N tests across M files" / pass / fail / skip / todo counts from bun test output. */
+export function summarize(output: string): { pass: number; fail: number; skip: number; todo: number; files: number } {
   const num = (re: RegExp): number => Number(re.exec(output)?.[1] ?? 0);
-  return { pass: num(/^\s*(\d+) pass/m), fail: num(/^\s*(\d+) fail/m), files: num(/across (\d+) files?/) };
+  return { pass: num(/^\s*(\d+) pass/m), fail: num(/^\s*(\d+) fail/m), skip: num(/^\s*(\d+) skip/m), todo: num(/^\s*(\d+) todo/m), files: num(/across (\d+) files?/) };
+}
+
+/** "N files, P pass, F fail[, S skip][, T todo]". */
+export function countsText(s: ReturnType<typeof summarize>): string {
+  return `${s.files} files, ${s.pass} pass, ${s.fail} fail${s.skip ? `, ${s.skip} skip` : ""}${s.todo ? `, ${s.todo} todo` : ""}`;
 }
 
 export const secs = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;

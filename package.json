@@ -18,6 +18,7 @@
     "test:sims": "bun scripts/test-sims.ts",
     "test:sims:stress": "bun scripts/test-sims.ts --stress",
     "test:release": "bun scripts/test-release.ts",
+    "test:nightly": "bun scripts/test-release.ts --nightly",
     "test:timings": "bun scripts/test-timings.ts"
   },
   "dependencies": {

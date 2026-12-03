@@ -178,6 +178,8 @@ export class SimClock {
   private readonly live = new Map<SimTimer, { due: () => number; arm: () => void }>();
   /** Called just before any sim timer's callback runs (skip mode: activity accounting). */
   onFire: (() => void) | null = null;
+  /** Called when a timer is armed (skip mode: a fresh timer is activity, so no jump can pass it unseen). */
+  onArm: (() => void) | null = null;
 
   constructor(spec: ClockSpec, real?: RealTime, skip?: SkipSource) {
     this.spec = parseClockSpec(JSON.stringify(spec));
@@ -286,6 +288,7 @@ export class SimClock {
     };
     this.live.set(handle, { due, arm });
     arm();
+    this.onArm?.();
   }
 
   /** Sim ms of the earliest pending timer (Infinity if none). */
