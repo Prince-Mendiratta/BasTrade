@@ -11,10 +11,16 @@
 //     READ from the row and never computed. tick_size is paise. strike is "0.000000" (not read).
 //
 // Validation (fail closed): every FUTCOM row of an in-scope commodity must match the spec table —
-// lotsize = lotsizeExpected, tick_size = tickPaise, freeze_qty = freezeQtyExpected — and be well formed
-// (numeric token, valid expiry, symbol consistent with name + expiry, unique token and expiry). ONE bad
-// row poisons that commodity: `contracts(u)` throws McxError("master_invalid") and none of its contracts
-// are indexed, so a partly-understood list is never traded. Other commodities are unaffected.
+// lotsize = lotsizeExpected, tick_size = tickPaise — and be well formed (numeric token, valid expiry,
+// symbol consistent with name + expiry; tokens unique across ALL held MCX futures, expiries unique per
+// commodity). ONE bad row poisons that commodity: `contracts(u)` throws McxError("master_invalid") and
+// none of its contracts are indexed, so a partly-understood list is never traded. Other commodities are
+// unaffected (except both sides of a token shared across commodities, which are both poisoned).
+//
+// freeze_qty is the exception: a value that differs from the spec's maximum order size (e.g. Angel
+// switching to an NFO-style "limit + 1") only caps order size, so it is a WARNING, never a poison: the
+// contract carries min(master, spec), or the spec's value when the master's is missing or malformed.
+//
 // FUTCOM rows of commodities outside the spec table are ignored (listed in `ignoredUnderlyings`).
 
 import { McxError } from "./errors.ts";
@@ -44,15 +50,16 @@ export interface McxMasterRow {
   freeze_qty?: string;
 }
 
-/** The exchange label MCX contracts carry (M1 widens `InstrumentExchange` with "MCX"; merge onto it). */
+/** The exchange label MCX contracts carry (= M1's widened `InstrumentExchange` "MCX"). */
 export type McxExchange = "MCX";
 
 /** The only MCX instrument type held. */
 export const MCX_HELD_INSTRUMENT_TYPE = "FUTCOM";
 
 /**
- * One MCX futures contract, with the spec-table facts the master lacks. Field names match the broker's
- * `Contract` (src/broker/instruments.ts) so M3b can widen that type and pass these through.
+ * One MCX futures contract, with the spec-table facts the master lacks. Field names AND MEANINGS match
+ * the broker's `Contract` / M1's `ContractSnapshot` (`qtyUnit`, `pointValue` per unit of quantity), so
+ * M3b can pass these through `snapshotOf` unchanged.
  */
 export interface McxFutureContract {
   readonly exchange: McxExchange;
@@ -69,13 +76,16 @@ export interface McxFutureContract {
   readonly lotSize: number;
   /** Rupees. */
   readonly tickSize: number;
-  /** Angel's freeze_qty in lotsize units (validated = MCX's maximum order size). */
+  /** Max units of quantity per order: min(Angel's freeze_qty, MCX's maximum order size), lotsize units. */
   readonly freezeQty: number;
   readonly qtyUnit: McxQtyUnit;
-  /** ₹ per 1.0 price move per lot. */
+  /**
+   * ₹ per 1.0 price move per ONE UNIT of order quantity (= spec.pointValuePerQtyUnit; GOLDM 0.1, ZINC
+   * 1000) — M1's `ContractSnapshot.pointValue`. P&L = Δprice × qty × pointValue.
+   */
   readonly pointValue: number;
-  /** ₹ per 1.0 price move per unit of order quantity (the snapshot multiplier). */
-  readonly pointValuePerQtyUnit: number;
+  /** ₹ per 1.0 price move per LOT (= spec.pointValuePerLot; GOLDM 10, ZINC 5000). Display only. */
+  readonly pointValuePerLot: number;
   readonly settlement: McxSettlement;
 }
 
@@ -91,12 +101,15 @@ export interface McxMaster {
    * The validated contracts of `underlying` (bare "CRUDEOIL" or key "MCX:CRUDEOIL"), sorted by expiry
    * ascending. Frozen. THROWS McxError: "unknown_commodity" (not in the spec table), "bad_input"
    * (another exchange's key), "master_invalid" (a row failed validation), "no_contracts" (no rows).
+   * Includes contracts past the spec's reviewedThroughExpiry; the resolver refuses those.
    */
   contracts(underlying: string): readonly McxFutureContract[];
   /** A validated contract by its MCX token; undefined if unknown, out of scope or poisoned. */
   byToken(token: string): McxFutureContract | undefined;
-  /** Validation failures, one per bad row (empty for a healthy master). */
+  /** Validation failures, one per bad row (empty for a healthy master). Each poisons its commodity. */
   readonly problems: readonly McxMasterProblem[];
+  /** Non-fatal findings (freeze_qty differing from the spec), one per row. */
+  readonly warnings: readonly McxMasterProblem[];
   /** In-scope commodities with at least one contract and no problems, in spec-table order. */
   readonly heldUnderlyings: readonly McxUnderlying[];
   /** Names of MCX FUTCOM rows outside the spec table (agri, GOLDTEN, …), sorted. */
@@ -138,8 +151,10 @@ function tickPaiseOf(raw: string): number | undefined {
   return Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
-/** Validate one in-scope FUTCOM row; a reason string when it fails. */
-function validate(row: McxMasterRow, u: McxUnderlying): { contract: McxFutureContract } | { reason: string } {
+type Checked = { contract: McxFutureContract; warning?: string } | { reason: string };
+
+/** Validate one in-scope FUTCOM row. */
+function validate(row: McxMasterRow, u: McxUnderlying): Checked {
   const spec = mcxSpec(u);
   if (!/^\d+$/.test(row.token)) return { reason: `token "${row.token}" is not numeric` };
   const expiry = parseExpiry(row.expiry);
@@ -161,38 +176,46 @@ function validate(row: McxMasterRow, u: McxUnderlying): { contract: McxFutureCon
   if (tick !== spec.tickPaise) {
     return { reason: `tick_size "${row.tick_size}" ≠ expected ${spec.tickPaise} paise` };
   }
-  const freeze = positiveInt(row.freeze_qty);
-  if (freeze !== spec.freezeQtyExpected) {
-    return {
-      reason: `freeze_qty "${row.freeze_qty ?? ""}" ≠ expected ${spec.freezeQtyExpected} (MCX's maximum order size, no +1)`,
-    };
-  }
-  return {
-    contract: Object.freeze({
-      exchange: "MCX",
-      kind: "FUT",
-      instrumentType: MCX_HELD_INSTRUMENT_TYPE,
-      key: mcxKey(u),
-      underlying: u,
-      tradingsymbol: row.symbol,
-      symboltoken: row.token,
-      expiry,
-      lotSize: lot,
-      tickSize: tick / 100,
-      freezeQty: freeze,
-      qtyUnit: spec.qtyUnit,
-      pointValue: spec.pointValue,
-      pointValuePerQtyUnit: spec.pointValuePerQtyUnit,
-      settlement: spec.settlement,
-    }),
-  };
+  const masterFreeze = positiveInt(row.freeze_qty);
+  const freeze = masterFreeze === undefined ? spec.freezeQtyExpected : Math.min(masterFreeze, spec.freezeQtyExpected);
+  const warning =
+    masterFreeze === spec.freezeQtyExpected
+      ? undefined
+      : `freeze_qty "${row.freeze_qty ?? ""}" ≠ MCX's maximum order size ${spec.freezeQtyExpected} (no +1); using ${freeze}`;
+  const contract: McxFutureContract = Object.freeze({
+    exchange: "MCX",
+    kind: "FUT",
+    instrumentType: MCX_HELD_INSTRUMENT_TYPE,
+    key: mcxKey(u),
+    underlying: u,
+    tradingsymbol: row.symbol,
+    symboltoken: row.token,
+    expiry,
+    lotSize: lot,
+    tickSize: tick / 100,
+    freezeQty: freeze,
+    qtyUnit: spec.qtyUnit,
+    pointValue: spec.pointValuePerQtyUnit,
+    pointValuePerLot: spec.pointValuePerLot,
+    settlement: spec.settlement,
+  });
+  return warning === undefined ? { contract } : { contract, warning };
 }
+
+const problemOf = (underlying: McxUnderlying, token: string, symbol: string, reason: string): McxMasterProblem =>
+  Object.freeze({ underlying, token, symbol, reason });
 
 /** Index the MCX futures of an in-memory scrip master. Never throws on row content. */
 export function parseMcxMaster(rows: readonly McxMasterRow[]): McxMaster {
   const lists = new Map<McxUnderlying, McxFutureContract[]>();
   const problemsBy = new Map<McxUnderlying, McxMasterProblem[]>();
+  const warnings: McxMasterProblem[] = [];
   const ignored = new Set<string>();
+  const addProblem = (p: McxMasterProblem): void => {
+    const list = problemsBy.get(p.underlying) ?? [];
+    list.push(p);
+    problemsBy.set(p.underlying, list);
+  };
 
   for (const row of rows) {
     if (row.exch_seg !== "MCX") continue; // NCO and every other segment: out, before anything else
@@ -204,38 +227,32 @@ export function parseMcxMaster(rows: readonly McxMasterRow[]): McxMaster {
     }
     const r = validate(row, name);
     if ("reason" in r) {
-      const list = problemsBy.get(name) ?? [];
-      list.push(Object.freeze({ underlying: name, token: row.token, symbol: row.symbol, reason: r.reason }));
-      problemsBy.set(name, list);
+      addProblem(problemOf(name, row.token, row.symbol, r.reason));
       continue;
     }
+    if (r.warning !== undefined) warnings.push(problemOf(name, row.token, row.symbol, r.warning));
     const list = lists.get(name) ?? [];
     list.push(r.contract);
     lists.set(name, list);
   }
 
-  // Uniqueness within a commodity: a repeated token or expiry makes the list ambiguous.
+  // Uniqueness: an expiry repeated within a commodity, or a token repeated anywhere among the held MCX
+  // futures, makes the lookup ambiguous. Every commodity involved is poisoned.
+  const tokenOwners = new Map<string, McxFutureContract[]>();
   for (const [u, list] of lists) {
-    const tokens = new Set<string>();
     const expiries = new Set<string>();
     for (const c of list) {
-      const dupToken = tokens.has(c.symboltoken);
-      const dupExpiry = expiries.has(c.expiry);
-      if (dupToken || dupExpiry) {
-        const p = problemsBy.get(u) ?? [];
-        p.push(
-          Object.freeze({
-            underlying: u,
-            token: c.symboltoken,
-            symbol: c.tradingsymbol,
-            reason: dupToken ? `token ${c.symboltoken} appears twice` : `two contracts expire on ${c.expiry}`,
-          }),
-        );
-        problemsBy.set(u, p);
-      }
-      tokens.add(c.symboltoken);
+      if (expiries.has(c.expiry)) addProblem(problemOf(u, c.symboltoken, c.tradingsymbol, `two contracts expire on ${c.expiry}`));
       expiries.add(c.expiry);
+      const owners = tokenOwners.get(c.symboltoken) ?? [];
+      owners.push(c);
+      tokenOwners.set(c.symboltoken, owners);
     }
+  }
+  for (const [token, owners] of tokenOwners) {
+    if (owners.length < 2) continue;
+    const names = owners.map((c) => c.tradingsymbol).join(", ");
+    for (const c of owners) addProblem(problemOf(c.underlying, token, c.tradingsymbol, `token ${token} appears ${owners.length} times (${names})`));
   }
 
   const validLists = new Map<McxUnderlying, readonly McxFutureContract[]>();
@@ -247,8 +264,10 @@ export function parseMcxMaster(rows: readonly McxMasterRow[]): McxMaster {
     for (const c of sorted) tokenIndex.set(c.symboltoken, c);
   }
 
-  const problems = Object.freeze([...problemsBy.values()].flat());
-  const heldUnderlyings = Object.freeze(MCX_UNDERLYINGS.filter((u) => validLists.has(u)));
+  const frozenProblemsBy = new Map<McxUnderlying, readonly McxMasterProblem[]>(
+    [...problemsBy].map(([u, list]) => [u, Object.freeze([...list])]),
+  );
+  const problems = Object.freeze(MCX_UNDERLYINGS.flatMap((u) => frozenProblemsBy.get(u) ?? []));
 
   return {
     contracts(underlying: string): readonly McxFutureContract[] {
@@ -263,7 +282,7 @@ export function parseMcxMaster(rows: readonly McxMasterRow[]): McxMaster {
         u = u.slice(colon + 1);
       }
       const spec = mcxSpec(u); // unknown_commodity
-      const bad = problemsBy.get(spec.underlying);
+      const bad = frozenProblemsBy.get(spec.underlying);
       if (bad !== undefined) {
         throw new McxError(
           "master_invalid",
@@ -284,7 +303,8 @@ export function parseMcxMaster(rows: readonly McxMasterRow[]): McxMaster {
       return tokenIndex.get(token);
     },
     problems,
-    heldUnderlyings,
+    warnings: Object.freeze(warnings),
+    heldUnderlyings: Object.freeze(MCX_UNDERLYINGS.filter((u) => validLists.has(u))),
     ignoredUnderlyings: Object.freeze([...ignored].sort()),
   };
 }
