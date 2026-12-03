@@ -15,6 +15,13 @@ import type { Action, CloseTarget, ExitSpec, OpenPosition, PositionSide, Signal,
 /** The broker stop of a v3 symbol, in points from the entry fill, unless the symbol sets slPoints. */
 export const DEFAULT_V3_STOP_POINTS = 30;
 
+/**
+ * Review MED-2 — an EQUITY v3 stop wider than this % of the price is refused (invalid_exit_config;
+ * the dashboard refuses it at save time when it knows the LTP): 30 points on a ₹25 stock would be a
+ * stop at or below zero, placed and flattened at once.
+ */
+export const MAX_V3_EQ_STOP_PCT = 10;
+
 const SIGNAL_MODES: readonly SignalMode[] = ["v2_entry_only", "v3_long_short_exit"];
 
 /** Is `mode` a value the engine knows (absent = v2)? Anything else is refused, never guessed. */

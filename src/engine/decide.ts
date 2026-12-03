@@ -35,7 +35,10 @@
 // Trading rules v3 (symbolConfig.signalMode "v3_long_short_exit"; absent = v2, unchanged) — see
 // src/engine/signals.ts and docs/specs/trading-decisions-v3-signals.md:
 //   2  bad_action → BUY, SELL and EXIT are valid wire actions
-//   2b delayed_data_alert → signal.exchange ends _DLY (every symbol, v2 too: a 15-min-late chart)
+//   4x delayed_data_alert → an ENTRY whose signal.exchange ends _DLY (every symbol, v2 too: a
+//      15-min-late chart); a _DLY EXIT, or a _DLY reversal's close half, still closes
+//   4y bar_time_invalid → a v3 entry whose {{time}} cannot be read
+//  12v invalid_exit_config → a v3 EQUITY points stop wider than 10% of the LTP
 //   4  symbol_not_allowed → also an unknown signalMode; v2 + EXIT → exit_not_enabled
 //   4v v3 + (EXIT, or an alert OPPOSITE to the open position) → the CLOSE path (closeGate), which
 //      skips every entry gate: EXIT → { EXIT }, opposite → { REVERSE } (the new side is decided
@@ -43,7 +46,7 @@
 //   4d v3 exits: a points stop (slPoints, default 30) and no target unless targetMode "fixed"
 
 import type { DecideFn, ExitSpec } from "./types.ts";
-import { closeGate, isDelayedExchange, isSignalAction, isV3, knownSignalMode, positionFor, sideOfAction, v3ExitSpec } from "./signals.ts";
+import { barTimeMs, closeGate, isDelayedExchange, isSignalAction, isV3, knownSignalMode, MAX_V3_EQ_STOP_PCT, positionFor, sideOfAction, v3ExitSpec } from "./signals.ts";
 import {
   bandReferenceLtp,
   basisWithinBound,
@@ -100,11 +103,6 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "bad_action" };
   }
 
-  // 2b. v3 — a DELAYED chart ({{exchange}} "NSE_DLY", …) fires 15 minutes late: refused outright.
-  if (isDelayedExchange(signal.exchange)) {
-    return { type: "SKIP", reason: "delayed_data_alert" };
-  }
-
   // 3. Idempotency — handled statefully in the webhook (Task 1.3), not in the pure engine.
 
   // 4. Symbol gate — must be on the approved list (an unknown signalMode is refused, never guessed).
@@ -135,9 +133,21 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   const action = signal.action;
   const isShort = action === "SELL";
 
+  // 4x. v3 — a DELAYED chart ({{exchange}} "NSE_DLY", …) fires 15 minutes late: no ENTRY from it, on
+  //     any symbol (a delayed EXIT, or a delayed reversal's close half, still closes — above).
+  if (isDelayedExchange(signal.exchange)) {
+    return { type: "SKIP", reason: "delayed_data_alert" };
+  }
+
   //    …and an entry needs the symbol enabled.
   if (!symbolConfig.enabled) {
     return { type: "SKIP", reason: "symbol_not_allowed" };
+  }
+
+  // 4y. v3 (review L6) — an entry whose `{{time}}` cannot be read could never be closed by an EXIT
+  //     (the bar order would be unprovable): refused up front.
+  if (isV3(symbolConfig) && !Number.isFinite(barTimeMs(signal.barTime))) {
+    return { type: "SKIP", reason: "bar_time_invalid" };
   }
 
   const isFut = symbolConfig.kind === "FUT";
@@ -313,6 +323,12 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
         exit,
       },
     };
+  }
+
+  // 12v. v3 (review MED-2) — an EQUITY points stop wider than MAX_V3_EQ_STOP_PCT (10%) of the price
+  //      (e.g. 30 points on a ₹25 stock: at or below zero) is refused, never placed and flattened.
+  if (isV3(symbolConfig) && exit.mode === "points" && !(exit.sl <= (market.ltp * MAX_V3_EQ_STOP_PCT) / 100)) {
+    return { type: "SKIP", reason: "invalid_exit_config" };
   }
 
   // 13. Capital fit — qty × LTP must fit the remaining (un-deployed) capital. Same rule for a
