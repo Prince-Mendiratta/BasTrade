@@ -54,6 +54,9 @@ if `current` ever loses `node_modules`, its runtime, its build or a shared link.
 **The windows are config, not code** (`scripts/ops/lib/schedule.ts`), because MCX trades until
 23:30 / 23:55 IST (`docs/research/2026-12-03-mcx/03-mcx-code-impact.md` §3.6):
 
+- **A broken schedule never blocks you.** If the file or `OPS_QUIET_WINDOWS` is invalid, deploy and
+  rollback warn and fall back to the NSE default (08:40–15:40). An `--emergency` rollback therefore
+  always works. `schedule.ts` reports the error itself.
 - **The file:** `deploy/ops-schedule.json` in the release. It holds `quietWindows` (each with
   `days`: `nse-trading` | `weekdays` | `daily`, and `from`–`to` in IST, `24:00` allowed),
   and `specialSessions` (block, lead, trail).
@@ -138,6 +141,18 @@ What happens (each line is a `deploy.log` event):
 
 Exit codes: 0 deployed · 1 failed · 2 usage · 3 refused · 4 rolled back.
 
+**An interrupted deploy.** A Ctrl-C, an SSH drop, a `kill -9` or an OOM kill between the switch and
+the end of the health gate would leave `current` on an UNVERIFIED release. To prevent that:
+- just before the switch, the deploy writes `logs/inflight.json` (the release, the previous one, its
+  pid);
+- it removes the file once the outcome is settled;
+- the next `deploy.ts` or `rollback.ts` finds a left-behind file (whose pid is dead) and **finishes
+  the job first**: it re-runs the health gate and stability window on `current`, keeps it if healthy,
+  otherwise marks it FAILED and rolls back to the previous release (P1 `deploy_failed` /
+  `rollback_failed`).
+- To do only that: `deploy.ts --recover`. Recovery is not subject to the quiet windows: it is
+  finishing a switch that already happened.
+
 **The restart window.** During `systemctl restart bastrade` the core drains (≤ 20 s,
 `SHUTDOWN_DRAIN_MS`). The listener keeps accepting alerts into the inbox while it drains, and the new
 core listens first (~300 ms after start). An alert that hits the ~1–3 s gap gets a 502 from Caddy.
@@ -189,6 +204,13 @@ $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-
   `shared/backups/prerestore/<stamp>/core.db`. Then the restored file replaces it, after its `-wal`
   and `-shm` are removed (a stale WAL replayed onto the restored file would corrupt it). The
   supervisor reconciles against the broker at boot. The auth DB is not touched.
+- **Which snapshot:**
+  - by default, the one taken before the CURRENT release went live;
+  - **right after an automatic rollback**, the one taken before the FAILED release went live, i.e.
+    the DB just before that deploy touched it. A plain `predeploy/<current>` would be older still;
+  - `--restore-from <release>` picks any release's snapshot (it implies `--restore-db`).
+
+  The confirmation names the snapshot and why. The restored DB file is mode 600.
 - **If `--restore-db` fails after the services were stopped** (for example the snapshot cannot be
   copied), the services are restarted on the release that was running, with the DB **not** restored,
   and P1 `rollback_failed` says so. Production is never left stopped silently.
@@ -209,8 +231,11 @@ $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-
 ## 7. The maintenance flag (agreed with R4)
 
 While `/home/prince/bastrade/shared/MAINTENANCE` exists, R4's watchdog (`scripts/health-watchdog.ts`)
-does nothing: it does not restart the core and does not page. `BASTRADE_MAINTENANCE_FILE` overrides
-the path, on both sides.
+does nothing: it does not restart the core and does not page.
+
+The path has **one source**. To move it, set `BASTRADE_MAINTENANCE_FILE` in `shared/.env`, the file
+R4's watchdog loads. The ops tools read it from there only, and ignore `ops.env` and the shell, so the
+flag can never split in two.
 
 - `deploy.ts` and `rollback.ts` create the flag just before they stop or restart a service. Its
   `key=value` lines are `reason=`, `pid=`, `started=` (ISO), `host=`, `user=` and `token=`.
@@ -234,6 +259,11 @@ the path, on both sides.
   Never leave it behind: while it exists, a crashed core is not restarted.
 - R4's watchdog also never restarts a unit that is `inactive` (stopped on purpose); a `failed` one is
   left to `OnFailure`.
+
+**No start limit, by design.** The units keep today's `Restart=always` with no start limit. A start
+limit would leave a crash-looping core STOPPED, which is worse for us than one that keeps retrying.
+So systemd's `OnFailure` does not fire for a crash loop: the unit never reaches `failed`. R4 pages
+crash loops instead: `process_crash`, the deduped `core_started` and the watchdog's not-ready page.
 
 ## 8. Notes carried from the R2 review
 

@@ -5,6 +5,8 @@
 # unit, ONLY the paths change: WorkingDirectory, EnvironmentFile and the node binary (the release's
 # own pinned runtime/node, with which web/node_modules and better-sqlite3 were installed). No hardening
 # (Prince, 3 Dec 2026). R4's alerting drop-in (bastrade-web.service.d/r4-alerting.conf) adds OnFailure.
+# Restart=always with no start limit, by design (see bastrade.service): OnFailure does not fire for a
+# crash loop.
 
 [Unit]
 Description=BasTrade control-plane dashboard (TanStack Start / Node)

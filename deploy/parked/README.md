@@ -20,3 +20,14 @@ for now. Everything in this folder is PARKED:
 
 The code they use stays in `scripts/ops/` and is marked PARKED at the top of each file. Its tests
 still run in `bun test`, so it does not rot while parked.
+
+## Fix before reviving (review-r5)
+
+| Item | What to fix |
+|---|---|
+| Caddy body cap | `max_size 16KB` is 16 000 bytes in Caddy; the core caps at 16 KiB (16 384). Align them (e.g. `16KiB`) so Caddy is never the stricter, surprising limit. |
+| Azure lifecycle vs "keep the newest" | The local prune never deletes the newest copy of a tier, but Azure's lifecycle rule does (age only). If backups stop, Azure ends up empty after 183 days. Add a staleness alert, or a rule that keeps the last N. |
+| SAS permissions | Use **`rcl`**, not `rcwl`. `c` (create) is enough for `If-None-Match: *` uploads of new blobs, and `w` would allow overwriting existing backups. |
+| On-change backup backoff | A failing on-change backup retries every 2 min and pages each time. Add a backoff (exponential, capped) and dedupe the P1. |
+| Restore-drill row counts | "Backup has more rows than live" is a false failure after a legitimate delete or prune (trace retention, inbox cleanup). Compare only append-only / money tables, or allow the known pruned ones. |
+| `--key-stdin` | It puts Prince's PRIVATE key into the VM's process memory (and possibly swap). Prefer the full drill on Prince's own machine against a downloaded copy, and document the trade-off. |

@@ -101,26 +101,59 @@ head -40 $R/releases/$REL/RELEASE.json   # sha, runtimes (bun, node + ABI), lock
 
 - **Rollback:**
   ```bash
-  chmod -R u+w $R/releases/$REL && rm -rf $R/releases/$REL
+  chmod -R u+w "$R/releases/${REL:?}" && rm -rf "$R/releases/${REL:?}"     # ${REL:?} never lets an empty REL widen the rm
   git -C $OLD worktree remove $R/src
   ```
 
-## Step 3 — Copy today's state and config aside (no impact; the rollback point)
+## Step 3 — Copy today's state aside and PREPARE the env files (no impact; the rollback point)
 
-The DB copies are read-only snapshots (`VACUUM INTO`); they never lock the writer. The unit files are
+Everything here happens while production runs, which keeps the downtime (steps 4–7) short. The DB
+copies are read-only snapshots (`VACUUM INTO`); they never lock the writer. The unit files are
 world-readable, so they are copied without sudo.
 
 ```bash
+ls -la $OLD/data $(dirname $AUTHDB)                # inventory: what is there before anything moves
+du -sh $OLD/data/recordings 2>/dev/null            # how much the recorder holds (moved in step 5)
 $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $OLD/data/bastrade.db $PRE/core.db
 $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $AUTHDB               $PRE/auth.db
 cp -p /etc/systemd/system/bastrade.service /etc/systemd/system/bastrade-web.service $PRE/etc/
 cp -p /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf $PRE/etc/
-du -sh $OLD/data/recordings 2>/dev/null       # how much the recorder holds (moved in step 5)
+
+# PREPARE the env files now (mode 600), so step 5 only has to move data:
+install -m 600 $OLD/.env $R/shared/.env
+install -m 600 $WEB/.env $R/shared/web.env
 ```
 
 Each snapshot prints `integrity_check ok` and its row counts. Note the counts.
 
-- **Rollback:** nothing to undo (copies only). `/home/prince/bastrade-backups/` is not touched.
+**Edit `$R/shared/.env`** so every path is absolute and points into `shared/`. Add or replace these
+lines:
+
+```
+DB_PATH=/home/prince/bastrade/shared/data/bastrade.db
+ANGEL_INSTRUMENT_MASTER_CACHE_PATH=/home/prince/bastrade/shared/data/scripmaster.json
+RECORDER_DIR=/home/prince/bastrade/shared/data/recordings
+```
+
+**Edit `$R/shared/web.env`:**
+- `AUTH_DB_PATH=/home/prince/bastrade/shared/web-data/auth.db` — today it points at the OLD
+  tanstack worktree;
+- `BETTER_AUTH_URL=https://bastrade.princem.si` (unchanged);
+- `PORT=3000`;
+- `HOST=127.0.0.1`.
+
+Then check both files. **Never print the secrets: count, don't cat.**
+
+```bash
+grep -n /home/prince/BasTrade $R/shared/*.env && echo "FIX THE PATHS ABOVE" || echo "no old paths left"
+grep -c '^TELEGRAM_' $R/shared/.env              # 2 if R4 alerting is on (bot token + chat id), else 0
+grep -c '^HEALTHCHECKS' $R/shared/.env
+grep -E '^(PORT|BIND_HOST|RECORDER_ENABLED)=' $R/shared/.env  # 8080, 127.0.0.1, 1 — values that are not secret
+grep -c '^NSE_HOLIDAYS=' $R/shared/.env          # 1
+```
+
+- **Rollback:** `rm -f $R/shared/.env $R/shared/web.env` (the copies). The rest is copies only.
+  `/home/prince/bastrade-backups/` is not touched.
 
 ## Step 4 — Raise the maintenance flag, then stop the services (DOWNTIME STARTS)
 
@@ -140,17 +173,16 @@ systemctl is-active bastrade bastrade-web   # → inactive inactive
 ## Step 5 — Move the state into `shared/`
 
 The core is stopped, so the DB is quiet. The copy is still made with `VACUUM INTO`: one
-self-contained file, never a half-copied WAL.
+self-contained file, never a half-copied WAL. The env files were prepared in step 3.
 
 ```bash
-# env files (mode 600). Copies — the originals stay where they are.
-install -m 600 $OLD/.env $R/shared/.env
-install -m 600 $WEB/.env $R/shared/web.env
+# the env files must not have changed since step 3 (only the path lines you edited may differ)
+diff $OLD/.env $R/shared/.env; diff $WEB/.env $R/shared/web.env
 
-# the core DB and the auth DB (snapshots of the now-quiet files)
+# the core DB and the auth DB (snapshots of the now-quiet files), owner-only
 $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $OLD/data/bastrade.db $R/shared/data/bastrade.db
 $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $AUTHDB               $R/shared/web-data/auth.db
-chmod 644 $R/shared/data/bastrade.db
+chmod 600 $R/shared/data/bastrade.db $R/shared/web-data/auth.db
 
 # the scrip-master cache (optional: the core re-downloads it)
 cp -p $OLD/data/scripmaster.json $R/shared/data/ 2>/dev/null || true
@@ -166,25 +198,6 @@ done
 ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*            # only *.pre-r5 (and .env.example) left
 ```
 
-**Edit `$R/shared/.env`** so every path is absolute and points into `shared/`. Add or replace these
-lines:
-
-```
-DB_PATH=/home/prince/bastrade/shared/data/bastrade.db
-ANGEL_INSTRUMENT_MASTER_CACHE_PATH=/home/prince/bastrade/shared/data/scripmaster.json
-RECORDER_DIR=/home/prince/bastrade/shared/data/recordings
-```
-
-Also check, without changing them: `PORT` is 8080, `BIND_HOST` is 127.0.0.1, `RECORDER_ENABLED=1`
-and `NSE_HOLIDAYS` are present, and R4's `TELEGRAM_*` / `HEALTHCHECKS_*` are there if alerting is on.
-
-**Edit `$R/shared/web.env`:**
-- `AUTH_DB_PATH=/home/prince/bastrade/shared/web-data/auth.db` — today it points at the OLD
-  tanstack worktree;
-- `BETTER_AUTH_URL=https://bastrade.princem.si` (unchanged);
-- `PORT=3000`;
-- `HOST=127.0.0.1`.
-
 - **Rollback:**
   ```bash
   [ -d $R/shared/data/recordings ] && mv $R/shared/data/recordings $OLD/data/recordings
@@ -193,11 +206,12 @@ and `NSE_HOLIDAYS` are present, and R4's `TELEGRAM_*` / `HEALTHCHECKS_*` are the
     [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"
   done
   # remove the copies WITH their -wal/-shm: a stray WAL would be replayed onto a retry's fresh copy
-  rm -f $R/shared/.env $R/shared/web.env $R/shared/data/bastrade.db{,-wal,-shm} $R/shared/web-data/auth.db{,-wal,-shm}
+  rm -f $R/shared/data/bastrade.db{,-wal,-shm} $R/shared/web-data/auth.db{,-wal,-shm}
   ls $R/shared/data/bastrade.db* $R/shared/web-data/auth.db* 2>/dev/null && echo "STRAY FILES: remove them before retrying" || echo "clean"
   ```
   The originals were renamed, never modified. `snapshot-db.ts` also refuses a destination with a
-  stray `-wal`/`-shm`. Then do step 4's rollback.
+  stray `-wal`/`-shm`. The prepared env files stay (step 3's rollback removes them). Then do step 4's
+  rollback.
 
 ## Step 6 — Install the core unit (new paths only) and start it from the release
 
@@ -264,6 +278,7 @@ sudo systemctl enable --now bastrade-watchdog.timer    # only if R4's watchdog w
 
 - **Rollback** (the dashboard only; the core stays on the release):
   ```bash
+  sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # if this step enabled it
   sudo systemctl stop bastrade-web
   for f in $AUTHDB $AUTHDB-wal $AUTHDB-shm $WEB/.env; do [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"; done   # its originals back
   sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
@@ -342,7 +357,7 @@ In tmux. **The watchdog goes FIRST**, so it cannot restart anything mid-way. Its
 new layout, so it stays off afterwards.
 
 ```bash
-sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true
+sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # FIRST, incl. if step 7 enabled it
 printf 'reason=full rollback of the release-layout migration\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
 sudo systemctl stop bastrade-web bastrade
 sudo install -m 0644 $PRE/etc/bastrade.service     /etc/systemd/system/bastrade.service
