@@ -461,9 +461,12 @@ describe("mcxCalendar — devolvement days derived from the scrip master (static
     row("NFO", "OPTIDX", "NIFTY", "29DEC2026"),
     row("MCX", "OPTFUT", "SILVER", "junk"),
   ];
+  // The underlyings this cut covers (the default expected set is the static list's: G2 below).
+  const cut = { expected: ["CRUDEOIL", "CRUDEOILM", "GOLDM", "MCXBULLDEX", "GOLD"] };
 
   it("every MCX OPTFUT / OPTIDX expiry from the master's date on is a devolvement day; index-only days are unverified", () => {
-    const d = devolvementFromMaster(rows, "2026-12-03");
+    const d = devolvementFromMaster(rows, "2026-12-03", cut);
+    expect(d.missing).toEqual([]);
     expect(d.days.map((x) => [x.date, x.underlyings, x.verified])).toEqual([
       ["2026-12-16", ["CRUDEOIL", "CRUDEOILM"], true],
       ["2026-12-29", ["GOLDM"], true],
@@ -488,7 +491,7 @@ describe("mcxCalendar — devolvement days derived from the scrip master (static
 
   it("setMcxDevolvementFromMaster feeds the process calendar: master days ∪ the static list ∪ env, the known range from the master", () => {
     const more = [row("MCX", "OPTFUT", "CRUDEOIL", "17FEB2027"), row("MCX", "OPTFUT", "CRUDEOILM", "17FEB2027"), row("MCX", "OPTFUT", "GOLDM", "24FEB2027"), row("MCX", "OPTIDX", "MCXBULLDEX", "26FEB2027")];
-    const d = devolvementFromMaster([...rows, ...more], "2026-12-03");
+    const d = devolvementFromMaster([...rows, ...more], "2026-12-03", cut);
     expect(d.knownUntil).toBe("2027-02-17");
     const before = mcxCalendar();
     setMcxDevolvementFromMaster(d);
@@ -501,6 +504,41 @@ describe("mcxCalendar — devolvement days derived from the scrip master (static
     expect(c.devolvementKnownUntil).toBe("2027-02-17");
     setMcxDevolvementFromMaster(null);
     expect(mcxCalendar().devolvementKnownUntil).toBe(MCX_DEVOLVEMENT_KNOWN_UNTIL); // back to the fallback
+  });
+
+  it("review G2 — a PARTIAL master (only GOLD and SILVER options) proves nothing: knownUntil = asOf − 1, `missing` lists the rest", () => {
+    const partial = [
+      row("MCX", "OPTFUT", "GOLD", "31DEC2026"),
+      row("MCX", "OPTFUT", "GOLD", "29MAR2027"),
+      row("MCX", "OPTFUT", "SILVER", "28DEC2026"),
+      row("MCX", "OPTFUT", "SILVER", "25MAR2027"),
+    ];
+    const d = devolvementFromMaster(partial, "2026-12-03");
+    expect(d.knownUntil).toBe("2026-12-02");
+    expect(d.missing).toEqual(["COPPER", "CRUDEOIL", "CRUDEOILM", "GOLDM", "MCXBULLDEX", "NATGASMINI", "NATURALGAS", "SILVERM", "ZINC"]);
+    setMcxDevolvementFromMaster(d);
+    const c = mcxCalendar();
+    expect(c.devolvement("2027-03-17")).toBe("assumed"); // crude's March option expiry: not proven "no"
+    expect(c.devolvement("2027-03-23")).toBe("assumed"); // copper's
+    expect(c.devolvement("2027-03-29")).toBe("yes"); // GOLD's, from the partial master
+    expect(c.devolvement("2026-12-07")).toBe("assumed");
+  });
+
+  it("review G2 — the expected set carries the previous derivation's underlyings forward", () => {
+    const full = devolvementFromMaster([...rows], "2026-12-03", cut);
+    const prev = { ...full, expected: [...full.expected, "NICKEL"] };
+    const next = devolvementFromMaster(rows, "2026-12-03", { previous: prev });
+    expect(next.missing).toContain("NICKEL");
+    expect(next.knownUntil).toBe("2026-12-02");
+    expect(next.expected).toContain("NICKEL");
+    expect(next.expected).toContain("COPPER"); // the static list's underlyings are always expected
+  });
+
+  it("review G2 — the real 3 Dec 2026 master has every expected underlying (nothing missing)", () => {
+    const all = MCX_DEVOLVEMENT_DAY_LIST.flatMap((d) => d.underlyings.map((u) => row("MCX", u === "MCXBULLDEX" ? "OPTIDX" : "OPTFUT", u, `${d.date.slice(8)}${["", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][Number(d.date.slice(5, 7))]}${d.date.slice(0, 4)}`)));
+    const d = devolvementFromMaster(all, "2026-12-03");
+    expect(d.missing).toEqual([]);
+    expect(d.days.map((x) => x.date)).toEqual([...MCX_DEVOLVEMENT_DAYS]);
   });
 });
 
