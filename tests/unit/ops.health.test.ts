@@ -10,7 +10,7 @@ afterEach(() => {
 });
 function serve(h: Handler): string {
   let n = 0;
-  const s = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => h(new URL(req.url).pathname, ++n) });
+  const s = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => h(new URL(req.url).pathname + new URL(req.url).search, ++n) });
   servers.push(s);
   return `http://127.0.0.1:${s.port}`;
 }

@@ -109,6 +109,14 @@ interface HistoryLine {
 }
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** What failed in a health result ("core: …; web: …"), for messages and the history. */
+export function healthProblem(h: HealthResult): string {
+  const parts: string[] = [];
+  if (!h.core.ok) parts.push(`core: ${h.core.detail}`);
+  if (h.web && !h.web.ok) parts.push(`web: ${h.web.detail}`);
+  return parts.join("; ") || "ok";
+}
 const whoami = (): string => {
   try {
     return userInfo().username;
@@ -309,18 +317,18 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
         status: "failed",
         release: name,
         previous,
-        message: `the health gate failed and there is no previous release to roll back to (first deploy): ${h.core.detail}; follow the first-migration runbook's rollback`,
+        message: `the health gate failed (${healthProblem(h)}) and there is no previous release to roll back to (first deploy): follow the first-migration runbook's rollback`,
         health: h,
       };
     }
     deps.log("auto_rollback", { from: name, to: previous });
     const back = await switchAndCheck(deps, previous);
-    appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: h.core.detail });
+    appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: healthProblem(h) });
     if (!back.ok) {
       await deps.alert?.("rollback_failed", { from: name, to: previous, core: back.core.detail, web: back.web?.detail ?? null });
-      return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous}: ${back.core.detail}. ACT NOW.`, health: back };
+      return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous} (${healthProblem(back)}). ACT NOW.`, health: back };
     }
-    return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${h.core.ok ? h.web?.detail : h.core.detail}); rolled back to ${previous}`, health: h };
+    return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${healthProblem(h)}); rolled back to ${previous}`, health: h };
   } catch (e) {
     deps.log("deploy_failed", { error: errText(e) });
     await deps.alert?.("deploy_failed", { stage: "build", error: errText(e) });
@@ -418,7 +426,7 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
     appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
     if (!h.ok) {
       await deps.alert?.("rollback_failed", { from: current, to: sel.name, core: h.core.detail, web: h.web?.detail ?? null });
-      return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed: ${h.core.detail}` };
+      return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
     }
     return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
   } catch (e) {

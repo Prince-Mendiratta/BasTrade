@@ -74,15 +74,37 @@ export async function checkCore(url: string, o: Pick<HealthOptions, "expectInsta
   }
 }
 
+/**
+ * GET /login and follow up to 3 SAME-ORIGIN redirects (the dashboard canonicalises /login to
+ * /login?redirect=%2F with a 307 — found by the dry run); the final page must be 200 text/html.
+ */
 export async function checkWeb(url: string, o: Pick<HealthOptions, "fetchImpl"> = {}): Promise<{ ok: boolean; detail: string }> {
   const f = o.fetchImpl ?? fetch;
+  const origin = new URL(url).origin;
+  let target = `${url.replace(/\/+$/, "")}/login`;
+  const seen = new Set<string>();
   try {
-    const res = await f(`${url.replace(/\/+$/, "")}/login`, { signal: AbortSignal.timeout(5000), redirect: "manual" });
-    const type = res.headers.get("content-type") ?? "";
-    const text = await res.text();
-    if (res.status !== 200) return { ok: false, detail: `/login → ${res.status}` };
-    if (!type.includes("text/html") || !/<html/i.test(text)) return { ok: false, detail: `/login is not an HTML page (${type})` };
-    return { ok: true, detail: "login page served" };
+    for (let hop = 0; hop <= 3; hop++) {
+      if (seen.has(target)) return { ok: false, detail: `redirect loop at ${new URL(target).pathname}` };
+      seen.add(target);
+      const res = await f(target, { signal: AbortSignal.timeout(5000), redirect: "manual" });
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel();
+        const loc = res.headers.get("location");
+        if (!loc) return { ok: false, detail: `${new URL(target).pathname} → ${res.status} without a Location` };
+        const next = new URL(loc, target);
+        if (next.origin !== origin) return { ok: false, detail: `/login redirects off-site (${next.origin})` };
+        target = next.href;
+        continue;
+      }
+      const type = res.headers.get("content-type") ?? "";
+      const text = await res.text();
+      const path = `${new URL(target).pathname}${new URL(target).search}`;
+      if (res.status !== 200) return { ok: false, detail: `${path} → ${res.status}` };
+      if (!type.includes("text/html") || !/<html/i.test(text)) return { ok: false, detail: `${path} is not an HTML page (${type})` };
+      return { ok: true, detail: `login page served (${path})` };
+    }
+    return { ok: false, detail: "too many redirects from /login" };
   } catch (e) {
     return { ok: false, detail: `unreachable: ${errText(e)}` };
   }
