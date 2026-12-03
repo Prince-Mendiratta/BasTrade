@@ -5,7 +5,7 @@
 //   2. decideWatchdog (src/notify/watchdogCheck.ts): restart after 3 liveness failures in a row (5 min
 //      cooldown, never a loop); page on readiness failures in market hours (re-paged every 10 min);
 //      say when it is ready again;
-//   3. `systemctl restart <unit>` when told to (root unit), one Telegram message when there is a page;
+//   3. `systemctl restart <unit>` when told to (`sudo -n` unless root), one Telegram message when there is a page;
 //   4. persist the counters in $STATE_DIRECTORY/state.json.
 //
 //   bun scripts/health-watchdog.ts [--base http://127.0.0.1:8080] [--unit bastrade.service] [--state <file>] [--dry-run]
@@ -60,7 +60,9 @@ const marketHours = nseCalendar().inMarketHours(now);
 
 const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime() });
 if (d.restart && !dryRun) {
-  const p = Bun.spawn(["systemctl", "restart", unit], { stdout: "ignore", stderr: "pipe" });
+  // Root runs systemctl directly; otherwise `sudo -n` (the same sudoers rule R5's deployer needs).
+  const cmd = process.getuid?.() === 0 ? ["systemctl", "restart", unit] : ["sudo", "-n", "systemctl", "restart", unit];
+  const p = Bun.spawn(cmd, { stdout: "ignore", stderr: "pipe" });
   const code = await p.exited;
   if (code !== 0) d.page = { kind: "core_unresponsive", urgent: true, text: `${d.page?.text ?? ""} (systemctl restart ${unit} FAILED, exit ${code})` };
 }

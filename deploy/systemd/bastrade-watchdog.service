@@ -1,0 +1,25 @@
+# Wave 2 R4 — the on-VM watchdog, one pass (audit 05 §4.6): probes /health/live and /health/ready on
+# loopback; restarts the core after 3 liveness failures in a row (5 min cooldown, never a loop); pages
+# on readiness failures in market hours; says when it recovers. It works when the core is dead.
+#
+# TEMPLATE ONLY — R4 never installs it. R5 installs it with bastrade-watchdog.timer.
+# It runs as prince; the restart uses `sudo -n systemctl restart bastrade.service`, so it needs the
+# same sudoers rule as R5's deployer, e.g. /etc/sudoers.d/bastrade:
+#   prince ALL=(root) NOPASSWD: /usr/bin/systemctl restart bastrade.service, /usr/bin/systemctl restart bastrade-web.service
+# Docs: docs/runbooks/alerts.md
+
+[Unit]
+Description=BasTrade on-VM watchdog (one pass)
+After=network-online.target bastrade.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=prince
+WorkingDirectory=/opt/bastrade/current
+# PORT (the core's port), TELEGRAM_*, BASTRADE_INSTANCE, NSE_HOLIDAYS from the core's env file.
+EnvironmentFile=/opt/bastrade/shared/.env
+# The failure counters live here (state.json).
+StateDirectory=bastrade-watchdog
+ExecStart=/opt/bastrade/current/runtime/bun scripts/health-watchdog.ts --unit bastrade.service
+TimeoutStartSec=20
