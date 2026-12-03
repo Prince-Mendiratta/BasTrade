@@ -41,11 +41,12 @@ export function isSignalAction(a: unknown): a is Signal["action"] {
 }
 
 /**
- * TradingView's `{{exchange}}` of a DELAYED chart ends in "_DLY" (e.g. "NSE_DLY"): its signals are
- * 15 minutes late. Case- and whitespace-insensitive; absent / non-string = not delayed.
+ * TradingView's `{{exchange}}` of a DELAYED chart ends in "_DL" or "_DLY" (e.g. "NSE_DLY"; TradingView's
+ * placeholder help names both, MCX research 02 §8.2 [M33]): its signals are 15 minutes late. Case- and
+ * whitespace-insensitive; absent / non-string = not delayed.
  */
 export function isDelayedExchange(exchange: unknown): boolean {
-  return typeof exchange === "string" && /_DLY$/i.test(exchange.trim());
+  return typeof exchange === "string" && /_DLY?$/i.test(exchange.trim());
 }
 
 const isPos = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
@@ -80,7 +81,17 @@ export function v3ExitSpec(cfg: SymbolConfig): ExitSpec | null {
 export function positionFor(open: readonly OpenPosition[], cfg: SymbolConfig): OpenPosition | undefined {
   const isFut = cfg.kind === "FUT";
   const underlying = cfg.underlying ?? cfg.symbol;
-  return open.find((p) => p.symbol === cfg.symbol || (isFut && (p.underlying ?? p.symbol) === underlying));
+  // MCX M5 — a close is routed by exchange and, on MCX, by TICKER:
+  //   • an MCX symbol acts on its OWN row only (its config key). MCX:CRUDEOIL1! and MCX:CRUDEOIL2! both
+  //     trade CRUDEOIL, but one ticker's EXIT / opposite signal never closes or reverses the other's
+  //     position: the opposite signal falls to the entry path (gate 9: position_exists), the EXIT finds
+  //     nothing of its own (exit_no_position). The lead's guard; one position per underlying still holds
+  //     at gate 9;
+  //   • a non-MCX symbol never matches an MCX row by underlying (a bare CRUDEOIL row's EXIT must never
+  //     close the MCX position); NSE / NFO keep F2's underlying match among themselves. A row whose
+  //     exchange is unknown (a legacy snapshot-less row) is a non-MCX one, as it was before MCX existed.
+  if (cfg.exchange === "MCX") return open.find((p) => p.symbol === cfg.symbol);
+  return open.find((p) => p.symbol === cfg.symbol || (isFut && p.exchange !== "MCX" && (p.underlying ?? p.symbol) === underlying));
 }
 
 /** The position side an entry action opens. */

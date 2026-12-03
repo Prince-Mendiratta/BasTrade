@@ -137,10 +137,11 @@ by an alert with the same `strategyId`.
   - `{{close}}` is the price;
   - `{{time}}` is the candle time;
   - `{{timenow}}` is the time the alert fired;
-  - `{{exchange}}` is the chart's exchange, for example `NSE`. On a **delayed** chart TradingView
-    sends `NSE_DLY`: those signals are 15 minutes late, so BasTrade **refuses** a GO LONG / GO
-    SHORT from it (`delayed_data_alert`) and alerts Prince. An EXIT from it is still acted on
-    (closing reduces risk), with a warning. Use a real-time chart.
+  - `{{exchange}}` is the chart's exchange: `NSE`, `BSE` or `MCX`. On a **delayed** chart TradingView
+    adds `_DLY` (sometimes `_DL`), for example `NSE_DLY`: those signals are 15 minutes late, so
+    BasTrade **refuses** a GO LONG / GO SHORT from it (`delayed_data_alert`) and alerts Prince. An
+    EXIT from it is still acted on (closing reduces risk), with a warning. Use a real-time chart.
+    Any other exchange is refused at once (`invalid_exchange`) and nothing is traded.
 - **Leave `{{close}}` without quote marks.** It must stay `"price": {{close}},`. The others keep
   their quotes.
 - Extra fields some indicators add (`sl`, `reason`, `interval`) are accepted and ignored.
@@ -160,11 +161,39 @@ by an alert with the same `strategyId`.
   `bad_secret`). No order is placed, but the signal is missed.
 - TradingView's alert log has a **"Webhook status"** column. If it shows an error, tell Prince.
 
-## Futures (later)
+## Index futures
 
-These templates are for **NSE equity** (cash) charts. For index futures and MCX, `{{ticker}}` names
-the chart (e.g. `NIFTY1!`), and that name must match the symbol in the dashboard exactly. Ask Prince
-before adding an alert on a futures chart.
+The same three messages work on an NSE index futures chart. `{{ticker}}` names the chart (for example
+`NIFTY1!`), and that name must match the symbol in the dashboard exactly. Ask Prince before adding an
+alert on a futures chart.
+
+## MCX commodity futures
+
+MCX alerts use **the same three messages** as above: GO LONG, GO SHORT and EXIT. Do not change the
+line `"exchange": "{{exchange}}"`. On an MCX chart TradingView fills in `MCX`, and that is how
+BasTrade knows the alert is for MCX.
+
+- **The dashboard row is `MCX:` plus the chart's ticker.** An alert from the chart
+  `MCX:CRUDEOIL1!` needs the symbol `MCX:CRUDEOIL1!` in the dashboard. (TradingView's `{{ticker}}` is
+  `CRUDEOIL1!`, without the exchange; BasTrade adds `MCX:` because `{{exchange}}` says `MCX`.)
+  - An MCX alert never reaches a row without the `MCX:` prefix, and an alert from any other chart
+    never reaches an `MCX:` row. If the right row is missing, the alert is skipped
+    (`symbol_not_allowed`) and nothing is traded.
+- **Which contract.** Front-month charts such as `CRUDEOIL1!` work, and so do next-month charts
+  (`CRUDEOIL2!`) and single-contract charts such as `GOLDMF2027` (GOLDM, January 2027). On a `1!`
+  chart BasTrade trades the front contract until its roll day, then the next one.
+- **Delayed charts.** A delayed MCX chart sends `MCX_DLY` (or `MCX_DL`). BasTrade refuses its GO LONG
+  / GO SHORT (`delayed_data_alert`) and still acts on its EXIT, as for NSE.
+- **Widen the indicator's session on MCX charts.** In Intraday mode KK v9 only fires inside its
+  **Intraday Session** input, which is `0915-1500` by default. MCX trades until 23:30 or 23:55
+  (it depends on the time of year). So on each MCX chart, open the indicator's settings and set
+  Intraday Session to the hours you want signals in, for example `0900-2300`. Otherwise no evening
+  alert will ever fire. Leave it as it is on NSE charts.
+- **Not switched on yet.** MCX trading is off in BasTrade until Prince turns it on after testing.
+  Until then MCX alerts are received and logged, then skipped (`segment_disabled`). Nothing is traded.
+
+What TradingView sends from MCX and NSE charts, and the dashboard row each alert needs, is pinned in
+`contracts/tv-alert.mcx-examples.json`.
 
 ---
 
@@ -190,6 +219,13 @@ bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action EXIT --price 1
 bun scripts/tv-emulate.ts --duplicate  --symbol RELIANCE --action SELL --price 1245.25   # 2nd → SKIP duplicate
 bun scripts/tv-emulate.ts --bad-secret --symbol RELIANCE --action BUY  --price 1245.25   # → 401 unauthorized
 bun scripts/tv-emulate.ts --text-plain --symbol RELIANCE --action BUY  --price 1245.25   # Pine text → 400 invalid_json
+
+# MCX (quote a ticker that contains '!'): the plan line prints the config key the core files it under.
+bun scripts/tv-emulate.ts --one --symbol 'CRUDEOIL1!' --exchange MCX     --action BUY  --price 5482  # → MCX:CRUDEOIL1! (MCX off: SKIP segment_disabled)
+bun scripts/tv-emulate.ts --one --symbol 'CRUDEOIL1!' --exchange MCX     --action EXIT --price 5490  # v3 MCX symbol: closes the MCX position
+bun scripts/tv-emulate.ts --one --symbol 'CRUDEOIL1!' --exchange MCX_DLY --action BUY  --price 5482  # → delayed_data_alert
+bun scripts/tv-emulate.ts --duplicate --symbol 'CRUDEOIL1!' --exchange MCX --action BUY --price 5482 # 2nd → SKIP duplicate
+bun scripts/tv-emulate.ts --one --symbol 'CRUDEOIL1!' --exchange NFO     --action BUY  --price 5482  # → 400 invalid_exchange (expected)
 bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed 60 --dry-run         # print the plan
 bun scripts/tv-emulate.ts --csv KK_….csv --symbol KALYANKJIL --speed max --follow        # re-fire back to back
 
@@ -205,8 +241,9 @@ The common options are:
 
 - `--url <webhook>`: the default is `http://127.0.0.1:8799/webhook`.
 - `--bar-time <ISO>`: sets `{{time}}`. The default is now.
-- `--action BUY|SELL|EXIT`, `--exchange <X>` (sets `{{exchange}}`, default `NSE`) and
-  `--strategy-id <id>` (replaces the template's `strategyId`).
+- `--action BUY|SELL|EXIT`, `--exchange <X>` (sets `{{exchange}}`, default `NSE`; `MCX` files the
+  alert under `MCX:<symbol>`; an exchange the core does not accept makes `--one` expect its
+  `400 invalid_exchange`) and `--strategy-id <id>` (replaces the template's `strategyId`).
 - `--interval <tf>`: for `--text-plain`.
 - `--speed <n>|max` and `--sides both|long|short`: for `--csv` only. Anywhere else they are an
   error rather than being silently ignored.
