@@ -256,6 +256,27 @@ export class SimWorld {
         freeze_qty: "1801",
       });
     }
+    // MCX M3b — the same for MCX: once MCX is enabled (M7) the refresh refuses a master with no MCX
+    // FUTCOM rows, and Angel's real master always carries them. A day with none gets ONE inert row,
+    // named outside the MCX spec table (so it never resolves or trades) and never configured.
+    if (!this.rows.some((r) => r.exch_seg === "MCX" && r.instrumenttype === "FUTCOM")) {
+      const exp = new Date(Date.parse(`${opts.date}T00:00:00Z`) + 365 * 86_400_000);
+      const mon = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][exp.getUTCMonth()]!;
+      const dd = String(exp.getUTCDate()).padStart(2, "0");
+      const yyyy = String(exp.getUTCFullYear());
+      this.rows.push({
+        token: "99990002",
+        symbol: `SIMCOM${dd}${mon}${yyyy.slice(2)}FUT`,
+        name: "SIMCOM",
+        exch_seg: "MCX",
+        tick_size: "100.000000",
+        lotsize: "1",
+        instrumenttype: "FUTCOM",
+        expiry: `${dd}${mon}${yyyy}`,
+        strike: "0.000000",
+        freeze_qty: "100",
+      });
+    }
     for (const s of opts.symbols) if (s.nfo) for (const a of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) this.priceKeys.set(a, s.symbol);
     const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
     this.sim = new AngelSim({
