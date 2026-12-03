@@ -224,6 +224,8 @@ describe("required pages reach Telegram", () => {
       expect(msgs[0]).toContain("daysLeft: 28");
       clock = new Date("2026-12-04T04:00:00.000Z"); // the next day: one more
       await watchdog().tick();
+      // Audit rows carry the wall clock; stamp the new row with the simulated day (windows use event time).
+      db.query("UPDATE audit_log SET ts = ? WHERE id = (SELECT MAX(id) FROM audit_log WHERE reason = 'alert:P1:calendar_coverage_low')").run(clock.toISOString());
       msgs = await p.deliver();
       expect(msgs).toHaveLength(2);
     } finally {

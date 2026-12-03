@@ -39,6 +39,7 @@ import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
+import { failurePager } from "./notify/failureStreak.ts";
 import { sdNotify } from "./notify/sdNotify.ts";
 import { nseCalendar } from "./util/calendar.ts";
 
@@ -126,17 +127,30 @@ let poller: OrderPoller | null = null;
 // Periodic supervisor — long-tail safety net for silent drifts (broker-side cancels, RMS
 // square-off, missed push messages); each tick also drives the R3b end-of-day square-off watchdog
 // (live + paper; its first run at boot is the catch-up).
+// R4 review HIGH-1 — a failing supervisor pass PAGES (audit R10: it failed every 5 min for 14 days,
+// log-only): 3 failures in a row or > 60 s without a good pass, in market hours → P1 supervisor_failing.
+// (A HUNG pass never fails: the health monitor's supervisor_stale catches that.)
+const supervisorPager = failurePager({
+  kind: "supervisor_failing",
+  alert: (kind, payload) => p1(kind, payload),
+  active: () => wired.health.marketHoursNow(),
+});
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
     // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
     // pages P1 squareoff_no_session instead of placing orders).
     // R3b review H2 — supervisorTick runs the square-off even when the supervisor pass throws.
-    return wired.supervisorTick();
+    const outcome = await wired.supervisorTick();
+    supervisorPager.onSuccess();
+    return outcome;
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
   ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
-  onError: (e) => log.error("reconciler_error", { message: safeMsg(e) }),
+  onError: (e) => {
+    log.error("reconciler_error", { message: safeMsg(e) });
+    supervisorPager.onError(new Error(safeMsg(e)));
+  },
 });
 
 /** A P1 alert row (R4's audit tail pages it), written off any request path; never throws. True when written. */
@@ -158,6 +172,8 @@ let shuttingDown = false;
 // HEALTHCHECKS_* configured nothing is sent (the monitor still writes its P1 rows for the dashboard).
 let scripStale = false;
 wired.health.setDraining(() => shuttingDown);
+// R4 review MED-1 — the webhook's intake failure goes DIRECT to the notifier (bound below).
+wired.setDirectAlert((kind, payload) => alerting.notifyDirect({ level: "P1", kind, payload }));
 wired.health.setScripMaster(() => {
   try {
     const mtime = statSync(config.angel.instrumentMasterCachePath).mtime;
@@ -183,7 +199,7 @@ const systemd = sdNotify();
 // R26 — a crash is logged and paged before the process exits (through the bounded drain). The hooks
 // are registered next to SIGTERM/SIGINT, once the drain exists.
 function onCrash(kind: "uncaught_exception" | "unhandled_rejection", e: unknown): void {
-  const payload = { kind, message: safeMsg(e).slice(0, 300) };
+  const payload = { cause: kind, message: safeMsg(e).slice(0, 300) };
   log.error("process_crash", { ...payload, stack: e instanceof Error ? (e.stack ?? "").slice(0, 2_000) : undefined });
   if (!p1("process_crash", payload)) alerting.notifyDirect({ level: "P1", kind: "process_crash", payload });
   void shutdown(kind, { failed: true });
@@ -227,6 +243,7 @@ const drain = makeShutdown({
   closeDb: () => closeDb(wired.db),
   exit: (code) => process.exit(code),
   timeoutMs: config.shutdownDrainMs,
+  alert: (kind, payload) => p1(kind, payload), // R4 review HIGH-1 — drain_timeout
 });
 function shutdown(signal: string, opts?: { failed?: boolean }): Promise<void> {
   shuttingDown = true;
@@ -386,7 +403,16 @@ await listenFirstBoot({
           name: "orderPoller",
           run: () => {
             if (!config.useOrderPoller) return;
-            poller = new OrderPoller({ broker: wired.live });
+            // R4 review HIGH-1 — the poller IS the fill path in this mode: its failures page too.
+            const pollerPager = failurePager({ kind: "order_poller_failing", alert: (kind, payload) => p1(kind, payload), active: () => wired.health.marketHoursNow() });
+            poller = new OrderPoller({
+              broker: wired.live,
+              onError: (e) => {
+                log.error("order_poller_error", { message: safeMsg(e) });
+                pollerPager.onError(new Error(safeMsg(e)));
+              },
+              onSuccess: () => pollerPager.onSuccess(),
+            });
             poller.start();
           },
         },
@@ -400,6 +426,7 @@ await listenFirstBoot({
         },
       ],
       shuttingDown: () => shuttingDown,
+      alert: (kind, payload) => p1(kind, payload), // R4 review HIGH-1 — boot_optional_step_failed
     });
   },
   startWorker: () => {

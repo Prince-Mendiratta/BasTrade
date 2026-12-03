@@ -29,6 +29,8 @@ export interface FeedsView {
   newestTickAgeMs: number | null;
   subscriptions: number;
   orderUpdates: string;
+  /** Symbols the feed should be watching (enabled symbols); absent = unknown (no feed_down check). */
+  expected?: number;
 }
 
 export interface HealthThresholds {
@@ -37,6 +39,8 @@ export interface HealthThresholds {
   feedFreshMs: number;
   /** No feed-freshness check until this long after the open (default 2 min). */
   feedGraceMs?: number;
+  /** In market hours (with a session), no good supervisor pass for this long → supervisor_stale (default 60 s). */
+  supervisorStaleMs?: number;
 }
 
 export interface HealthDeps {
@@ -50,6 +54,11 @@ export interface HealthDeps {
   feeds?: () => FeedsView;
   calendarCoverage?: (today: string) => { completeUntil: string; daysLeft: number } | null;
   margins?: () => unknown;
+  /**
+   * R4 review HIGH-1 — epoch ms of the last GOOD supervisor pass (metrics.markReconciled), null = none
+   * since boot (counted from the model's creation). Absent = no supervisor check.
+   */
+  supervisorLastOkAt?: () => number | null;
   thresholds: HealthThresholds;
 }
 
@@ -84,8 +93,29 @@ export class HealthModel {
   private scripMaster: () => { asOf: string | null; ageH?: number | null; stale?: boolean } | null = () => null;
   private lastWriteOk: boolean | null = null;
   private lastWriteAt: string | null = null;
+  private readonly createdAt: number;
 
-  constructor(private readonly deps: HealthDeps) {}
+  constructor(private readonly deps: HealthDeps) {
+    this.createdAt = deps.now().getTime();
+  }
+
+  /** Is it market hours now (the core's trading window)? */
+  marketHoursNow(): boolean {
+    return safe(() => this.deps.inMarketHours(this.deps.now()), false);
+  }
+
+  sessionValidToday(): boolean {
+    return safe(() => this.deps.session().validToday, false);
+  }
+
+  /** How old the last good supervisor pass is, and whether that is past the threshold. */
+  supervisorStale(): { stale: boolean; ageS: number | null; lastOkAt: string | null } {
+    if (!this.deps.supervisorLastOkAt) return { stale: false, ageS: null, lastOkAt: null };
+    const last = safe<number | null>(() => this.deps.supervisorLastOkAt!(), null);
+    const base = last ?? this.createdAt;
+    const ageMs = this.deps.now().getTime() - base;
+    return { stale: ageMs > (this.deps.thresholds.supervisorStaleMs ?? 60_000), ageS: Math.round(ageMs / 1000), lastOkAt: last === null ? null : new Date(last).toISOString() };
+  }
 
   /** index.ts: the drain flag (set the moment SIGTERM / a fatal boot begins the drain). */
   setDraining(fn: () => boolean): void {
@@ -176,12 +206,18 @@ export class HealthModel {
     const marketHours = safe(() => this.deps.inMarketHours(now), false);
     const session = safe(() => this.deps.session(), { validToday: false, state: "unknown" });
     const feeds = this.deps.feeds ? safe<FeedsView | null>(() => this.deps.feeds!(), null) : null;
+    const supervisor = this.supervisorStale();
     if (marketHours) {
       if (!session.validToday) reasons.push("no_session");
       const openAt = this.deps.marketOpenAt ? safe<number | null>(() => this.deps.marketOpenAt!(now.getTime()), null) : null;
       const pastGrace = openAt === null || now.getTime() >= openAt + (t.feedGraceMs ?? 120_000);
-      if (feeds && feeds.subscriptions > 0 && pastGrace && (feeds.newestTickAgeMs === null || feeds.newestTickAgeMs > t.feedFreshMs)) reasons.push("feed_stale");
+      const tickOld = feeds !== null && (feeds.newestTickAgeMs === null || feeds.newestTickAgeMs > t.feedFreshMs);
+      if (feeds && session.validToday && pastGrace && (feeds.expected ?? 0) > 0 && feeds.ltpState !== "open" && tickOld) {
+        reasons.push("feed_down"); // R4 review LOW-3: never connected, or down, with no fresh tick
+      } else if (feeds && feeds.subscriptions > 0 && pastGrace && tickOld) reasons.push("feed_stale");
       if (feeds && feeds.orderUpdates !== "open" && feeds.orderUpdates !== "poller") warnings.push("order_updates_down");
+      // R4 review HIGH-1 — a failing / hung supervisor pass also stops the square-off and the exit watchdog.
+      if (session.validToday && supervisor.stale) reasons.push("supervisor_stale");
     }
     const scrip = safe(() => this.scripMaster(), null);
     if (scrip?.stale) warnings.push("scrip_master_stale");
@@ -194,6 +230,7 @@ export class HealthModel {
       session,
       feeds: feeds ? { ...feeds, newestTickAgeS: feeds.newestTickAgeMs === null ? null : Math.round(feeds.newestTickAgeMs / 1000), freshS: Math.round(t.feedFreshMs / 1000) } : null,
       db: { read: live.dbRead, write: live.dbWrite, lastWriteAt: this.lastWriteAt },
+      supervisor: this.deps.supervisorLastOkAt ? { lastOkAt: supervisor.lastOkAt, ageS: supervisor.ageS, staleAfterS: Math.round((t.supervisorStaleMs ?? 60_000) / 1000) } : null,
       scripMaster: scrip,
       calendar: cal,
       ...(this.deps.margins ? { margins: safe(() => this.deps.margins!(), null) } : {}),

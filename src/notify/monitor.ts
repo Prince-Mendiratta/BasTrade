@@ -5,6 +5,10 @@
 //     Once per episode, re-raised every `realertMs` while it lasts; a silent "resolved" when it clears.
 //   • capital_not_confirmed (P1): on a trading day from CAPITAL_ALERT_AT (09:10 IST) until the close,
 //     with an enabled symbol and today's capital not confirmed. Once a day.
+//   • supervisor_stale (P1): in market hours with a session, no good supervisor pass for longer than
+//     SUPERVISOR_STALE_S (a failing OR hung pass — which also stops the square-off and the exit
+//     watchdog, both run inside the supervisor tick). Once per episode, re-paged every realertMs, a
+//     silent "running again" when it recovers (R4 review HIGH-1).
 //   • db_unwritable (P1, DIRECT to the notifier — no audit row can be written): the write probe (at
 //     most once a minute: one tiny fsync) fails. A "writable again" message when it recovers.
 //
@@ -43,6 +47,8 @@ export class HealthMonitor {
   private dbBad = false;
   private capitalPagedFor: string | null = null;
   private lastProbeAt: number | null = null;
+  private supStaleSince: number | null = null;
+  private supLastPage = 0;
   private readonly realertMs: number;
   private readonly capitalAt: number;
   private readonly dayEnd: number;
@@ -69,7 +75,7 @@ export class HealthMonitor {
 
   /** One pass. Never throws. */
   tick(): void {
-    for (const step of [() => this.dbProbe(), () => this.backlog(), () => this.capital()]) {
+    for (const step of [() => this.dbProbe(), () => this.backlog(), () => this.capital(), () => this.supervisor()]) {
       try {
         step();
       } catch (e) {
@@ -118,6 +124,25 @@ export class HealthMonitor {
       this.backlogSince = null;
       this.log.info("inbox_backlog_resolved", { lastedS });
       this.deps.notify({ level: "INFO", kind: "inbox_backlog_resolved", html: `<b>Alert backlog cleared</b>\nThe alert inbox is moving again (it was stuck for about ${Math.max(1, Math.round(lastedS / 60))} min).` });
+    }
+  }
+
+  private supervisor(): void {
+    const h = this.deps.health;
+    const nowMs = this.deps.now().getTime();
+    const s = h.supervisorStale();
+    const stale = s.stale && h.marketHoursNow() && h.sessionValidToday();
+    if (stale) {
+      const first = this.supStaleSince === null;
+      if (first) this.supStaleSince = nowMs;
+      if (first || nowMs - this.supLastPage >= this.realertMs) {
+        this.supLastPage = nowMs;
+        this.deps.alert("supervisor_stale", { ageS: s.ageS, lastOkAt: s.lastOkAt });
+      }
+    } else if (this.supStaleSince !== null && !s.stale) {
+      this.supStaleSince = null;
+      this.log.info("supervisor_resolved", {});
+      this.deps.notify({ level: "INFO", kind: "supervisor_resolved", html: "<b>Position checks running again</b>\nThe supervisor (and with it the square-off and the exit watchdog) is passing again." });
     }
   }
 

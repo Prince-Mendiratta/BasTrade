@@ -33,7 +33,7 @@ import {
   formatAlert,
   formatSummary,
   htmlToPlain,
-  isActByHand,
+  neverFold,
   subjectOf,
   type PositionLookup,
 } from "./format.ts";
@@ -107,6 +107,7 @@ interface Pending {
   key: string;
   ev: NotifyEvent;
   count: number;
+  /** ACT BY HAND, or the morning ritual (no_session, capital_not_confirmed): never folded, dropped last. */
   actByHand: boolean;
   minAuditId: number | null;
   /** Resend as plain text (after a parse error). */
@@ -117,6 +118,11 @@ interface Pending {
 
 const minId = (a: number | null, b: number | null | undefined): number | null => (b === undefined || b === null ? a : a === null ? b : Math.min(a, b));
 const STORE_MAX_AGE_MS = 2 * 24 * 3_600_000;
+/**
+ * R4 review LOW-2 — windows compare EVENT times (the delivered message's event vs the new one), with
+ * this much slack, so an emitter that re-raises every 10 min is not half-dropped by a slow delivery.
+ */
+const WINDOW_SLACK_MS = 30_000;
 
 export class Notifier {
   private readonly sender: Sender | null;
@@ -183,7 +189,8 @@ export class Notifier {
     }
     const kind = typeof ev.kind === "string" ? ev.kind : String(ev.kind);
     const payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
-    const key = ev.dedupeKey ?? (ev.level === "INFO" ? `info|${kind}|${++this.seq}` : dedupeKeyOf(kind, payload));
+    const at = ev.at ?? new Date(this.now());
+    const key = ev.dedupeKey ?? (ev.level === "INFO" ? `info|${kind}|${++this.seq}` : dedupeKeyOf(kind, payload, at));
     // Still waiting to be sent: merge (×n).
     for (const p of this.queue) {
       const hit = p.key === key ? p : p.summary?.find((q) => q.key === key);
@@ -194,19 +201,19 @@ export class Notifier {
         return;
       }
     }
-    // Sent recently: count it, report it on the next message of this key.
+    // Sent recently (by event time): count it, report it on the next message of this key.
     const last = this.lastSent.get(key);
     const windowMs = ev.dedupeMs ?? dedupeWindowMs(kind, this.dedupeMs);
-    if (last !== undefined && this.now() - last < windowMs) {
+    if (last !== undefined && at.getTime() - last < windowMs - WINDOW_SLACK_MS) {
       this.suppressedBy.set(key, (this.suppressedBy.get(key) ?? 0) + 1);
       this.s.suppressed += 1;
       return;
     }
     const item: Pending = {
       key,
-      ev: { ...ev, kind, payload, at: ev.at ?? new Date(this.now()) },
+      ev: { ...ev, kind, payload, at },
       count: 1,
-      actByHand: ev.level === "P1" && isActByHand(kind),
+      actByHand: ev.level === "P1" && neverFold(kind),
       minAuditId: ev.auditId ?? null,
       plain: false,
       summary: null,
@@ -311,7 +318,8 @@ export class Notifier {
     if (out.ok) {
       this.queue = this.queue.filter((p) => p !== head);
       const at = this.now();
-      for (const k of head.summary ? head.summary.map((q) => q.key) : [head.key]) this.markDelivered(k, at);
+      // The window is anchored on each delivered message's EVENT time (LOW-2).
+      for (const q of head.summary ?? [head]) this.markDelivered(q.key, (q.ev.at ?? new Date(at)).getTime());
       this.dropsToReport = Math.max(0, this.dropsToReport - reportedDrops);
       this.s.sent += 1;
       this.s.lastSentAt = new Date(at).toISOString();

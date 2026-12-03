@@ -138,6 +138,9 @@ export function startAlerting(d: AlertingDeps): Alerting {
       notifier.notify({
         level: "INFO",
         kind: "core_started",
+        // R4 review nit — a crash loop must not send one per restart (persisted, so it holds across them).
+        dedupeKey: "info|core_started",
+        dedupeMs: 30 * 60_000,
         html: `<b>BasTrade core started</b> (${escapeHtml(d.instance)})\nReady in ${(bootMs / 1000).toFixed(1)} s. Alerts are being decided again.`,
       });
     },

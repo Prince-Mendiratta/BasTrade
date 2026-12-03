@@ -246,14 +246,14 @@ Create one check named **"BasTrade core"**:
 |---|---|---|
 | **Schedule** | **Simple** (not Cron) | The core pings all day, every day: full readiness in market hours, liveness outside them. A fixed period is right, so no timezone applies. |
 | **Period** | **1 minute** | Matches `HEALTHCHECKS_INTERVAL_S=60`. |
-| **Grace** | **3 minutes** | Absorbs a restart: `/start` at boot, plus the drain sends nothing. |
+| **Grace** | **2 minutes** | Down within 3 min of the last ping (Period + Grace). A restart still fits: drain ≤ ~25 s, `/start` at boot, the first check 10 s later. |
 | **Integrations** | Healthchecks.io's **Telegram** integration (pick Prince's chat) **and email** | This channel still works when the VM, the core or the network is dead. |
 
-If a Cron schedule is ever preferred, `* * * * *` with timezone **Asia/Kolkata** and the same 3-minute
+If a Cron schedule is ever preferred, `* * * * *` with timezone **Asia/Kolkata** and the same 2-minute
 grace is equivalent.
 
 Behaviour:
-- The check goes **down** 1 + 3 minutes after the last ping, and **at once** on `/fail`.
+- The check goes **down** 1 + 2 minutes after the last ping, and **at once** on `/fail`.
 - `/fail` happens only in market hours (09:15–15:30 on NSE trading days). Its body lists the reasons,
   e.g. `no_session`, `feed_stale`, `inbox_backlog`, `worker_not_started`, `db_unwritable`.
 

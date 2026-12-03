@@ -190,6 +190,8 @@ export interface AlertingConfig {
   capitalAlertAt: string;
   /** CAPITAL_ALERT_UNTIL — no capital page at or after this IST time (default 15:30, the NSE close). */
   capitalAlertUntil: string;
+  /** SUPERVISOR_STALE_S — in market hours, no good supervisor pass for this long → not ready + P1. */
+  supervisorStaleMs: number;
 }
 
 const TELEGRAM_TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{30,}$/;
@@ -231,6 +233,14 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
       healthchecks = { pingUrl: ping.replace(/\/+$/, ""), intervalMs: numberFromEnv(env.HEALTHCHECKS_INTERVAL_S, 60, 30) * 1000 };
     }
   }
+  // R4 review LOW-5 — a backlog page at or below MAX_ALERT_AGE_S would fire on every HELD alert
+  // (held rows stay 'received' until they go stale at MAX_ALERT_AGE_S).
+  const maxAlertAgeS = numberFromEnv(env.MAX_ALERT_AGE_S, 60, 1);
+  let backlogAlertS = numberFromEnv(env.INBOX_BACKLOG_ALERT_S, 120, 30);
+  if (backlogAlertS <= maxAlertAgeS) {
+    problems.push(`INBOX_BACKLOG_ALERT_S (${backlogAlertS}) must be above MAX_ALERT_AGE_S (${maxAlertAgeS}): using ${2 * maxAlertAgeS}`);
+    backlogAlertS = 2 * maxAlertAgeS;
+  }
   return {
     telegram,
     healthchecks,
@@ -240,13 +250,14 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
     queueMax: numberFromEnv(env.NOTIFY_QUEUE_MAX, 200, 20),
     burst: numberFromEnv(env.NOTIFY_BURST, 5, 2),
     minIntervalMs: numberFromEnv(env.NOTIFY_MIN_INTERVAL_MS, 1_100, 100),
-    backlogAlertMs: numberFromEnv(env.INBOX_BACKLOG_ALERT_S, 120, 30) * 1000,
+    backlogAlertMs: backlogAlertS * 1000,
     processingAlertMs: numberFromEnv(env.INBOX_PROCESSING_ALERT_S, 300, 30) * 1000,
     feedFreshMs: numberFromEnv(env.HEALTH_FEED_FRESH_S, 60, 10) * 1000,
     feedGraceMs: numberFromEnv(env.HEALTH_FEED_GRACE_S, 120, 0) * 1000,
     digestAt: hhmmFromEnv(env.DIGEST_AT, "15:45"),
     capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:10"),
     capitalAlertUntil: hhmmFromEnv(env.CAPITAL_ALERT_UNTIL, "15:30"),
+    supervisorStaleMs: numberFromEnv(env.SUPERVISOR_STALE_S, 60, 30) * 1000,
   };
 }
 

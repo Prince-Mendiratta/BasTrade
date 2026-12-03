@@ -56,6 +56,12 @@ export type { LiveReadiness };
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 
 export interface AppDeps {
+  /**
+   * R4 review MED-1 — a DIRECT P1 to the notifier (no audit row: the DB is what failed). Called,
+   * sampled to once a minute, when an AUTHENTICATED alert is refused 503 because the inbox commit
+   * (or the settings read) failed — TradingView resends up to 3 times, then the alert is lost.
+   */
+  alertDirect?: (kind: string, payload: Record<string, unknown>) => void;
   /** R3b — the NSE calendar's trading-day test for the alert worker (absent = no calendar gate). */
   isTradingDay?: (istDate: string) => boolean;
   /**
@@ -346,6 +352,16 @@ export function createApp(deps: AppDeps): App {
   // R4 — journal hygiene: the unauthenticated reject log lines are sampled (5 per reason per minute,
   // then one `log_sampled` summary); metrics + the coalesced reject audit rows still count them all.
   const junkLog = new LogSampler({ perWindow: 5, windowMs: 60_000, autoFlush: true });
+  // R4 review MED-1 — the intake-failure page, at most once a minute (the log lines are sampled too).
+  const intakeAlerts = new LogSampler({ perWindow: 1, windowMs: 60_000 });
+  const intakeFailed = (reason: string, symbol: string | null, e?: unknown): void => {
+    if (!intakeAlerts.allow("webhook_inbox_unavailable")) return;
+    try {
+      deps.alertDirect?.("webhook_inbox_unavailable", { reason, symbol, message: (e instanceof Error ? e.message : e === undefined ? reason : String(e)).slice(0, 200) });
+    } catch {
+      /* never break the request */
+    }
+  };
 
   /**
    * v2 Batch A — one trace per alert. Mint the ULID at receipt, run the handler inside the
@@ -463,7 +479,8 @@ export function createApp(deps: AppDeps): App {
       configuredSecret = settingsRepo.get(db).webhookSecret;
     } catch {
       trace.mark("secret.checked", { ok: null });
-      log.error("webhook_settings_missing", {});
+      if (junkLog.allow("webhook_settings_missing")) log.error("webhook_settings_missing", {});
+      intakeFailed("settings_missing", clip(signal.symbol));
       return reject(503, "unavailable", "settings_missing");
     }
     const secretOk = secretMatches(signal.secret, configuredSecret);
@@ -507,7 +524,8 @@ export function createApp(deps: AppDeps): App {
     } catch (e) {
       // Nothing was stored (the transaction rolled back): a resend is exactly what we want.
       trace.mark("inbox.committed", { error: true });
-      log.error("webhook_inbox_unavailable", { message: e instanceof Error ? e.message : String(e) });
+      if (junkLog.allow("webhook_inbox_unavailable")) log.error("webhook_inbox_unavailable", { message: e instanceof Error ? e.message : String(e) });
+      intakeFailed("inbox_commit_failed", clip(signal.symbol), e);
       return reject(503, "unavailable", null);
     }
     trace.mark("inbox.committed", { id: committed.id, duplicate: committed.duplicate });

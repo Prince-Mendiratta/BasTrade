@@ -35,6 +35,7 @@ export interface HealthchecksStats {
 
 export class HealthchecksPinger {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private firstTimer: ReturnType<typeof setTimeout> | null = null;
   private inflight = false;
   private stopped = false;
   private readonly doFetch: typeof fetch;
@@ -47,14 +48,22 @@ export class HealthchecksPinger {
   }
 
   start(): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.firstTimer || this.stopped) return;
     if (this.deps.sendStart !== false) void this.ping("start", this.deps.bootNote ?? "core boot");
-    this.timer = setInterval(() => this.tick(), this.deps.intervalMs);
-    (this.timer as { unref?: () => void }).unref?.();
+    // The first check soon after /start (≤ 10 s), then every interval: a restart fits a 2 min grace.
+    const first = setTimeout(() => {
+      if (this.stopped) return;
+      this.tick();
+      this.timer = setInterval(() => this.tick(), this.deps.intervalMs);
+      (this.timer as { unref?: () => void }).unref?.();
+    }, Math.min(10_000, this.deps.intervalMs));
+    (first as { unref?: () => void }).unref?.();
+    this.firstTimer = first;
   }
 
   stop(): void {
     this.stopped = true;
+    if (this.firstTimer) clearTimeout(this.firstTimer);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }

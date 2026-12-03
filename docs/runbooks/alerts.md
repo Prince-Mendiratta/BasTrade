@@ -88,10 +88,11 @@ Do this outside market hours. A core restart is needed.
 
 1. Sign up at https://healthchecks.io (the free tier is enough) and create a check named
    **"BasTrade core"**.
-2. **Schedule: Simple**, **Period = 1 minute** (matches `HEALTHCHECKS_INTERVAL_S=60`), **Grace = 3
+2. **Schedule: Simple**, **Period = 1 minute** (matches `HEALTHCHECKS_INTERVAL_S=60`), **Grace = 2
    minutes**. The core pings all day, not only in market hours (liveness only outside them), so a
-   simple period is right. Three minutes of grace absorbs a restart (the core sends `/start` at boot)
-   without a false alarm.
+   simple period is right. A dead core or VM is detected within 3 minutes. Two minutes of grace still
+   absorbs a restart: the drain is at most about 25 s, the core sends `/start` at boot and its first
+   check 10 s later.
 3. **Integrations:** add **Telegram** (Healthchecks.io's own bot; follow its link and pick your chat)
    and **email**. This is the channel that still works when the VM itself is dead.
 4. Copy the check's **ping URL** (`https://hc-ping.com/<uuid>`). It is a capability: anyone with it
@@ -102,11 +103,11 @@ What Healthchecks.io sees:
 | When | Ping |
 |---|---|
 | Boot | `POST <url>/start` with body `core boot · prod` |
-| Every minute, market hours (09:15–15:30 on NSE trading days) | `<url>` when ready; `<url>/fail` with the reasons (`no_session`, `feed_stale`, `inbox_backlog`, `worker_not_started`, `db_unwritable`, …) when not |
+| Every minute, market hours (09:15–15:30 on NSE trading days) | `<url>` when ready; `<url>/fail` with the reasons (`no_session`, `feed_down`, `feed_stale`, `supervisor_stale`, `inbox_backlog`, `worker_not_started`, `db_unwritable`, …) when not |
 | Every minute, outside market hours | `<url>` while the process answers and the DB takes writes (liveness only) |
-| During a drain (deploy / SIGTERM) | nothing (a planned restart must not page; the 3 min grace covers it) |
+| During a drain (deploy / SIGTERM) | nothing (a planned restart must not page; the grace covers it) |
 
-Healthchecks.io goes **down** (and alerts) after 1 + 3 minutes without a ping, and at once on a
+Healthchecks.io goes **down** (and alerts) after 1 + 2 minutes without a ping, and at once on a
 `/fail`.
 
 ### 2.3 .env and restart

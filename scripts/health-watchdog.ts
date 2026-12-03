@@ -7,10 +7,13 @@
 //      say when it is ready again;
 //   3. `systemctl restart <unit>` when told to (`sudo -n` unless root), one Telegram message when there is a page;
 //   4. persist the counters in $STATE_DIRECTORY/state.json.
+// It does NOTHING while the maintenance flag file exists (R5's restore drill / first migration create
+// it) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
+// a core someone stopped on purpose stays stopped (R4 review MED-3).
 //
 //   bun scripts/health-watchdog.ts [--base http://127.0.0.1:8080] [--unit bastrade.service] [--state <file>] [--dry-run]
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { alertingConfigFromEnv, instanceFromEnv } from "../src/config.ts";
 import { TelegramSender } from "../src/notify/telegram.ts";
@@ -26,6 +29,8 @@ const base = arg("--base", `http://127.0.0.1:${process.env.PORT ?? "8080"}`).rep
 const unit = arg("--unit", "bastrade.service");
 const statePath = arg("--state", join(process.env.STATE_DIRECTORY ?? "/var/lib/bastrade-watchdog", "state.json"));
 const dryRun = process.argv.includes("--dry-run");
+/** Agreed with R5: the flag file the ops scripts create for a maintenance window. */
+const maintenanceFile = arg("--maintenance-file", process.env.BASTRADE_MAINTENANCE_FILE ?? "/home/prince/bastrade/shared/MAINTENANCE");
 
 function loadState(): WatchdogState {
   try {
@@ -60,7 +65,17 @@ const reasons = Array.isArray(readyRes?.body.reasons) ? (readyRes!.body.reasons 
 // calendar only when it does not (then only liveness matters anyway).
 const marketHours = typeof readyRes?.body.marketHours === "boolean" ? (readyRes.body.marketHours as boolean) : nseCalendar().inMarketHours(now);
 
-const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime() });
+async function unitState(): Promise<string | null> {
+  try {
+    const p = Bun.spawn(["systemctl", "is-active", unit], { stdout: "pipe", stderr: "ignore" });
+    const out = (await new Response(p.stdout).text()).trim();
+    await p.exited;
+    return out || null;
+  } catch {
+    return null; // no systemctl (a dev box): unknown
+  }
+}
+const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime(), unitState: await unitState(), maintenance: existsSync(maintenanceFile) });
 if (d.restart && !dryRun) {
   // Root runs systemctl directly; otherwise `sudo -n` (the same sudoers rule R5's deployer needs).
   const cmd = process.getuid?.() === 0 ? ["systemctl", "restart", unit] : ["sudo", "-n", "systemctl", "restart", unit];

@@ -52,6 +52,7 @@ import { snapshotOf } from "./broker/instruments.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
 import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 import { HealthModel, withHealthRoutes, type HealthThresholds } from "./notify/health.ts";
+import { Throttle } from "./notify/failureStreak.ts";
 
 export interface WireConfig {
   /**
@@ -232,6 +233,11 @@ export interface WiredApp {
    * the health monitor. index.ts hands it the drain flag and the scrip master's freshness.
    */
   health: HealthModel;
+  /**
+   * R4 review MED-1 — late-bind the DIRECT P1 sink (index.ts: the notifier, started after wireApp).
+   * Used where no audit row can be written (the webhook's inbox commit failed).
+   */
+  setDirectAlert: (fn: (kind: string, payload: Record<string, unknown>) => void) => void;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -564,7 +570,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
     }
   });
 
+  // R4 review MED-1 — the direct P1 sink, bound by index.ts once the notifier exists.
+  let directAlert: (kind: string, payload: Record<string, unknown>) => void = () => {};
   const coreApp = createApp({
+    alertDirect: (kind, payload) => directAlert(kind, payload),
     // createApp consumes a Broker port; the RoutingBroker satisfies it (per-symbol
     // dispatch is transparent to webhook + OrderManager).
     broker,
@@ -623,7 +632,13 @@ export function wireApp(cfg: WireConfig): WiredApp {
         newestTickAgeMs: h?.lastTickAt ? Math.max(0, Date.now() - h.lastTickAt) : null,
         subscriptions: h?.subscriptions ?? 0,
         orderUpdates: feedManager.orderStreamReady() ? "open" : "down",
+        expected: symbolsRepo.listEnabled(db).length,
       };
+    },
+    // R4 review HIGH-1 — the last GOOD supervisor pass (ReconcilerLoop → metrics.markReconciled).
+    supervisorLastOkAt: () => {
+      const iso = getMetrics().lastReconciledAt();
+      return iso ? Date.parse(iso) : null;
     },
     calendarCoverage: (today) => calendar.coverageWarning(today),
     margins: marginsHealth,
@@ -632,6 +647,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       processingAlertMs: cfg.health?.processingAlertMs ?? config.alerting.processingAlertMs,
       feedFreshMs: cfg.health?.feedFreshMs ?? config.alerting.feedFreshMs,
       feedGraceMs: cfg.health?.feedGraceMs ?? config.alerting.feedGraceMs,
+      supervisorStaleMs: cfg.health?.supervisorStaleMs ?? config.alerting.supervisorStaleMs,
     },
   });
   const app = withHealthRoutes(recordedApp, health, cfg.auth);
@@ -707,6 +723,15 @@ export function wireApp(cfg: WireConfig): WiredApp {
     return "ok";
   };
 
+  // R4 review HIGH-1 — a supervisor-tick step that THROWS (the square-off, the exit watchdog, the paper
+  // day-lapse) is a P1, at most one row per kind per 10 min; the log line stays on every tick.
+  const tickThrottle = new Throttle(10 * 60_000, () => now().getTime());
+  const tickAlert = (kind: string, e: unknown): void => {
+    const message = e instanceof Error ? e.message : String(e);
+    getLogger().error(kind, { message });
+    if (tickThrottle.allow(kind)) alert(kind, { where: "supervisor_tick", message: message.slice(0, 300) });
+  };
+
   return {
     app,
     db,
@@ -723,7 +748,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       try {
         paper.lapseDayOrders(now());
       } catch (e) {
-        getLogger().error("paper_day_lapse_error", { message: e instanceof Error ? e.message : String(e) });
+        tickAlert("paper_day_lapse_error", e);
       }
       try {
         outcome = await reconcileOnce();
@@ -734,13 +759,13 @@ export function wireApp(cfg: WireConfig): WiredApp {
         await squareOff.tick();
       } catch (e) {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
-        getLogger().error("squareoff_error", { message: e instanceof Error ? e.message : String(e) });
+        tickAlert("squareoff_error", e);
       }
       try {
         await exitWatchdog.tick();
       } catch (e) {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
-        getLogger().error("exit_watchdog_error", { message: e instanceof Error ? e.message : String(e) });
+        tickAlert("exit_watchdog_error", e);
       }
       if (failure !== null) throw failure;
       return outcome;
@@ -760,6 +785,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
     feedManager,
     isTradingDay,
     health,
+    setDirectAlert: (fn) => {
+      directAlert = fn;
+    },
   };
 }
 

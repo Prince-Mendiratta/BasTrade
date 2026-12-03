@@ -24,6 +24,14 @@ export interface WatchdogProbe {
   reasons: string[];
   marketHours: boolean;
   now: number;
+  /**
+   * `systemctl is-active <unit>` (R4 review MED-3). Only "active" / "activating" / "reloading" is a
+   * core the watchdog may count, restart or page about: a unit someone STOPPED (inactive) is left
+   * alone, and a FAILED one is OnFailure's to page. Absent / null = unknown (treated as running).
+   */
+  unitState?: string | null;
+  /** The maintenance flag file exists (restore drill, first migration, …): do nothing at all. */
+  maintenance?: boolean;
 }
 
 export interface WatchdogPage {
@@ -59,6 +67,13 @@ export function decideWatchdog(prev: WatchdogState, p: WatchdogProbe, o: Watchdo
     st.paged = kind !== "core_ready_again";
     return { restart: false, page: { kind, urgent, text }, state: st };
   };
+
+  // R4 review MED-3 — never act on a core that is meant to be down.
+  const running = p.unitState === undefined || p.unitState === null || p.unitState === "active" || p.unitState === "activating" || p.unitState === "reloading";
+  if (p.maintenance || !running) {
+    st.liveFailures = 0;
+    return { restart: false, page: null, state: st };
+  }
 
   if (!p.live) {
     st.liveFailures += 1;

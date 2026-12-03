@@ -53,12 +53,46 @@ export function dedupeWindowMs(kind: string, defaultMs: number): number {
   return DAILY_KINDS.has(kind) ? Math.max(defaultMs, DAILY_WINDOW_MS) : defaultMs;
 }
 
+export function isDailyKind(kind: string): boolean {
+  return DAILY_KINDS.has(kind);
+}
+
+/** Kinds that must never be folded into a burst summary (besides ACT BY HAND): the morning ritual. */
+const NEVER_FOLD = new Set(["no_session", "capital_not_confirmed"]);
+export function neverFold(kind: string): boolean {
+  return NEVER_FOLD.has(kind) || isActByHand(kind);
+}
+
 const str = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
 
-/** Dedupe key: kind | symbol-or-contract | position-or-order. */
-export function dedupeKeyOf(kind: string, payload: Record<string, unknown> | undefined): string {
+/** Position ids from a `positions` payload list (numbers or {positionId}). */
+function positionIds(v: unknown): number[] {
+  if (!Array.isArray(v)) return [];
+  const out: number[] = [];
+  for (const x of v) {
+    const id = typeof x === "number" ? x : x && typeof x === "object" ? Number((x as { positionId?: unknown }).positionId) : NaN;
+    if (Number.isFinite(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Dedupe key: kind | symbol-or-contract | position-or-order-or-intent. A payload with none of those
+ * (squareoff_missed, squareoff_error, …) keys on its lane / segment / stream / position ids instead,
+ * so an EQ miss never suppresses a FUT one (R4 review MED-2). A day-level kind adds the IST date of
+ * the event (LOW-1).
+ */
+export function dedupeKeyOf(kind: string, payload: Record<string, unknown> | undefined, at?: Date): string {
   const p = payload ?? {};
-  return `${kind}|${str(p.symbol) || str(p.contract)}|${str(p.positionId) || str(p.orderId)}`;
+  const primary = str(p.symbol) || str(p.contract);
+  const secondary = str(p.positionId) || str(p.orderId) || str(p.intentId) || str(p.ordertag) || str(p.brokerOrderId) || str(p.inboxId);
+  let key = `${kind}|${primary}|${secondary}`;
+  if (!primary && !secondary) {
+    const extra = [str(p.lane), str(p.segment), str(p.stream), str(p.step), positionIds(p.positions).join(",")].filter((x) => x !== "");
+    if (extra.length > 0) key += `|${extra.join("|")}`;
+  }
+  if (DAILY_KINDS.has(kind) && at) key += `|${new Date(at.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10)}`;
+  return key;
 }
 
 export type PositionLookup = (id: number) => { symbol: string; tradingsymbol: string | null; mode: string | null } | undefined;
@@ -87,7 +121,26 @@ export function subjectOf(payload: Record<string, unknown> | undefined, lookup?:
   if (contract && contract !== symbol) parts.push(contract);
   if (posId !== null) parts.push(`position ${posId}`);
   if (mode === "paper") parts.push("paper");
-  if (parts.length === 0) {
+  if (parts.length === 0 && Array.isArray(p.positions) && p.positions.length > 0) {
+    // A list of positions (squareoff_missed / squareoff_no_session): their symbols and ids.
+    const items = (p.positions as unknown[]).slice(0, 8);
+    const ids = positionIds(items);
+    const names = items.map((x) => {
+      if (x && typeof x === "object" && str((x as { symbol?: unknown }).symbol)) return str((x as { symbol?: unknown }).symbol);
+      const id = typeof x === "number" ? x : Number((x as { positionId?: unknown } | null)?.positionId);
+      let found: string | undefined;
+      try {
+        found = lookup && Number.isFinite(id) ? lookup(id)?.symbol : undefined;
+      } catch {
+        found = undefined;
+      }
+      return found ?? `#${Number.isFinite(id) ? id : "?"}`;
+    });
+    const more = p.positions.length > items.length ? ` +${p.positions.length - items.length} more` : "";
+    parts.push(`${names.join(", ")}${more}`);
+    if (ids.length > 0) parts.push(`${ids.length === 1 ? "position" : "positions"} ${ids.join(", ")}`);
+  }
+  if (parts.length === 0 || (Array.isArray(p.positions) && !symbol && posId === null)) {
     for (const k of ["lane", "segment", "stream"]) if (str(p[k])) parts.push(str(p[k]));
   }
   return parts.join(" · ");
@@ -101,6 +154,7 @@ export function shortTrace(traceId: string | null | undefined): string | null {
 const DETAIL_KEYS = [
   "why", "fix", "reason", "ms", "firedAgeS", "consecutive", "daysLeft", "completeUntil", "attempts", "reprices", "rearmed",
   "oldestReceivedS", "oldestProcessingS", "received", "processing", "since", "lastError", "message", "expiry", "qty",
+  "deadline", "cause", "step", "sinceLastSuccessS", "ageS", "date",
 ];
 const MAX_DETAIL_LEN = 160;
 
