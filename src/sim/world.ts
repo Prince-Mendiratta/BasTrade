@@ -24,8 +24,11 @@ import type { FillModel } from "./matching.ts";
 import type { ScripMasterRow } from "../broker/instruments.ts";
 import type { Settings, SymbolConfig } from "../engine/types.ts";
 import { openDb } from "../store/db.ts";
-import { futuresSettingsRepo, settingsRepo, symbolsRepo, type FuturesSettingsUpdate } from "../store/repositories.ts";
+import { FUTURES_SETTINGS_COLUMNS, futuresSettingsRepo, settingsRepo, symbolsRepo, type FuturesSettingsUpdate } from "../store/repositories.ts";
 import { runEmulator, type EmulatorOptions, type SendResult } from "../../scripts/tv-emulate.ts";
+import { mcxSpec } from "../market/mcx/specs.ts";
+import { configKeyOf, MCX_KEY_PREFIX } from "../market/alertExchange.ts";
+import { MCX_DEVOLVEMENT_DAY_LIST } from "../util/mcxCalendar.ts";
 
 export interface SimSymbol {
   symbol: string;
@@ -51,6 +54,77 @@ export interface SimSymbol {
     /** angel-sim's margin/v1/batch answer, ₹ per unit. Absent → angel-sim NEVER quotes this contract. */
     marginPerUnit?: number;
   };
+  /**
+   * MCX M7 Part B — an MCX commodity future (FUTCOM). `symbol` is the contract's TRADINGSYMBOL (the sim's
+   * price key, e.g. "CRUDEOIL18DEC26FUT"); its lot, tick and freeze come from the spec table
+   * (src/market/mcx/specs.ts), as Angel's master carries them. With an `alertSymbol` (TradingView's
+   * ticker, e.g. "CRUDEOIL1!") the trader's config is seeded under "MCX:<alertSymbol>"; without one the
+   * contract is a master row only (the next month, the chart's front contract).
+   */
+  mcx?: {
+    underlying: string;
+    /** Scrip-master expiry "DDMMMYYYY". */
+    expiry: string;
+    alertSymbol?: string;
+    alsoAlertAs?: string[];
+    /** angel-sim's margin/v1/batch answer, ₹ per unit of quantity. Absent → never quoted. */
+    marginPerUnit?: number;
+  };
+}
+
+/**
+ * MCX M7 Part B — one MCX FUTCOM scrip-master row as Angel's real master carries it (02 §1.3): tick in
+ * paise, lotsize in the commodity's own unit, freeze_qty = MCX's maximum order size, strike "0.000000".
+ * The numbers come from the spec table, so a commodity outside it throws (fail closed).
+ */
+export function mcxMasterRow(c: { symbol: string; token: string; underlying: string; expiry: string }): ScripMasterRow {
+  const spec = mcxSpec(c.underlying);
+  return {
+    token: c.token,
+    symbol: c.symbol,
+    name: spec.underlying,
+    exch_seg: "MCX",
+    tick_size: spec.tickPaise.toFixed(6),
+    lotsize: String(spec.lotsizeExpected),
+    instrumenttype: "FUTCOM",
+    expiry: c.expiry,
+    strike: "0.000000",
+    freeze_qty: String(spec.freezeQtyExpected),
+  };
+}
+
+const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
+/**
+ * MCX M7 Part B — MCX option rows (one per underlying per option expiry of MCX_DEVOLVEMENT_DAY_LIST, the
+ * dates Angel's real 3 Dec 2026 master lists). Angel's master always carries them, and the core derives
+ * the option-devolvement days (Angel's 45-minute-early MCX square-off) from them: without them every
+ * expected underlying is "missing", every day is ASSUMED a devolvement day and, with MCX on, P1
+ * mcx_devolvement_expected_missing fires. Inert: options are never resolved or traded.
+ */
+export function mcxOptionRows(): ScripMasterRow[] {
+  const out: ScripMasterRow[] = [];
+  let n = 0;
+  for (const d of MCX_DEVOLVEMENT_DAY_LIST) {
+    const [y, m, dd] = d.date.split("-");
+    const expiry = `${dd}${MONTHS[Number(m) - 1]}${y}`;
+    for (const u of d.underlyings) {
+      n += 1;
+      out.push({
+        token: String(99_980_000 + n),
+        symbol: `${u}${dd}${MONTHS[Number(m) - 1]}${y!.slice(2)}1000CE`,
+        name: u,
+        exch_seg: "MCX",
+        tick_size: "10.000000",
+        lotsize: "1",
+        instrumenttype: u === "MCXBULLDEX" ? "OPTIDX" : "OPTFUT",
+        expiry,
+        strike: "100000.000000",
+        freeze_qty: "100",
+      });
+    }
+  }
+  return out;
 }
 
 export interface WorldOptions {
@@ -82,6 +156,15 @@ export interface WorldOptions {
   clock?: "warp" | "skip";
   /** Skip clock: wall ms a stalled core may freeze the time before the run fails (default 10 s; tests shorten it). */
   skipStallFailMs?: number;
+  /** MCX M7 Part B — angel-sim's NSE session (null = an NSE holiday). Default 09:15–15:30. */
+  nseSession?: { open: string; close: string } | null;
+  /** MCX M7 Part B — angel-sim's MCX session (null / absent = MCX does not trade today). */
+  mcxSession?: { open: string; close: string } | null;
+  /**
+   * MCX M7 Part B — seed the MCX master switch (`mcxEnabled`) on. Only a build that stores the switch
+   * (Part A) can; on one that does not, MCX stays off (the gates shut) and `mcxOn` is false.
+   */
+  mcxEnabled?: boolean;
 }
 
 export interface AlertOptions {
@@ -177,8 +260,13 @@ export class SimWorld {
   private cookie: string | null = null;
   readonly alerts: AlertResult[] = [];
   readonly rows: ScripMasterRow[];
-  /** F4 — alert symbol → the sim's price key (an NFO alias "NIFTY1!" → "NIFTY29DEC26FUT"). */
+  /**
+   * F4 — config key → the sim's price key (an NFO alias "NIFTY1!" → "NIFTY29DEC26FUT"; MCX M7 Part B:
+   * "MCX:CRUDEOIL1!" → "CRUDEOIL18DEC26FUT").
+   */
   readonly priceKeys = new Map<string, string>();
+  /** MCX M7 Part B — the MCX switch was seeded on (a build that stores it); false = the gates are shut. */
+  mcxOn = false;
 
   constructor(readonly opts: WorldOptions) {
     this.dir = mkdtempSync(join(tmpdir(), "bastrade-sim-"));
@@ -206,10 +294,12 @@ export class SimWorld {
     });
     this.fatal.catch(() => {}); // observed by runGoldenDay's race; never an unhandled rejection
     const scripted: Record<string, { tick: number; points: readonly Waypoint[] }> = {};
-    for (const s of opts.symbols) scripted[s.symbol] = { tick: s.tick ?? 0.05, points: s.path ?? [["09:00:00", s.price]] };
+    for (const s of opts.symbols) scripted[s.symbol] = { tick: s.mcx ? mcxSpec(s.mcx.underlying).tick : (s.tick ?? 0.05), points: s.path ?? [["09:00:00", s.price]] };
     this.paths = new ScriptedPaths(scripted, opts.date);
     this.rows = opts.symbols.map((s) =>
-      s.nfo
+      s.mcx
+        ? mcxMasterRow({ symbol: s.symbol, token: s.token, underlying: s.mcx.underlying, expiry: s.mcx.expiry })
+        : s.nfo
         ? {
             token: s.token,
             symbol: s.symbol,
@@ -277,7 +367,10 @@ export class SimWorld {
         freeze_qty: "100",
       });
     }
+    // MCX M7 Part B — a day trading MCX carries the option rows Angel's master has (the devolvement days).
+    if (opts.symbols.some((s) => s.mcx)) this.rows.push(...mcxOptionRows());
     for (const s of opts.symbols) if (s.nfo) for (const a of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) this.priceKeys.set(a, s.symbol);
+    for (const s of opts.symbols) if (s.mcx?.alertSymbol) for (const a of [s.mcx.alertSymbol, ...(s.mcx.alsoAlertAs ?? [])]) this.priceKeys.set(MCX_KEY_PREFIX + a, s.symbol);
     const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
     this.sim = new AngelSim({
       clock: this.clock,
@@ -286,6 +379,8 @@ export class SimWorld {
       date: opts.date,
       fill: { seed: opts.seed, ...(opts.fill ?? {}) },
       orderUpdateShape: opts.orderUpdateShape ?? "nested",
+      ...(opts.nseSession !== undefined ? { session: opts.nseSession } : {}),
+      ...(opts.mcxSession ? { mcxSession: opts.mcxSession } : {}),
       ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws, cadenceSpeedAt: (t: number) => this.cadence.speedAt(t) } : {}),
     });
   }
@@ -330,7 +425,37 @@ export class SimWorld {
     settingsRepo.ensureDefault(db);
     settingsRepo.update(db, { ...this.opts.settings, webhookSecret: this.secret });
     if (this.opts.futuresSettings) futuresSettingsRepo.update(db, this.opts.futuresSettings);
+    // MCX M7 Part B — the MCX master switch, where this build stores one (Part A). Otherwise MCX stays
+    // off: every MCX entry SKIPs segment_disabled (the gates shut), and mcxOn says so.
+    if (this.opts.mcxEnabled && "mcxEnabled" in FUTURES_SETTINGS_COLUMNS) {
+      futuresSettingsRepo.update(db, { mcxEnabled: true } as FuturesSettingsUpdate);
+      this.mcxOn = true;
+    }
     for (const s of this.opts.symbols) {
+      if (s.mcx) {
+        if (s.mcx.marginPerUnit !== undefined) this.sim.marginPerUnit.set(s.token, s.mcx.marginPerUnit);
+        for (const alertSymbol of s.mcx.alertSymbol ? [s.mcx.alertSymbol, ...(s.mcx.alsoAlertAs ?? [])] : []) {
+          symbolsRepo.upsert(db, {
+            symbol: MCX_KEY_PREFIX + alertSymbol,
+            enabled: true,
+            product: "MIS",
+            qty: 0,
+            slPct: 1,
+            targetPct: 2,
+            bandLowerPct: 1,
+            bandUpperPct: 1,
+            paperMode: false,
+            allowLong: true,
+            allowShort: true,
+            kind: "FUT",
+            underlying: s.mcx.underlying,
+            lots: 1,
+            bandRef: "traded",
+            ...(s.config ?? {}),
+          });
+        }
+        continue;
+      }
       if (s.nfo) {
         if (s.nfo.marginPerUnit !== undefined) this.sim.marginPerUnit.set(s.token, s.nfo.marginPerUnit);
         for (const alertSymbol of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) {
@@ -461,7 +586,8 @@ export class SimWorld {
 
   async alert(label: string, o: AlertOptions): Promise<AlertResult> {
     const now = this.now();
-    const price = o.price ?? this.sim.ltp(this.priceKeys.get(o.symbol) ?? o.symbol) ?? 0;
+    const key = configKeyOf(o.symbol, o.exchange);
+    const price = o.price ?? this.sim.ltp(this.priceKeys.get(key) ?? o.symbol) ?? 0;
     const bar = o.barTime ?? new Date(Math.floor(now / 60_000) * 60_000);
     const opts: EmulatorOptions = {
       mode: o.mode ?? "one",

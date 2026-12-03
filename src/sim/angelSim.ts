@@ -34,6 +34,7 @@ export const SCRIP_MASTER_PATH = "/OpenAPI_File/files/OpenAPIScripMaster.json";
 const QUOTE_PATH = "/rest/secure/angelbroking/market/v1/quote/";
 const LOGIN_NAME = "loginByPassword";
 const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3, MCX: 5 }; // MCX M3b: mcx_fo
+const MCX_TYPE = EXCHANGE_TYPE.MCX!;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const IST_MS = 5.5 * 3_600_000;
 
@@ -49,8 +50,18 @@ export interface AngelSimOptions {
   tickWallMs?: number;
   /** Sim ms from an order's acceptance to its first match. Default 150. */
   exchangeLatencyMs?: number;
-  /** Continuous-session window (IST). Default 09:15–15:30. Outside it nothing matches. */
-  session?: { open: string; close: string };
+  /**
+   * NSE / NFO continuous-session window (IST). Default 09:15–15:30. Outside it nothing matches.
+   * MCX M7 Part B: null = NSE is closed all day (an NSE holiday with an MCX evening session).
+   */
+  session?: { open: string; close: string } | null;
+  /**
+   * MCX M7 Part B — the MCX continuous session (IST, the sim date): 09:00–23:55 in US winter, 23:30 in
+   * US summer, 17:00–close on an evening-only day. null (the default) = MCX does not trade today: MCX
+   * tokens never tick and MCX orders never fill. It is declared by the sim day, NOT read from the core's
+   * MCX calendar (tests/sim/mcxSim.test.ts cross-checks the two), so a calendar bug cannot hide.
+   */
+  mcxSession?: { open: string; close: string } | null;
   /**
    * Pre-open window (IST) in which the LTP socket still ticks (no matching). Default 09:00–09:08, as
    * NSE's pre-open call auction. Between it and the open the socket is silent. A subscribe always
@@ -144,8 +155,16 @@ export class AngelSim extends MockSmartApi {
   private rateLimited = 0;
   private cancelLatencyMs = 0;
   private sessionClosed = false;
+  private mcxSessionClosed = false;
   private readonly openMs: number;
   private readonly closeMs: number;
+  /** MCX M7 Part B — the MCX session (sim epoch ms); open === close === 0 when MCX does not trade. */
+  private readonly mcxOpenMs: number;
+  private readonly mcxCloseMs: number;
+  /** MCX M7 Part B — per MCX token: the master's lot size, freeze (the exchange's maximum order size) and tick. */
+  private readonly mcxFacts = new Map<string, { lot: number; maxQty: number; tick: number }>();
+  /** MCX M7 Part B — a drill's tighter maximum order size per MCX token (K26). */
+  private readonly mcxMaxOverride = new Map<string, number>();
   private readonly preOpenFrom: number;
   private readonly preOpenTo: number;
   urls: AngelSimUrls | null = null;
@@ -159,6 +178,7 @@ export class AngelSim extends MockSmartApi {
       tickWallMs: 25,
       exchangeLatencyMs: 150,
       session: { open: "09:15", close: "15:30" },
+      mcxSession: null,
       preOpen: { from: "09:00", to: "09:08" },
       checkAuth: true,
       clientCode: "SIM001",
@@ -176,13 +196,22 @@ export class AngelSim extends MockSmartApi {
       const symbol = r.exch_seg === "NSE" || r.exch_seg === "BSE" ? r.name : r.symbol;
       this.tokenToSymbol.set(`${exchangeType}:${r.token}`, { symbol, tick, exchangeType });
       if (!this.symbolInfo.has(symbol)) this.symbolInfo.set(symbol, { token: r.token, tick, exchangeType, tradingsymbol: r.symbol });
+      if (r.exch_seg === "MCX" && r.instrumenttype === "FUTCOM") {
+        this.mcxFacts.set(r.token, { lot: Number(r.lotsize) || 1, maxQty: Number(r.freeze_qty) || Number.POSITIVE_INFINITY, tick });
+      }
     }
     const hm = (hhmm: string): number => Date.parse(`${this.opts.date}T${hhmm}:00+05:30`);
-    this.openMs = hm(this.opts.session.open);
-    this.closeMs = hm(this.opts.session.close);
-    this.preOpenFrom = hm(this.opts.preOpen.from);
-    this.preOpenTo = hm(this.opts.preOpen.to);
-    this.lastT = Math.max(this.openMs, this.opts.clock.now());
+    // NSE closed all day (null): an empty window, and no pre-open either.
+    const nse = this.opts.session;
+    this.openMs = nse ? hm(nse.open) : 0;
+    this.closeMs = nse ? hm(nse.close) : 0;
+    this.preOpenFrom = nse ? hm(this.opts.preOpen.from) : 0;
+    this.preOpenTo = nse ? hm(this.opts.preOpen.to) : 0;
+    const mcx = this.opts.mcxSession;
+    this.mcxOpenMs = mcx ? hm(mcx.open) : 0;
+    this.mcxCloseMs = mcx ? hm(mcx.close) : 0;
+    const firstOpen = Math.min(...[nse ? this.openMs : Infinity, mcx ? this.mcxOpenMs : Infinity]);
+    this.lastT = Math.max(Number.isFinite(firstOpen) ? firstOpen : 0, this.opts.clock.now());
   }
 
   // ── lifecycle ─────────────────────────────────────────────────────────────────────────────
@@ -370,6 +399,17 @@ export class AngelSim extends MockSmartApi {
     this.log("fault_reject_on_arrival", undefined, { on: fn !== null });
   }
   private arrivalReject: { fn: (o: MockOrder) => boolean; reason: string } | null = null;
+
+  /**
+   * MCX M7 Part B (drill K26) — the exchange's maximum order quantity for an MCX token, tighter than the
+   * master's freeze_qty (Angel / MCX changed it and our master does not know yet). null restores the
+   * master's.
+   */
+  setMcxMaxOrderQty(token: string, qty: number | null): void {
+    if (qty === null) this.mcxMaxOverride.delete(token);
+    else this.mcxMaxOverride.set(token, qty);
+    this.log("fault_mcx_max_order_qty", undefined, { token, qty });
+  }
 
   /** Cancels of orders matching `fn` are acknowledged now and applied `simMs` later (null clears). */
   cancelLatency(fn: ((o: MockOrder) => boolean) | null, simMs = 0): void {
@@ -625,7 +665,31 @@ export class AngelSim extends MockSmartApi {
    * its TRADINGSYMBOL (Angel's symbolname for NFO is the underlying, shared by every expiry).
    */
   private simSymbol(o: MockOrder): string {
-    return o.exchange === "NFO" ? o.tradingsymbol : o.symbolname;
+    return o.exchange === "NFO" || o.exchange === "MCX" ? o.tradingsymbol : o.symbolname;
+  }
+
+  /**
+   * MCX M7 Part B — what MCX refuses from an algo order, as an RMS rejection after the ack (Angel's
+   * async "rejected"): MARKET / SL-M (algo market orders are refused: CTCL §11.4.6), a quantity that is
+   * not a positive multiple of the lot, above the maximum order size (freeze_qty, or a drill's tighter
+   * one), or a price off the tick. null = accepted. NSE / NFO orders are never checked here.
+   */
+  private mcxRejectReason(o: MockOrder): string | null {
+    if (o.exchange !== "MCX") return null;
+    if (o.ordertype === "MARKET" || o.ordertype === "STOPLOSS_MARKET") return "RMS:Rule: market orders are not allowed for algo orders on MCX (sim)";
+    const f = this.mcxFacts.get(o.symboltoken);
+    if (!f) return "RMS:Rule: invalid symboltoken for MCX (sim)";
+    if (!(o.quantity > 0) || o.quantity % f.lot !== 0) return `RMS:Rule: quantity ${o.quantity} is not a multiple of the lot size ${f.lot} (sim)`;
+    const max = this.mcxMaxOverride.get(o.symboltoken) ?? f.maxQty;
+    if (o.quantity > max) return `RMS:Rule: quantity ${o.quantity} exceeds the maximum order size ${max} (sim)`;
+    const offTick = (p: number): boolean => p > 0 && Math.abs(Math.round(p / f.tick) * f.tick - p) > 1e-6;
+    if (offTick(o.price) || offTick(o.triggerprice)) return `RMS:Rule: price is not a multiple of the tick size ${f.tick} (sim)`;
+    return null;
+  }
+
+  /** MCX M7 Part B — is the order's exchange in session at `t`? MCX by its own session; the rest by NSE's. */
+  private orderInSession(o: MockOrder, t: number): boolean {
+    return o.exchange === "MCX" ? this.inMcxSession(t) : this.inSession(t);
   }
 
   private arrive(o: MockOrder): void {
@@ -636,6 +700,11 @@ export class AngelSim extends MockSmartApi {
       this.reject(o, this.arrivalReject.reason);
       return;
     }
+    const mcxReason = this.mcxRejectReason(o);
+    if (mcxReason) {
+      this.reject(o, mcxReason);
+      return;
+    }
     const symbol = this.simSymbol(o);
     const px = this.ltp(symbol);
     const reason = this.engine.validate(this.view(o), px);
@@ -643,7 +712,7 @@ export class AngelSim extends MockSmartApi {
       this.reject(o, reason);
       return;
     }
-    if (!this.inSession(this.opts.clock.now()) || px === null) return; // matched on the first in-session point
+    if (!this.orderInSession(o, this.opts.clock.now()) || px === null) return; // matched on the first in-session point
     this.matchOne(o, true, px);
   }
 
@@ -699,20 +768,38 @@ export class AngelSim extends MockSmartApi {
     return t >= this.openMs && t < this.closeMs;
   }
 
-  /** One price-loop pass: replay every point since the last pass, match, then tick the sockets. */
+  private inMcxSession(t: number): boolean {
+    return t >= this.mcxOpenMs && t < this.mcxCloseMs;
+  }
+
+  private inPreOpen(t: number): boolean {
+    return t >= this.preOpenFrom && t < this.preOpenTo;
+  }
+
+  /** May a token of `exchangeType` tick at `t`? MCX in its session; the rest in NSE's session or pre-open. */
+  private ticksAt(exchangeType: number, t: number): boolean {
+    return exchangeType === MCX_TYPE ? this.inMcxSession(t) : this.inSession(t) || this.inPreOpen(t);
+  }
+
+  /**
+   * One price-loop pass: replay every point since the last pass, match, then tick the sockets. MCX M7
+   * Part B: NSE / NFO and MCX each match and tick in their own session and close separately (a day with
+   * no MCX session behaves exactly as before).
+   */
   private pass(): void {
     const now = this.opts.clock.now();
-    if (now >= this.closeMs) {
-      if (!this.sessionClosed) this.closeSession();
-      return;
-    }
-    if (now < this.openMs) {
-      if (now >= this.preOpenFrom && now < this.preOpenTo) for (const ws of this.wsSockets.ltp) this.emitTo(ws);
+    if (now >= this.closeMs && !this.sessionClosed) this.closeSession("NSE");
+    if (this.opts.mcxSession && now >= this.mcxCloseMs && !this.mcxSessionClosed) this.closeSession("MCX");
+    const nseOpen = this.inSession(now);
+    const mcxOpen = this.inMcxSession(now);
+    if (!nseOpen && !mcxOpen) {
+      if (this.inPreOpen(now)) for (const ws of this.wsSockets.ltp) this.emitTo(ws);
       return;
     }
     const from = this.lastT;
     this.lastT = now;
     for (const symbol of this.symbolInfo.keys()) {
+      if (!(this.symbolInfo.get(symbol)!.exchangeType === MCX_TYPE ? mcxOpen : nseOpen)) continue;
       const pts = this.opts.source.pointsBetween(symbol, from, now);
       if (pts.length === 0) {
         if (!this.ltpNow.has(symbol)) {
@@ -732,10 +819,10 @@ export class AngelSim extends MockSmartApi {
 
   private emitTo(ws: ServerWebSocket<WsData>, snapshot = false): void {
     const now = this.opts.clock.now();
-    if (!snapshot && !this.inSession(now) && !(now >= this.preOpenFrom && now < this.preOpenTo)) return;
     for (const key of ws.data.subs) {
       const info = this.tokenToSymbol.get(key);
       if (!info) continue;
+      if (!snapshot && !this.ticksAt(info.exchangeType, now)) continue;
       const px = this.ltp(info.symbol);
       if (px === null) continue;
       const token = key.slice(key.indexOf(":") + 1);
@@ -747,16 +834,19 @@ export class AngelSim extends MockSmartApi {
     }
   }
 
-  private closeSession(): void {
-    this.sessionClosed = true;
+  /** The exchange closes: its working orders are cancelled (NSE: every non-MCX order; MCX: MCX ones). */
+  private closeSession(which: "NSE" | "MCX"): void {
+    if (which === "NSE") this.sessionClosed = true;
+    else this.mcxSessionClosed = true;
     for (const o of this.orders) {
       if (o.status !== "open") continue;
+      if ((o.exchange === "MCX") !== (which === "MCX")) continue;
       o.status = "cancelled";
       const m = this.meta.get(o.orderid);
       if (m) m.text = "cancelled by the exchange at the close";
       this.changed(o, "cancelled");
     }
-    this.log("session_closed");
+    this.log(which === "NSE" ? "session_closed" : "mcx_session_closed");
   }
 
   // ── order-update pushes ───────────────────────────────────────────────────────────────────
