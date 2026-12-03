@@ -199,7 +199,11 @@ export type SquareOffOutcome =
   | { kind: "failed"; message: string }
   | { kind: "gave_up"; rearmed: number }
   /** v3 (review L4) — a signal close found the broker FLAT (closed by hand): nothing sent, nothing re-armed. */
-  | { kind: "broker_flat" };
+  | { kind: "broker_flat" }
+  /** v3 — the position was a still-working entry: cancelled (proven) with nothing filled, closed 'unfilled'. */
+  | { kind: "entry_cancelled" }
+  /** v3 — the position's entry is not at the broker yet as far as we know (no order id): try again later. */
+  | { kind: "entry_unresolved" };
 
 export interface PlaceEntryResult {
   entryOrderId: OrderId;
@@ -2053,7 +2057,24 @@ export class OrderManager {
    * flatten of the held qty through the exit-capacity guard; a failed round re-arms the stop. The
    * close is CONFIRMED only when the row is booked closed (its fill), never by this call's return.
    */
-  closeOnSignal(positionId: number, purpose: "signal_exit" | "reversal"): Promise<SquareOffOutcome> {
+  async closeOnSignal(positionId: number, purpose: "signal_exit" | "reversal"): Promise<SquareOffOutcome> {
+    // After the order-types batch an entry can still be a WORKING LIMIT: cancel it (proven) first,
+    // under the lock. Nothing filled → closed 'unfilled'; part-filled → the row opens protected with
+    // what filled, and the round below closes exactly that.
+    const pending = await this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "pending") return null;
+      return this.cancelPendingEntryUnlocked(pos, `cancelled for the ${purpose === "signal_exit" ? "EXIT" : "reversal"} alert`, purpose === "signal_exit" ? "exit_entry_cancelled" : "reversal_entry_cancelled");
+    });
+    if (pending === "closed") {
+      this.exitSettled(positionId);
+      return { kind: "entry_cancelled" };
+    }
+    if (pending === "unproven") {
+      const e = ordersRepo.latestForRole(this.db, positionId, "E");
+      return { kind: "cancel_unproven", orderId: e?.brokerOrderId ?? "", leg: "entry" };
+    }
+    if (pending === "unresolved") return { kind: "entry_unresolved" };
     return this.squareOffPosition(positionId, { maxAttempts: 1, signal: purpose });
   }
 

@@ -992,8 +992,52 @@ export class AlertWorker {
       getMetrics().incWebhook("exit_broker_flat");
       return;
     }
+    // The position's entry is not known at the broker yet (no order id): wait for it, bounded by
+    // MAX_ALERT_AGE_S (an EXIT then gives up with P1 exit_position_pending).
+    if (out.kind === "entry_unresolved") {
+      this.reverseTried.delete(row.id);
+      const ageMs = now().getTime() - Date.parse(row.receivedAt);
+      try {
+        if (Number.isFinite(ageMs) && ageMs <= this.maxAgeMs) {
+          const current = inboxRepo.get(db, row.id);
+          if (current?.heldReason !== "position_pending") auditRepo.append(db, "decision", row.body, "HOLD", "position_pending");
+          inboxRepo.hold(db, row.id, "position_pending", now());
+          this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+          this.scheduleRetry();
+          trace.mark("inbox.held", { id: row.id, reason: "position_pending", positionId: posId });
+          return;
+        }
+        db.transaction(() => {
+          inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason: "position_pending", at: now(), mode });
+          auditRepo.append(db, "decision", row.body, "SKIP", "position_pending", sinceReceiptMs());
+        })();
+        if (d.type === "EXIT") p1Once(db, now(), "exit_position_pending", { symbol: row.symbol, inboxId: row.id, positionId: posId });
+      } catch (e) {
+        getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
+      }
+      this.forgetReverse(row.id);
+      trace.setOutcome("SKIP", "position_pending");
+      trace.mark("inbox.done", { id: row.id, state: "done", decision: "SKIP", reason: "position_pending", positionId: posId });
+      return;
+    }
+    // A still-working entry was cancelled with nothing filled (closed 'unfilled'): an EXIT is done; a
+    // reversal is now flat and decides its new side at once.
+    if (out.kind === "entry_cancelled" && d.type === "EXIT") {
+      try {
+        db.transaction(() => {
+          inboxRepo.finish(db, row.id, { state: "done", decision: "EXIT", reason: "entry_cancelled", at: now(), mode });
+          auditRepo.append(db, "decision", row.body, "EXIT", "entry_cancelled", sinceReceiptMs());
+        })();
+      } catch (e) {
+        getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
+      }
+      trace.setOutcome("EXIT", "entry_cancelled");
+      trace.mark("inbox.done", { id: row.id, state: "done", decision: "EXIT", reason: "entry_cancelled", positionId: posId });
+      getMetrics().incWebhook("exit");
+      return;
+    }
     const sent = out.kind === "placed" || out.kind === "working";
-    const settled = out.kind === "closed" || out.kind === "leg_filled";
+    const settled = out.kind === "closed" || out.kind === "leg_filled" || out.kind === "entry_cancelled";
     if (!sent && !settled) {
       await this.closeFailed(row, d, mode, out.kind === "failed" ? out.message : out.kind, trace, sinceReceiptMs);
       return;

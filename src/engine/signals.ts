@@ -7,7 +7,7 @@
 //   exit_strategy_mismatch     another indicator (strategyId) opened the position
 //   exit_older_than_position   the position came from the SAME or a LATER bar than the alert (a late
 //                              EXIT must never close a newer position) — or the order cannot be proven
-//   position_pending           the position's entry has not filled yet (nothing to close yet)
+//   (a PENDING entry is not refused: the caller cancels the working entry, then closes what filled)
 //   outside_hours              the exchange is closed (outside tradingStart..tradingEnd)
 
 import type { Action, CloseTarget, ExitSpec, OpenPosition, PositionSide, Signal, SignalMode, SkipReason, SymbolConfig } from "./types.ts";
@@ -106,8 +106,8 @@ export function closeGate(
   const alertBar = barTimeMs(signal.barTime);
   const posBar = pos.signalBarTime ? barTimeMs(pos.signalBarTime) : pos.openedAt.getTime();
   if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar >= alertBar) return { skip: "exit_older_than_position" };
-  // Only a position this alert may close waits for its entry to fill.
-  if (pos.pending === true) return { skip: "position_pending" };
+  // A PENDING entry (a LIMIT still working, since the order-types batch) is closed too: the caller
+  // cancels it (proven) first — whatever filled is protected, then closed.
   if (!windowOpen) return { skip: "outside_hours" };
   return { close: { positionId: pos.id, symbol: pos.symbol, side: pos.side ?? "LONG" } };
 }
