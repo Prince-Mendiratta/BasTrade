@@ -3663,7 +3663,9 @@ export class OrderManager {
     const view: OrderTypePolicy = {
       name: p.name,
       entry: (r) => p.entry({ ...r, kind: "FUT", exchange, ...tickOf(r), quote }),
-      stop: (r) => p.stop({ ...r, kind: "FUT", exchange }),
+      // MCX M6 review — the tick too, so the MCX policy can keep the tick-rounded SL-L gap within the cap
+      // (NFO's stop never reads it: its spec is unchanged).
+      stop: (r) => p.stop({ ...r, kind: "FUT", exchange, ...tickOf(r) }),
       target: (r) => p.target({ ...r, kind: "FUT", exchange }),
       flatten: (r) => p.flatten({ ...r, kind: "FUT", exchange, ...tickOf(r), quote: this.exitQuote(label, r) }),
     };
