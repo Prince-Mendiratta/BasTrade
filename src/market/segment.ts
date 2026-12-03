@@ -194,3 +194,18 @@ export const POINT_VALUE_MISSING = "mcx_point_value_missing";
 export function pointValueMissingKey(positionId: number): string {
   return `${POINT_VALUE_MISSING}:${positionId}`;
 }
+
+/**
+ * The P1's text: what is not computed, and what the lane refuses meanwhile. With no stored capital
+ * charge the lane's deployed capital is unknown (Infinity) → EVERY new entry in it fails
+ * insufficient_capital; with one, the futures gates refuse (its notional and risk are unknown).
+ */
+export function pointValueMissingMessage(lane: string, capitalChargeStored: boolean): string {
+  const refused = capitalChargeStored
+    ? `new futures entries in the ${lane} lane are refused (notional_cap) until fixed`
+    : `new entries in the ${lane} lane are refused (insufficient_capital) until fixed`;
+  return `the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed and ${refused} — book its P&L by hand and fix the row`;
+}
+
+/** MCX M1 — the scoped fail-safe halt of a lane's MCX segment after a close of unknown P&L. */
+export const MCX_PNL_UNKNOWN_HALT = "mcx_pnl_unknown_halt";

@@ -56,7 +56,7 @@ import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
 import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueOf, pointValueSql } from "../market/segment.ts";
+import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, pointValueSql } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
 
 export interface SupervisorAlert {
@@ -187,14 +187,14 @@ export class PositionSupervisor {
    */
   private unknownPointValues(lane: PositionMode): void {
     const rows = this.db
-      .query<{ id: number; symbol: string; status: string }, [string]>(
-        `SELECT id, symbol, status FROM positions WHERE status IN ('open', 'pending') AND mode = ? AND ${pointValueSql()} IS NULL ORDER BY id`,
+      .query<{ id: number; symbol: string; status: string; charge: number | null }, [string]>(
+        `SELECT id, symbol, status, capital_charge AS charge FROM positions WHERE status IN ('open', 'pending') AND mode = ? AND ${pointValueSql()} IS NULL ORDER BY id`,
       )
       .all(lane);
     for (const r of rows) {
       this.alertOnce(pointValueMissingKey(r.id), "P1", POINT_VALUE_MISSING, {
         positionId: r.id, symbol: r.symbol, lane, status: r.status, where: "supervisor",
-        message: "the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed — book them by hand and fix the row",
+        message: pointValueMissingMessage(lane, r.charge !== null),
       });
     }
   }

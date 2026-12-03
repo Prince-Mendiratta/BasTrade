@@ -415,3 +415,17 @@ CREATE TABLE IF NOT EXISTS health_probe (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   at TEXT    NOT NULL
 );
+
+-- MCX M1 — a SEGMENT halted for the rest of an IST day in one lane (fail-safe, scoped). Written when a
+-- position closes with its P&L UNKNOWN because its MCX point value is missing: we cannot know whether
+-- the daily loss limit was breached, so new entries in that lane's MCX segment stop for the day (P1
+-- mcx_pnl_unknown_halt). The first such close is recorded; the IST date is the key (no reset needed).
+CREATE TABLE IF NOT EXISTS segment_halt (
+  date         TEXT    NOT NULL,                     -- IST YYYY-MM-DD
+  lane         TEXT    NOT NULL,                     -- 'live' | 'paper'
+  segment      TEXT    NOT NULL,                     -- 'MCX_FUT' (src/market/segment.ts)
+  reason       TEXT    NOT NULL,                     -- 'mcx_pnl_unknown'
+  position_id  INTEGER,                              -- the position whose close caused it
+  at           TEXT    NOT NULL,
+  PRIMARY KEY (date, lane, segment)
+);

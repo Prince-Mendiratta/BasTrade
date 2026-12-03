@@ -2663,6 +2663,35 @@ export const paperOrdersRepo = {
 
 export type EodRunState = "running" | "done" | "missed" | "failed";
 
+// ── MCX M1 — segment halts (src/store/schema.sql segment_halt) ─────────────────────────
+
+export interface SegmentHaltRecord {
+  date: string;
+  lane: PositionMode;
+  segment: string;
+  reason: string;
+  positionId: number | null;
+  at: string;
+}
+
+export const segmentHaltRepo = {
+  /** Halt `segment` in `lane` for IST `date`. Idempotent: the FIRST cause is kept. */
+  set(db: Database, date: string, lane: PositionMode, segment: string, reason: string, positionId: number | null, at: Date): void {
+    db.query("INSERT OR IGNORE INTO segment_halt (date, lane, segment, reason, position_id, at) VALUES (?, ?, ?, ?, ?, ?)").run(
+      date, lane, segment, reason, positionId, at.toISOString(),
+    );
+  },
+  /** The halt of `segment` in `lane` on IST `date`, or null. */
+  get(db: Database, date: string, lane: PositionMode, segment: string): SegmentHaltRecord | null {
+    const r = db
+      .query<{ date: string; lane: string; segment: string; reason: string; position_id: number | null; at: string }, [string, string, string]>(
+        "SELECT * FROM segment_halt WHERE date = ? AND lane = ? AND segment = ?",
+      )
+      .get(date, lane, segment);
+    return r ? { date: r.date, lane: r.lane as PositionMode, segment: r.segment, reason: r.reason, positionId: r.position_id, at: r.at } : null;
+  },
+};
+
 /** eod_run.segment (free text in SQL): "EQ" and "FUT" are NSE's (unchanged); MCX M1 reserves "MCX" (M7 writes it). */
 export type EodRunSegment = "EQ" | "FUT" | "MCX";
 

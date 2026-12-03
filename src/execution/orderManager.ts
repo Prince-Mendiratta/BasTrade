@@ -62,7 +62,7 @@ import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
-import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueOf, segmentOf } from "../market/segment.ts";
+import { MCX_PNL_UNKNOWN_HALT, POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, segmentOf } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
 import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
@@ -74,6 +74,7 @@ import {
   auditRepo,
   ordersRepo,
   exitWatchRepo,
+  segmentHaltRepo,
 } from "../store/repositories.ts";
 import { getTracer, nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
@@ -403,6 +404,12 @@ export class OrderManager {
    * this entry in the one-per-symbol, max-open and capital gates before its broker call returns.
    */
   reserveEntry(intent: OrderIntent, opts: ReserveEntryOptions = {}): EntryReservation {
+    // MCX M1 — FAIL-SAFE: a lane whose MCX segment is halted today (a close of unknown P&L) takes no new
+    // MCX entry (defence in depth; M4 / M5 SKIP before this). Only MCX can be halted: NSE reads nothing.
+    if (intent.instrument && segmentOf(intent.instrument) === "MCX_FUT") {
+      const halt = segmentHaltRepo.get(this.db, this.today(), intent.mode ?? "live", "MCX_FUT");
+      if (halt) throw new Error(`reserveEntry: ${intent.symbol} — the ${intent.mode ?? "live"} lane's MCX segment is halted today (${halt.reason}, position ${halt.positionId}); refused`);
+    }
     const side = positionSideFor(intent.side);
     // F3 review HIGH-1 — carry-forward futures are off until F7 (defence in depth behind decide()).
     if (intent.instrument?.kind === "FUT" && intent.product === "NRML" && this.opts.futCarryEnabled !== true) {
@@ -2022,7 +2029,8 @@ export class OrderManager {
     if (!pos || pos.status !== "open" || this.heldQty(pos) > 0) return false;
     const priced = ordersRepo.exitFills(this.db, pos.id).reduce((n, f) => n + f.qty, 0);
     const pnl = priced === ordersRepo.exitedQty(this.db, pos.id) ? this.exitPnl(pos, null) : null;
-    if (pnl === null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
+    // MCX M1 — a missing point value has its own P1 (mcx_point_value_missing): not a "no price" fill.
+    if (pnl === null && pointValueOf(pos.instrument) !== null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
     const qId = orderId ?? ordersRepo.latestForRole(this.db, pos.id, "Q")?.brokerOrderId ?? null;
     this.closeOpenRow(pos, "eod", pnl, qId);
     positionsRepo.setEodState(this.db, positionId, "done");
@@ -2143,6 +2151,7 @@ export class OrderManager {
       positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
       positionsRepo.markEodDoneIfSquaring(this.db, pos.id); // R3b nit N1
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
+      this.haltMcxIfValueUnknown(pos, today, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       // G1b — remember what this close really subtracts (clamped at 0) for a possible re-open.
       const deployedBefore = pos.mode === "paper" ? day.paperDeployedCapital : day.deployedCapital;
@@ -2644,6 +2653,7 @@ export class OrderManager {
       positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
       positionsRepo.markEodDoneIfSquaring(this.db, positionId); // R3b nit N1
       ordersRepo.markExitsDone(this.db, positionId, closedAt); // the legs are no longer working
+      this.haltMcxIfValueUnknown(pos, today, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       // J.2 — branch on the position's mode so paper and live each maintain their own halt
       // + deployed-capital ledger. maxDailyLoss is a single threshold but is evaluated
@@ -2765,6 +2775,7 @@ export class OrderManager {
       }
       positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt, flattenOrderId, pos.qty);
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
+      this.haltMcxIfValueUnknown(pos, this.today(), closedAt);
     })();
     auditRepo.append(
       this.db,
@@ -3051,14 +3062,36 @@ export class OrderManager {
   private notePointValueMissing(pos: PositionRecord, where: string): void {
     const seen = `seen:${pointValueMissingKey(pos.id)}`;
     if (this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+    const charge = this.db.query<{ c: number | null }, [number]>("SELECT capital_charge AS c FROM positions WHERE id = ?").get(pos.id)?.c ?? null;
     const payload = {
       positionId: pos.id, symbol: pos.symbol, mode: pos.mode, status: pos.status, where,
       instrument: pos.instrument ? `${pos.instrument.exchange}:${pos.instrument.token}` : null,
       pointValue: pos.instrument?.pointValue ?? null, qtyUnit: pos.instrument?.qtyUnit ?? null,
-      message: "the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed — book them by hand and fix the row",
+      message: pointValueMissingMessage(pos.mode, charge !== null),
     };
     auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", seen);
     auditRepo.append(this.db, "error", JSON.stringify(payload), "P1", `alert:P1:${POINT_VALUE_MISSING}`);
+  }
+
+  /**
+   * MCX M1 — FAIL-SAFE, scoped (lead decision, 3 Dec 2026): a position CLOSING with its P&L unknown
+   * because its MCX point value is missing — we cannot know whether the daily loss limit was breached,
+   * so assume it was: halt new entries in this lane's MCX segment for the rest of the IST day, and page
+   * P1 mcx_pnl_unknown_halt naming the position (once per position). Inside the close's transaction.
+   * Any other unknown-P&L close (NSE / NFO, or a known MCX value) keeps today's rule: no halt.
+   */
+  private haltMcxIfValueUnknown(pos: PositionRecord, today: string, at: Date): void {
+    if (!pos.instrument || segmentOf(pos.instrument) !== "MCX_FUT" || pointValueOf(pos.instrument) !== null) return;
+    segmentHaltRepo.set(this.db, today, pos.mode, "MCX_FUT", "mcx_pnl_unknown", pos.id, at);
+    const seen = `seen:${MCX_PNL_UNKNOWN_HALT}:${pos.id}`;
+    if (this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+    const payload = {
+      positionId: pos.id, symbol: pos.symbol, lane: pos.mode, segment: "MCX_FUT", date: today,
+      instrument: `${pos.instrument.exchange}:${pos.instrument.token}`,
+      message: `closed with its P&L UNKNOWN (no ₹ per point): the daily loss limit may have been breached, so new MCX entries in the ${pos.mode} lane are halted for the rest of ${today} — book its P&L by hand`,
+    };
+    auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", seen);
+    auditRepo.append(this.db, "error", JSON.stringify(payload), "P1", `alert:P1:${MCX_PNL_UNKNOWN_HALT}`);
   }
 
   /** The position's segment's SL-L gap cap (%), or null — always null without a stored contract. */
