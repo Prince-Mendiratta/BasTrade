@@ -402,3 +402,24 @@ CREATE TABLE IF NOT EXISTS eod_run (
   detail      TEXT,
   PRIMARY KEY (date, lane, segment)
 );
+
+-- Wave 2 R4 — the notifier's state (src/notify). `audit_cursor`: the newest audit_log row already
+-- handed to the notifier, held below any row whose message is not yet delivered (a restart re-reads
+-- those). `notify_sent`: when each dedupe key (kind | symbol | position) was last DELIVERED, so a
+-- restart neither re-sends a daily alert nor floods. `health_probe`: the health monitor's periodic
+-- write probe (/health/live fails when the DB stops taking writes).
+CREATE TABLE IF NOT EXISTS notify_state (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  audit_cursor INTEGER NOT NULL,
+  updated_at   TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notify_sent (
+  dedupe_key TEXT    PRIMARY KEY,
+  sent_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS health_probe (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  at TEXT    NOT NULL
+);

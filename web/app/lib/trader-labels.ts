@@ -3,7 +3,7 @@
 // (`alert:P1:<kind>` / `alert:P2:<kind>`) — in plain English, with what to do about it.
 //
 // Sources of truth: src/engine/types.ts (SkipReason), src/execution/alertWorker.ts (extra SKIP /
-// HOLD reasons), and the P1/P2 emitters in src/execution, src/broker, src/index.ts, with the
+// HOLD reasons), and the P1/P2 emitters in src/execution, src/broker, src/notify, src/index.ts, with the
 // runbooks docs/runbooks/exit-watchdog.md and docs/runbooks/square-off.md. A kind that is not here
 // still shows (its raw code), so a new core reason is never hidden — add it here.
 
@@ -234,6 +234,22 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   exit_above_freeze: L("Exit above the freeze limit", "A futures exit was larger than the exchange's per-order limit.", CHECK_ANGEL, "urgent"),
   ordertag_mismatch: L("Order does not match", "An Angel order carries our tag but a different contract, side or size.", TELL_DEV, "urgent"),
   duplicate_broker_order_id: L("Duplicate Angel order id", "Two of our orders got the same Angel order id.", TELL_DEV, "urgent"),
+  // Health and alerting (Wave 2 R4, src/notify; docs/runbooks/alerts.md). The core's Telegram
+  // messages use these same words (src/notify/labels.ts imports this file).
+  inbox_backlog_stale: L("Alerts not being processed", "Alerts are waiting in the inbox and nothing is deciding them.", "Check Home → System health. If it does not clear in a few minutes, " + TELL_DEV.toLowerCase(), "urgent"),
+  capital_not_confirmed: L("Capital not confirmed", "It is the morning check time and today's capital is not confirmed, so every alert will be skipped.", "Confirm today's capital on Setup.", "urgent"),
+  process_crash: L("Core crashed", "The core hit an unexpected error and is restarting.", "Wait for the 'core started' message. " + TELL_DEV, "urgent"),
+  boot_fatal: L("Core cannot start", "The core could not finish starting (for example no instrument list at all) and is restarting.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  db_unwritable: L("Database not writable", "The core cannot write to its database, so new alerts cannot be stored and fills cannot be recorded.", "Tell Prince now (the disk may be full). Until it is fixed, watch your open positions in the Angel app.", "urgent"),
+  supervisor_failing: L("Position checks failing", "The supervisor that checks positions against Angel keeps failing, so the square-off and the exit watchdog may not run either.", "Watch your open positions in the Angel app. " + TELL_DEV, "urgent"),
+  supervisor_stale: L("Position checks stopped", "The supervisor has not completed a pass for over a minute (failing or stuck), so the square-off and the exit watchdog may not run.", "Watch your open positions in the Angel app; close by hand before the cut-off if needed. " + TELL_DEV, "urgent"),
+  order_poller_failing: L("Fill updates failing", "The order-book poller (the fill path in poller mode) keeps failing, so fills may not be seen.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  webhook_inbox_unavailable: L("Alert refused (database)", "A TradingView alert arrived but could not be stored (database busy or full); TradingView retries up to 3 times, then it is lost.", "Tell Prince now. Check the dashboard and the Angel app for missed entries.", "urgent"),
+  boot_optional_step_failed: L("Start-up step failed", "One optional start-up step failed (the core still started).", TELL_DEV, "warn"),
+  drain_timeout: L("Shutdown cut short", "The core was stopping and an order step did not finish in time; the next start checks it against Angel.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  maintenance_stale: L("Maintenance flag left on", "The maintenance flag has been on for a long time, so the watchdog that restarts a hung core is muted.", "If no deploy or migration is running, tell Prince to remove it.", "urgent"),
+  paper_day_lapse_error: L("Paper day-end step failed", "Expiring paper futures orders could not be lapsed at the F&O close.", TELL_DEV, "warn"),
+  alerting_misconfigured: L("Phone alerts misconfigured", "The Telegram or Healthchecks settings are incomplete, so phone alerts may be off.", TELL_DEV, "warn"),
 };
 
 /** A raw `alert:P1:<kind>` / `alert:P2:<kind>` reason → its level and kind, else null. */

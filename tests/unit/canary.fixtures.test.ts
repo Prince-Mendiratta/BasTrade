@@ -20,6 +20,7 @@ describe("canary fixtures", () => {
   it("at least the dry-run fixtures are present", () => {
     expect(files.some((f) => f.startsWith("dry-run-equity"))).toBe(true);
     expect(files.some((f) => f.startsWith("dry-run-nfo"))).toBe(true);
+    expect(files.some((f) => f.startsWith("dry-run-mcx"))).toBe(true);
   });
 
   for (const f of files) {
@@ -32,15 +33,25 @@ describe("canary fixtures", () => {
         ordertag: string;
         orderUpdates: { recv_ts_us: number; message: unknown }[];
         observed: { mapOrderUpdateResults: unknown[]; ordertagEchoed: Record<string, boolean> };
+        session?: { name: string; istTime: string };
+        mcx?: { qtyUnit: string; lotSize: number };
       };
 
       it("is a v1 canary capture", () => {
         expect(fx.kind).toBe("bastrade-live-canary");
         expect(fx.version).toBe(1);
-        expect(["equity", "nfo"]).toContain(fx.mode);
+        expect(["equity", "nfo", "mcx"]).toContain(fx.mode);
         expect(fx.ordertag.length).toBeLessThanOrEqual(20);
         expect(typeof fx.observed.ordertagEchoed.orderBook).toBe("boolean");
       });
+
+      if (fx.mode === "mcx") {
+        it("an MCX capture records its session (day / evening) and the quantity unit it ran with", () => {
+          expect(["day", "evening"]).toContain(fx.session?.name ?? "");
+          expect(["units", "lots"]).toContain(fx.mcx?.qtyUnit ?? "");
+          expect(Number.isInteger(fx.mcx?.lotSize)).toBe(true);
+        });
+      }
 
       it("contains nothing that looks like a JWT or bearer token", () => {
         expect(text).not.toMatch(/eyJ[A-Za-z0-9_-]{10,}\./);

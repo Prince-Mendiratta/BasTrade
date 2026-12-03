@@ -27,6 +27,7 @@ import type { MarginCache } from "../broker/marginCache.ts";
 import { futuresOrderPolicy, kindAwarePolicy, MARKET_SLM_LIMIT_POLICY } from "../execution/orderPolicy.ts";
 import { orderSettingsOf } from "./futuresSettings.ts";
 import { RejectTally } from "./rejectTally.ts";
+import { LogSampler } from "../observability/logSampler.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo } from "../store/repositories.ts";
 import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
@@ -55,6 +56,12 @@ export type { LiveReadiness };
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 
 export interface AppDeps {
+  /**
+   * R4 review MED-1 — a DIRECT P1 to the notifier (no audit row: the DB is what failed). Called,
+   * sampled to once a minute, when an AUTHENTICATED alert is refused 503 because the inbox commit
+   * (or the settings read) failed — TradingView resends up to 3 times, then the alert is lost.
+   */
+  alertDirect?: (kind: string, payload: Record<string, unknown>) => void;
   /** R3b — the NSE calendar's trading-day test for the alert worker (absent = no calendar gate). */
   isTradingDay?: (istDate: string) => boolean;
   /**
@@ -360,6 +367,19 @@ export function createApp(deps: AppDeps): App {
   workerRef = worker;
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);
+  // R4 — journal hygiene: the unauthenticated reject log lines are sampled (5 per reason per minute,
+  // then one `log_sampled` summary); metrics + the coalesced reject audit rows still count them all.
+  const junkLog = new LogSampler({ perWindow: 5, windowMs: 60_000, autoFlush: true });
+  // R4 review MED-1 — the intake-failure page, at most once a minute (the log lines are sampled too).
+  const intakeAlerts = new LogSampler({ perWindow: 1, windowMs: 60_000 });
+  const intakeFailed = (reason: string, symbol: string | null, e?: unknown): void => {
+    if (!intakeAlerts.allow("webhook_inbox_unavailable")) return;
+    try {
+      deps.alertDirect?.("webhook_inbox_unavailable", { reason, symbol, message: (e instanceof Error ? e.message : e === undefined ? reason : String(e)).slice(0, 200) });
+    } catch {
+      /* never break the request */
+    }
+  };
 
   /**
    * v2 Batch A — one trace per alert. Mint the ULID at receipt, run the handler inside the
@@ -414,7 +434,7 @@ export function createApp(deps: AppDeps): App {
     const declared = Number(req.headers.get("content-length") ?? NaN);
     if (Number.isFinite(declared) && declared > maxBodyBytes) {
       trace.mark("webhook.parsed", { error: "payload_too_large" });
-      log.warn("webhook_payload_too_large", { bytes: declared });
+      if (junkLog.allow("webhook_payload_too_large")) log.warn("webhook_payload_too_large", { bytes: declared });
       return reject(413, "payload_too_large");
     }
     let text: string;
@@ -426,7 +446,7 @@ export function createApp(deps: AppDeps): App {
     }
     if (Buffer.byteLength(text, "utf8") > maxBodyBytes) {
       trace.mark("webhook.parsed", { error: "payload_too_large" });
-      log.warn("webhook_payload_too_large", { bytes: Buffer.byteLength(text, "utf8") });
+      if (junkLog.allow("webhook_payload_too_large")) log.warn("webhook_payload_too_large", { bytes: Buffer.byteLength(text, "utf8") });
       return reject(413, "payload_too_large");
     }
 
@@ -435,7 +455,7 @@ export function createApp(deps: AppDeps): App {
       body = JSON.parse(text);
     } catch {
       trace.mark("webhook.parsed", { error: "invalid_json" });
-      log.warn("webhook_invalid_json", {});
+      if (junkLog.allow("webhook_invalid_json")) log.warn("webhook_invalid_json", {});
       return reject(400, "invalid_json");
     }
 
@@ -447,7 +467,7 @@ export function createApp(deps: AppDeps): App {
     const sidParse = parseStrategyId(rawStrategyId);
     if (sidParse.kind === "invalid") {
       trace.mark("webhook.parsed", { error: "invalid_strategy_id" });
-      log.warn("webhook_invalid_strategy_id", {});
+      if (junkLog.allow("webhook_invalid_strategy_id")) log.warn("webhook_invalid_strategy_id", {});
       return reject(400, "invalid_strategy_id");
     }
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
@@ -478,7 +498,8 @@ export function createApp(deps: AppDeps): App {
       configuredSecret = settingsRepo.get(db).webhookSecret;
     } catch {
       trace.mark("secret.checked", { ok: null });
-      log.error("webhook_settings_missing", {});
+      if (junkLog.allow("webhook_settings_missing")) log.error("webhook_settings_missing", {});
+      intakeFailed("settings_missing", clip(signal.symbol));
       return reject(503, "unavailable", "settings_missing");
     }
     const secretOk = secretMatches(signal.secret, configuredSecret);
@@ -487,7 +508,7 @@ export function createApp(deps: AppDeps): App {
       trace.setOutcome("SKIP", "bad_secret");
       rejects.note("decision", "bad_secret"); // coalesced off the request path (review M1)
       metrics.incWebhook("bad_secret");
-      log.warn("webhook_decision", { symbol: signal.symbol, reason: "bad_secret" });
+      if (junkLog.allow("webhook_bad_secret")) log.warn("webhook_decision", { symbol: signal.symbol, reason: "bad_secret" });
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
 
@@ -523,7 +544,8 @@ export function createApp(deps: AppDeps): App {
     } catch (e) {
       // Nothing was stored (the transaction rolled back): a resend is exactly what we want.
       trace.mark("inbox.committed", { error: true });
-      log.error("webhook_inbox_unavailable", { message: e instanceof Error ? e.message : String(e) });
+      if (junkLog.allow("webhook_inbox_unavailable")) log.error("webhook_inbox_unavailable", { message: e instanceof Error ? e.message : String(e) });
+      intakeFailed("inbox_commit_failed", clip(signal.symbol), e);
       return reject(503, "unavailable", null);
     }
     trace.mark("inbox.committed", { id: committed.id, duplicate: committed.duplicate });

@@ -72,6 +72,11 @@ export class Metrics {
     this.lastReconcileAt = at.toISOString();
   }
 
+  /** R4 — the last good supervisor pass (ISO), or null (the health model's supervisor_stale). */
+  lastReconciledAt(): string | null {
+    return this.lastReconcileAt;
+  }
+
   /** T0b — expose a recorder's live stats under `recorders.<name>` in every snapshot. */
   registerRecorder(name: string, stats: () => unknown): void {
     this.recorders.set(name, stats);
