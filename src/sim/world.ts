@@ -160,12 +160,18 @@ export interface WorldOptions {
   nseSession?: { open: string; close: string } | null;
   /** MCX M7 Part B — angel-sim's MCX session (null / absent = MCX does not trade today). */
   mcxSession?: { open: string; close: string } | null;
+  /** MCX M7 Part B — IST "HH:MM" Angel's RMS squares off MCX intraday (its cut-off); absent = never. */
+  mcxRmsAt?: string;
   /**
-   * MCX M7 Part B — seed the MCX master switch (`mcxEnabled`) on. Only a build that stores the switch
-   * (Part A) can; on one that does not, MCX stays off (the gates shut) and `mcxOn` is false.
+   * MCX M7 Part B — the stored MCX settings to seed (`mcxEnabled`, `mcxMarginBudget`, …). Only a build
+   * that stores the MCX switch (Part A) can take them; on one that does not they are NOT seeded, MCX
+   * stays off (the gates shut: every MCX entry SKIPs segment_disabled) and `mcxOn` is false.
    */
-  mcxEnabled?: boolean;
+  mcxSettings?: Record<string, unknown>;
 }
+
+/** MCX M7 Part B — does this build store the MCX master switch (M7 Part A)? */
+export const MCX_SWITCH_STORED = "mcxEnabled" in FUTURES_SETTINGS_COLUMNS;
 
 export interface AlertOptions {
   symbol: string;
@@ -381,6 +387,7 @@ export class SimWorld {
       orderUpdateShape: opts.orderUpdateShape ?? "nested",
       ...(opts.nseSession !== undefined ? { session: opts.nseSession } : {}),
       ...(opts.mcxSession ? { mcxSession: opts.mcxSession } : {}),
+      ...(opts.mcxRmsAt ? { mcxRmsAt: opts.mcxRmsAt } : {}),
       ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws, cadenceSpeedAt: (t: number) => this.cadence.speedAt(t) } : {}),
     });
   }
@@ -427,9 +434,9 @@ export class SimWorld {
     if (this.opts.futuresSettings) futuresSettingsRepo.update(db, this.opts.futuresSettings);
     // MCX M7 Part B — the MCX master switch, where this build stores one (Part A). Otherwise MCX stays
     // off: every MCX entry SKIPs segment_disabled (the gates shut), and mcxOn says so.
-    if (this.opts.mcxEnabled && "mcxEnabled" in FUTURES_SETTINGS_COLUMNS) {
-      futuresSettingsRepo.update(db, { mcxEnabled: true } as FuturesSettingsUpdate);
-      this.mcxOn = true;
+    if (this.opts.mcxSettings && MCX_SWITCH_STORED) {
+      futuresSettingsRepo.update(db, this.opts.mcxSettings as FuturesSettingsUpdate);
+      this.mcxOn = this.opts.mcxSettings.mcxEnabled === true;
     }
     for (const s of this.opts.symbols) {
       if (s.mcx) {

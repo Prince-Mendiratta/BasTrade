@@ -63,6 +63,12 @@ export interface AngelSimOptions {
    */
   mcxSession?: { open: string; close: string } | null;
   /**
+   * MCX M7 Part B (K25) — IST "HH:MM": Angel's RMS squares off every MCX INTRADAY position then (its
+   * MCX cut-off: close − 15 min, − 45 on an option-devolvement day): our working orders on the contract
+   * are cancelled and an untagged MARKET order closes it at the LTP. Absent = never (no RMS modelled).
+   */
+  mcxRmsAt?: string;
+  /**
    * Pre-open window (IST) in which the LTP socket still ticks (no matching). Default 09:00–09:08, as
    * NSE's pre-open call auction. Between it and the open the socket is silent. A subscribe always
    * answers with a snapshot tick of the last price.
@@ -165,6 +171,13 @@ export class AngelSim extends MockSmartApi {
   private readonly mcxFacts = new Map<string, { lot: number; maxQty: number; tick: number }>();
   /** MCX M7 Part B — a drill's tighter maximum order size per MCX token (K26). */
   private readonly mcxMaxOverride = new Map<string, number>();
+  /** MCX M7 Part B (M05) — tokens whose LTP frames are withheld (the socket stays alive). */
+  private muted = new Set<string>();
+  /** MCX M7 Part B (K25) — sim ms of Angel's MCX RMS square-off (0 = none) and whether it ran. */
+  private readonly mcxRmsMs: number;
+  private mcxRmsDone = false;
+  /** MCX M7 Part B (K27) — the scrip master served from now on (Angel's file; the exchange is unchanged). */
+  private served: readonly ScripMasterRow[];
   private readonly preOpenFrom: number;
   private readonly preOpenTo: number;
   urls: AngelSimUrls | null = null;
@@ -179,6 +192,7 @@ export class AngelSim extends MockSmartApi {
       exchangeLatencyMs: 150,
       session: { open: "09:15", close: "15:30" },
       mcxSession: null,
+      mcxRmsAt: "",
       preOpen: { from: "09:00", to: "09:08" },
       checkAuth: true,
       clientCode: "SIM001",
@@ -210,6 +224,8 @@ export class AngelSim extends MockSmartApi {
     const mcx = this.opts.mcxSession;
     this.mcxOpenMs = mcx ? hm(mcx.open) : 0;
     this.mcxCloseMs = mcx ? hm(mcx.close) : 0;
+    this.mcxRmsMs = this.opts.mcxRmsAt ? hm(this.opts.mcxRmsAt) : 0;
+    this.served = this.opts.instruments;
     const firstOpen = Math.min(...[nse ? this.openMs : Infinity, mcx ? this.mcxOpenMs : Infinity]);
     this.lastT = Math.max(Number.isFinite(firstOpen) ? firstOpen : 0, this.opts.clock.now());
   }
@@ -411,6 +427,67 @@ export class AngelSim extends MockSmartApi {
     this.log("fault_mcx_max_order_qty", undefined, { token, qty });
   }
 
+  /** MCX M7 Part B (M05) — withhold the LTP frames of these tokens (null = none); the socket stays up. */
+  muteTokens(tokens: readonly string[] | null): void {
+    this.muted = new Set(tokens ?? []);
+    this.log("fault_mute_tokens", undefined, { tokens: [...this.muted] });
+  }
+
+  /**
+   * MCX M7 Part B (K27) — the scrip master served from now on (e.g. a contract row missing). Only Angel's
+   * downloadable file changes: the exchange still knows every contract it was built with.
+   */
+  setServedInstruments(rows: readonly ScripMasterRow[]): void {
+    this.served = rows;
+    this.log("fault_scrip_master_replaced", undefined, { rows: rows.length });
+  }
+
+  /**
+   * MCX M7 Part B (K25) — Angel's RMS square-off of every MCX INTRADAY position (as at its MCX cut-off):
+   * every working order on the contract is cancelled, then an untagged MARKET order (not ours, so never
+   * refused as an algo order) closes the net quantity at the LTP. Returns how many it closed.
+   */
+  rmsSquareOffMcx(): number {
+    let n = 0;
+    for (const p of this.net().values()) {
+      if (p.exchange !== "MCX" || p.product !== "INTRADAY" || p.qty === 0) continue;
+      const px = this.ltp(p.tradingsymbol);
+      if (px === null) continue;
+      for (const o of this.orders) {
+        if (o.status !== "open" || o.exchange !== "MCX" || o.symboltoken !== p.token) continue;
+        o.status = "cancelled";
+        const m = this.meta.get(o.orderid);
+        if (m) m.text = "cancelled by the RMS square-off (sim)";
+        this.changed(o, "cancelled");
+      }
+      const o: MockOrder = {
+        orderid: this.nextOrderId(),
+        ordertag: undefined,
+        tradingsymbol: p.tradingsymbol,
+        symbolname: p.symbol,
+        symboltoken: p.token,
+        exchange: "MCX",
+        transactiontype: p.qty > 0 ? "SELL" : "BUY",
+        ordertype: "MARKET",
+        variety: "NORMAL",
+        producttype: "INTRADAY",
+        quantity: Math.abs(p.qty),
+        price: 0,
+        triggerprice: 0,
+        status: "open",
+        filled: 0,
+        avg: 0,
+      };
+      this.orders.push(o);
+      this.changed(o, "placed");
+      this.meta.get(o.orderid)!.arrived = true;
+      this.fill(o.orderid, px, o.quantity); // filled before it "arrives": never matched or validated as ours
+      n += 1;
+      this.log("rms_square_off", o.orderid, { token: p.token, qty: p.qty, price: px });
+    }
+    return n;
+  }
+
   /** Cancels of orders matching `fn` are acknowledged now and applied `simMs` later (null clears). */
   cancelLatency(fn: ((o: MockOrder) => boolean) | null, simMs = 0): void {
     this.cancelPending(fn);
@@ -478,7 +555,7 @@ export class AngelSim extends MockSmartApi {
   protected override async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
-    if (req.method === "GET" && path === SCRIP_MASTER_PATH) return Response.json(this.opts.instruments);
+    if (req.method === "GET" && path === SCRIP_MASTER_PATH) return Response.json(this.served);
     if (path.startsWith("/sim/")) return this.handleControl(req, path);
     const name = path.slice(path.lastIndexOf("/") + 1);
     if (name !== LOGIN_NAME && path.startsWith("/rest/secure/")) {
@@ -789,6 +866,10 @@ export class AngelSim extends MockSmartApi {
   private pass(): void {
     const now = this.opts.clock.now();
     if (now >= this.closeMs && !this.sessionClosed) this.closeSession("NSE");
+    if (this.mcxRmsMs && now >= this.mcxRmsMs && !this.mcxRmsDone && this.inMcxSession(now)) {
+      this.mcxRmsDone = true;
+      this.rmsSquareOffMcx();
+    }
     if (this.opts.mcxSession && now >= this.mcxCloseMs && !this.mcxSessionClosed) this.closeSession("MCX");
     const nseOpen = this.inSession(now);
     const mcxOpen = this.inMcxSession(now);
@@ -823,6 +904,7 @@ export class AngelSim extends MockSmartApi {
       const info = this.tokenToSymbol.get(key);
       if (!info) continue;
       if (!snapshot && !this.ticksAt(info.exchangeType, now)) continue;
+      if (this.muted.size > 0 && this.muted.has(key.slice(key.indexOf(":") + 1))) continue;
       const px = this.ltp(info.symbol);
       if (px === null) continue;
       const token = key.slice(key.indexOf(":") + 1);
