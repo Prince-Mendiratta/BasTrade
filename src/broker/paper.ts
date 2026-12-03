@@ -27,9 +27,14 @@
 // LIMIT orders fill AT their limit — never better, with no slippage either way. That is
 // deliberately conservative: a real limit can fill better on a gap, but paper does not assume it.
 // (v1 filled a long target at limit + slip — in the trader's favour. Fixed in Batch B.)
-// STOPLOSS_LIMIT is not used by the current order-type policy; it is simulated so a future policy
-// swap needs no broker change. Simplification: a tick that gaps THROUGH the limit leaves the order
-// working, re-evaluated on every later tick. Prices are simulated at the raw level as in v1 —
+// Equity order-type swap (Dec 2026): a LIMIT crossed when placed — the limit_sll entry, flatten or
+// square-off — is MARKETABLE: it fills on the next tick that reaches it at the market ± slippage,
+// CAPPED at its limit; a tick beyond the limit leaves it working (the entry TTL / exit reprice take
+// over). A LIMIT not crossed when placed (a target), or placed on a cold feed, rests and fills AT its
+// limit. Same optimism caveat as NFO (LOW-8 below): no spread, no depth.
+// STOPLOSS_LIMIT (the limit_sll stop, and every futures stop): trigger first, then a LIMIT; a tick
+// that gaps THROUGH the limit leaves the order triggered and working, re-evaluated on every later
+// tick (the exit watchdog reprices it). Equity prices are simulated at the raw level as in v1 —
 // tick rounding is a live-exchange constraint applied by AngelBroker.
 //
 // ── EOD square-off ──────────────────────────────────────────────────────────────────────
@@ -172,6 +177,10 @@ export class PaperBroker implements Broker {
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
     if (spec.instrument?.exchange === "NFO") return this.placeNfo(spec);
+    // Equity order-type swap — a LIMIT crossed when placed (an equity limit_sll entry, flatten or
+    // square-off) is MARKETABLE: it takes the market (± slippage, capped at its limit) on the next
+    // tick, as on NFO. Anything else (a target above the market; a cold feed) rests AT its limit.
+    const marketable = spec.kind === "LIMIT" ? this.crossedNow(spec.side, spec.limitPrice!, spec.symbol) : null;
     const id = this.allocateId();
     paperOrdersRepo.insert(this.db, {
       id,
@@ -187,6 +196,7 @@ export class PaperBroker implements Broker {
       exchange: spec.instrument?.exchange ?? null,
       symboltoken: spec.instrument?.token ?? null,
       ordertag: spec.ordertag ?? null,
+      ...(marketable !== null ? { marketable } : {}),
     });
     const out: PlacedOrder = { orderId: id };
     if (spec.triggerPrice !== undefined) out.triggerPrice = spec.triggerPrice;
@@ -197,15 +207,7 @@ export class PaperBroker implements Broker {
   /** Wave 2 F3 — check, round to the snapshot tick and store an NFO order (see the header). */
   private placeNfo(spec: OrderSpec): PlacedOrder {
     const { tick, lotSize, trigger, limit } = this.checkNfo(spec);
-    let marketable: boolean | null = null;
-    if (spec.kind === "LIMIT") {
-      try {
-        const ltp = this.ltpSource.getLtp(`NFO:${spec.instrument!.token}`);
-        marketable = spec.side === "BUY" ? limit! >= ltp : limit! <= ltp;
-      } catch {
-        marketable = false; // cold feed: treated as resting (fills AT its limit — the pessimistic case)
-      }
-    }
+    const marketable = spec.kind === "LIMIT" ? this.crossedNow(spec.side, limit!, `NFO:${spec.instrument!.token}`) : null;
     const id = this.allocateId();
     const now = this.now();
     paperOrdersRepo.insert(this.db, {
@@ -231,6 +233,16 @@ export class PaperBroker implements Broker {
     if (trigger !== undefined) out.triggerPrice = trigger;
     if (limit !== undefined) out.limitPrice = limit;
     return out;
+  }
+
+  /** A LIMIT at `limit` is crossed by the feed's current price (marketable). Cold feed → false (resting, fills AT its limit — the pessimistic case). */
+  private crossedNow(side: OrderSpec["side"], limit: number, label: string): boolean {
+    try {
+      const ltp = this.ltpSource.getLtp(label);
+      return side === "BUY" ? limit >= ltp : limit <= ltp;
+    } catch {
+      return false;
+    }
   }
 
   /** The live adapter's NFO checks + the snapshot-tick rounding. Throws a BrokerError. */
@@ -498,7 +510,8 @@ export class PaperBroker implements Broker {
     }
     if (order.type === "LIMIT") {
       if (order.limitPrice === null) return null;
-      // F3 — a marketable NFO LIMIT takes the market (± slippage), never worse than its limit.
+      // F3 (+ equity since the order-type swap) — a marketable LIMIT takes the market (± slippage),
+      // never worse than its limit.
       if (order.marketable === true) {
         if (isBuy) return price <= order.limitPrice ? Math.min(price + slippage, order.limitPrice) : null;
         return price >= order.limitPrice ? Math.max(price - slippage, order.limitPrice) : null;
