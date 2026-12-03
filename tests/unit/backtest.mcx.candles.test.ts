@@ -14,24 +14,13 @@ import {
   sessionRows,
   type McxSession,
 } from "../../src/backtest/mcxCandles.ts";
-import type { McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
+import { CRUDE_JAN } from "../helpers/mcxBacktest.ts";
 
 const WINTER: McxSession = { open: "09:00", close: "23:55" };
 /** Weekdays trade 09:00–23:55; weekends are closed. */
 const weekdays = (date: string): McxSession | null => {
   const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
   return dow === 0 || dow === 6 ? null : WINTER;
-};
-
-const CRUDE_JAN: McxBacktestContract = {
-  exchange: "MCX",
-  token: "580377",
-  tradingsymbol: "CRUDEOIL19JAN27FUT",
-  underlying: "CRUDEOIL",
-  expiry: "2027-01-19",
-  lotSize: 100,
-  tickSize: 1,
-  synthetic: false,
 };
 
 /** Every weekday in [from, to]. */
@@ -239,7 +228,7 @@ describe("fetchMcxCandles — chunked, paced, split per date (fake transport)", 
 
   it("an expired contract is refused without a request: no history for expired MCX contracts", async () => {
     const t = fakeTransport({ "2026-11-02": sessionCandles("2026-11-02") });
-    const expired: McxBacktestContract = { ...CRUDE_JAN, tradingsymbol: "CRUDEOIL18NOV26FUT", expiry: "2026-11-18" };
+    const expired = { ...CRUDE_JAN, tradingsymbol: "CRUDEOIL18NOV26FUT", expiry: "2026-11-18" };
     const out = await fetchMcxCandles({ contract: expired, dates: ["2026-11-02"], sessionOf: weekdays, asOf: "2026-12-03", fetchWindow: t.fetchWindow, delayMs: 0, sleep });
     expect(t.calls).toHaveLength(0);
     const r = out.get("2026-11-02")!;
@@ -254,7 +243,7 @@ describe("fetchMcxCandles — chunked, paced, split per date (fake transport)", 
   it("a synthetic (master-less) contract is refused the same way", async () => {
     const t = fakeTransport({});
     const out = await fetchMcxCandles({
-      contract: { ...CRUDE_JAN, token: "synthetic:x", synthetic: true },
+      contract: { ...CRUDE_JAN, symboltoken: "synthetic:x", synthetic: true },
       dates: ["2026-12-01"],
       sessionOf: weekdays,
       asOf: "2026-12-03",

@@ -13,7 +13,8 @@ import { runMcxBacktest, type McxPipelineDeps } from "../../src/backtest/mcxPipe
 import { renderMcxReportMarkdown } from "../../src/backtest/mcxReport.ts";
 import type { McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
 import { MCX_EXPIRED_HISTORY } from "../../src/backtest/mcxCandles.ts";
-import { at, bar, mcxFlatDay, stubMcxSpec, withBars } from "../helpers/mcxBacktest.ts";
+import { at, bar, mcxFlatDay, mcxMasterRow, withBars } from "../helpers/mcxBacktest.ts";
+import { expiredMcxContract } from "../../src/backtest/mcxContracts.ts";
 
 const SECRET = "mcx-secret";
 const ARGS = [
@@ -23,7 +24,6 @@ const ARGS = [
   "--qty-unit", "lots",
   "--from", "2026-11-16", "--to", "2026-12-02",
   "--mcx-close", "23:55",
-  "--point-value-per-lot", "CRUDEOIL=100",
   "--recorded-dir", "./rec",
   "--contracts", "./expired.json",
   "--leverage-cap", "2", "--max-risk-per-trade", "20000", "--margin-budget", "500000",
@@ -32,23 +32,14 @@ const ARGS = [
 
 /** Live master rows (02 §1.3 shapes): two crude contracts, plus rows that must be ignored. */
 const MASTER: ScripMasterRow[] = [
-  { token: "576264", symbol: "CRUDEOIL17DEC26FUT", name: "CRUDEOIL", exch_seg: "MCX", tick_size: "100.000000", expiry: "17DEC2026", lotsize: "100", instrumenttype: "FUTCOM" },
-  { token: "580377", symbol: "CRUDEOIL19JAN27FUT", name: "CRUDEOIL", exch_seg: "MCX", tick_size: "100.000000", expiry: "19JAN2027", lotsize: "100", instrumenttype: "FUTCOM" },
-  { token: "999001", symbol: "CRUDEOIL16DEC268000CE", name: "CRUDEOIL", exch_seg: "MCX", tick_size: "10.000000", expiry: "16DEC2026", lotsize: "100", instrumenttype: "OPTFUT" },
-  { token: "999002", symbol: "CRUDEOIL17DEC26FUT", name: "CRUDEOIL", exch_seg: "NCO", tick_size: "100.000000", expiry: "17DEC2026", lotsize: "100", instrumenttype: "FUTCOM" },
+  mcxMasterRow("CRUDEOIL", "2026-12-18", "576264"),
+  mcxMasterRow("CRUDEOIL", "2027-01-19", "580377"),
+  { ...mcxMasterRow("CRUDEOIL", "2026-12-16", "999001"), symbol: "CRUDEOIL16DEC268000CE", instrumenttype: "OPTFUT" },
+  { ...mcxMasterRow("CRUDEOIL", "2026-12-18", "999002"), exch_seg: "NCO" },
   { token: "58875", symbol: "NIFTY29DEC26FUT", name: "NIFTY", exch_seg: "NFO", tick_size: "10.000000", expiry: "29DEC2026", lotsize: "65", instrumenttype: "FUTIDX" },
 ];
-/** The November contract expired on 18 Nov: the live master no longer lists it. */
-const CRUDE_NOV: McxBacktestContract = {
-  exchange: "MCX",
-  token: "synthetic:CRUDEOIL18NOV26FUT",
-  tradingsymbol: "CRUDEOIL18NOV26FUT",
-  underlying: "CRUDEOIL",
-  expiry: "2026-11-18",
-  lotSize: 100,
-  tickSize: 1,
-  synthetic: true,
-};
+/** The November contract expired on 18 Nov: the live master no longer lists it (--contracts). */
+const CRUDE_NOV = expiredMcxContract({ underlying: "CRUDEOIL", tradingsymbol: "CRUDEOIL18NOV26FUT", expiry: "2026-11-18" });
 
 const CSV = [
   "﻿Trade number,Type,Date and time,Signal,Price INR,Size (qty),Net PnL INR,Net PnL %",
@@ -100,8 +91,11 @@ describe("runMcxBacktest — Angel MCX (live contracts) + recorded (expired) →
   const out = await runMcxBacktest(c, d);
 
   it("keeps only the MCX FUTCOM rows of the underlying, plus the expired contract for recorded data", () => {
-    expect(out.contracts.map((k) => k.tradingsymbol)).toEqual(["CRUDEOIL18NOV26FUT", "CRUDEOIL17DEC26FUT", "CRUDEOIL19JAN27FUT"]);
-    expect(out.contracts.find((k) => k.tradingsymbol === "CRUDEOIL17DEC26FUT")).toMatchObject({ token: "576264", lotSize: 100, tickSize: 1, synthetic: false });
+    expect(out.contracts.map((k) => k.tradingsymbol)).toEqual(["CRUDEOIL18NOV26FUT", "CRUDEOIL18DEC26FUT", "CRUDEOIL19JAN27FUT"]);
+    expect(out.contracts.find((k) => k.tradingsymbol === "CRUDEOIL18DEC26FUT")).toMatchObject({
+      symboltoken: "576264", lotSize: 100, tickSize: 1, pointValue: 100, pointValuePerQtyUnit: 1, synthetic: false,
+    });
+    expect(CRUDE_NOV).toMatchObject({ symboltoken: "synthetic:CRUDEOIL18NOV26FUT", lotSize: 100, pointValue: 100, synthetic: true });
   });
 
   it("asks Angel once, for exchange MCX, the live contract and the full sessions of both its dates", () => {
@@ -119,8 +113,8 @@ describe("runMcxBacktest — Angel MCX (live contracts) + recorded (expired) →
   it("replays all three trades at ₹100 per point", () => {
     expect(out.result.trades.map((t) => [t.contract, t.side, t.exitReason, t.pnl, t.source])).toEqual([
       ["CRUDEOIL18NOV26FUT", "LONG", "eod", 0, "recorded"],
-      ["CRUDEOIL17DEC26FUT", "LONG", "target", 16_000, "live_contract"],
-      ["CRUDEOIL17DEC26FUT", "SHORT", "eod", 0, "live_contract"],
+      ["CRUDEOIL18DEC26FUT", "LONG", "target", 16_000, "live_contract"],
+      ["CRUDEOIL18DEC26FUT", "SHORT", "eod", 0, "live_contract"],
     ]);
   });
 
@@ -130,7 +124,7 @@ describe("runMcxBacktest — Angel MCX (live contracts) + recorded (expired) →
     expect(md).toContain("## Exact test setup");
     expect(md).toContain("Contracts considered");
     expect(md).toContain("CRUDEOIL18NOV26FUT: recorded");
-    expect(md).toContain("CRUDEOIL17DEC26FUT: live contract");
+    expect(md).toContain("CRUDEOIL18DEC26FUT: live contract");
     expect(md).toContain("1 getCandleData request");
   });
 });
@@ -143,18 +137,12 @@ describe("runMcxBacktest — configuration errors fail before any request", () =
     expect(calls).toHaveLength(0);
   });
 
-  it("a --point-value-per-lot that disagrees with the reviewed spec (M3a) is refused", async () => {
-    const c = parseMcxArgs(argMap([...ARGS, "--point-value-per-lot", "CRUDEOIL=10"]));
-    const { d, calls } = deps({ lookupSpec: stubMcxSpec });
-    await expect(runMcxBacktest(c, d)).rejects.toThrow(/disagrees/);
-    expect(calls).toHaveLength(0);
-  });
-
-  it("the reviewed spec alone is enough (no flag needed once M3a merges)", async () => {
-    const { d } = deps({ lookupSpec: stubMcxSpec });
+  it("a master row that fails M3a's validation poisons the commodity: the run stops (master_invalid)", async () => {
     const c = parseMcxArgs(argMap(ARGS));
-    const out = await runMcxBacktest({ ...c, pointValuePerLot: {} }, d);
-    expect(out.result.trades[1]!.rupeesPerPoint).toBe(100);
+    const bad = { ...MASTER[0]!, lotsize: "10" }; // CRUDEOIL lotsize is 100: semantics changed → never traded
+    const { d, calls } = deps({ masterRows: [bad, ...MASTER.slice(1)] });
+    await expect(runMcxBacktest(c, d)).rejects.toThrow(/lotsize/);
+    expect(calls).toHaveLength(0);
   });
 });
 

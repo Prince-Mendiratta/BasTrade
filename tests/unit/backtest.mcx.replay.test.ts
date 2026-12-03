@@ -5,17 +5,20 @@
 //     date's last entry, and exits are walked on evening candles;
 //   • MIS squares off at the DATE's square-off time (offset before Angel's MCX cut-off), so a
 //     winter day (23:00) and a summer day (22:35) differ, and nothing after it is used;
-//   • P&L, risk, notional and margin use the commodity's ₹ per point (pointValue), not the master
-//     lotsize: GOLDM 1 lot (lotsize 100 g) moving ₹100 is ₹1,000, not ₹10,000.
-// Hermetic: synthetic candles, no network. mcxSpec is a test stub until M3a merges.
+//   • P&L, risk, notional and margin use M3a's multiplier, never the master lotsize, and never a mix
+//     of its two forms: Δ × lots × pointValue (per LOT) = Δ × order qty × pointValuePerQtyUnit.
+//     Pins: GOLDM 1 lot Δ ₹100 → ₹1,000; ZINC 1 lot Δ ₹1 → ₹5,000; GOLD 1 lot Δ ₹100 → ₹10,000.
+// Hermetic: synthetic candles, no network. Contracts come from M3a's parseMcxMaster (helpers).
 
 import { describe, it, expect } from "bun:test";
 import { replayMcx, type McxTrade } from "../../src/backtest/mcxReplay.ts";
-import { rupeesPerPointPerLot, specFromPointValuePerLot } from "../../src/backtest/mcxSpec.ts";
+import { brokerQtyOf, rupeesPerPointPerLot, type McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
 import {
   CRUDE_DEC,
   CRUDE_JAN,
   GOLDM_JAN,
+  GOLD_FEB,
+  ZINC_DEC,
   SUMMER_TIMES,
   WINTER_TIMES,
   at,
@@ -25,7 +28,7 @@ import {
   mcxInput,
   mcxStore,
   sig,
-  stubMcxSpec,
+  futSettings,
   withBars,
 } from "../helpers/mcxBacktest.ts";
 
@@ -33,37 +36,36 @@ const D1 = "2026-12-01"; // Tue, US-winter timetable (close 23:55)
 const CRUDE = "CRUDEOIL1!";
 const trades = (r: { trades: McxTrade[] }) => r.trades;
 
-describe("rupeesPerPointPerLot — the multiplier, never the lotsize (M3a's spec semantics)", () => {
-  it("CRUDEOIL: ₹100 per point per lot (lotsize 100 bbl, ₹1 per unit)", () => {
-    expect(rupeesPerPointPerLot(stubMcxSpec("CRUDEOIL")!, 100)).toBe(100);
+describe("the multiplier comes from M3a's contract, never the lotsize", () => {
+  it("₹ per point per lot = pointValue: CRUDEOIL 100, GOLDM 10, GOLD 100, ZINC 5,000", () => {
+    expect([CRUDE_DEC, GOLDM_JAN, GOLD_FEB, ZINC_DEC].map((k) => [k.underlying, k.lotSize, rupeesPerPointPerLot(k)])).toEqual([
+      ["CRUDEOIL", 100, 100],
+      ["GOLDM", 100, 10],
+      ["GOLD", 1, 100],
+      ["ZINC", 5, 5_000],
+    ]);
   });
-  it("GOLDM: ₹10 per point per lot, not its lotsize 100 (g)", () => {
-    expect(rupeesPerPointPerLot(stubMcxSpec("GOLDM")!, 100)).toBe(10);
+  it("it equals order qty per lot × pointValuePerQtyUnit (the two forms agree; never mixed)", () => {
+    for (const k of [CRUDE_DEC, GOLDM_JAN, GOLD_FEB, ZINC_DEC]) {
+      expect(brokerQtyOf(k, 1) * k.pointValuePerQtyUnit).toBeCloseTo(rupeesPerPointPerLot(k)!, 9);
+    }
   });
-  it("a qtyUnit 'lots' spec counts lots: per qty unit = per lot", () => {
-    expect(rupeesPerPointPerLot({ ...stubMcxSpec("GOLDM")!, qtyUnit: "lots", pointValuePerQtyUnit: 10 }, 100)).toBe(10);
+  it("order quantity is lots × lotsize (units): GOLDM 2 lots = 200, GOLD 2 lots = 2, ZINC 2 lots = 10", () => {
+    expect([brokerQtyOf(GOLDM_JAN, 2), brokerQtyOf(GOLD_FEB, 2), brokerQtyOf(ZINC_DEC, 2)]).toEqual([200, 2, 10]);
   });
-  it("a master lotsize other than the spec's expected one fails closed (null)", () => {
-    expect(rupeesPerPointPerLot(stubMcxSpec("CRUDEOIL")!, 10)).toBeNull();
+  it("a contract whose two forms disagree fails closed (null)", () => {
+    const mixed: McxBacktestContract = { ...GOLDM_JAN, pointValuePerQtyUnit: 10 }; // per lot put in the per-unit field
+    expect(rupeesPerPointPerLot(mixed)).toBeNull();
   });
-  it("per-lot and per-unit values that disagree fail closed", () => {
-    expect(rupeesPerPointPerLot({ ...stubMcxSpec("GOLDM")!, pointValuePerQtyUnit: 1 }, 100)).toBeNull(); // 1 × 100 ≠ 10
-  });
-  it("the CLI's --point-value-per-lot builds a spec with M3a's field meanings", () => {
-    const s = specFromPointValuePerLot("GOLDM", 10, 100, "--point-value-per-lot");
-    expect(s).toMatchObject({ underlying: "GOLDM", pointValue: 10, pointValuePerQtyUnit: 0.1, qtyUnit: "units", lotsizeExpected: 100 });
-    expect(rupeesPerPointPerLot(s, 100)).toBe(10);
-  });
-  it("an unusable multiplier is null (fail closed), never guessed", () => {
-    expect(rupeesPerPointPerLot({ ...stubMcxSpec("CRUDEOIL")!, pointValue: 0 }, 100)).toBeNull();
-    const fractional = { underlying: "X", pointValue: 1.5, pointValuePerQtyUnit: 0.15, qtyUnit: "units" as const };
-    expect(rupeesPerPointPerLot(fractional, 10)).toBeNull(); // ₹1.5 per lot: not whole
+  it("an unusable multiplier is null, never guessed", () => {
+    expect(rupeesPerPointPerLot({ ...CRUDE_DEC, pointValue: 0 })).toBeNull();
+    expect(rupeesPerPointPerLot({ ...CRUDE_DEC, pointValue: 1.5, pointValuePerQtyUnit: 0.015 })).toBeNull(); // not whole ₹
   });
 });
 
 describe("a crude evening session (past NSE's 15:30) through decide()", async () => {
   const store = mcxStore({
-    [`CRUDEOIL17DEC26FUT|${D1}`]: withBars(
+    [`CRUDEOIL18DEC26FUT|${D1}`]: withBars(
       mcxFlatDay(D1, 8000),
       bar(D1, "21:05", 8100, 8165, 8090, 8150), // the 2% target 8,160 is touched in the evening
     ),
@@ -72,7 +74,7 @@ describe("a crude evening session (past NSE's 15:30) through decide()", async ()
   const [t] = trades(r);
 
   it("the 19:30 entry is accepted (last entry 22:30) and trades the front contract", () => {
-    expect(t).toMatchObject({ contract: "CRUDEOIL17DEC26FUT", exchange: "MCX", side: "LONG", entryPrice: 8000, fillFrom: "signal" });
+    expect(t).toMatchObject({ contract: "CRUDEOIL18DEC26FUT", exchange: "MCX", side: "LONG", entryPrice: 8000, fillFrom: "signal" });
     expect(t!.decision.type).toBe("PLACE");
   });
   it("broker quantity is lots × lotsize (100); ₹ per point is lots × pointValue per lot (100)", () => {
@@ -87,14 +89,14 @@ describe("a crude evening session (past NSE's 15:30) through decide()", async ()
     expect(t!.capitalCharge).toBeCloseTo(88_000, 2);
   });
   it("the day records the session times it used", () => {
-    expect(r.days[0]).toMatchObject({ date: D1, times: WINTER_TIMES, sources: [{ contract: "CRUDEOIL17DEC26FUT", source: "live_contract" }] });
+    expect(r.days[0]).toMatchObject({ date: D1, times: WINTER_TIMES, sources: [{ contract: "CRUDEOIL18DEC26FUT", source: "live_contract" }] });
   });
 });
 
 describe("MIS square-off before Angel's MCX cut-off, at the date's own time", () => {
   it("winter: a 22:00 short squares off at the 23:00 candle's close; the 23:15 spike through its stop is never seen", async () => {
     const store = mcxStore({
-      [`CRUDEOIL17DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "23:15", 8000, 8200, 7990, 8150)),
+      [`CRUDEOIL18DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "23:15", 8000, 8200, 7990, 8150)),
     });
     const r = await replayMcx(mcxInput({ signals: [sig(CRUDE, at(D1, "22:00"), 8000, "SELL")], getContractCandles: store.get }));
     expect(trades(r)[0]).toMatchObject({ side: "SHORT", exitReason: "eod", exitTime: at(D1, "23:00"), exitPrice: 8000, pnl: 0 });
@@ -104,7 +106,7 @@ describe("MIS square-off before Angel's MCX cut-off, at the date's own time", ()
   it("summer (close 23:30, cut-off 23:15): the same offsets square off at 22:35", async () => {
     const J = "2026-06-15"; // Mon, US-summer timetable
     const store = mcxStore({
-      [`CRUDEOIL17DEC26FUT|${J}`]: withBars(
+      [`CRUDEOIL18DEC26FUT|${J}`]: withBars(
         mcxFlatDay(J, 8000, "23:30"),
         bar(J, "22:35", 8000, 8002, 7998, 7990),
         bar(J, "22:50", 7990, 8200, 7980, 8100), // after the square-off: ignored
@@ -125,7 +127,7 @@ describe("MIS square-off before Angel's MCX cut-off, at the date's own time", ()
 });
 
 describe("the MCX entry window per date", () => {
-  const store = mcxStore({ [`CRUDEOIL17DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) });
+  const store = mcxStore({ [`CRUDEOIL18DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) });
   const run = (hhmm: string) =>
     replayMcx(mcxInput({ signals: [sig(CRUDE, at(D1, hhmm), 8000)], getContractCandles: store.get }));
 
@@ -158,7 +160,6 @@ describe("GOLDM: lotsize 100 g is not the multiplier (₹10 per point per lot)",
       symbols: {
         "GOLDM1!": {
           config: mcxCfg("GOLDM1!", "GOLDM", { exitMode: "points", slPoints: 300, targetPoints: 100 }),
-          spec: stubMcxSpec("GOLDM")!,
         },
       },
       marginPct: 7,
@@ -168,8 +169,10 @@ describe("GOLDM: lotsize 100 g is not the multiplier (₹10 per point per lot)",
   );
   const [t] = trades(r);
 
-  it("1 lot moving ₹100 = ₹1,000", () => {
+  it("PIN: 1 lot moving ₹100 = ₹1,000 (= 100 × 1 lot × ₹10 = 100 × 100 g × ₹0.1)", () => {
     expect(t).toMatchObject({ contract: "GOLDM05JAN27FUT", exitReason: "target", exitPrice: 127_050, points: 100, pnl: 1_000 });
+    expect(t!.pnl).toBe(t!.points * t!.lots * GOLDM_JAN.pointValue);
+    expect(t!.pnl).toBeCloseTo(t!.points * t!.brokerQty * GOLDM_JAN.pointValuePerQtyUnit, 9);
   });
   it("broker quantity is 100 (grams); ₹ per point is 10", () => {
     expect(t).toMatchObject({ lots: 1, lotSize: 100, brokerQty: 100, rupeesPerPoint: 10 });
@@ -181,10 +184,53 @@ describe("GOLDM: lotsize 100 g is not the multiplier (₹10 per point per lot)",
   });
 });
 
+describe("PINS: ZINC and GOLD (lotsize 5 t / 1 kg; the lotsize understates P&L 1000× / 100×)", () => {
+  // GOLD 1 lot is ≈ ₹1.29 crore of notional: the caps are raised so the engine lets it trade.
+  const big = { ...futSettings, totalCapital: 10_000_000, futMarginBudget: 2_000_000, maxRiskPerTrade: 50_000, maxDailyLoss: 100_000 };
+
+  it("ZINC 1 lot moving ₹1 = ₹5,000 (order qty 5 × ₹1,000 per unit)", async () => {
+    const store = mcxStore({
+      [`ZINC31DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 361, "23:55", 0.1), bar(D1, "11:00", 361.1, 362.05, 361.05, 362)),
+    });
+    const r = await replayMcx(
+      mcxInput({
+        symbols: { "ZINC1!": { config: mcxCfg("ZINC1!", "ZINC", { exitMode: "points", slPoints: 2, targetPoints: 1 }) } },
+        signals: [sig("ZINC1!", at(D1, "10:00"), 361)],
+        getContractCandles: store.get,
+      }),
+    );
+    const [t] = trades(r);
+    expect(t).toMatchObject({ contract: "ZINC31DEC26FUT", lots: 1, lotSize: 5, brokerQty: 5, rupeesPerPoint: 5_000, exitReason: "target", points: 1, pnl: 5_000 });
+    expect(t!.pnl).toBe(t!.points * t!.lots * ZINC_DEC.pointValue);
+    expect(t!.pnl).toBeCloseTo(t!.points * t!.brokerQty * ZINC_DEC.pointValuePerQtyUnit, 9);
+    expect(t!.riskAtStop).toBe(10_000); // 2 pts × ₹5,000
+  });
+
+  it("GOLD 1 lot moving ₹100 = ₹10,000 (order qty 1 × ₹100 per unit)", async () => {
+    const store = mcxStore({
+      [`GOLD05FEB27FUT|${D1}`]: withBars(mcxFlatDay(D1, 129_240), bar(D1, "11:00", 129_250, 129_345, 129_245, 129_330)),
+    });
+    const r = await replayMcx(
+      mcxInput({
+        symbols: { "GOLD1!": { config: mcxCfg("GOLD1!", "GOLD", { exitMode: "points", slPoints: 300, targetPoints: 100 }) } },
+        settings: big,
+        marginPct: 7,
+        signals: [sig("GOLD1!", at(D1, "10:00"), 129_240)],
+        getContractCandles: store.get,
+      }),
+    );
+    const [t] = trades(r);
+    expect(t).toMatchObject({ contract: "GOLD05FEB27FUT", lots: 1, lotSize: 1, brokerQty: 1, rupeesPerPoint: 100, exitReason: "target", points: 100, pnl: 10_000 });
+    expect(t!.pnl).toBe(t!.points * t!.lots * GOLD_FEB.pointValue);
+    expect(t!.pnl).toBeCloseTo(t!.points * t!.brokerQty * GOLD_FEB.pointValuePerQtyUnit, 9);
+    expect(t!.notional).toBe(12_924_000);
+  });
+});
+
 describe("lockout, roll, data gaps", () => {
   it("a stop-loss locks the underlying for the rest of the IST day", async () => {
     const store = mcxStore({
-      [`CRUDEOIL17DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "10:30", 7990, 7995, 7915, 7930)),
+      [`CRUDEOIL18DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "10:30", 7990, 7995, 7915, 7930)),
     });
     const r = await replayMcx(
       mcxInput({ signals: [sig(CRUDE, at(D1, "10:00"), 8000), sig(CRUDE, at(D1, "20:00"), 8000)], getContractCandles: store.get }),
@@ -194,9 +240,9 @@ describe("lockout, roll, data gaps", () => {
   });
 
   it("inside the roll window the next contract trades, filled from its own candle (not the chart price)", async () => {
-    const E = "2026-12-17"; // CRUDEOIL17DEC26FUT's expiry; rollDays 1
+    const E = "2026-12-18"; // CRUDEOIL18DEC26FUT's expiry; rollDays 1 (M3a: never opened on its expiry day)
     const store = mcxStore({
-      [`CRUDEOIL17DEC26FUT|${E}`]: mcxFlatDay(E, 8000),
+      [`CRUDEOIL18DEC26FUT|${E}`]: mcxFlatDay(E, 8000),
       [`CRUDEOIL19JAN27FUT|${E}`]: mcxFlatDay(E, 8050),
     });
     const r = await replayMcx(mcxInput({ from: E, to: E, signals: [sig(CRUDE, at(E, "10:00"), 8000)], getContractCandles: store.get }));
@@ -210,17 +256,17 @@ describe("lockout, roll, data gaps", () => {
   });
 
   it("recorded candles are labelled recorded", async () => {
-    const store = mcxStore({ [`CRUDEOIL17DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) }, "recorded");
+    const store = mcxStore({ [`CRUDEOIL18DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) }, "recorded");
     const r = await replayMcx(mcxInput({ signals: [sig(CRUDE, at(D1, "10:00"), 8000)], getContractCandles: store.get }));
     expect(trades(r)[0]).toMatchObject({ source: "recorded" });
     expect(r.days[0]!.sources).toEqual([{ contract: CRUDE_DEC.tradingsymbol, source: "recorded" }]);
   });
 
   it("an unusable multiplier fails closed: SKIP contract_unresolved, no engine call with a wrong lot", async () => {
-    const store = mcxStore({ [`CRUDEOIL17DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) });
+    const store = mcxStore({ [`CRUDEOIL18DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000) });
     const r = await replayMcx(
       mcxInput({
-        symbols: { [CRUDE]: { config: mcxCfg(CRUDE, "CRUDEOIL"), spec: { ...stubMcxSpec("CRUDEOIL")!, pointValue: Number.NaN } } },
+        contracts: [{ ...CRUDE_DEC, pointValue: Number.NaN }, CRUDE_JAN],
         signals: [sig(CRUDE, at(D1, "10:00"), 8000)],
         getContractCandles: store.get,
       }),
@@ -228,24 +274,30 @@ describe("lockout, roll, data gaps", () => {
     expect(r.outcomes[0]).toMatchObject({ kind: "skip", decision: { type: "SKIP", reason: "contract_unresolved" } });
   });
 
+  it("no tradable contract (M3a's resolver refuses) → SKIP contract_unresolved with the resolver's reason", async () => {
+    const r = await replayMcx(mcxInput({ contracts: [], signals: [sig(CRUDE, at(D1, "10:00"), 8000)], getContractCandles: mcxStore({}).get }));
+    expect(r.outcomes[0]).toMatchObject({ kind: "skip", decision: { type: "SKIP", reason: "contract_unresolved" } });
+    expect((r.outcomes[0] as { note?: string }).note).toContain("CRUDEOIL");
+  });
+
   it("MCX is intraday only here: an NRML symbol is refused up front", async () => {
     await expect(
-      replayMcx(mcxInput({ symbols: { [CRUDE]: { config: mcxCfg(CRUDE, "CRUDEOIL", { product: "NRML" }), spec: stubMcxSpec("CRUDEOIL")! } } })),
+      replayMcx(mcxInput({ symbols: { [CRUDE]: { config: mcxCfg(CRUDE, "CRUDEOIL", { product: "NRML" }) } } })),
     ).rejects.toThrow(/intraday \(MIS\) only/);
   });
 
   it("the daily loss halt counts P&L in rupees (× pointValue)", async () => {
     const store = mcxStore({
       [`GOLDM05JAN27FUT|${D1}`]: withBars(mcxFlatDay(D1, 126_950), bar(D1, "10:30", 126_940, 126_945, 126_500, 126_600)),
-      [`CRUDEOIL17DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000),
+      [`CRUDEOIL18DEC26FUT|${D1}`]: mcxFlatDay(D1, 8000),
     });
     const r = await replayMcx(
       mcxInput({
         symbols: {
-          "GOLDM1!": { config: mcxCfg("GOLDM1!", "GOLDM", { exitMode: "points", slPoints: 300, targetPoints: 600 }), spec: stubMcxSpec("GOLDM")! },
-          [CRUDE]: { config: mcxCfg(CRUDE, "CRUDEOIL"), spec: stubMcxSpec("CRUDEOIL")! },
+          "GOLDM1!": { config: mcxCfg("GOLDM1!", "GOLDM", { exitMode: "points", slPoints: 300, targetPoints: 600 }) },
+          [CRUDE]: { config: mcxCfg(CRUDE, "CRUDEOIL") },
         },
-        settings: { ...mcxInput({}).settings, maxDailyLoss: 3_000 },
+        settings: { ...futSettings, maxDailyLoss: 3_000 },
         marginPct: 7,
         signals: [sig("GOLDM1!", at(D1, "10:00"), 126_950), sig(CRUDE, at(D1, "12:00"), 8000)],
         getContractCandles: store.get,

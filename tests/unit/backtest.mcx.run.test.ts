@@ -17,7 +17,6 @@ const BASE = [
   "--qty-unit", "lots",
   "--from", "2026-12-01", "--to", "2026-12-31",
   "--mcx-close", "23:55",
-  "--point-value-per-lot", "CRUDEOIL=100",
   "--leverage-cap", "2", "--max-risk-per-trade", "20000", "--margin-budget", "500000",
 ];
 const parse = (extra: string[] = [], base = BASE) => parseMcxArgs(argMap([...base, ...extra]));
@@ -29,12 +28,12 @@ const without = (flag: string, takesValue = true) => {
 describe("parseMcxArgs (--exchange MCX)", () => {
   it("derives the underlying from the TradingView ticker (CRUDEOIL1! → CRUDEOIL; MCX: prefix allowed)", () => {
     expect(parse().symbols).toEqual([{ symbol: "CRUDEOIL1!", underlying: "CRUDEOIL", tradesPath: "./crude.csv", lots: 1 }]);
-    const c = parse(["--symbols", "MCX:GOLDM1!", "--point-value-per-lot", "GOLDM=10"]);
+    const c = parse(["--symbols", "MCX:GOLDM1!"]);
     expect(c.symbols[0]).toMatchObject({ symbol: "MCX:GOLDM1!", underlying: "GOLDM" });
   });
 
   it("takes several symbols with one trade list each, and lots per symbol", () => {
-    const c = parse(["--symbols", "CRUDEOILM1!,GOLDM1!", "--trades", "a.csv,b.csv", "--lots", "2,1", "--point-value-per-lot", "CRUDEOILM=10,GOLDM=10"]);
+    const c = parse(["--symbols", "CRUDEOILM1!,GOLDM1!", "--trades", "a.csv,b.csv", "--lots", "2,1"]);
     expect(c.symbols.map((s) => [s.symbol, s.underlying, s.tradesPath, s.lots])).toEqual([
       ["CRUDEOILM1!", "CRUDEOILM", "a.csv", 2],
       ["GOLDM1!", "GOLDM", "b.csv", 1],
@@ -56,8 +55,13 @@ describe("parseMcxArgs (--exchange MCX)", () => {
     expect(() => parse(["--from", "2026-10-30", "--mcx-close-switches", "2026-11-02=23:55"], without("--mcx-close"))).toThrow(/2026-10-30/);
   });
 
-  it("requires ₹ per point per lot for every underlying until M3a's mcxSpec merges", () => {
-    expect(() => parse([], without("--point-value-per-lot"))).toThrow(/--point-value-per-lot.*CRUDEOIL/);
+  it("refuses a commodity outside M3a's spec table (fail closed: never traded, never guessed)", () => {
+    expect(() => parse(["--symbols", "GOLDTEN1!"])).toThrow(/GOLDTEN.*mcxSpec/);
+    expect(() => parse(["--symbols", "COTTON1!"])).toThrow(/COTTON/);
+  });
+
+  it("has no multiplier flag: ₹ per point comes only from M3a's mcxSpec", () => {
+    expect(() => parse(["--point-value-per-lot", "CRUDEOIL=100"])).toThrow(/mcxSpec/);
   });
 
   it("is intraday only: --holding nrml is refused", () => {
@@ -74,10 +78,10 @@ describe("parseMcxArgs (--exchange MCX)", () => {
     expect(() => parse(["--expiry-cutoff", "15:00"])).toThrow(/expiry/);
   });
 
-  it("defaults: M2's offsets (15 / 70 / 40 min), roll 1 day, 8,000 rows per request, 1,500 ms pacing", () => {
+  it("defaults: M2's offsets (15 / 70 / 40 min), M3a's roll (1 day) and tender block (5 days), 8,000 rows per request, 1,500 ms pacing", () => {
     const c = parse();
     expect(c.times.offsets).toEqual({ entryStartAfterOpenMin: 15, lastEntryBeforeCutoffMin: 70, squareOffBeforeCutoffMin: 40 });
-    expect(c).toMatchObject({ rollDays: 1, maxRowsPerRequest: 8000, fetchDelayMs: 1500, timeframe: "ONE_MINUTE" });
+    expect(c).toMatchObject({ rollDays: 1, blockDaysBeforeTender: 5, maxRowsPerRequest: 8000, fetchDelayMs: 1500, timeframe: "ONE_MINUTE" });
   });
 
   it("validates the offsets: square-off ≥ 2 min before the cut-off, last entry before the square-off, whole minutes", () => {
@@ -136,6 +140,7 @@ describe("mcxSetupLines — the exact configuration and the data source", () => 
   });
   it("states the multiplier per underlying and its provenance", () => {
     expect(lines.get("₹ per point per lot")).toContain("CRUDEOIL 100");
+    expect(lines.get("₹ per point per lot")).toContain("mcxSpec");
   });
   it("states the MCX cost schedule with its source", () => {
     expect(lines.get("Cost schedule")).toContain("CTT 0.01%");
@@ -152,7 +157,7 @@ describe("mcxSetupLines — the exact configuration and the data source", () => 
 describe("buildMcxReport — costs from the MCX schedule, config always included", async () => {
   const D1 = "2026-12-01";
   const store = mcxStore({
-    [`CRUDEOIL17DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "21:05", 8100, 8165, 8090, 8150)),
+    [`CRUDEOIL18DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "21:05", 8100, 8165, 8090, 8150)),
   });
   const replay = await replayMcx(mcxInput({ signals: [sig("CRUDEOIL1!", at(D1, "19:30"), 8000)], getContractCandles: store.get }));
   const report = buildMcxReport({ replay, setup: [["Exchange", "MCX (test)"]], title: "CRUDEOIL1! test", warnings: ["a warning"] });
