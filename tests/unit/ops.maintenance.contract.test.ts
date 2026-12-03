@@ -1,11 +1,15 @@
 // R5 × R4 contract — the maintenance flag written by R5's deploy / rollback (scripts/ops/lib/
 // maintenance.ts) is read by R4's watchdog (src/notify/watchdogCheck.ts, scripts/health-watchdog.ts).
-// The two must agree on the FORMAT and on the PATH (one source: shared/.env).
+// The two must agree on the FORMAT and on the PATH (one source: <root> = BASTRADE_ROOT, which every
+// unit sets, and shared/.env for the BASTRADE_MAINTENANCE_FILE override).
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { holdMaintenance, maintenanceFileFor } from "../../scripts/ops/lib/maintenance.ts";
+import { defaultRoot } from "../../scripts/ops/lib/root.ts";
+import { readEnvFile } from "../../scripts/ops/lib/services.ts";
+import { renderUnits } from "../../scripts/ops/lib/units.ts";
 import { evaluateMaintenance, parseMaintenanceFlag } from "../../src/notify/watchdogCheck.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
@@ -45,7 +49,7 @@ test("FORMAT: a flag R5 left behind with a dead pid (kill -9) is ignored by R4; 
   const child = Bun.spawn([process.execPath, "-e", "0"], { stdout: "ignore", stderr: "ignore" });
   await child.exited;
   // The lines holdMaintenance writes, with the dead child's pid (the writer was killed).
-  writeFileSync(p, `reason=deploy x\npid=${child.pid}\nstarted=${new Date().toISOString()}\nhost=${hostname()}\nuser=prince\ntoken=abc\n`);
+  writeFileSync(p, `reason=deploy x\npid=${child.pid}\nstarted=${new Date().toISOString()}\nhost=${hostname()}\nuser=btfix\ntoken=abc\n`);
   const dead = evaluateMaintenance(parseMaintenanceFlag(readFileSync(p, "utf8"), Date.now()), { now: Date.now(), hostname: hostname(), isAlive: alive, maxMin: 30 });
   expect(dead).toMatchObject({ honour: false, deadPid: true });
   const h = holdMaintenance(join(tmp(), "M2"), "long maintenance");
@@ -55,16 +59,43 @@ test("FORMAT: a flag R5 left behind with a dead pid (kill -9) is ignored by R4; 
   h.release();
 });
 
-test("PATH: one source — the watchdog unit loads shared/.env and passes no --maintenance-file; R5 reads the same file", () => {
-  const unit = readFileSync(join(REPO, "deploy", "systemd", "bastrade-watchdog.service"), "utf8");
-  expect(unit).toMatch(/^EnvironmentFile=\/home\/prince\/bastrade\/shared\/\.env$/m);
+const watchdogFlag = (env: Record<string, string>): string => {
+  // The watchdog exactly as its unit starts it, asked only which flag it obeys (it exits before probing
+  // anything, so no network and no systemctl).
+  const p = Bun.spawnSync([process.execPath, join(REPO, "scripts", "health-watchdog.ts"), "--print-maintenance-file"], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(p.exitCode, p.stderr.toString()).toBe(0);
+  return p.stdout.toString().trim();
+};
+
+test("PATH: one source — the watchdog unit sets BASTRADE_ROOT, loads shared/.env and passes no --maintenance-file", () => {
+  const root = "/srv/btfix/bastrade";
+  const unit = renderUnits(join(REPO, "deploy", "systemd"), { user: "btfix", root }).get("bastrade-watchdog.service")!;
+  expect(unit.split("\n")).toContain(`Environment=BASTRADE_ROOT=${root}`);
+  expect(unit.split("\n")).toContain(`EnvironmentFile=${root}/shared/.env`);
   expect(unit).not.toContain("--maintenance-file");
-  const watchdog = readFileSync(join(REPO, "scripts", "health-watchdog.ts"), "utf8");
-  expect(watchdog).toContain('process.env.BASTRADE_MAINTENANCE_FILE ?? "/home/prince/bastrade/shared/MAINTENANCE"');
-  // R5: the default and the shared/.env override resolve to the same file the watchdog would use.
-  expect(maintenanceFileFor("/home/prince/bastrade", {})).toBe("/home/prince/bastrade/shared/MAINTENANCE");
+});
+
+test("PATH: for the same root, the watchdog (as its unit runs it) and deploy / rollback resolve the SAME flag", () => {
   const root = tmp();
   mkdirSync(join(root, "shared"));
+  writeFileSync(join(root, "shared", ".env"), "PORT=18099\n");
+  // systemd: Environment=BASTRADE_ROOT=<root> plus EnvironmentFile=<root>/shared/.env; HOME is some other home.
+  const asUnit = (): Record<string, string> => ({ HOME: join(root, "another-home"), BASTRADE_ROOT: root, ...readEnvFile(join(root, "shared", ".env")) });
+  expect(maintenanceFileFor(root)).toBe(join(root, "shared", "MAINTENANCE"));
+  expect(watchdogFlag(asUnit())).toBe(maintenanceFileFor(root));
+  // The override in shared/.env moves both sides together.
   writeFileSync(join(root, "shared", ".env"), "BASTRADE_MAINTENANCE_FILE=/run/bt/MAINT\n");
-  expect(maintenanceFileFor(root, {})).toBe("/run/bt/MAINT");
+  expect(maintenanceFileFor(root)).toBe("/run/bt/MAINT");
+  expect(watchdogFlag(asUnit())).toBe("/run/bt/MAINT");
+});
+
+test("PATH: with no BASTRADE_ROOT both sides default to ~/bastrade of the user running them, never another user's home", () => {
+  const home = tmp();
+  const want = join(home, "bastrade", "shared", "MAINTENANCE");
+  expect(watchdogFlag({ HOME: home })).toBe(want);
+  expect(maintenanceFileFor(defaultRoot({}, () => home))).toBe(want);
 });

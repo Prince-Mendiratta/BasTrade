@@ -3,7 +3,7 @@
 //   bun scripts/notify-unit-failed.ts <unit>
 // when a BasTrade unit enters the failed state (StartLimitBurst hit: a crash loop, or a hard failure).
 // The core is down, so this sends ONE Telegram message directly (no queue). It always exits 0: an
-// OnFailure handler that fails only adds noise. Template: deploy/systemd/bastrade-alert@.service.
+// OnFailure handler that fails only adds noise. Template: deploy/systemd/bastrade-alert@.service.in.
 
 import { alertingConfigFromEnv, instanceFromEnv } from "../src/config.ts";
 import { TelegramSender } from "../src/notify/telegram.ts";

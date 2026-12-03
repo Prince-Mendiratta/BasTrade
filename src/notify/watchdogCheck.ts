@@ -20,7 +20,8 @@ export interface WatchdogState {
 }
 
 /**
- * The maintenance flag file (agreed with R5: /home/prince/bastrade/shared/MAINTENANCE). R5's deploy /
+ * The maintenance flag file (agreed with R5: <root>/shared/MAINTENANCE, <root> = $BASTRADE_ROOT or
+ * ~/bastrade; scripts/ops/lib/root.ts). R5's deploy /
  * rollback CLIs write key=value lines (reason=, pid=, started=, host=, user=, token=); a manual
  * `echo reason > MAINTENANCE` is a bare reason line (no pid; its age comes from the file's mtime).
  */

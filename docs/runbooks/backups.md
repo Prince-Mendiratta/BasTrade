@@ -55,7 +55,7 @@ openssl pkey -pubin -in bastrade-backup.pub -noout -text | head -1     # "Public
   including us.
 - Copy **only** the public key to the VM:
   ```bash
-  scp bastrade-backup.pub prince@<vm>:/home/prince/bastrade/shared/keys/backup-recipient.pub
+  scp bastrade-backup.pub <user>@<vm>:'$R'/shared/keys/backup-recipient.pub      # $R = the release root on the VM
   ```
 - The backup refuses a private key given as the recipient, and any RSA key under 3072 bits.
 
@@ -97,14 +97,14 @@ az storage container generate-sas --name bastrade-backups --policy-name bastrade
 ### 2.3 `ops.env` on the VM
 
 ```bash
-install -m 600 /home/prince/bastrade/current/deploy/ops.env.example /home/prince/bastrade/shared/ops.env
-"${EDITOR:-nano}" /home/prince/bastrade/shared/ops.env     # BACKUP_AZURE_ACCOUNT, BACKUP_AZURE_SAS
+install -m 600 $R/current/deploy/ops.env.example $R/shared/ops.env
+"${EDITOR:-nano}" $R/shared/ops.env     # BACKUP_AZURE_ACCOUNT, BACKUP_AZURE_SAS
 ```
 
 ### 2.4 The first backup, the first drill, then the timers
 
 ```bash
-R=/home/prince/bastrade
+R=${BASTRADE_ROOT:-$HOME/bastrade}
 $R/current/runtime/bun $R/current/scripts/ops/backup.ts --root $R         # OK + the files and tiers
 $R/current/runtime/bun $R/current/scripts/ops/restore-drill.ts --root $R  # structural drill: PASSED
 # timers: first-migration.md step 10
@@ -141,7 +141,7 @@ disk. `openssl pkey` asks for the passphrase on Prince's machine:
 
 ```bash
 openssl pkey -in ~/keys/bastrade-backup.key \
-  | ssh prince@<vm> 'cd /home/prince/bastrade/current && runtime/bun scripts/ops/restore-drill.ts --root /home/prince/bastrade --key-stdin'
+  | ssh <user>@<vm> 'R=${BASTRADE_ROOT:-$HOME/bastrade}; cd $R/current && runtime/bun scripts/ops/restore-drill.ts --root $R --key-stdin'
 ```
 
 For each DB, in a private temp dir (never over live data):
@@ -174,16 +174,16 @@ against Angel at boot.
    ```bash
    bun scripts/ops/decrypt.ts --key ~/keys/bastrade-backup.key --passphrase-env BT_KEY_PASS core-20261203T104000Z.sqlite.gz.btbk core.db
    ```
-   It prints `integrity_check ok`. Copy `core.db` to the VM, for example to `/home/prince/restore/core.db`.
+   It prints `integrity_check ok`. Copy `core.db` to the VM, for example to `~/restore/core.db`.
 3. **On the VM, outside market hours if at all possible:**
    ```bash
-   R=/home/prince/bastrade
+   R=${BASTRADE_ROOT:-$HOME/bastrade}
    sudo systemctl stop bastrade-web bastrade
    KEEP=$R/shared/backups/prerestore/manual-$(date -u +%Y%m%dT%H%M%SZ) && mkdir -p $KEEP
    [ -f $R/shared/data/bastrade.db ] && $R/current/runtime/bun $R/current/scripts/ops/snapshot-db.ts \
        $R/shared/data/bastrade.db $KEEP/core.db                                      # keep what was there
    rm -f $R/shared/data/bastrade.db-wal $R/shared/data/bastrade.db-shm               # the OLD file's WAL must go
-   install -m 644 /home/prince/restore/core.db $R/shared/data/bastrade.db.restore-tmp
+   install -m 644 ~/restore/core.db $R/shared/data/bastrade.db.restore-tmp
    mv $R/shared/data/bastrade.db.restore-tmp $R/shared/data/bastrade.db
    sudo systemctl start bastrade && sudo systemctl start bastrade-web
    journalctl -u bastrade -n 80 --no-pager      # the boot supervisor pass: reconcile against Angel

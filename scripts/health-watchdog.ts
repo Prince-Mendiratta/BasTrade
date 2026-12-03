@@ -8,13 +8,16 @@
 //   3. `systemctl restart <unit>` when told to (`sudo -n` unless root), one Telegram message when there is a page;
 //   4. persist the counters in $STATE_DIRECTORY/state.json.
 // It does NOTHING while the maintenance flag file exists (R5's deploy / rollback / first migration
-// create it) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
+// create it: <root>/shared/MAINTENANCE, <root> = $BASTRADE_ROOT, which the unit sets, else
+// ~/bastrade — resolved by the SAME function the deploy tools use, scripts/ops/lib/root.ts; or
+// BASTRADE_MAINTENANCE_FILE from shared/.env) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
 // a core someone stopped on purpose stays stopped (R4 review MED-3). A flag whose pid= is dead on
 // this host is a leftover (kill -9, OOM, SSH drop): ignored. A flag on for more than
 // BASTRADE_MAINTENANCE_MAX_MIN / MAINTENANCE_MAX_MIN (default 30) pages maintenance_stale — an
 // UNREADABLE one too (obeyed, aged by its mtime; the page says it is unreadable).
 //
 //   bun scripts/health-watchdog.ts [--base http://127.0.0.1:8080] [--unit bastrade.service] [--state <file>] [--dry-run]
+//   bun scripts/health-watchdog.ts --print-maintenance-file    # which flag file it obeys, then exit (probes nothing)
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -24,6 +27,7 @@ import { decideWatchdog, initialWatchdogState, readMaintenanceFile, type Mainten
 import { hostname } from "node:os";
 import { escapeHtml } from "../src/notify/format.ts";
 import { nseCalendar } from "../src/util/calendar.ts";
+import { defaultRoot, maintenancePath } from "./ops/lib/root.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(name);
@@ -33,8 +37,12 @@ const base = arg("--base", `http://127.0.0.1:${process.env.PORT ?? "8080"}`).rep
 const unit = arg("--unit", "bastrade.service");
 const statePath = arg("--state", join(process.env.STATE_DIRECTORY ?? "/var/lib/bastrade-watchdog", "state.json"));
 const dryRun = process.argv.includes("--dry-run");
-/** Agreed with R5: the flag file the ops scripts create for a maintenance window. */
-const maintenanceFile = arg("--maintenance-file", process.env.BASTRADE_MAINTENANCE_FILE ?? "/home/prince/bastrade/shared/MAINTENANCE");
+/** Agreed with R5: the flag file the ops scripts create for a maintenance window — the same root and the same function as theirs. */
+const maintenanceFile = arg("--maintenance-file", maintenancePath(defaultRoot(process.env), process.env));
+if (process.argv.includes("--print-maintenance-file")) {
+  console.log(maintenanceFile);
+  process.exit(0);
+}
 
 function loadState(): WatchdogState {
   try {

@@ -128,12 +128,13 @@ The order is tagged `ordertag = BTCANARY<E|F><MMDDhhmmss>` (19 characters; Angel
 
 ## 3. Exact commands
 
-Run these from the **deployed checkout**, so `.env` and `./data/bastrade.db` are found, and
+Run these from the **deployed checkout** (`$CHECKOUT` below: `/home/prince/BasTrade` until the
+release-layout migration, `$R/current` after it), so `.env` and `./data/bastrade.db` are found, and
 **inside tmux**, so a dropped SSH connection cannot interrupt the run halfway:
 
 ```bash
 tmux new -s canary            # reattach later with: tmux attach -t canary
-cd /home/prince/BasTrade
+cd "$CHECKOUT"                # the deployed checkout: its .env and data/ (release layout: $R/current)
 
 # 0. Rehearse first: the whole flow against the in-process mock (no network, no credentials).
 #    With no --mode it rehearses equity, nfo and mcx (mcx as --qty-unit units).
@@ -266,7 +267,8 @@ therefore fails until it is reviewed. Still, look through it before committing i
 
 ## 6. The recorders (`RECORDER_ENABLED=1`)
 
-These are opt-in, set in `/home/prince/BasTrade/.env`, and take effect after
+These are opt-in, set in the core's env file (`$R/shared/.env` in the release layout; before it, the
+deployed checkout's `.env`), and take effect after
 `sudo systemctl restart bastrade`. **Turn them on as soon as this is deployed: every market
 day without recording is a lost replay fixture.** No broker serves 1-minute history for
 expired NIFTY contracts.
@@ -378,7 +380,7 @@ So there are two tools, run in this order:
   loads `.env`, and finds `./data/bastrade.db` and `./data/scripmaster.json`, from there:
 
   ```bash
-  cd /home/prince/BasTrade
+  cd "$CHECKOUT"                   # the deployed checkout
   bun run .worktrees/v2-mcx-m0/scripts/mcx-margin-probe.ts …
   ```
 
@@ -389,7 +391,7 @@ So there are two tools, run in this order:
 
 ```bash
 tmux new -s mcx                    # reattach later with: tmux attach -t mcx
-cd /home/prince/BasTrade
+cd "$CHECKOUT"                     # the deployed checkout (release layout: $R/current)
 S=.worktrees/v2-mcx-m0/scripts     # until feat/v2-mcx-m0 is deployed; afterwards S=scripts
 
 # 0. Rehearse (in-process mock; no network, no credentials). Expected exit codes in brackets.

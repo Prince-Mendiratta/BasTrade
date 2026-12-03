@@ -8,7 +8,7 @@ import { describe, it, expect } from "bun:test";
 import { decideWatchdog, initialWatchdogState, readMaintenanceFile, type MaintenanceFs } from "../../src/notify/watchdogCheck.ts";
 
 const T = Date.parse("2026-12-03T10:00:00.000Z");
-const PATH = "/home/prince/bastrade/shared/MAINTENANCE";
+const PATH = "/srv/btfix/bastrade/shared/MAINTENANCE";
 
 function fs(o: { exists?: boolean; text?: string | Error; mtimeMs?: number | Error }): MaintenanceFs {
   return {
@@ -23,7 +23,7 @@ function fs(o: { exists?: boolean; text?: string | Error; mtimeMs?: number | Err
     },
   };
 }
-const eacces = () => Object.assign(new Error("EACCES: permission denied, open '/home/prince/bastrade/shared/MAINTENANCE'"), { code: "EACCES" });
+const eacces = () => Object.assign(new Error("EACCES: permission denied, open '/srv/btfix/bastrade/shared/MAINTENANCE'"), { code: "EACCES" });
 const opts = (f: MaintenanceFs) => ({ now: T, hostname: "vm1", isAlive: () => true, maxMin: 30, fs: f });
 
 describe("readMaintenanceFile", () => {

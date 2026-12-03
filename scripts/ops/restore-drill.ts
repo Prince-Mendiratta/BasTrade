@@ -7,7 +7,7 @@
 // On the server (bastrade-restore-drill.timer, monthly) — no private key there, so a STRUCTURAL drill:
 //   bun scripts/ops/restore-drill.ts
 // Full drill, private key streamed over SSH from Prince's machine (never written to the server's disk):
-//   ssh prince@vm 'cd /home/prince/bastrade/current && runtime/bun scripts/ops/restore-drill.ts --key-stdin' < ~/keys/bastrade-backup.key
+//   ssh <user>@vm 'cd ~/bastrade/current && runtime/bun scripts/ops/restore-drill.ts --key-stdin' < ~/keys/bastrade-backup.key
 // Full drill on Prince's own machine against a downloaded copy of the container:
 //   bun scripts/ops/restore-drill.ts --key ~/keys/bastrade-backup.key --source dir:/path/to/download --no-live
 // Flags: --root, --key <file> | --key-stdin, --source azure|azure-cli|dir:/path, --labels core,auth,
