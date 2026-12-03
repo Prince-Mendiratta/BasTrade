@@ -167,7 +167,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // 4x. MCX M4 — a symbol that names its exchange must be handed a contract on that exchange. (A FUT row
   //     without one is NFO, and a non-NFO snapshot stays contract_unresolved below, as before M4.)
   const instrument = market.instrument;
-  if (isFut && symbolConfig.exchange !== undefined && instrument !== undefined && instrument.exchange !== symbolConfig.exchange) {
+  if (isFut && symbolConfig.exchange != null && instrument !== undefined && instrument.exchange !== symbolConfig.exchange) {
     return { type: "SKIP", reason: "exchange_mismatch" };
   }
 

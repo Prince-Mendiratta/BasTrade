@@ -41,7 +41,7 @@ export function symbolSegment(cfg: Pick<SymbolConfig, "kind" | "exchange">): Seg
  */
 export function knownSymbolExchange(cfg: Pick<SymbolConfig, "kind" | "exchange">): boolean {
   const ex: unknown = cfg.exchange;
-  if (ex === undefined) return true;
+  if (ex === undefined || ex === null) return true; // null (a NULL column mapped as-is) = absent
   return cfg.kind === "FUT" ? ex === "NFO" || ex === "MCX" : ex === "NSE" || ex === "BSE";
 }
 
