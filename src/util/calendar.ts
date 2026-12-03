@@ -29,6 +29,14 @@
 // Weekend live sessions are DATA, and are treated READ-ONLY by default (no entries, no
 // square-off orders, the supervisor does not act): BasTrade does not trade them unless a
 // calendar is built with `tradeSpecialSessions: true`.
+//
+// ── MCX M2: the session table ────────────────────────────────────────────────────────────────
+// TradingCalendar implements MarketCalendar (src/util/marketCalendar.ts): `sessions(date)` is the
+// NSE day as a session table (one 09:15–15:30 session, a traded special session's hours, or null),
+// and `sessionHours` / `inMarketHours` are now read from it, with unchanged results. The MCX
+// calendar is src/util/mcxCalendar.ts; per-segment times and the union view, src/util/segmentTimes.ts.
+
+import type { CoverageWarning, DaySession, MarketCalendar } from "./marketCalendar.ts";
 
 /** IST is UTC+05:30 (no DST). */
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -163,7 +171,11 @@ export interface CalendarOptions {
   completeUntil?: string;
 }
 
-export class TradingCalendar {
+/** A regular NSE day as a session table (shared, read-only). */
+const NSE_REGULAR_SESSIONS: readonly DaySession[] = Object.freeze([Object.freeze({ open: MARKET_OPEN, close: MARKET_CLOSE, kind: "regular" as const })]);
+
+export class TradingCalendar implements MarketCalendar {
+  readonly exchange = "NSE" as const;
   private readonly off: ReadonlySet<string>;
   private readonly specials: ReadonlyMap<string, SpecialSession>;
   private readonly tradeSpecials: boolean;
@@ -198,19 +210,44 @@ export class TradingCalendar {
     return this.tradeSpecials && this.specials.has(date);
   }
 
-  /** The normal-market hours of `date` (null when it is not a trading day). */
-  sessionHours(date: string): { open: string; close: string } | null {
+  /**
+   * MCX M2 — the day as a session table: null when it is not a trading day (holidays, weekends, and
+   * special sessions unless traded); otherwise one session (09:15–15:30, or the special's hours).
+   */
+  sessions(date: string): readonly DaySession[] | null {
     if (!this.isTradingDay(date)) return null;
     const s = this.specials.get(date);
-    return s ? { open: s.open, close: s.close } : { open: MARKET_OPEN, close: MARKET_CLOSE };
+    return s ? [{ open: s.open, close: s.close, kind: "special" }] : NSE_REGULAR_SESSIONS;
+  }
+
+  /** The first open of `date` (null when it is not a trading day). */
+  openOf(date: string): string | null {
+    return this.sessions(date)?.[0]?.open ?? null;
+  }
+
+  /** The last close of `date` (null when it is not a trading day). */
+  closeOf(date: string): string | null {
+    const s = this.sessions(date);
+    return s ? s[s.length - 1]!.close : null;
+  }
+
+  /** The normal-market hours of `date` (null when it is not a trading day). */
+  sessionHours(date: string): { open: string; close: string } | null {
+    const s = this.sessions(date);
+    return s ? { open: s[0]!.open, close: s[s.length - 1]!.close } : null;
+  }
+
+  /** Is `at` inside a session (open ≤ t ≤ close, IST) of its trading day? */
+  inSession(at: Date): boolean {
+    const s = this.sessions(istDate(at));
+    if (!s) return false;
+    const t = istHHMM(at);
+    return s.some((x) => t >= x.open && t <= x.close);
   }
 
   /** Is `at` inside the normal market (open ≤ t ≤ close, IST) of a trading day? */
   inMarketHours(at: Date): boolean {
-    const h = this.sessionHours(istDate(at));
-    if (!h) return false;
-    const t = istHHMM(at);
-    return t >= h.open && t <= h.close;
+    return this.inSession(at);
   }
 
   /** Every trading day in [from, to], ascending. */
@@ -247,7 +284,7 @@ export class TradingCalendar {
    * The P1 for a calendar about to run out: null while more than `withinDays` days of coverage
    * remain; otherwise how many are left (≤ 0 = already past the published list).
    */
-  coverageWarning(today: string, withinDays = 30): { completeUntil: string; daysLeft: number } | null {
+  coverageWarning(today: string, withinDays = 30): CoverageWarning | null {
     const daysLeft = Math.round((toUtc(this.completeUntil) - toUtc(today)) / DAY_MS);
     return daysLeft <= withinDays ? { completeUntil: this.completeUntil, daysLeft } : null;
   }
