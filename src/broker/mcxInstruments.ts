@@ -248,12 +248,20 @@ export function resolveMcxEntry(
     ...(req.rule.blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender: req.rule.blockDaysBeforeTender } : {}),
   });
   const noEntryFrom = st.firstRollDay ?? st.firstBlockedDay ?? picked.expiry;
-  let chart: Contract | null = null;
-  if (req.rule.contract !== undefined) chart = contract;
-  else {
-    const live = master.contracts(req.underlying).filter((c) => c.expiry >= today);
-    const c = live[(req.rule.nth ?? 1) - 1];
-    chart = c ? mcxContractOf(c) : null;
-  }
+  const chart: Contract | null = req.rule.contract !== undefined ? contract : mcxChartContract(master, req.underlying, today, req.rule);
   return { contract, noEntryFrom, chart };
+}
+
+/**
+ * MCX M7 (F1) — THE chart contract of an auto-mode MCX ticker ("1!" / "2!"): TradingView's series, i.e. the
+ * nth UNEXPIRED listed contract (expiry ≥ today) — NOT our roll-aware pick, which moves to the next month
+ * on a roll or a tender-block day while the chart still shows the front one. The alert worker prices
+ * bandRef chart_contract with it and the feed plan subscribes it: one definition, so they always agree.
+ * (An explicit-contract ticker's chart is that contract.) null = none listed. Throws on a poisoned commodity.
+ */
+export function mcxChartContract(master: Pick<McxMaster, "contracts">, underlying: string, today: string, rule: Pick<McxFutureRule, "nth">): Contract | null {
+  const u = underlying.startsWith("MCX:") ? underlying.slice(4) : underlying;
+  const live = [...master.contracts(u)].filter((c) => c.expiry >= today).sort((a, b) => (a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0));
+  const c = live[(rule.nth ?? 1) - 1];
+  return c ? mcxContractOf(c) : null;
 }
