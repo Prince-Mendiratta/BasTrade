@@ -109,10 +109,10 @@ describe("v3 positionFor — a close is routed by exchange", () => {
   });
   const mcxPos = pos({ id: 7, symbol: "MCX:CRUDEOIL1!", underlying: "CRUDEOIL", exchange: "MCX" });
 
-  it("an MCX symbol finds its own row, and another MCX contract of the same underlying (as F2 does for NFO)", () => {
+  it("an MCX symbol finds its own row only — never another MCX ticker's row of the same underlying (lead's guard)", () => {
     const mcxCfg = cfg("MCX:CRUDEOIL1!", { underlying: "CRUDEOIL", exchange: "MCX" });
     expect(positionFor([mcxPos], mcxCfg)?.id).toBe(7);
-    expect(positionFor([{ ...mcxPos, symbol: "MCX:CRUDEOIL2!" }], mcxCfg)?.id).toBe(7);
+    expect(positionFor([{ ...mcxPos, symbol: "MCX:CRUDEOIL2!" }], mcxCfg)).toBeUndefined();
   });
 
   it("a non-MCX symbol of the same underlying never matches the MCX row; an MCX symbol never matches a non-MCX row", () => {

@@ -315,6 +315,21 @@ describe("MCX M5 — v3 EXIT / reversal on an MCX symbol is routed by exchange",
     expect(positions().map((p) => p.status)).toEqual(["open"]);
   });
 
+  it("one underlying, two tickers: a GO SHORT / EXIT on MCX:CRUDEOIL2! never reverses or closes MCX:CRUDEOIL1!'s position", async () => {
+    openMcxLong();
+    symbolsRepo.upsert(db, { ...MCX_SYM, ...V3, symbol: "MCX:CRUDEOIL2!" });
+    const { fetch } = app();
+    // Gate shut: the opposite signal is an ENTRY on the other ticker (not a close) → segment_disabled.
+    expect(await alert(fetch, { symbol: "CRUDEOIL2!", exchange: "MCX", action: "SELL", barTime: bar(DATE, "19:55") })).toMatchObject({ decision: "SKIP", reason: "segment_disabled" });
+    expect(await alert(fetch, { symbol: "CRUDEOIL2!", exchange: "MCX", action: "EXIT", barTime: bar(DATE, "19:56") })).toMatchObject({ decision: "SKIP", reason: "exit_no_position" });
+    // Gate open: the entry on the held underlying is position_exists.
+    mcxSettings = { mcxEnabled: true, mcxMarginBudget: 500_000 };
+    expect(await alert(fetch, { symbol: "CRUDEOIL2!", exchange: "MCX", action: "SELL", barTime: bar(DATE, "19:57") })).toMatchObject({ decision: "SKIP", reason: "position_exists" });
+    expect(closeStarts()).toEqual([]);
+    expect(positions().map((p) => p.status)).toEqual(["open"]);
+    expect(entries()).toHaveLength(0);
+  });
+
   it("an MCX GO SHORT against the open MCX long is a REVERSE: its close starts for the MCX row (no entry gate needed)", async () => {
     const id = openMcxLong();
     const { fetch } = app();
