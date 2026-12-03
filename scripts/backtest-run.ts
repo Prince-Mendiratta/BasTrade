@@ -38,6 +38,9 @@
 //     [--square-off 15:00] [--last-entry 14:55] \  # R3b: the LIVE defaults (June 2026 runs used 15:15)
 //     [--sides both|long|short] \ # which directions to replay (default both; each symbol gets
 //                                  #   allowLong/allowShort to match, MIS)
+//     [--order-policy limit_sll|market_slm] \  # equity order types modelled (default limit_sll, the live
+//     [--eq-entry-buffer 0.2 --eq-exit-buffer 0.2 --eq-stop-gap 0.5 --eq-entry-ttl 30] \  # default; the
+//                                  #   report states them — the trader-results rule)
 //     [--fetch-delay-ms 1500]   # pace per-day candle fetches under SmartAPI's rate limit
 //
 //   Multiple symbols: --symbols "RELIANCE,INFY" with --trades "reliance.csv,infy.csv" (one
@@ -84,7 +87,10 @@ import {
   renderReportConsole,
   renderReportMarkdown,
   type BacktestReport,
+  type OrderModel,
 } from "../src/backtest/report.ts";
+import { DEFAULT_EQUITY_ORDER_POLICY, DEFAULT_EQUITY_ORDER_SETTINGS, isEquityOrderPolicyName, validateEquityOrderSettings } from "../src/execution/orderPolicy.ts";
+import { DEFAULT_EQ_ENTRY_TTL_S } from "../src/execution/exitWatchdog.ts";
 import { tradeCost } from "../src/backtest/costs.ts";
 import type { ReplayResult } from "../src/backtest/replay.ts";
 import type { Settings, SymbolConfig } from "../src/engine/types.ts";
@@ -143,6 +149,8 @@ interface Args {
   sides: SideFilter;
   /** R3b — the live square-off / last-entry times (--square-off / --last-entry). */
   eod: EqEodFlags;
+  /** Equity order-type swap — the order types modelled, with their settings (stated in the report). */
+  orderModel: OrderModel;
 }
 
 function parseArgs(argv: readonly string[]): Args {
@@ -209,6 +217,16 @@ function parseArgs(argv: readonly string[]): Args {
       } catch (e) {
         return fail(msgOf(e));
       }
+    })(),
+    orderModel: (() => {
+      const name = (m.get("order-policy") ?? DEFAULT_EQUITY_ORDER_POLICY).toLowerCase();
+      if (!isEquityOrderPolicyName(name)) return fail(`--order-policy must be limit_sll or market_slm (got "${name}").`);
+      if (name === "market_slm") return { name } as OrderModel;
+      const d = DEFAULT_EQUITY_ORDER_SETTINGS;
+      const eq = { entryBufferPct: num(m.get("eq-entry-buffer"), d.entryBufferPct), exitBufferPct: num(m.get("eq-exit-buffer"), d.exitBufferPct), stopLimitGapPct: num(m.get("eq-stop-gap"), d.stopLimitGapPct) };
+      const bad = validateEquityOrderSettings(eq);
+      if (bad) return fail(`equity order settings: ${bad}`);
+      return { name, ...eq, entryTtlS: num(m.get("eq-entry-ttl"), DEFAULT_EQ_ENTRY_TTL_S) } as OrderModel;
     })(),
   };
 }
@@ -351,7 +369,9 @@ async function main(): Promise<void> {
   console.log(
     `[backtest] settings: capital=${args.capital} max-open=${args.maxOpen} ` +
       `max-daily-loss=${args.maxDailyLoss} (${args.maxDailyLoss > 0 ? "halt armed" : "disabled"}) ` +
-      `sides=${args.sides} square-off=${args.eod.squareOffTime} last-entry=${args.eod.lastEntryTime}`,
+      `sides=${args.sides} square-off=${args.eod.squareOffTime} last-entry=${args.eod.lastEntryTime} ` +
+      `order-policy=${args.orderModel.name}` +
+      (args.orderModel.name === "limit_sll" ? ` (entry buffer ${args.orderModel.entryBufferPct}%, SL-L gap ${args.orderModel.stopLimitGapPct}%, entry TTL ${args.orderModel.entryTtlS}s)` : ""),
   );
   for (const w of args.eod.warnings) console.warn(`[backtest] WARNING: ${w}`);
 
@@ -409,6 +429,8 @@ async function main(): Promise<void> {
     settings,
     capitalConfirmed: true,
     getDayCandles,
+    orderPolicy: args.orderModel.name,
+    ...(args.orderModel.name === "limit_sll" ? { entryBufferPct: args.orderModel.entryBufferPct } : {}),
   });
   console.log(
     `[backtest] replayed ${multi.tradingDays} trading day(s); ` +
@@ -428,6 +450,7 @@ async function main(): Promise<void> {
     sides: args.sides,
     squareOffTime: args.eod.squareOffTime,
     lastEntryTime: args.eod.lastEntryTime,
+    orderModel: args.orderModel,
   });
 
   // 6. Console output + artifacts.
