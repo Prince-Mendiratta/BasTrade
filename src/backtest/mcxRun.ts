@@ -302,6 +302,13 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
 
   const rollDays = numArg(m, "roll-days", MCX_DEFAULT_ROLL_DAYS);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
+  const delivery = [...new Set(symbols.map((x) => x.underlying))].filter((u) => mcxSpec(u).settlement === "delivery");
+  if (rollDays === 0 && delivery.length > 0) {
+    bad(
+      `--roll-days 0 is refused for ${delivery.join(", ")} (compulsory delivery): M3a's resolver needs at least 1 roll day before Angel's ` +
+        "pre-tender block, so every signal would skip contract_unresolved. Use --roll-days 1 or more.",
+    );
+  }
   const blockDaysBeforeTender = numArg(m, "block-days-before-tender", MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER);
   if (!Number.isInteger(blockDaysBeforeTender) || blockDaysBeforeTender < MIN_BLOCK_DAYS_BEFORE_TENDER) {
     bad(`--block-days-before-tender must be a whole number ≥ ${MIN_BLOCK_DAYS_BEFORE_TENDER} (Angel blocks fresh positions "five days prior to the staggered period")`);
