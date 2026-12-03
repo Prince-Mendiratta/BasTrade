@@ -841,6 +841,11 @@ dashboard screen. Go live (items 6 and 7) LAST, after the rest is checked:
    - Either one means that alert's entries are refused. Fix the template or the chart's data feed
      (M0.8). It is not a lever on the order types.
 
+**Around 15:30, watch for `ltp_no_ticks`** (or `ltp_symbol_stale`) in Telegram: the feed may go silent
+at the new 15:30 stock close, while the core counts the whole 15:30 minute as market hours (MCX sim
+finding F3, `docs/runbooks/mcx-sim-report.md`). If it fires, record the time in
+`$R/logs/move-notes.txt` and tell the lead.
+
 **The first lever: `market_slm`.** Use it if any of these goes wrong:
 - a stop is rejected (the position is flattened at once, `protect_failed`);
 - entries do not fill;
