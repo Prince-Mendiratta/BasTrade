@@ -347,7 +347,7 @@ export type SkipReason =
   | "exit_not_enabled" // an EXIT on a v2 (entry-only) symbol
   | "exit_no_position" // an EXIT with no position to close (e.g. the stop already filled)
   | "exit_strategy_mismatch" // an EXIT / reversal from another strategyId than the position's
-  | "exit_older_than_position" // the position came from a LATER bar than the EXIT / reversal (or unprovable)
+  | "exit_older_than_position" // the position came from the SAME or a LATER bar than the EXIT / reversal (or unprovable)
   | "position_pending"; // an EXIT / reversal while the position's entry has not filled yet
 
 export interface OrderIntent {

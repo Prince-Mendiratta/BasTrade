@@ -4,10 +4,10 @@
 // A CLOSE — an EXIT, or the close half of a reversal — reduces risk, so none of the ENTRY gates apply
 // to it (kill switch, capital confirmation, daily-loss halt, lockout, the symbol's enabled flag, the
 // last-entry time, caps, the price band). It is refused only when it cannot be done safely:
-//   position_pending           the position's entry has not filled yet (nothing to close)
 //   exit_strategy_mismatch     another indicator (strategyId) opened the position
-//   exit_older_than_position   the position came from a LATER bar than the alert (a late EXIT must
-//                              never close a newer position) — or the order cannot be proven
+//   exit_older_than_position   the position came from the SAME or a LATER bar than the alert (a late
+//                              EXIT must never close a newer position) — or the order cannot be proven
+//   position_pending           the position's entry has not filled yet (nothing to close yet)
 //   outside_hours              the exchange is closed (outside tradingStart..tradingEnd)
 
 import type { Action, CloseTarget, ExitSpec, OpenPosition, PositionSide, Signal, SignalMode, SkipReason, SymbolConfig } from "./types.ts";
@@ -90,13 +90,17 @@ export function closeGate(
   windowOpen: boolean,
 ): { skip: SkipReason } | { close: CloseTarget } {
   if (pos === undefined || pos.id === undefined) return { skip: "exit_no_position" };
-  if (pos.pending === true) return { skip: "position_pending" };
   if ((pos.strategyId ?? null) !== (signal.strategyId ?? null)) return { skip: "exit_strategy_mismatch" };
-  // A late EXIT never closes a position opened AFTER its bar: compare the alerts' bar times (the
-  // position's own, else its fill time). Equal bars close it. Unreadable → refused (the stop protects).
+  // A late EXIT never closes a position opened after its bar — nor on the SAME bar: the indicator fires
+  // "EXIT (opposite signal)" and "GO SHORT" on one bar close, and if the GO SHORT arrives first the
+  // short it opens carries that bar's time; the EXIT is for the position BEFORE it. So the position's
+  // bar must be strictly earlier. Without its bar time, its FILL must precede the alert's bar opening.
+  // Unreadable → refused (the order cannot be proven; the stop protects).
   const alertBar = barTimeMs(signal.barTime);
   const posBar = pos.signalBarTime ? barTimeMs(pos.signalBarTime) : pos.openedAt.getTime();
-  if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar > alertBar) return { skip: "exit_older_than_position" };
+  if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar >= alertBar) return { skip: "exit_older_than_position" };
+  // Only a position this alert may close waits for its entry to fill.
+  if (pos.pending === true) return { skip: "position_pending" };
   if (!windowOpen) return { skip: "outside_hours" };
   return { close: { positionId: pos.id, symbol: pos.symbol, side: pos.side ?? "LONG" } };
 }
