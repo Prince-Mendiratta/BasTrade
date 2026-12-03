@@ -108,6 +108,8 @@ export interface MockAngelOptions {
   rejectOnPlace?: boolean;
   /** Acknowledge cancels but leave the order open. */
   ignoreCancel?: boolean;
+  /** As ignoreCancel, only for orders whose ordertag matches (e.g. /^BTCANARYS/: the SL-L probe). */
+  ignoreCancelTag?: RegExp;
   /** The mock's clock: quotes carry exchFeedTime = now − 2 s. Default MOCK_NOW. */
   now?: () => Date;
   /** MCX M0 — MCX behaviour (see MockMcxOptions). */
@@ -343,6 +345,13 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
             mcxStatus = mo.rejectStopLoss ? "rejected" : "trigger pending";
             if (mo.rejectStopLoss) mcxText = "RMS:Rule: STOPLOSS_LIMIT not allowed for this segment (mock)";
           }
+        } else if (rule?.rejectText) {
+          // NSE / NFO: accepted, then rejected in the book with this text.
+          mcxStatus = "rejected";
+          mcxText = rule.rejectText;
+        } else if (String(body.ordertype) === "STOPLOSS_LIMIT") {
+          // NSE / NFO: a stop-limit rests untriggered (the equity SL-L probe).
+          mcxStatus = "trigger pending";
         }
         nextId += 1;
         const id = `26113000000${String(nextId).padStart(4, "0")}`;
@@ -371,6 +380,7 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
           updatetime: angelTime(),
           exchtime: angelTime(),
           exchorderupdatetime: angelTime(),
+          ...(body.triggerprice !== undefined && !mcxRow ? { triggerprice: Number(body.triggerprice) } : {}),
           ...(mcxRow
             ? {
                 triggerprice: Number(body.triggerprice ?? 0),
@@ -400,7 +410,8 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
         if (opts.failOn === "cancel") return fail("Order cancellation failed (mock)", "AB2003");
         const o = orders.get(String(body.orderid));
         if (!o) return fail("Order not found", "AB2002");
-        if (!opts.ignoreCancel && (o.orderstatus === "open" || o.orderstatus === "trigger pending")) {
+        const ignored = opts.ignoreCancel || (opts.ignoreCancelTag?.test(o.ordertag) ?? false);
+        if (!ignored && (o.orderstatus === "open" || o.orderstatus === "trigger pending")) {
           o.orderstatus = "cancelled";
           o.status = "cancelled";
           o.updatetime = angelTime();

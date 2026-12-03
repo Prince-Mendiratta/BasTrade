@@ -63,7 +63,9 @@ function harness(s: Script, opts: Partial<CanaryOptions> = {}, futures: ScripMas
   };
   const run = () =>
     runCanary(
-      { mode: "equity", confirmLive: true, dryRun: false, symbol: "SBIN", settleMs: 1000, outDir: out, ...opts },
+      // The scripted book models ONE order: these tests cover the LIMIT path (the SL-L probe has its
+      // own suite, tests/integration/canary.sll.test.ts, against the order-tracking mock).
+      { mode: "equity", confirmLive: true, dryRun: false, symbol: "SBIN", settleMs: 1000, outDir: out, equityStopLimit: false, ...opts },
       {
         rest,
         captures: [],

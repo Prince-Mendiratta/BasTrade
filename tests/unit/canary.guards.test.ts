@@ -13,6 +13,7 @@ import {
   checkLiveGuards,
   equityLimitPrice,
   equityModifyPrice,
+  equityStopLossPrices,
   fieldPaths,
   isCanaryWindow,
   makeCanaryTag,
@@ -155,5 +156,34 @@ describe("isCanaryWindow — the NSE calendar (R3a/R3b cleanup)", () => {
   it("closed on a weekday NSE holiday (Christmas 2026, a Friday)", () => {
     expect(isCanaryWindow(new Date("2026-12-25T11:00:00+05:30"))).toBe(false);
     expect(isCanaryWindow(new Date("2026-12-24T11:00:00+05:30"))).toBe(true);
+  });
+});
+
+describe("equityStopLossPrices (the equity SL-L probe: a SELL stop that cannot trigger)", () => {
+  it("trigger ~3% below LTP rounded DOWN to the tick; limit = trigger - max(tick, 0.5% rounded up); both inside the band", () => {
+    const p = equityStopLossPrices({ ltp: 800, tick: 0.05, lowerCircuit: 640 });
+    expect(p.trigger).toBe(776);
+    expect(p.limit).toBeCloseTo(772.1, 6);
+    expect(p.trigger).toBeLessThan(800);
+    expect((800 - p.trigger) / 800).toBeGreaterThanOrEqual(0.03 - 1e-9);
+    expect(p.limit).toBeLessThan(p.trigger);
+    for (const v of [p.trigger, p.limit]) expect(Math.abs(v / 0.05 - Math.round(v / 0.05))).toBeLessThan(1e-6);
+  });
+
+  it("a cheap stock: the gap is at least one tick", () => {
+    const p = equityStopLossPrices({ ltp: 10, tick: 0.05, lowerCircuit: 8 });
+    expect(p.trigger).toBeCloseTo(9.7, 6);
+    expect(p.limit).toBeCloseTo(9.65, 6); // 0.5% of 9.70 = 0.0485 -> rounded up to one tick
+  });
+
+  it("refuses when the band is unknown, or too narrow for the stop and its limit", () => {
+    expect(() => equityStopLossPrices({ ltp: 800, tick: 0.05, lowerCircuit: null })).toThrow(CanaryRefused);
+    expect(() => equityStopLossPrices({ ltp: 800, tick: 0.05, lowerCircuit: 790 })).toThrow(/band/); // a 2%-ish band
+    expect(() => equityStopLossPrices({ ltp: 800, tick: 0.05, lowerCircuit: 774 })).toThrow(/band/); // trigger fits, limit does not
+  });
+
+  it("refuses a junk LTP or tick", () => {
+    expect(() => equityStopLossPrices({ ltp: 0, tick: 0.05, lowerCircuit: 1 })).toThrow(CanaryRefused);
+    expect(() => equityStopLossPrices({ ltp: 800, tick: 0, lowerCircuit: 640 })).toThrow(CanaryRefused);
   });
 });

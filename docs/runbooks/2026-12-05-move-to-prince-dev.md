@@ -165,29 +165,60 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
    mkdir -p $MOVE && chmod 700 $MOVE
    CANARY=$OLD/.worktrees/v2                             # a checkout of feat/v2 as of Friday morning
    [ "$(git -C $CANARY rev-parse HEAD)" = "$(git -C $OLD rev-parse feat/v2)" ] && echo "at feat/v2"
+   bun run $CANARY/scripts/live-canary.ts --dry-run --mode equity --out /tmp/canary-rehearsal \
+     | grep "SL-L probe: ACCEPTED"                       # the checkout HAS the SL-L probe (mock, no network)
    cd $OLD                                              # production's .env, DB and scrip cache (live-canary.md §3)
    bun run $CANARY/scripts/live-canary.ts --mode equity --symbol <SYMBOL> --confirm-live
-   #   "[canary] equity: ok (order …)": LIMIT place, modify and cancel accepted
    ```
 
-   - **LIMIT:** covered by the script above.
-   - **STOPLOSS_LIMIT: no scripted probe exists.** `live-canary.ts` places only LIMIT orders. The
-     probe is `live-canary.md` §4 item 7: a BUY SL-L, variety `STOPLOSS`, `INTRADAY`, 1 share,
-     trigger far ABOVE the LTP (it cannot trigger), limit just above the trigger, then cancel.
-     It must go through **SmartAPI**. An order from the Angel app proves nothing about the API: on
-     NFO, the app takes MARKET orders that the algo route refuses.
+   One run answers both questions, through **SmartAPI**: the far BUY LIMIT, then the **SL-L
+   probe**. The probe is ONE far SELL STOPLOSS_LIMIT, 1 share, INTRADAY, trigger 3 % below LTP,
+   read back, cancelled, the cancel proven (`live-canary.md` §1). An order from the Angel app would
+   prove nothing about the API: on NFO, the app takes MARKET orders that the algo route refuses.
+   - **LIMIT:** `[canary] equity: ok (order …)`: the place, modify and cancel were accepted.
+   - **STOPLOSS_LIMIT:** the summary line `[canary] equity SL-L probe: …`:
+     - **`ACCEPTED ("trigger pending"), cancel proven`**: accepted. Note the status: the code
+       assumes `trigger pending`;
+     - **`REJECTED — <Angel's message>`**: the gate fails IF the message refuses the order type. A
+       rejection for another reason (margin, short-selling, the band) proves nothing: fix it, or use
+       another `<SYMBOL>`, and run again;
+     - **`UNPROVEN`**: skipped or not visible. Run again before 14:30;
+     - **`cancel NOT proven`** (exit 3): cancel the pending SELL SL (`BTCANARYS…`) in the Angel app
+       NOW (`live-canary.md` §5).
    - **Record the result** in `$MOVE/canary-gate.txt`:
-     - the time and the order ids;
-     - accepted or refused, with Angel's message;
-     - the `orderstatus` of the SL-L while it waits;
+     - the time, the order ids and the fixture path;
+     - both verdicts, with Angel's message;
+     - the SL-L's `orderstatus` while it waited;
      - the decision below.
 
      Pin the fixture as in `live-canary.md` §4.
    - **The decision:**
      - **both accepted** → keep `limit_sll` (the default; nothing to do);
-     - **either refused, or the SL-L not tested by 14:30** → the new core trades **`market_slm`**
+     - **either refused, or the SL-L still UNPROVEN at 14:30** → the new core trades **`market_slm`**
        (the legacy MARKET / SL-M types, as production today). It is set in M4, on the new core,
        **before Monday's open**. The old v2 core has no such setting, so it cannot be set earlier.
+8. **The alert templates (pre-live gate). [prince] with the trader, in TradingView, before Saturday.**
+   The new code reads the alert's `exchange`, the chart's `{{exchange}}`.
+   - **With MCX M5 (`feat/v2-mcx-m5`; it ships if it is in the freeze):**
+     - an `exchange` that is not NSE, BSE or MCX (optionally ending `_DL` / `_DLY`) gets
+       **400 `invalid_exchange`**;
+     - an ENTRY from a delayed chart (`*_DL`, `*_DLY`) is refused as **`delayed_data_alert`** (P1).
+   - **Without M5** (`feat/v2` 835bde3), only `*_DLY` is refused, and any other value passes.
+
+   Production's DB has no alert history to check (0 inbox rows), so the check is on TradingView
+   itself. For **every live alert**, open its message template and check:
+   1. **Does it send `"exchange": "{{exchange}}"` at all?** Without it, the alert carries no exchange,
+      and nothing above applies. `docs/specs/tradingview-alert-setup.md` has the template.
+   2. **If it does, is the chart on REAL-TIME NSE data?** That needs a paid plan, or the NSE
+      real-time add-on.
+      - On a free plan the chart shows NSE **delayed**, and `{{exchange}}` reads `NSE_DLY`. Every
+        entry would then be refused.
+      - TradingView marks a delayed chart next to the symbol's name. If in doubt, fire a test alert
+        and read the `exchange` it sends.
+
+   Record each alert in `$MOVE/canary-gate.txt`: its name, whether it sends the exchange, and its
+   data feed. Any alert on delayed data: fix the plan or the chart before Monday, or remove
+   `exchange` from that template. That last choice is a trading decision: ask Prince.
 
 ## M1. Friday after 15:40 IST: build the first release (no impact; a failed build costs nothing)
 
@@ -203,7 +234,7 @@ git -C $R/src fetch --tags && git -C $R/src checkout --detach $TAG
 cd $R/src && bun install && (cd web && npm ci)
 
 # THE PRE-LIVE GATE, on the tag. Every line must PASS; any failure: STOP and tell the lead
-# (never tag another SHA on your own).
+# (never tag another SHA on your own). M0.7 (the canary) and M0.8 (the alert templates) belong to it too.
 bun run test:core                                  # the whole core suite + typecheck
 bun run test:sims                                  # both golden days (equity + futures)
 bun run test:web                                   # web typecheck + Vitest
@@ -646,6 +677,13 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
 4. **The position records the policy it opened with:** `limit_sll`, or `market_slm` if M4 switched it.
    - The dashboard does not show the policy.
    - The order book shows it in the order types: LIMIT / SL-L, or MARKET / SL-M.
+5. **Every alert gets through (M0.8).**
+   - In **TradingView's alert log**, the Webhook status column must show no **400**. A 400
+     `invalid_exchange` means the template's `exchange` is not NSE, BSE or MCX.
+   - On the **dashboard** (the inbox and the audit), there must be no **`delayed_data_alert`** (a P1
+     in Telegram too) and no **`invalid_exchange`**.
+   - Either one means that alert's entries are refused. Fix the template or the chart's data feed
+     (M0.8). It is not a lever on the order types.
 
 **The first lever: `market_slm`.** Use it if any of these goes wrong:
 - a stop is rejected (the position is flattened at once, `protect_failed`);
@@ -760,8 +798,9 @@ code's INSERTs. Then a round trip under
    `units/` (M1 checks this with `diff -r`).
 3. The list of Prince's user-level Claude settings, MCP servers and skills to copy (M0.5).
 4. ~~The GitHub key.~~ **Decided:** the personal key stays (see Decided).
-5. **The STOPLOSS_LIMIT probe (M0.7) has no script.** Someone must place it through SmartAPI on
-   Friday by 14:30 IST. Otherwise the canary gate fails by default, and Monday trades `market_slm`.
+5. ~~The STOPLOSS_LIMIT probe has no script.~~ **Resolved:** the equity canary's SL-L probe
+   (`feat/v2-canary-sll`) runs in M0.7. It must be in `feat/v2` before Friday 10:00: the dry-run
+   line in M0.7 checks that.
 6. **The dashboard does not show the equity order policy** (as of `feat/v2` 2b27869). M4 and M7 read it from
    `/api/order-settings`. If the freeze SHA adds it to the dashboard, check it there too.
 7. **The freeze SHA and `$TAG`:** the lead names them Friday by 15:30 IST. M0.1 waits for that.
