@@ -78,7 +78,12 @@ export interface WorldOptions {
 
 export interface AlertOptions {
   symbol: string;
-  action: "BUY" | "SELL";
+  /** v3 — EXIT closes (a v3 symbol); BUY / SELL open, or reverse a v3 symbol's opposite position. */
+  action: "BUY" | "SELL" | "EXIT";
+  /** v3 — `{{exchange}}` (default "NSE"; "NSE_DLY" = a delayed chart). */
+  exchange?: string;
+  /** v3 — another indicator's alert (the template's strategyId swapped). */
+  strategyId?: string;
   /** Default: the sim's current LTP. */
   price?: number;
   /** Default: the sim minute, floored. */
@@ -379,6 +384,8 @@ export class SimWorld {
       action: o.action,
       price: Math.round(price * 100) / 100,
       barTime: bar.toISOString(),
+      ...(o.exchange ? { exchange: o.exchange } : {}),
+      ...(o.strategyId ? { strategyId: o.strategyId } : {}),
       interval: "5",
       speed: 1,
       sides: "both",

@@ -76,7 +76,7 @@ export const GOLDEN_CAPITAL = 500_000;
 
 const dec = (a: AlertResult): string => `${a.decision?.decision ?? "?"}${a.decision?.reason ? ` ${a.decision.reason}` : ""}`;
 
-export async function decided(ctx: ScenarioCtx, a: AlertResult, want: "PLACE" | "SKIP", reason?: string, waitSim = 90_000): Promise<void> {
+export async function decided(ctx: ScenarioCtx, a: AlertResult, want: "PLACE" | "SKIP" | "EXIT", reason?: string, waitSim = 90_000): Promise<void> {
   await ctx.w.decision(a, ctx.w.now() + waitSim);
   const ok = a.decision?.decision === want && (reason === undefined || a.decision?.reason === reason) && a.decision?.state !== "failed";
   ctx.expect(`${a.label}: ${want}${reason ? ` ${reason}` : ""}`, ok, `got ${dec(a)} (state ${a.decision?.state ?? "?"})`);
