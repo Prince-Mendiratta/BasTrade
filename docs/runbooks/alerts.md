@@ -170,7 +170,8 @@ defaults; a longer session (MCX) passes its own.
 **Validation.** A well-formed but wrong value never silently switches a page off. It falls back to the
 default and raises `alerting_misconfigured`, which shows in the dashboard:
 - `CAPITAL_ALERT_UNTIL` ≤ `CAPITAL_ALERT_AT` → 09:10–15:30.
-- `NO_SESSION_ALERT_AT` after the 09:15 open → 09:10.
+- `NO_SESSION_ALERT_AT` after the 09:15 open, or before max(`AUTO_MINT_AT`, 08:00) → 09:10. An early
+  page would come at night and use up the day's no-session page.
 - Caps: `INBOX_BACKLOG_ALERT_S`, `HEALTH_FEED_FRESH_S` and `SUPERVISOR_STALE_S` ≤ 900 s;
   `HEALTH_FEED_GRACE_S` and `INBOX_PROCESSING_ALERT_S` ≤ 1800 s.
 - `INBOX_BACKLOG_ALERT_S` must be above `MAX_ALERT_AGE_S`.
@@ -211,6 +212,7 @@ Watchdog and systemd messages (sent without the core):
 
 | Message | Meaning | Do this |
 |---|---|---|
+| `maintenance_stale` (watchdog) | The maintenance flag (`/home/prince/bastrade/shared/MAINTENANCE`) has been on for more than `BASTRADE_MAINTENANCE_MAX_MIN` / `MAINTENANCE_MAX_MIN` (default 30) min; re-paged every 10 min. A flag whose `pid=` is dead on this host (kill -9, OOM, SSH drop) is ignored instead | If no deploy or migration is running, remove the flag. |
 | `core_unresponsive` (watchdog) | `/health/live` failed 3× in a row; the watchdog restarted the core (at most every 5 min) | Watch for "core started"; check open positions in the Angel app if it repeats. |
 | `core_not_ready` (watchdog) | In market hours `/health/ready` fails (the reasons are listed) | As for the reason (e.g. `no_session` → Generate Session). |
 | `unit_failed` (OnFailure) | systemd stopped restarting `bastrade.service` (crash loop) | Check positions in the Angel app; tell Prince (`journalctl -u bastrade -n 200`). |

@@ -635,6 +635,12 @@ export function wireApp(cfg: WireConfig): WiredApp {
         expected: symbolsRepo.listEnabled(db).length,
       };
     },
+    // R4 review round 2 F2 — when today's session became valid (a manual login mid-morning).
+    sessionValidSince: () => {
+      if (!sessionManager.isValidToday()) return null;
+      const t = Date.parse(angelSessionRepo.get(db)?.generatedAt ?? "");
+      return Number.isFinite(t) ? t : null;
+    },
     // R4 review HIGH-1 — the last GOOD supervisor pass (ReconcilerLoop → metrics.markReconciled).
     supervisorLastOkAt: () => {
       const iso = getMetrics().lastReconciledAt();
@@ -648,6 +654,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       feedFreshMs: cfg.health?.feedFreshMs ?? config.alerting.feedFreshMs,
       feedGraceMs: cfg.health?.feedGraceMs ?? config.alerting.feedGraceMs,
       supervisorStaleMs: cfg.health?.supervisorStaleMs ?? config.alerting.supervisorStaleMs,
+      bootGraceMs: cfg.health?.bootGraceMs ?? config.bootNotReadyMs,
     },
   });
   const app = withHealthRoutes(recordedApp, health, cfg.auth);

@@ -94,7 +94,7 @@ describe("alert catalogue", () => {
     expect(ALERT_LABELS.capital_not_confirmed!.meaning).not.toContain("09:05");
     expect(ALERT_LABELS.db_unwritable!.action).toMatch(/disk|Prince/);
     expect(ALERT_LABELS.db_unwritable!.action).not.toBe("Check the position in the Angel app. Tell Prince.");
-    for (const k of ["supervisor_failing", "supervisor_stale", "webhook_inbox_unavailable", "order_poller_failing", "boot_optional_step_failed", "drain_timeout", "paper_day_lapse_error"]) {
+    for (const k of ["supervisor_failing", "supervisor_stale", "webhook_inbox_unavailable", "order_poller_failing", "boot_optional_step_failed", "drain_timeout", "paper_day_lapse_error", "maintenance_stale"]) {
       expect(ALERT_LABELS[k]).toBeDefined();
     }
   });

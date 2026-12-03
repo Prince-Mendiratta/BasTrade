@@ -41,6 +41,13 @@ export interface HealthThresholds {
   feedGraceMs?: number;
   /** In market hours (with a session), no good supervisor pass for this long → supervisor_stale (default 60 s). */
   supervisorStaleMs?: number;
+  /**
+   * R4 review round 2 L3 — a pass IN PROGRESS is not stale until it has run this long (default 10 min:
+   * a 15:00 square-off round waits on cancel proofs and re-places up to the deadline).
+   */
+  supervisorPassMaxMs?: number;
+  /** L1 — while the worker has not started this soon after boot, Healthchecks gets no ping (boot_not_ready covers it). */
+  bootGraceMs?: number;
 }
 
 export interface HealthDeps {
@@ -59,6 +66,13 @@ export interface HealthDeps {
    * since boot (counted from the model's creation). Absent = no supervisor check.
    */
   supervisorLastOkAt?: () => number | null;
+  /**
+   * R4 review round 2 F2 — when TODAY's session became valid (epoch ms), null without one. A manual
+   * login mid-morning must not page supervisor_stale before the first pass can have run.
+   */
+  sessionValidSince?: () => number | null;
+  /** The process start (epoch ms); default: when the model was created (wireApp, at boot). */
+  startedAt?: number;
   thresholds: HealthThresholds;
 }
 
@@ -97,7 +111,7 @@ export class HealthModel {
   private readonly createdAt: number;
 
   constructor(private readonly deps: HealthDeps) {
-    this.createdAt = deps.now().getTime();
+    this.createdAt = deps.startedAt ?? deps.now().getTime();
   }
 
   /** Is it market hours now (the core's trading window)? */
@@ -124,11 +138,18 @@ export class HealthModel {
     if (!this.deps.supervisorLastOkAt) return { stale: false, ageS: null, lastOkAt: null, runningS: null };
     const nowMs = this.deps.now().getTime();
     const staleMs = this.deps.thresholds.supervisorStaleMs ?? 60_000;
+    const passMaxMs = this.deps.thresholds.supervisorPassMaxMs ?? 10 * 60_000;
     const last = safe<number | null>(() => this.deps.supervisorLastOkAt!(), null);
-    const ageMs = nowMs - (last ?? this.createdAt);
+    // F2 — the age counts from the LATEST of: the last good pass, when today's session became valid,
+    // today's open, and the process start (a pass could not have run before any of them).
+    const sessionSince = this.deps.sessionValidSince ? safe<number | null>(() => this.deps.sessionValidSince!(), null) : null;
+    const openAt = this.deps.marketOpenAt ? safe<number | null>(() => this.deps.marketOpenAt!(nowMs), null) : null;
+    const base = Math.max(last ?? 0, sessionSince ?? 0, openAt ?? 0, this.createdAt);
+    const ageMs = nowMs - base;
     const running = safe<number | null>(() => this.supervisorRunningSince(), null);
     const runningMs = running === null ? null : nowMs - running;
-    const stale = ageMs > staleMs && (runningMs === null || runningMs > staleMs);
+    // L3 — a pass in progress is progressing until it has run passMaxMs; then it is hung.
+    const stale = ageMs > staleMs && (runningMs === null || runningMs > passMaxMs);
     return { stale, ageS: Math.round(ageMs / 1000), lastOkAt: last === null ? null : new Date(last).toISOString(), runningS: runningMs === null ? null : Math.round(runningMs / 1000) };
   }
 
@@ -258,6 +279,10 @@ export class HealthModel {
     const marketHours = safe(() => this.deps.inMarketHours(this.deps.now()), false);
     if (marketHours) {
       const r = this.ready();
+      // L1 — a restart in market hours: no /fail for a worker still booting (boot_not_ready pages
+      // if it does not start in time); Healthchecks' grace covers the gap.
+      const booting = this.deps.now().getTime() - this.createdAt < (this.deps.thresholds.bootGraceMs ?? 60_000);
+      if (booting && r.reasons.includes("worker_not_started")) return { healthy: false, reasons: r.reasons, skip: true, marketHours: true };
       return { healthy: r.ready, reasons: r.reasons, skip: false, marketHours: true };
     }
     const live = this.live();

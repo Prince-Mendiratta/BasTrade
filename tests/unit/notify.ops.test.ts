@@ -10,7 +10,7 @@
 import { describe, it, expect, afterAll, beforeAll } from "bun:test";
 import { alertingConfigFromEnv } from "../../src/config.ts";
 import { sendTestMessage, unitFailedMessage } from "../../src/notify/oneShot.ts";
-import { decideWatchdog, initialWatchdogState, type WatchdogState } from "../../src/notify/watchdogCheck.ts";
+import { decideWatchdog, evaluateMaintenance, initialWatchdogState, parseMaintenanceFlag, type WatchdogState } from "../../src/notify/watchdogCheck.ts";
 import { startMockHealthchecks, startMockTelegram, type MockHealthchecks, type MockTelegram } from "../helpers/mockAlerting.ts";
 
 const TOKEN = "123456789:AAFakeFakeFakeFakeFakeFakeFakeFake00"; // invented
@@ -113,6 +113,47 @@ describe("decideWatchdog", () => {
       st = a.state;
     }
     expect(st.liveFailures).toBe(0);
+  });
+
+  it("the maintenance flag format (key=value lines; a bare reason line from `echo reason > MAINTENANCE` too)", () => {
+    const f = parseMaintenanceFlag("reason=deploy 20261203T1300-abc (v2.1)\npid=12345\nstarted=2026-12-03T13:00:00.000Z\nhost=vm1\nuser=prince\ntoken=xyz\n", 0);
+    expect(f).toEqual({ reason: "deploy 20261203T1300-abc (v2.1)", pid: 12345, startedMs: Date.parse("2026-12-03T13:00:00.000Z"), host: "vm1" });
+    const manual = parseMaintenanceFlag("restore drill by hand\n", 1_000);
+    expect(manual).toEqual({ reason: "restore drill by hand", pid: null, startedMs: 1_000, host: null });
+  });
+
+  it("a flag whose pid is DEAD on this host is ignored (a kill -9 / OOM / SSH drop left it behind)", () => {
+    const flag = { reason: "deploy", pid: 4242, startedMs: T - 60_000, host: "vm1" };
+    const dead = evaluateMaintenance(flag, { now: T, hostname: "vm1", isAlive: () => false, maxMin: 30 });
+    expect(dead).toMatchObject({ honour: false, deadPid: true });
+    const alive = evaluateMaintenance(flag, { now: T, hostname: "vm1", isAlive: () => true, maxMin: 30 });
+    expect(alive).toMatchObject({ honour: true, deadPid: false, overdue: false });
+    // Another host's pid cannot be checked: honoured.
+    expect(evaluateMaintenance({ ...flag, host: "other" }, { now: T, hostname: "vm1", isAlive: () => false, maxMin: 30 })).toMatchObject({ honour: true });
+    // A dead-pid flag: the watchdog acts normally (restarts a dead core).
+    let st = initialWatchdogState();
+    let a = decideWatchdog(st, { live: false, ready: null, reasons: [], marketHours: true, now: T, unitState: "active", maintenance: dead });
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 15_000, unitState: "active", maintenance: dead });
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 30_000, unitState: "active", maintenance: dead });
+    expect(a.restart).toBe(true);
+    st = a.state;
+    expect(st.liveFailures).toBe(0);
+  });
+
+  it("a flag on for more than MAINTENANCE_MAX_MIN pages maintenance_stale (still honoured), re-paged every 10 min; a manual flag too", () => {
+    const old = evaluateMaintenance({ reason: "deploy x", pid: 1, startedMs: T - 31 * 60_000, host: null }, { now: T, hostname: "vm1", isAlive: () => true, maxMin: 30 });
+    expect(old).toMatchObject({ honour: true, overdue: true, onMin: 31 });
+    let a = decideWatchdog(initialWatchdogState(), { live: false, ready: null, reasons: [], marketHours: true, now: T, unitState: "active", maintenance: old });
+    expect(a.restart).toBe(false);
+    expect(a.page?.kind).toBe("maintenance_stale");
+    expect(a.page?.text).toContain("31 min");
+    expect(a.page?.text).toContain("deploy x");
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 5 * 60_000, unitState: "active", maintenance: old });
+    expect(a.page).toBeNull();
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 10 * 60_000, unitState: "active", maintenance: old });
+    expect(a.page?.kind).toBe("maintenance_stale");
+    const manual = evaluateMaintenance({ reason: "by hand", pid: null, startedMs: T - 45 * 60_000, host: null }, { now: T, hostname: "vm1", isAlive: () => false, maxMin: 30 });
+    expect(manual).toMatchObject({ honour: true, deadPid: false, overdue: true });
   });
 
   it("a live answer resets the count", () => {

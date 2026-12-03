@@ -7,17 +7,20 @@
 //      say when it is ready again;
 //   3. `systemctl restart <unit>` when told to (`sudo -n` unless root), one Telegram message when there is a page;
 //   4. persist the counters in $STATE_DIRECTORY/state.json.
-// It does NOTHING while the maintenance flag file exists (R5's restore drill / first migration create
-// it) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
-// a core someone stopped on purpose stays stopped (R4 review MED-3).
+// It does NOTHING while the maintenance flag file exists (R5's deploy / rollback / first migration
+// create it) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
+// a core someone stopped on purpose stays stopped (R4 review MED-3). A flag whose pid= is dead on
+// this host is a leftover (kill -9, OOM, SSH drop): ignored. A flag on for more than
+// BASTRADE_MAINTENANCE_MAX_MIN / MAINTENANCE_MAX_MIN (default 30) pages maintenance_stale.
 //
 //   bun scripts/health-watchdog.ts [--base http://127.0.0.1:8080] [--unit bastrade.service] [--state <file>] [--dry-run]
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { alertingConfigFromEnv, instanceFromEnv } from "../src/config.ts";
 import { TelegramSender } from "../src/notify/telegram.ts";
-import { decideWatchdog, initialWatchdogState, type WatchdogState } from "../src/notify/watchdogCheck.ts";
+import { decideWatchdog, evaluateMaintenance, initialWatchdogState, parseMaintenanceFlag, type MaintenanceEval, type WatchdogState } from "../src/notify/watchdogCheck.ts";
+import { hostname } from "node:os";
 import { escapeHtml } from "../src/notify/format.ts";
 import { nseCalendar } from "../src/util/calendar.ts";
 
@@ -75,7 +78,29 @@ async function unitState(): Promise<string | null> {
     return null; // no systemctl (a dev box): unknown
   }
 }
-const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime(), unitState: await unitState(), maintenance: existsSync(maintenanceFile) });
+/** A pid is alive on this host (signal 0; EPERM means it exists but is not ours). */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string }).code === "EPERM";
+  }
+}
+function maintenance(): MaintenanceEval | null {
+  if (!existsSync(maintenanceFile)) return null;
+  try {
+    const flag = parseMaintenanceFlag(readFileSync(maintenanceFile, "utf8"), statSync(maintenanceFile).mtimeMs);
+    const maxMin = Number(process.env.BASTRADE_MAINTENANCE_MAX_MIN ?? process.env.MAINTENANCE_MAX_MIN ?? 30);
+    const ev = evaluateMaintenance(flag, { now: now.getTime(), hostname: hostname(), isAlive, maxMin: Number.isFinite(maxMin) && maxMin > 0 ? maxMin : 30 });
+    if (ev.deadPid) console.error(`health-watchdog: ignoring ${maintenanceFile}: pid ${flag.pid} is not alive (a leftover from "${flag.reason}")`);
+    return ev;
+  } catch {
+    // Unreadable but present: honour it (never restart during a maintenance we cannot read).
+    return { honour: true, deadPid: false, overdue: false, onMin: 0, reason: "unreadable flag" };
+  }
+}
+const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime(), unitState: await unitState(), maintenance: maintenance() });
 if (d.restart && !dryRun) {
   // Root runs systemctl directly; otherwise `sudo -n` (the same sudoers rule R5's deployer needs).
   const cmd = process.getuid?.() === 0 ? ["systemctl", "restart", unit] : ["sudo", "-n", "systemctl", "restart", unit];

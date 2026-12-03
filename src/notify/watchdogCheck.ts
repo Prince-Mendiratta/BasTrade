@@ -15,6 +15,62 @@ export interface WatchdogState {
   lastPageAt: number | null;
   /** A readiness or liveness page was sent and not yet followed by "ready again". */
   paged: boolean;
+  /** The last maintenance_stale page (re-paged every repageMs while the flag stays on). */
+  lastMaintenancePageAt?: number | null;
+}
+
+/**
+ * The maintenance flag file (agreed with R5: /home/prince/bastrade/shared/MAINTENANCE). R5's deploy /
+ * rollback CLIs write key=value lines (reason=, pid=, started=, host=, user=, token=); a manual
+ * `echo reason > MAINTENANCE` is a bare reason line (no pid; its age comes from the file's mtime).
+ */
+export interface MaintenanceFlag {
+  reason: string;
+  pid: number | null;
+  startedMs: number;
+  host: string | null;
+}
+
+export function parseMaintenanceFlag(text: string, mtimeMs: number): MaintenanceFlag {
+  const kv = new Map<string, string>();
+  const bare: string[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^([a-z]+)=(.*)$/.exec(line);
+    if (m) kv.set(m[1]!, m[2]!.trim());
+    else bare.push(line);
+  }
+  const pid = Number(kv.get("pid"));
+  const started = Date.parse(kv.get("started") ?? "");
+  return {
+    reason: (kv.get("reason") ?? bare.join(" ")).slice(0, 200) || "maintenance",
+    pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+    startedMs: Number.isFinite(started) ? started : mtimeMs,
+    host: kv.get("host") || null,
+  };
+}
+
+export interface MaintenanceEval {
+  /** The flag mutes the watchdog. False when its pid is dead on this host (a leftover). */
+  honour: boolean;
+  deadPid: boolean;
+  /** On for longer than maxMin: page maintenance_stale (the flag is still honoured). */
+  overdue: boolean;
+  onMin: number;
+  reason: string;
+}
+
+/**
+ * Judge a flag: a pid that is not alive ON THIS HOST (process.kill(pid, 0) → ESRCH) means the
+ * deploy / rollback that wrote it died (kill -9, OOM, SSH drop): ignore it. Another host's pid cannot
+ * be checked: honoured. A flag on longer than maxMin is overdue (paged, still honoured).
+ */
+export function evaluateMaintenance(flag: MaintenanceFlag, o: { now: number; hostname: string; isAlive: (pid: number) => boolean; maxMin: number }): MaintenanceEval {
+  const onMin = Math.max(0, Math.floor((o.now - flag.startedMs) / 60_000));
+  const checkable = flag.pid !== null && (flag.host === null || flag.host === o.hostname);
+  const deadPid = checkable && !o.isAlive(flag.pid!);
+  return { honour: !deadPid, deadPid, overdue: !deadPid && onMin > o.maxMin, onMin, reason: flag.reason };
 }
 
 export interface WatchdogProbe {
@@ -30,12 +86,15 @@ export interface WatchdogProbe {
    * alone, and a FAILED one is OnFailure's to page. Absent / null = unknown (treated as running).
    */
   unitState?: string | null;
-  /** The maintenance flag file exists (restore drill, first migration, …): do nothing at all. */
-  maintenance?: boolean;
+  /**
+   * The maintenance flag (deploy, rollback, first migration): `true` / an honoured flag → no restart
+   * and no core page; an overdue one pages maintenance_stale; a dead-pid leftover is ignored.
+   */
+  maintenance?: boolean | MaintenanceEval | null;
 }
 
 export interface WatchdogPage {
-  kind: "core_unresponsive" | "core_not_ready" | "core_ready_again";
+  kind: "core_unresponsive" | "core_not_ready" | "core_ready_again" | "maintenance_stale";
   urgent: boolean;
   text: string;
 }
@@ -70,7 +129,21 @@ export function decideWatchdog(prev: WatchdogState, p: WatchdogProbe, o: Watchdo
 
   // R4 review MED-3 — never act on a core that is meant to be down.
   const running = p.unitState === undefined || p.unitState === null || p.unitState === "active" || p.unitState === "activating" || p.unitState === "reloading";
-  if (p.maintenance || !running) {
+  const m = p.maintenance;
+  const honoured = m === true || (typeof m === "object" && m !== null && m.honour);
+  if (honoured) {
+    st.liveFailures = 0;
+    if (typeof m === "object" && m !== null && m.overdue) {
+      const last = st.lastMaintenancePageAt ?? null;
+      if (last === null || p.now - last >= repage) {
+        st.lastMaintenancePageAt = p.now;
+        return { restart: false, page: { kind: "maintenance_stale", urgent: true, text: `The maintenance flag has been on for ${m.onMin} min (${m.reason}): the watchdog is muted. If no deploy or migration is running, remove it.` }, state: st };
+      }
+    }
+    return { restart: false, page: null, state: st };
+  }
+  st.lastMaintenancePageAt = null;
+  if (!running) {
     st.liveFailures = 0;
     return { restart: false, page: null, state: st };
   }

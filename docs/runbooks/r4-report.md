@@ -399,3 +399,13 @@ in a `finally`.
   progressing, not stale. A pass running past the threshold (hung), or no good pass while idle
   (failing or stopped), is stale. The first golden-day run of this round paged it falsely: at 100×
   warp, 60 s of sim time is 600 ms of wall time, and a slow pass took that long.
+
+## 12. Review round 2, follow-ups
+
+| Finding | Fix |
+|---|---|
+| F1 | `NO_SESSION_ALERT_AT` also has a floor of max(`AUTO_MINT_AT`, 08:00); earlier → 09:10 + a problem. |
+| F2 | The supervisor's staleness age counts from the latest of: the last good pass, when today's session became valid, today's open, and the process start. A manual login at 09:40 is not stale before its first pass is due. |
+| L1 | In market hours, a worker still inside the boot grace (`BOOT_NOT_READY_MS`) sends no Healthchecks ping; `boot_not_ready` covers it. |
+| L3 | A pass in progress is "progressing" for up to 10 min (a long 15:00 square-off round); after that it is hung. A completed-pass gap still pages after 60 s. |
+| L2 / maintenance flag | The watchdog parses R5's `key=value` flag (`reason=`, `pid=`, `started=`, `host=`). A flag whose pid is dead on this host is ignored and logged. A flag on for more than 30 min (`BASTRADE_MAINTENANCE_MAX_MIN`, alias `MAINTENANCE_MAX_MIN`) pages `maintenance_stale` (labelled), re-paged every 10 min, and is still honoured. A manual bare-reason flag gets its age from its mtime. |

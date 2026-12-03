@@ -39,6 +39,7 @@ function model(over: Partial<HealthDeps> = {}, state: { started?: boolean; marke
     session: () => ({ validToday: s.session, state: s.session ? "valid" : "none" }),
     feeds: () => ({ ltpState: "open", newestTickAgeMs: s.tickAgeMs, subscriptions: s.subs, orderUpdates: "open", expected: s.subs }),
     calendarCoverage: () => ({ completeUntil: "2026-12-31", daysLeft: 28 }),
+    startedAt: NOW.getTime() - 3_600_000, // the core booted an hour ago
     thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000, feedGraceMs: 120_000 },
     ...over,
   });
@@ -145,16 +146,59 @@ describe("HealthModel — supervisor staleness and a feed that never opened (R4 
     expect(model({ supervisorLastOkAt: () => NOW.getTime() - 900_000 }, { market: true, session: false }).h.ready().reasons).toEqual(["no_session"]); // no_session explains it
   });
 
-  it("a SLOW pass still in flight (started < 60 s ago) is progressing, not stale; one running > 60 s is hung", () => {
+  it("L3: a pass IN PROGRESS for up to 10 min is not stale (a 15:00 square-off round can run long); older is hung; idle with no good pass is stale", () => {
     let runningSince: number | null = NOW.getTime() - 20_000;
     const m = model({ supervisorLastOkAt: () => NOW.getTime() - 90_000 }, { market: true });
     m.h.setSupervisorRunningSince(() => runningSince);
     expect(m.h.ready().ready).toBe(true);
     expect(m.h.supervisorStale()).toMatchObject({ stale: false, runningS: 20 });
-    runningSince = NOW.getTime() - 70_000; // the same pass, now hung
+    runningSince = NOW.getTime() - 5 * 60_000; // a long square-off round, still progressing
+    expect(m.h.ready().ready).toBe(true);
+    runningSince = NOW.getTime() - 11 * 60_000; // hung
     expect(m.h.ready().reasons).toEqual(["supervisor_stale"]);
     runningSince = null; // idle with no good pass for 90 s (failing / stopped)
     expect(m.h.ready().reasons).toEqual(["supervisor_stale"]);
+  });
+
+  it("F2: a manual login at 09:40 (the last good pass was yesterday) is not stale until the first pass is overdue", () => {
+    const db = openDb(":memory:");
+    open.push(db);
+    const login = Date.parse("2026-12-03T04:10:00.000Z"); // 09:40 IST
+    let t = Date.parse("2026-12-03T02:30:00.000Z"); // the core booted at 08:00 IST
+    const h = new HealthModel({
+      db,
+      now: () => new Date(t),
+      worker: { isStarted: () => true, inFlight: () => 0 },
+      inMarketHours: () => true,
+      marketOpenAt: () => Date.parse("2026-12-03T03:45:00.000Z"), // 09:15
+      session: () => ({ validToday: true, state: "valid" }),
+      sessionValidSince: () => login,
+      supervisorLastOkAt: () => Date.parse("2026-12-02T09:59:00.000Z"), // yesterday
+      thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000, supervisorStaleMs: 60_000 },
+    });
+    t = login + 30_000;
+    // The model was created at boot (08:00), long before: only the login anchors the age.
+    expect(h.ready().reasons).not.toContain("supervisor_stale");
+    expect(h.heartbeat().healthy).toBe(true);
+    t = login + 61_000; // still no pass a minute after the login
+    expect(h.ready().reasons).toContain("supervisor_stale");
+  });
+
+  it("L1: during the boot grace a not-yet-started worker sends NO Healthchecks ping (boot_not_ready covers it); after it, /fail", () => {
+    const db = openDb(":memory:");
+    open.push(db);
+    let t = NOW.getTime();
+    const h = new HealthModel({
+      db,
+      now: () => new Date(t),
+      worker: { isStarted: () => false, inFlight: () => 0 },
+      inMarketHours: () => true,
+      session: () => ({ validToday: true, state: "valid" }),
+      thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000, bootGraceMs: 60_000 },
+    });
+    expect(h.heartbeat()).toMatchObject({ skip: true });
+    t += 61_000;
+    expect(h.heartbeat()).toMatchObject({ skip: false, healthy: false, reasons: ["worker_not_started"] });
   });
 
   it("no good pass since boot counts from the boot (a pass that hangs forever is caught)", () => {

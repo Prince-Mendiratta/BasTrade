@@ -232,6 +232,7 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   webhook_inbox_unavailable: L("Alert refused (database)", "A TradingView alert arrived but could not be stored (database busy or full); TradingView retries up to 3 times, then it is lost.", "Tell Prince now. Check the dashboard and the Angel app for missed entries.", "urgent"),
   boot_optional_step_failed: L("Start-up step failed", "One optional start-up step failed (the core still started).", TELL_DEV, "warn"),
   drain_timeout: L("Shutdown cut short", "The core was stopping and an order step did not finish in time; the next start checks it against Angel.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  maintenance_stale: L("Maintenance flag left on", "The maintenance flag has been on for a long time, so the watchdog that restarts a hung core is muted.", "If no deploy or migration is running, tell Prince to remove it.", "urgent"),
   paper_day_lapse_error: L("Paper day-end step failed", "Expiring paper futures orders could not be lapsed at the F&O close.", TELL_DEV, "warn"),
   alerting_misconfigured: L("Phone alerts misconfigured", "The Telegram or Healthchecks settings are incomplete, so phone alerts may be off.", TELL_DEV, "warn"),
 };

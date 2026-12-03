@@ -146,6 +146,16 @@ export function noSessionAlertAtFromEnv(env: Record<string, string | undefined>)
       problem: `NO_SESSION_ALERT_AT ${v} is after the ${NSE_SESSION_OPEN} open (the day ends ${NSE_SESSION_DAY_END}): the no-session page would come too late or never; using 09:10`,
     };
   }
+  // R4 review round 2 F1 — too EARLY pages at night and uses up the once-a-day page, so the real
+  // morning state is never paged. The floor: the auto-login time, and never before 08:00.
+  const autoMintAt = hhmmFromEnv(env.AUTO_MINT_AT, "08:45");
+  const floor = autoMintAt > "08:00" ? autoMintAt : "08:00";
+  if (v < floor) {
+    return {
+      value: "09:10",
+      problem: `NO_SESSION_ALERT_AT ${v} is before ${floor} (AUTO_MINT_AT ${autoMintAt}, never before 08:00): it would page at night and use up the day's no-session page; using 09:10`,
+    };
+  }
   return { value: v, problem: null };
 }
 

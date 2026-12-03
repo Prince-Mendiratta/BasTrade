@@ -29,6 +29,7 @@ function setup(startIso: string, opts: { tradingDay?: boolean; capitalAlertAt?: 
     inMarketHours: () => opts.market ?? false,
     session: () => ({ validToday: true, state: "valid" }),
     ...(opts.supervisorLastOkAt ? { supervisorLastOkAt: opts.supervisorLastOkAt } : {}),
+    startedAt: Date.parse(startIso) - 3_600_000, // the core booted an hour earlier
     thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000 },
   });
   const p1s: { kind: string; payload: Record<string, unknown> }[] = [];

@@ -148,6 +148,17 @@ describe("well-formed but wrong settings fall back + are reported", () => {
     }
   });
 
+  it("F1: an EARLY NO_SESSION_ALERT_AT (before max(AUTO_MINT_AT, 08:00)) would page at night and use up the day's page → 09:10 + a problem", () => {
+    for (const bad of ["06:00", "00:05", "08:30"]) {
+      expect(r3aConfigFromEnv({ NO_SESSION_ALERT_AT: bad }).noSessionAlertAt).toBe("09:10");
+      expect(alertingConfigFromEnv({ NO_SESSION_ALERT_AT: bad }).problems.join(" ")).toMatch(/NO_SESSION_ALERT_AT/);
+    }
+    // The bound follows AUTO_MINT_AT (never below 08:00).
+    expect(r3aConfigFromEnv({ NO_SESSION_ALERT_AT: "08:30", AUTO_MINT_AT: "08:00" }).noSessionAlertAt).toBe("08:30");
+    expect(r3aConfigFromEnv({ NO_SESSION_ALERT_AT: "07:59", AUTO_MINT_AT: "07:00" }).noSessionAlertAt).toBe("09:10");
+    expect(alertingConfigFromEnv({ NO_SESSION_ALERT_AT: "08:45" }).problems).toEqual([]);
+  });
+
   it("upper bounds: a huge grace / backlog / freshness / supervisor threshold would disable the check → default + a problem", () => {
     const c = alertingConfigFromEnv({ HEALTH_FEED_GRACE_S: "999999", INBOX_BACKLOG_ALERT_S: "999999", HEALTH_FEED_FRESH_S: "999999", SUPERVISOR_STALE_S: "999999", INBOX_PROCESSING_ALERT_S: "999999" });
     expect(c.feedGraceMs).toBe(120_000);
