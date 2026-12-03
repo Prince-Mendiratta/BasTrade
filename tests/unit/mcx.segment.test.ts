@@ -1,0 +1,233 @@
+// MCX M1 — the segment seam (docs/research/2026-12-03-mcx/03-mcx-code-impact.md §3.1, §4 M1).
+// Written BEFORE the code.
+//
+//   • Segment = "NSE_EQ" | "NSE_FUT" | "MCX_FUT"; segmentOf(instrument) agrees with today's
+//     kind === "FUT" split for every NSE / BSE / NFO snapshot, and sends anything on MCX to MCX_FUT.
+//   • segmentSql (the SQL twin of segmentOf) selects exactly the rows segmentOf assigns.
+//   • SegmentProfile for NSE_EQ / NSE_FUT reproduces today's constants BYTE FOR BYTE: the square-off
+//     windows (eodTimes.squareOffWindow), SmartAPI's 15:15–15:20 entry block, the futures-only re-arm
+//     hold, the F&O DAY lapse (nfoCloseTime) and NFO's SL-L gap cap. Checked against those functions
+//     directly, minute by minute — not against copied literals only.
+//   • The MCX_FUT profile is defined but unused: its per-date times are null hooks (M2), and it is
+//     not one of the segments our square-off runs.
+
+import { describe, it, expect } from "bun:test";
+import { openDb } from "../../src/store/db.ts";
+import {
+  DERIVATIVE_EXCHANGES,
+  INST_EXCHANGES,
+  SEGMENTS,
+  TRADED_EXCHANGES,
+  isDerivativeExchange,
+  isInstrumentExchange,
+  isQtyUnit,
+  pointValueOf,
+  qtyPerLot,
+  qtyUnitOf,
+  segmentOf,
+  segmentSql,
+  type Segment,
+} from "../../src/market/segment.ts";
+import { SQUARE_OFF_SEGMENTS, profileOf, segmentProfile } from "../../src/market/segmentProfile.ts";
+import { inSmartApiEntryBlock, nfoCloseTime, squareOffWindow } from "../../src/execution/eodTimes.ts";
+import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../../src/broker/orderSpec.ts";
+import { EXCHANGE_TYPE } from "../../src/broker/feedPlan.ts";
+
+const ist = (hhmm: string, date: string) => new Date(`${date}T${hhmm}:00.000+05:30`);
+const hhmmOf = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+/** Every minute (and the :30 s inside it) of an IST date. */
+function instantsOf(date: string): Date[] {
+  const out: Date[] = [];
+  for (let m = 0; m < 1440; m++) {
+    out.push(ist(hhmmOf(m), date));
+    out.push(new Date(ist(hhmmOf(m), date).getTime() + 30_000));
+  }
+  return out;
+}
+const DATES = ["2026-12-04", "2026-12-07", "2026-12-25", "2027-01-26"];
+
+describe("MCX M1 — Segment and segmentOf", () => {
+  it("three segments, in order", () => {
+    expect([...SEGMENTS]).toEqual(["NSE_EQ", "NSE_FUT", "MCX_FUT"]);
+  });
+
+  it("NSE / BSE equity → NSE_EQ; an NFO contract → NSE_FUT; anything on MCX → MCX_FUT; no instrument → NSE_EQ", () => {
+    expect(segmentOf({ kind: "EQ", exchange: "NSE" })).toBe("NSE_EQ");
+    expect(segmentOf({ kind: "EQ", exchange: "BSE" })).toBe("NSE_EQ");
+    expect(segmentOf({ kind: "FUT", exchange: "NFO" })).toBe("NSE_FUT");
+    expect(segmentOf({ exchange: "NFO" })).toBe("NSE_FUT"); // an orphan's NFO key (no kind)
+    expect(segmentOf({ kind: "FUT", exchange: "MCX" })).toBe("MCX_FUT");
+    expect(segmentOf({ exchange: "MCX" })).toBe("MCX_FUT"); // an MCX broker row's key (no kind)
+    expect(segmentOf({ kind: "EQ", exchange: "MCX" })).toBe("MCX_FUT"); // never swept as NSE equity
+    expect(segmentOf(null)).toBe("NSE_EQ"); // a legacy row with no snapshot
+    expect(segmentOf(undefined)).toBe("NSE_EQ");
+    expect(segmentOf({})).toBe("NSE_EQ");
+  });
+
+  it("agrees with today's kind === 'FUT' split for every NSE / BSE / NFO snapshot", () => {
+    for (const kind of [undefined, "EQ", "FUT"] as const) {
+      for (const exchange of ["NSE", "BSE", "NFO"] as const) {
+        if (kind === "EQ" && exchange === "NFO") continue; // no such contract
+        const today = kind === "FUT" || exchange === "NFO" ? "NSE_FUT" : "NSE_EQ";
+        expect(segmentOf({ ...(kind ? { kind } : {}), exchange })).toBe(today);
+      }
+    }
+  });
+
+  it("segmentSql selects exactly the rows segmentOf assigns (every kind × exchange, NULLs included)", () => {
+    const db = openDb(":memory:");
+    db.exec("CREATE TEMP TABLE seg (id INTEGER PRIMARY KEY, inst_kind TEXT, inst_exchange TEXT)");
+    const kinds = [null, "EQ", "FUT", "JUNK"];
+    const exchanges = [null, "NSE", "BSE", "NFO", "MCX", "NCO"];
+    const rows: { id: number; kind: string | null; exchange: string | null }[] = [];
+    let id = 0;
+    for (const k of kinds) for (const e of exchanges) rows.push({ id: ++id, kind: k, exchange: e });
+    for (const r of rows) db.query("INSERT INTO seg (id, inst_kind, inst_exchange) VALUES (?, ?, ?)").run(r.id, r.kind, r.exchange);
+    for (const seg of SEGMENTS) {
+      const sql = db.query<{ id: number }, []>(`SELECT id FROM seg WHERE ${segmentSql(seg)} ORDER BY id`).all().map((r) => r.id);
+      const ts = rows.filter((r) => segmentOf({ kind: r.kind, exchange: r.exchange }) === seg).map((r) => r.id);
+      expect(sql).toEqual(ts);
+    }
+    // With a table alias, for joins.
+    const aliased = db.query<{ id: number }, []>(`SELECT p.id FROM seg p WHERE ${segmentSql("MCX_FUT", "p")} ORDER BY p.id`).all().map((r) => r.id);
+    expect(aliased).toEqual(rows.filter((r) => r.exchange === "MCX").map((r) => r.id));
+    db.close();
+  });
+});
+
+describe("MCX M1 — MCX is representable", () => {
+  it("MCX is an instrument exchange and a derivative exchange; NSE / BSE are not derivative", () => {
+    expect([...INST_EXCHANGES]).toEqual(["NSE", "BSE", "NFO", "MCX"]);
+    for (const e of INST_EXCHANGES) expect(isInstrumentExchange(e)).toBe(true);
+    expect(isInstrumentExchange("NCO")).toBe(false);
+    expect(isInstrumentExchange(undefined)).toBe(false);
+    expect([...DERIVATIVE_EXCHANGES]).toEqual(["NFO", "MCX"]);
+    expect(isDerivativeExchange("MCX")).toBe(true);
+    expect(isDerivativeExchange("NFO")).toBe(true);
+    expect(isDerivativeExchange("NSE")).toBe(false);
+    expect(isDerivativeExchange("BSE")).toBe(false);
+    expect(isDerivativeExchange(null)).toBe(false);
+  });
+
+  it("the websocket exchangeType of MCX is 5 (mcx_fo; 02 §2); NSE / NFO / BSE are unchanged", () => {
+    expect(EXCHANGE_TYPE).toEqual({ NSE: 1, NFO: 2, BSE: 3, MCX: 5 });
+  });
+
+  it("quantity semantics: an absent qtyUnit / pointValue is units / 1 (every NSE and NFO snapshot)", () => {
+    expect(pointValueOf(undefined)).toBe(1);
+    expect(pointValueOf(null)).toBe(1);
+    expect(pointValueOf({})).toBe(1);
+    expect(pointValueOf({ pointValue: 0.1 })).toBe(0.1);
+    expect(qtyUnitOf(undefined)).toBe("units");
+    expect(qtyUnitOf({})).toBe("units");
+    expect(qtyUnitOf({ qtyUnit: "lots" })).toBe("lots");
+    expect(isQtyUnit("units")).toBe(true);
+    expect(isQtyUnit("lots")).toBe(true);
+    expect(isQtyUnit("grams")).toBe(false);
+    // The broker quantity of ONE lot: lotSize in units, 1 in lots.
+    expect(qtyPerLot({ lotSize: 65 })).toBe(65);
+    expect(qtyPerLot({ lotSize: 100, qtyUnit: "units" })).toBe(100);
+    expect(qtyPerLot({ lotSize: 100, qtyUnit: "lots" })).toBe(1);
+  });
+});
+
+describe("MCX M1 — NSE profiles reproduce today's constants byte for byte", () => {
+  it("SmartAPI's order-entry block [15:15, 15:20): both NSE segments, every minute of several days", () => {
+    for (const d of DATES) {
+      for (const at of instantsOf(d)) {
+        expect(segmentProfile("NSE_EQ").inOrderBlock(at)).toBe(inSmartApiEntryBlock(at));
+        expect(segmentProfile("NSE_FUT").inOrderBlock(at)).toBe(inSmartApiEntryBlock(at));
+      }
+    }
+  });
+
+  it("the re-arm hold: futures wait out the block (today's FUT-only rule); equity never holds", () => {
+    for (const d of DATES) {
+      for (const at of instantsOf(d)) {
+        expect(segmentProfile("NSE_FUT").inRearmHold(at)).toBe(inSmartApiEntryBlock(at));
+        expect(segmentProfile("NSE_EQ").inRearmHold(at)).toBe(false);
+      }
+    }
+  });
+
+  it("the square-off window is eodTimes.squareOffWindow for every settings shape (EQ ignores expiry day)", () => {
+    const shapes = [
+      {},
+      { squareOffTime: "15:00", futSquareOffTime: "15:10" },
+      { squareOffTime: "14:50", futSquareOffTime: "15:05" },
+      { squareOffTime: "15:09", futSquareOffTime: "15:14" },
+      { squareOffTime: "15:30", futSquareOffTime: "15:20" }, // past the deadlines → clamped
+      { squareOffTime: "bad", futSquareOffTime: "25:99" }, // malformed → clamped
+    ];
+    for (const s of shapes) {
+      for (const d of DATES) {
+        for (const expiry of [false, true]) {
+          expect(segmentProfile("NSE_EQ").squareOffWindow(s, d, expiry)).toEqual(squareOffWindow("EQ", s));
+          expect(segmentProfile("NSE_FUT").squareOffWindow(s, d, expiry)).toEqual(squareOffWindow("FUT", s, expiry));
+        }
+      }
+    }
+    expect(segmentProfile("NSE_EQ").squareOffWindow({}, "2026-12-04")).toEqual({ at: "15:00", deadline: "15:10" });
+    expect(segmentProfile("NSE_FUT").squareOffWindow({}, "2026-12-04")).toEqual({ at: "15:10", deadline: "15:15" });
+  });
+
+  it("DAY orders lapse at the F&O close (nfoCloseTime: 15:30, 15:45 from 7 Dec 2026); equity paper orders never lapse", () => {
+    for (const d of ["2026-12-04", "2026-12-06", "2026-12-07", "2027-03-01"]) {
+      expect(segmentProfile("NSE_FUT").dayOrderLapse(d)).toBe(nfoCloseTime(d));
+      expect(segmentProfile("NSE_EQ").dayOrderLapse(d)).toBeNull();
+    }
+    expect(segmentProfile("NSE_FUT").dayOrderLapse("2026-12-04")).toBe("15:30");
+    expect(segmentProfile("NSE_FUT").dayOrderLapse("2026-12-07")).toBe("15:45");
+  });
+
+  it("the SL-L limit-gap cap: NFO's 2% (error 16448); equity has none known", () => {
+    expect(segmentProfile("NSE_FUT").slLimitGapMaxPct).toBe(NFO_SL_LIMIT_GAP_MAX_PCT);
+    expect(segmentProfile("NSE_FUT").slLimitGapMaxPct).toBe(2);
+    expect(segmentProfile("NSE_EQ").slLimitGapMaxPct).toBeNull();
+  });
+
+  it("identity: exchanges, futures mechanics, the eod_run label and the calendar", () => {
+    expect(segmentProfile("NSE_EQ")).toMatchObject({ segment: "NSE_EQ", exchanges: ["NSE", "BSE"], futures: false, eodLabel: "EQ", calendar: "NSE" });
+    expect(segmentProfile("NSE_FUT")).toMatchObject({ segment: "NSE_FUT", exchanges: ["NFO"], futures: true, eodLabel: "FUT", calendar: "NSE" });
+  });
+
+  it("our square-off runs the NSE segments only, in today's order (EQ, then FUT)", () => {
+    expect([...SQUARE_OFF_SEGMENTS]).toEqual(["NSE_EQ", "NSE_FUT"]);
+  });
+
+  it("profileOf(instrument) = segmentProfile(segmentOf(instrument))", () => {
+    const cases = [null, { kind: "EQ", exchange: "NSE" }, { kind: "FUT", exchange: "NFO" }, { kind: "FUT", exchange: "MCX" }] as const;
+    for (const c of cases) expect(profileOf(c)).toBe(segmentProfile(segmentOf(c)));
+  });
+});
+
+describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M6 / M7)", () => {
+  const mcx = segmentProfile("MCX_FUT");
+
+  it("identity: MCX, futures mechanics, its own eod_run label and calendar", () => {
+    expect(mcx).toMatchObject({ segment: "MCX_FUT", exchanges: ["MCX"], futures: true, eodLabel: "MCX", calendar: "MCX" });
+  });
+
+  it("per-date times are not known here (null: M2 owns the MCX calendar, cut-offs and DAY lapse)", () => {
+    for (const d of DATES) {
+      expect(mcx.squareOffWindow({}, d, false)).toBeNull();
+      expect(mcx.dayOrderLapse(d)).toBeNull();
+    }
+  });
+
+  it("no SmartAPI order block is known for MCX (02 §4): the NSE 15:15–15:20 block never holds an MCX row", () => {
+    for (const at of instantsOf("2026-12-04")) {
+      expect(mcx.inOrderBlock(at)).toBe(false);
+      expect(mcx.inRearmHold(at)).toBe(false);
+    }
+  });
+
+  it("no SL-L gap cap is known (M6 pins MCX's order rules); not a segment our square-off runs", () => {
+    expect(mcx.slLimitGapMaxPct).toBeNull();
+    expect(SQUARE_OFF_SEGMENTS.includes("MCX_FUT" as Segment)).toBe(false);
+  });
+
+  it("GATE 1 stays shut: the resolver loads NSE + NFO only", () => {
+    expect([...TRADED_EXCHANGES]).toEqual(["NSE", "NFO"]);
+  });
+});
