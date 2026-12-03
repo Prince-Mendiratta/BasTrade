@@ -1,0 +1,14 @@
+# Wave 2 R4 — runs bastrade-watchdog.service every 15 s (TEMPLATE ONLY — R5 installs and enables it:
+#   systemctl enable --now bastrade-watchdog.timer).
+
+[Unit]
+Description=BasTrade on-VM watchdog every 15 s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=bastrade-watchdog.service
+
+[Install]
+WantedBy=timers.target
