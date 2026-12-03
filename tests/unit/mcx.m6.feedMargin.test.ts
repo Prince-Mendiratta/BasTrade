@@ -77,12 +77,14 @@ describe("the feed plan — MCX FUT symbols subscribe their active and next cont
     expect(plan.problems[0]).toMatch(/MCX:CRUDEOIL1!.*not loaded/);
   });
 
-  it("a resolved contract on an exchange the feed cannot subscribe is a problem, NEVER skipped silently", () => {
+  it("a resolved contract on an exchange the feed cannot subscribe is a P1 (`unsupported`), NEVER skipped silently", () => {
     const odd = { tradingsymbol: "X", symboltoken: "999", tickSize: 1, exchange: "NCO", kind: "FUT", underlying: "CRUDEOIL", expiry: "2026-12-18", lotSize: 1 };
     const resolver = { resolve: () => { throw new Error("no"); }, resolveFuture: () => odd as never };
     const plan = planFeedSubscriptions(base({ resolver, futures: [{ symbol: "CRUDEOIL1!", underlying: "CRUDEOIL" }] }));
     expect(plan.subscriptions).toEqual([]);
-    expect(plan.problems.join("\n")).toMatch(/NCO:999.*cannot subscribe/);
+    expect(plan.unsupported.join("\n")).toMatch(/CRUDEOIL1!: NCO:999.*cannot subscribe/);
+    expect(plan.problems).toEqual([]);
+    expect(plan.alarms).toEqual([]);
   });
 
   it("NFO is unchanged: NIFTY1! still plans its active + next contract on exchangeType 2", () => {
