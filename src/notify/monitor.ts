@@ -18,7 +18,10 @@
 import type { Database } from "bun:sqlite";
 import type { HealthModel } from "./health.ts";
 import type { NotifyEvent } from "./notifier.ts";
-import { istDate, istMinutes, parseHhmm } from "../util/calendar.ts";
+import { hhmmMinutes, istDate, istMinutes, parseHhmm } from "../util/calendar.ts";
+
+/** MCX M7 — on an MCX day the capital page is due from the MCX open + 10 min (09:10's analogue). */
+const EXTRA_CAPITAL_AFTER_OPEN_MIN = 10;
 import { getLogger, type Logger } from "../observability/logger.ts";
 
 export interface HealthMonitorDeps {
@@ -33,6 +36,12 @@ export interface HealthMonitorDeps {
   capitalAlertAt: string;
   /** No capital page at or after this IST time (default 15:30; config CAPITAL_ALERT_UNTIL). */
   dayEndAt?: string;
+  /**
+   * MCX M7 — another market's session on IST `date` that also needs today's capital (index.ts: MCX's first
+   * open / last close while MCX is supervised). An NSE day then pages until the later close; an MCX-only
+   * day (an NSE holiday with an MCX evening session) from the MCX open + 10 min. A throw counts as none.
+   */
+  extraSession?: (isoDate: string) => { open: string; close: string } | null;
   realertMs?: number;
   intervalMs?: number;
   /** The DB write probe's period while healthy (default 60 s). */
@@ -146,12 +155,29 @@ export class HealthMonitor {
     }
   }
 
+  /** The day's capital-page window (IST minutes), or null. NSE alone: exactly [capitalAt, dayEnd). */
+  private capitalWindow(date: string): { from: number; until: number } | null {
+    const nse = this.deps.isTradingDay(date);
+    let extra: { open: string; close: string } | null = null;
+    try {
+      extra = this.deps.extraSession?.(date) ?? null;
+    } catch {
+      extra = null;
+    }
+    const open = extra ? hhmmMinutes(extra.open) : null;
+    const close = extra ? hhmmMinutes(extra.close) : null;
+    if (open === null || close === null) return nse ? { from: this.capitalAt, until: this.dayEnd } : null;
+    const from = open + EXTRA_CAPITAL_AFTER_OPEN_MIN;
+    return nse ? { from: Math.min(this.capitalAt, from), until: Math.max(this.dayEnd, close) } : { from, until: close };
+  }
+
   private capital(): void {
     const now = this.deps.now();
     const date = istDate(now);
     if (this.capitalPagedFor === date) return;
     const minute = istMinutes(now);
-    if (minute < this.capitalAt || minute >= this.dayEnd || !this.deps.isTradingDay(date)) return;
+    const w = this.capitalWindow(date);
+    if (!w || minute < w.from || minute >= w.until) return;
     const enabled = this.deps.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM symbols WHERE enabled = 1").get()?.n ?? 0;
     if (enabled === 0) return;
     const day = this.deps.db.query<{ capital_confirmed: number }, [string]>("SELECT capital_confirmed FROM day_state WHERE date = ?").get(date);

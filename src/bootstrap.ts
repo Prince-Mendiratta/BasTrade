@@ -48,7 +48,9 @@ import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf, mcxEngineSettingsOf } from "./server/futuresSettings.ts";
-import { mcxEnabledIn, mcxOffsetsIn, mcxSupervisedIn } from "./execution/mcxLive.ts";
+import { mcxEnabledIn, mcxMarketOpen, mcxOffsetsIn, mcxOpenedAt, mcxSessionWhenSupervised, mcxSupervisedIn } from "./execution/mcxLive.ts";
+import { supervisorInterval } from "./execution/reconcilerLoop.ts";
+import { fastStopsInterval } from "./execution/exitWatchdog.ts";
 import { inSegmentSession } from "./util/segmentTimes.ts";
 import type { McxWorkerDeps } from "./execution/alertWorker.ts";
 import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
@@ -138,7 +140,7 @@ export interface WireConfig {
   /** FeedManager options. */
   feeds?: Pick<
     FeedManagerDeps,
-    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen" | "marketOpenAt"
+    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen" | "marketOpenAt" | "markets"
   > & {
     /**
      * Live entries also need a fresh tick for their symbol (within liveFreshTickMs, default 10 s) and
@@ -160,6 +162,9 @@ export interface WireConfig {
   /** Wave 2 R4 — health thresholds (default: config.alerting — INBOX_BACKLOG_ALERT_S etc.). */
   health?: Partial<HealthThresholds>;
 }
+
+/** MCX M7 — the websocket exchangeType of MCX contracts (mcx_fo): the feed watchdog's MCX market. */
+const MCX_EXCHANGE_TYPE = 5;
 
 export interface WiredApp {
   /** The built fetch handler — ready to hand to Bun.serve. */
@@ -240,6 +245,13 @@ export interface WiredApp {
    * the health monitor. index.ts hands it the drain flag and the scrip master's freshness.
    */
   health: HealthModel;
+  /**
+   * MCX M7 — the supervisor loop's cadence on the UNION (index.ts): 15 s in NSE hours and, while MCX is
+   * supervised (the switch, or an MCX row held), through the MCX session; 5 min otherwise.
+   */
+  supervisorInterval: (now: Date) => number;
+  /** MCX M7 — the 2 s stop pass's cadence on the same union (index.ts startFastStops). */
+  fastStopsInterval: (now: Date) => number;
   /**
    * R4 review MED-1 — late-bind the DIRECT P1 sink (index.ts: the notifier, started after wireApp).
    * Used where no audit row can be written (the webhook's inbox commit failed).
@@ -394,6 +406,20 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // R3a review M3 + the R3b merge — ONE trading-day predicate (the NSE calendar) for the alert worker
   // and every R3a manager (session auto-mint / no-session alarm, scrip refresh).
   const isTradingDay = cfg.isTradingDay ?? ((d: string) => calendar.isTradingDay(d));
+  const nseMarketOpen = cfg.feeds?.marketOpen ?? (() => inTradingWindow(now()));
+  // F-1 — today's session open from the shared calendar (special sessions included): staleness
+  // clocks start no earlier. Wall clock, like the feed's own tick ages.
+  const nseMarketOpenAt =
+    cfg.feeds?.marketOpenAt ??
+    ((nowMs: number) => {
+      const date = istDate(nowMs);
+      const hours = calendar.sessionHours(date);
+      const open = hours ? hhmmMinutes(hours.open) : null;
+      return open === null ? null : istMidnight(date).getTime() + open * 60_000;
+    });
+  // MCX M7 — "MCX supervised" (the trader's switch, or an MCX row still held): the process-level
+  // schedules (cadence, session day, health hours) follow the union of the sessions while it is on.
+  const mcxSupervised = (): boolean => mcxSupervisedIn(db);
 
   // R3a — the FeedManager is the ONE owner of the trading LTP feed and the order-update socket. A
   // second login hot-swaps their tokens (the old code built a new LtpFeed and left the old one
@@ -419,17 +445,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
     onReconnect: () => reconnectHandler(),
     onAuthSuspect: (stream, why) => void probeSession(stream, why),
     alert,
-    marketOpen: cfg.feeds?.marketOpen ?? (() => inTradingWindow(now())),
-    // F-1 — today's session open from the shared calendar (special sessions included): staleness
-    // clocks start no earlier. Wall clock, like the feed's own tick ages.
-    marketOpenAt:
-      cfg.feeds?.marketOpenAt ??
-      ((nowMs: number) => {
-        const date = istDate(nowMs);
-        const hours = calendar.sessionHours(date);
-        const open = hours ? hhmmMinutes(hours.open) : null;
-        return open === null ? null : istMidnight(date).getTime() + open * 60_000;
-      }),
+    marketOpen: nseMarketOpen,
+    marketOpenAt: nseMarketOpenAt,
+    // MCX M7 — per market: an MCX contract (exchangeType 5) is watched in the MCX session while MCX is
+    // supervised; everything else in NSE hours, exactly as before.
+    markets: cfg.feeds?.markets ?? {
+      list: ["NSE", "MCX"],
+      of: (s) => (s.exchangeType === MCX_EXCHANGE_TYPE ? "MCX" : "NSE"),
+      open: (m) => (m === "MCX" ? mcxMarketOpen(db, now()) : nseMarketOpen()),
+      openAt: (m, nowMs) => (m === "MCX" ? mcxOpenedAt(nowMs) : nseMarketOpenAt(nowMs)),
+    },
     ...(cfg.orderUpdates?.useOrderPoller === true ? { usePoller: true } : {}),
     tracer,
     ...(cfg.trace?.feedTickSampleEvery !== undefined
@@ -478,6 +503,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
     alert,
     isTradingDay,
+    // MCX M7 — the MCX day while MCX is supervised: an evening-only day auto-mints / pages too.
+    extraSession: mcxSessionWhenSupervised(db),
     ...(cfg.session ?? {}),
   });
   sessionManagerRef = sessionManager;
@@ -627,11 +654,15 @@ export function wireApp(cfg: WireConfig): WiredApp {
     db,
     now,
     worker: coreApp.worker,
-    inMarketHours: (at) => inTradingWindow(at),
+    // MCX M7 — the union: NSE hours, or the MCX session while MCX is supervised (unchanged when off).
+    inMarketHours: (at) => inTradingWindow(at) || mcxMarketOpen(db, at),
     marketOpenAt: (nowMs) => {
       const hours = calendar.sessionHours(istDate(nowMs));
       const open = hours ? hhmmMinutes(hours.open) : null;
-      return open === null ? null : istMidnight(istDate(nowMs)).getTime() + open * 60_000;
+      const nse = open === null ? null : istMidnight(istDate(nowMs)).getTime() + open * 60_000;
+      // MCX M7 — in the MCX evening (NSE closed) the clocks start at the MCX open.
+      if (!inTradingWindow(new Date(nowMs)) && mcxMarketOpen(db, new Date(nowMs))) return mcxOpenedAt(nowMs);
+      return nse;
     },
     session: () => ({ validToday: sessionManager.isValidToday(), state: sessionManager.status().state }),
     feeds: () => {
@@ -807,6 +838,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     reconcileOnce,
     tracer,
     ensureLiveEntriesReady,
+    supervisorInterval: (at: Date) => supervisorInterval(at, isTradingDay, mcxSupervised),
+    fastStopsInterval: (at: Date) => fastStopsInterval(at, isTradingDay, mcxSupervised),
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },

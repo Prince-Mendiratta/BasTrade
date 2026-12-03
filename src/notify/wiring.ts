@@ -34,6 +34,8 @@ export interface AlertingDeps {
   /** AUTO_MINT_AT / NO_SESSION_ALERT_AT for the digest's checklist (defaults 08:45 / 09:10). */
   autoMintAt?: string;
   loginBy?: string;
+  /** MCX M7 — the MCX day the capital page also covers (index.ts: mcxSessionWhenSupervised). */
+  extraSession?: (istDate: string) => { open: string; close: string } | null;
   /** The P1 sink (an `alert:P1:<kind>` audit row + a log line). */
   p1: (kind: string, payload: Record<string, unknown>) => void;
   log?: Logger;
@@ -91,6 +93,7 @@ export function startAlerting(d: AlertingDeps): Alerting {
     isTradingDay: d.isTradingDay,
     capitalAlertAt: cfg.capitalAlertAt,
     dayEndAt: cfg.capitalAlertUntil,
+    ...(d.extraSession ? { extraSession: d.extraSession } : {}),
     log,
   });
   monitor.start();

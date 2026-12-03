@@ -29,8 +29,7 @@ import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { angelSessionRepo, auditRepo, symbolsRepo } from "./store/repositories.ts";
 import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
-import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
-import { fastStopsInterval } from "./execution/exitWatchdog.ts"; // equity order-type swap — the 2 s stop pass
+import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
 import { startObservabilityMaintenance } from "./observability/maintenance.ts";
@@ -40,7 +39,7 @@ import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
 import { enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement, scanMcxBootRows } from "./broker/mcxInstruments.ts";
 import { tradedExchanges } from "./market/segment.ts";
-import { mcxEnabledIn } from "./execution/mcxLive.ts";
+import { mcxEnabledIn, mcxSessionWhenSupervised } from "./execution/mcxLive.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
 import { failurePager } from "./notify/failureStreak.ts";
@@ -162,7 +161,8 @@ const reconcilerLoop = new ReconcilerLoop({
     }
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
-  ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
+  // MCX M7 — the union cadence (also the MCX session while MCX is supervised): wired.supervisorInterval.
+  ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: wired.supervisorInterval }),
   onError: (e) => {
     log.error("reconciler_error", { message: safeMsg(e) });
     supervisorPager.onError(new Error(safeMsg(e)));
@@ -210,6 +210,8 @@ const alerting = startAlerting({
   autoMint: config.r3a.autoMintSession,
   autoMintAt: config.r3a.autoMintAt,
   loginBy: config.r3a.noSessionAlertAt,
+  // MCX M7 — the capital page covers the MCX day too while MCX is supervised (an evening-only day).
+  extraSession: mcxSessionWhenSupervised(wired.db),
   p1,
 });
 const systemd = sdNotify();
@@ -464,7 +466,8 @@ await listenFirstBoot({
             reconcilerLoop.start();
             // Equity order-type swap (review) — the stop gap-through check on its own 2 s timer: under
             // SL-L the watchdog is the exit of a gapped stop, so it must not wait for the 15 s pass.
-            wired.exitWatchdog.startFastStops((now) => fastStopsInterval(now));
+            // MCX M7 — on the union cadence (the MCX session too while MCX is supervised).
+            wired.exitWatchdog.startFastStops((now) => wired.fastStopsInterval(now));
             // A feed reconnect may have hidden fills or exits: converge now, not at the next tick.
             wired.setReconnectHandler(() => reconcilerLoop.kick());
           },
