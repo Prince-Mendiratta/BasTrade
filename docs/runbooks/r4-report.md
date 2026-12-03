@@ -374,3 +374,24 @@ none unexplained).
 | nit: crash hook | e2e test on the real core (`tests/e2e/crashHook.e2e.test.ts`). |
 
 New setting: `SUPERVISOR_STALE_S` (default 60).
+
+## 11. Review round 2 (config gaps)
+
+A well-formed wrong value silently switched a page off. Each now falls back to the default and
+raises `alerting_misconfigured`:
+
+| Setting | Check | Fallback |
+|---|---|---|
+| `CAPITAL_ALERT_UNTIL` | must be after `CAPITAL_ALERT_AT` | 09:10–15:30 |
+| `NO_SESSION_ALERT_AT` | must not be after the 09:15 open (so also never past the 15:30 day end); checked in BOTH the session config and the alerting problems | 09:10 |
+| `INBOX_BACKLOG_ALERT_S`, `HEALTH_FEED_FRESH_S`, `SUPERVISOR_STALE_S` | ≤ 900 s | the default |
+| `HEALTH_FEED_GRACE_S`, `INBOX_PROCESSING_ALERT_S` | ≤ 1800 s | the default |
+| `TRACE_PRUNE_AT` | must be outside the no-prune window | 16:00, or the window's end |
+
+Also:
+- `maintenance.ts` defers a prune that fires inside the window to the window's end.
+- `/health/ready`'s error body omits `marketHours`, so the watchdog falls back to the calendar.
+
+R5 agreed the maintenance flag path, `/home/prince/bastrade/shared/MAINTENANCE`
+(`BASTRADE_MAINTENANCE_FILE` overrides it). R5's deploy and rollback scripts create it and remove it
+in a `finally`.

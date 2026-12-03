@@ -354,7 +354,9 @@ await listenFirstBoot({
           run: () => {
             obsMaintenance = startObservabilityMaintenance({
               tracer: wired.tracer,
-              ...config.maintenance, // R4 — the prune time / window are configurable (NSE defaults)
+              // R4 — the prune time / window are configurable (NSE defaults; bad values are reported).
+              pruneAtIst: config.maintenance.pruneAtIst,
+              marketWindowIst: config.maintenance.marketWindowIst,
               retentionDays: config.traceRetentionDays,
               clockIntervalMs: config.clockCheckIntervalMs,
             });

@@ -130,6 +130,25 @@ function hhmmFromEnv(raw: string | undefined, fallback: string): string {
 const on = (raw: string | undefined): boolean => raw === "1" || raw?.toLowerCase() === "true";
 const notOff = (raw: string | undefined): boolean => !(raw === "0" || raw?.toLowerCase() === "false");
 
+/** NSE session bounds the alert times are checked against (an MCX batch will pass its own). */
+const NSE_SESSION_OPEN = "09:15";
+const NSE_SESSION_DAY_END = "15:30";
+
+/**
+ * R4 review round 2 — NO_SESSION_ALERT_AT is THE page with a manual login: a well-formed value after
+ * the session open (or past the day end, when it can never fire) falls back to 09:10 and is reported.
+ */
+export function noSessionAlertAtFromEnv(env: Record<string, string | undefined>): { value: string; problem: string | null } {
+  const v = hhmmFromEnv(env.NO_SESSION_ALERT_AT, "09:10");
+  if (v > NSE_SESSION_OPEN) {
+    return {
+      value: "09:10",
+      problem: `NO_SESSION_ALERT_AT ${v} is after the ${NSE_SESSION_OPEN} open (the day ends ${NSE_SESSION_DAY_END}): the no-session page would come too late or never; using 09:10`,
+    };
+  }
+  return { value: v, problem: null };
+}
+
 /** Parse the R3a settings from an env map (pure; tested). */
 export function r3aConfigFromEnv(env: Record<string, string | undefined>): R3aConfig {
   return {
@@ -140,7 +159,7 @@ export function r3aConfigFromEnv(env: Record<string, string | undefined>): R3aCo
     remintMaxPerDay: numberFromEnv(env.SESSION_REMINT_MAX_PER_DAY, 3, 0),
     mintMaxAttemptsPerDay: numberFromEnv(env.SESSION_MINT_MAX_ATTEMPTS_PER_DAY, 5, 0),
     authRequeueEntry: notOff(env.AUTH_REQUEUE_ENTRY),
-    noSessionAlertAt: hhmmFromEnv(env.NO_SESSION_ALERT_AT, "09:10"),
+    noSessionAlertAt: noSessionAlertAtFromEnv(env).value,
     scripRefreshEnabled: notOff(env.SCRIP_REFRESH_ENABLED),
     scripRefreshAt: hhmmFromEnv(env.SCRIP_REFRESH_AT, "08:30"),
     feedNoTickReconnectMs: numberFromEnv(env.FEED_NO_TICK_RECONNECT_MS, 15_000, 1_000),
@@ -233,14 +252,36 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
       healthchecks = { pingUrl: ping.replace(/\/+$/, ""), intervalMs: numberFromEnv(env.HEALTHCHECKS_INTERVAL_S, 60, 30) * 1000 };
     }
   }
+  // R4 review round 2 — an upper bound on every threshold: a huge value would silently switch the
+  // check, its page and the Healthchecks /fail off. Above the cap → the default + a problem.
+  const bounded = (key: string, def: number, min: number, max: number): number => {
+    const v = numberFromEnv(env[key], def, min);
+    if (v > max) {
+      problems.push(`${key} ${v} is above its ${max} s cap (it would switch the check off): using ${def}`);
+      return def;
+    }
+    return v;
+  };
   // R4 review LOW-5 — a backlog page at or below MAX_ALERT_AGE_S would fire on every HELD alert
   // (held rows stay 'received' until they go stale at MAX_ALERT_AGE_S).
   const maxAlertAgeS = numberFromEnv(env.MAX_ALERT_AGE_S, 60, 1);
-  let backlogAlertS = numberFromEnv(env.INBOX_BACKLOG_ALERT_S, 120, 30);
+  let backlogAlertS = bounded("INBOX_BACKLOG_ALERT_S", 120, 30, 900);
   if (backlogAlertS <= maxAlertAgeS) {
-    problems.push(`INBOX_BACKLOG_ALERT_S (${backlogAlertS}) must be above MAX_ALERT_AGE_S (${maxAlertAgeS}): using ${2 * maxAlertAgeS}`);
-    backlogAlertS = 2 * maxAlertAgeS;
+    const use = Math.max(maxAlertAgeS + 60, Math.min(2 * maxAlertAgeS, 900));
+    problems.push(`INBOX_BACKLOG_ALERT_S (${backlogAlertS}) must be above MAX_ALERT_AGE_S (${maxAlertAgeS}): using ${use}`);
+    backlogAlertS = use;
   }
+  // R4 review round 2 — a capital window that can never be entered.
+  let capitalAlertAt = hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:10");
+  let capitalAlertUntil = hhmmFromEnv(env.CAPITAL_ALERT_UNTIL, "15:30");
+  if (capitalAlertUntil <= capitalAlertAt) {
+    problems.push(`CAPITAL_ALERT_UNTIL ${capitalAlertUntil} must be after CAPITAL_ALERT_AT ${capitalAlertAt} (the capital page could never fire): using 09:10–15:30`);
+    capitalAlertAt = "09:10";
+    capitalAlertUntil = "15:30";
+  }
+  const noSession = noSessionAlertAtFromEnv(env);
+  if (noSession.problem) problems.push(noSession.problem);
+  problems.push(...maintenanceScheduleFromEnv(env).problems);
   return {
     telegram,
     healthchecks,
@@ -251,13 +292,13 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
     burst: numberFromEnv(env.NOTIFY_BURST, 5, 2),
     minIntervalMs: numberFromEnv(env.NOTIFY_MIN_INTERVAL_MS, 1_100, 100),
     backlogAlertMs: backlogAlertS * 1000,
-    processingAlertMs: numberFromEnv(env.INBOX_PROCESSING_ALERT_S, 300, 30) * 1000,
-    feedFreshMs: numberFromEnv(env.HEALTH_FEED_FRESH_S, 60, 10) * 1000,
-    feedGraceMs: numberFromEnv(env.HEALTH_FEED_GRACE_S, 120, 0) * 1000,
+    processingAlertMs: bounded("INBOX_PROCESSING_ALERT_S", 300, 30, 1800) * 1000,
+    feedFreshMs: bounded("HEALTH_FEED_FRESH_S", 60, 10, 900) * 1000,
+    feedGraceMs: bounded("HEALTH_FEED_GRACE_S", 120, 0, 1800) * 1000,
     digestAt: hhmmFromEnv(env.DIGEST_AT, "15:45"),
-    capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:10"),
-    capitalAlertUntil: hhmmFromEnv(env.CAPITAL_ALERT_UNTIL, "15:30"),
-    supervisorStaleMs: numberFromEnv(env.SUPERVISOR_STALE_S, 60, 30) * 1000,
+    capitalAlertAt,
+    capitalAlertUntil,
+    supervisorStaleMs: bounded("SUPERVISOR_STALE_S", 60, 30, 900) * 1000,
   };
 }
 
@@ -267,8 +308,8 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
  * 16:00 and 09:00–16:00; a longer session (MCX) passes its own. TRACE_PRUNE_AT "HH:MM",
  * TRACE_PRUNE_BLOCKED_IST "HH:MM-HH:MM" (start < end; anything else → the defaults).
  */
-export function maintenanceScheduleFromEnv(env: Record<string, string | undefined>): { pruneAtIst: string; marketWindowIst: [string, string] } {
-  const pruneAtIst = hhmmFromEnv(env.TRACE_PRUNE_AT, "16:00");
+export function maintenanceScheduleFromEnv(env: Record<string, string | undefined>): { pruneAtIst: string; marketWindowIst: [string, string]; problems: string[] } {
+  const problems: string[] = [];
   let marketWindowIst: [string, string] = ["09:00", "16:00"];
   const m = /^\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*$/.exec(env.TRACE_PRUNE_BLOCKED_IST ?? "");
   if (m) {
@@ -276,7 +317,18 @@ export function maintenanceScheduleFromEnv(env: Record<string, string | undefine
     const b = hhmmFromEnv(m[2], "");
     if (a !== "" && b !== "" && a < b) marketWindowIst = [a, b];
   }
-  return { pruneAtIst, marketWindowIst };
+  const [start, end] = marketWindowIst;
+  const inside = (t: string): boolean => t >= start && t < end;
+  // The NSE default (16:00), or the window's end when a longer window contains it.
+  const fallback = inside("16:00") ? end : "16:00";
+  const set = hhmmFromEnv(env.TRACE_PRUNE_AT, "");
+  let pruneAtIst = set === "" ? fallback : set;
+  // R4 review round 2 — a prune inside the window would run a large DELETE during trading.
+  if (set !== "" && inside(set)) {
+    problems.push(`TRACE_PRUNE_AT ${set} is inside the no-prune window ${start}-${end} (a large DELETE during trading): using ${fallback}`);
+    pruneAtIst = fallback;
+  }
+  return { pruneAtIst, marketWindowIst, problems };
 }
 
 export const config = {

@@ -296,13 +296,14 @@ export function withHealthRoutes(app: App, health: HealthModel, auth: AuthConfig
         if (!isDirectLoopback(req, server as PeerInfo | undefined) && !isAuthenticated(req, auth)) {
           return Promise.resolve(Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
         }
-        let report: ReadyReport;
         try {
-          report = health.ready();
+          const report = health.ready();
+          return Promise.resolve(Response.json(report, { status: report.ready ? 200 : 503 }));
         } catch (e) {
-          report = { ready: false, reasons: ["health_error"], warnings: [], marketHours: false, checks: { error: e instanceof Error ? e.message : String(e) } };
+          // No `marketHours` here: it is unknown, and the watchdog trusts the field when present
+          // (without it, it falls back to the calendar). R4 review round 2.
+          return Promise.resolve(Response.json({ ready: false, reasons: ["health_error"], warnings: [], checks: { error: e instanceof Error ? e.message : String(e) } }, { status: 503 }));
         }
-        return Promise.resolve(Response.json(report, { status: report.ready ? 200 : 503 }));
       }
       return app.fetch(req);
     },

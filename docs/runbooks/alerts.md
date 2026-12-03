@@ -157,6 +157,7 @@ without `--i-mean-it`**. Development tooling never runs it.
 | `CAPITAL_ALERT_AT` | 09:10 | IST time of the P1 when today's capital is still unconfirmed (with `no_session`: one morning moment; 09:05 would race a confirm made at 09:05). |
 | `CAPITAL_ALERT_UNTIL` | 15:30 | No capital P1 at or after this IST time (the NSE close). |
 | `HEALTH_FEED_GRACE_S` | 120 | No feed-freshness check until this long after the session open. |
+| `SUPERVISOR_STALE_S` | 60 | In market hours with a session, no good supervisor pass for this long → P1 `supervisor_stale`, and `/health/ready` and Healthchecks fail. |
 | `TRACE_PRUNE_AT` | 16:00 | IST time of the daily trace-retention prune. |
 | `TRACE_PRUNE_BLOCKED_IST` | 09:00-16:00 | IST window in which a boot does not prune (start < end). |
 
@@ -165,6 +166,16 @@ the feed grace and the trace prune schedule. The digest's checklist times come f
 `NO_SESSION_ALERT_AT`, `CAPITAL_ALERT_AT` and `AUTO_MINT_AT`, and market hours come from the core's
 trading window (the watchdog reads the core's own `marketHours`). The values above are the NSE
 defaults; a longer session (MCX) passes its own.
+
+**Validation.** A well-formed but wrong value never silently switches a page off. It falls back to the
+default and raises `alerting_misconfigured`, which shows in the dashboard:
+- `CAPITAL_ALERT_UNTIL` ≤ `CAPITAL_ALERT_AT` → 09:10–15:30.
+- `NO_SESSION_ALERT_AT` after the 09:15 open → 09:10.
+- Caps: `INBOX_BACKLOG_ALERT_S`, `HEALTH_FEED_FRESH_S` and `SUPERVISOR_STALE_S` ≤ 900 s;
+  `HEALTH_FEED_GRACE_S` and `INBOX_PROCESSING_ALERT_S` ≤ 1800 s.
+- `INBOX_BACKLOG_ALERT_S` must be above `MAX_ALERT_AGE_S`.
+- `TRACE_PRUNE_AT` inside the no-prune window → 16:00, or the window's end when the window contains
+  16:00. A prune that would still fire inside the window is deferred to the window's end.
 
 The sim guard (src/sim/guard.ts) refuses every `TELEGRAM_*` and `HEALTHCHECKS*` variable, so a
 practice session can never page. The test suite's network guard blocks api.telegram.org,
