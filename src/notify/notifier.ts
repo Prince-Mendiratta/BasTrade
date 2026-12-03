@@ -134,6 +134,8 @@ export class Notifier {
   private readonly suppressedBy = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private sending = false;
+  /** The message whose send is awaiting Telegram (never collapsed or dropped meanwhile). */
+  private inflight: Pending | null = null;
   private stopped = false;
   private lastSendPerf = -Infinity;
   private retryAtPerf = -Infinity;
@@ -209,15 +211,19 @@ export class Notifier {
       plain: false,
       summary: null,
     };
-    if (this.queue.length >= this.queueMax) this.dropOne();
+    if (this.queue.length >= this.queueMax) {
+      this.collapse(); // a burst folds into one summary before anything is dropped
+      if (this.queue.length >= this.queueMax) this.dropOne();
+    }
     this.queue.push(item);
     this.schedule(0);
   }
 
-  /** The bound: drop the oldest message that is not ACT BY HAND (else the oldest). */
+  /** The bound: drop the oldest message that is not ACT BY HAND (else the oldest); never the one in flight. */
   private dropOne(): void {
-    let i = this.queue.findIndex((p) => !p.actByHand);
-    if (i < 0) i = 0;
+    let i = this.queue.findIndex((p) => !p.actByHand && p !== this.inflight);
+    if (i < 0) i = this.queue.findIndex((p) => p !== this.inflight);
+    if (i < 0) return;
     const [gone] = this.queue.splice(i, 1);
     const n = gone ? (gone.summary ? gone.summary.reduce((a, q) => a + q.count, 0) : gone.count) : 0;
     this.s.dropped += n;
@@ -234,20 +240,24 @@ export class Notifier {
     (this.timer as { unref?: () => void }).unref?.();
   }
 
-  /** Collapse a burst: ACT BY HAND first (one by one), then ONE summary, then the INFO messages. */
+  /**
+   * Collapse a burst: ACT BY HAND first (one by one), then ONE summary, then the INFO messages. The
+   * message being sent right now is left alone (it must not also appear in the summary).
+   */
   private collapse(): void {
     if (this.queue.length <= this.burst) return;
+    const keep: Pending[] = [];
     const hand: Pending[] = [];
     const rest: Pending[] = [];
     const info: Pending[] = [];
-    for (const p of this.queue) (p.actByHand ? hand : p.ev.level === "INFO" ? info : rest).push(p);
+    for (const p of this.queue) (p === this.inflight ? keep : p.actByHand ? hand : p.ev.level === "INFO" ? info : rest).push(p);
     if (rest.length < 2) return;
     const items = rest.flatMap((p) => p.summary ?? [p]);
     const existing = rest.find((p) => p.summary !== null);
     const summary: Pending = existing ?? { key: `summary|${++this.seq}`, ev: { level: "P1", kind: "burst", at: new Date(this.now()) }, count: 1, actByHand: false, minAuditId: null, plain: false, summary: [] };
     summary.summary = items;
     summary.minAuditId = items.reduce<number | null>((m, q) => minId(m, q.minAuditId), null);
-    this.queue = [...hand, summary, ...info];
+    this.queue = [...keep, ...hand, summary, ...info];
   }
 
   private render(p: Pending): { text: string; html: boolean; silent: boolean } {
@@ -286,6 +296,7 @@ export class Notifier {
     const msg = this.render(head);
     const reportedDrops = this.dropsToReport;
     this.sending = true;
+    this.inflight = head;
     let out: SendOutcome;
     try {
       out = await this.sender.send(msg);
@@ -293,6 +304,7 @@ export class Notifier {
       out = { ok: false, retry: true, why: e instanceof Error ? e.message : String(e) };
     } finally {
       this.sending = false;
+      this.inflight = null;
     }
     this.lastSendPerf = performance.now();
     if (this.stopped) return;
