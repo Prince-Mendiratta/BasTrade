@@ -171,6 +171,12 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "eq_stop_limit_gap_pct", def: "REAL" },
   { table: "settings", column: "xw_eq_entry_ttl_s", def: "REAL" },
   { table: "positions", column: "order_policy", def: "TEXT" },
+  // MCX M6 — the MCX order-policy settings and the MCX LIMIT-entry TTL. Nullable, no default: NULL = the
+  // code defaults (DEFAULT_MCX_ORDER_SETTINGS, 30 s). THE TRADER'S DECISION.
+  { table: "settings", column: "mcx_entry_limit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "mcx_exit_limit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "mcx_stop_limit_gap_pct", def: "REAL" },
+  { table: "settings", column: "xw_mcx_entry_ttl_s", def: "REAL" },
 ];
 
 /**

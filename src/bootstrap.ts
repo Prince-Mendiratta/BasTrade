@@ -50,7 +50,9 @@ import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
 import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
-import { snapshotOf } from "./broker/instruments.ts";
+import { snapshotOf, type Contract } from "./broker/instruments.ts";
+import { enabledMcxFutures } from "./broker/mcxInstruments.ts";
+import type { SymbolConfig } from "./engine/types.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
 import { planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 import { HealthModel, withHealthRoutes, type HealthThresholds } from "./notify/health.ts";
@@ -877,6 +879,15 @@ export function feedSubscriptions(
     .listEnabled(db)
     .filter((c) => c.kind === "FUT")
     .map((c) => {
+      // MCX M6 — an MCX:<ticker> symbol plans through the MCX resolver (its rule from the ticker),
+      // never the NFO name lookup.
+      if (isMcxSymbol(c)) {
+        const m = enabledMcxFutures([c])[0];
+        const f: FutFeedConfig = { symbol: c.symbol, underlying: m?.underlying ?? c.underlying ?? c.symbol, exchange: "MCX" };
+        if (m) f.mcxRule = m.rule;
+        if (c.bandRef !== undefined) f.bandRef = c.bandRef;
+        return f;
+      }
       const f: FutFeedConfig = { symbol: c.symbol, underlying: c.underlying ?? c.symbol };
       if (c.rollDaysBeforeExpiry !== undefined) f.rollDays = c.rollDaysBeforeExpiry;
       if (c.bandRef !== undefined) f.bandRef = c.bandRef;
@@ -921,11 +932,10 @@ export function feedSubscriptions(
  */
 export function futuresContractsToday(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): ContractSnapshot[] {
   const out = new Map<string, ContractSnapshot>();
-  if (!resolver.resolveFuture) return [];
   for (const c of symbolsRepo.listEnabled(db)) {
     if (c.kind !== "FUT") continue;
     try {
-      const snap = snapshotOf(resolver.resolveFuture(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {}));
+      const snap = snapshotOf(activeContractOf(c, resolver, now, isTradingDay));
       out.set(`${snap.exchange}:${snap.token}`, snap);
     } catch {
       /* not in the master today: the worker SKIPs contract_unresolved */
@@ -946,13 +956,34 @@ export function enabledSymbolLabels(db: Database, resolver: InstrumentResolver, 
       continue;
     }
     try {
-      const k = resolver.resolveFuture!(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {});
+      const k = activeContractOf(c, resolver, now, isTradingDay);
       out.push({ symbol: c.symbol, label: `${k.exchange}:${k.symboltoken}` });
     } catch {
       out.push({ symbol: c.symbol, label: null });
     }
   }
   return out;
+}
+
+/** MCX M6 — an MCX FUT symbol: keyed "MCX:<ticker>" (03 §3.7) until the alert contract carries the exchange (M5). */
+function isMcxSymbol(c: SymbolConfig): boolean {
+  return c.kind === "FUT" && c.symbol.startsWith("MCX:");
+}
+
+/**
+ * The contract an enabled FUT symbol's NEW entry trades today: NFO by its underlying and roll days
+ * (resolveFuture); MCX M6 — an MCX:<ticker> symbol through the MCX resolver with its ticker's rule (M3b),
+ * never the NFO lookup. Throws when there is none (the gate shut: MCX is not loaded).
+ */
+function activeContractOf(c: SymbolConfig, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): Contract {
+  if (isMcxSymbol(c)) {
+    const m = enabledMcxFutures([c])[0];
+    if (!m) throw new Error(`${c.symbol}: not a TradingView MCX ticker`);
+    if (!resolver.resolveMcxFuture) throw new Error(`${c.symbol}: the instrument master has no MCX futures lookup`);
+    return resolver.resolveMcxFuture(m.underlying, istDateOf(now), m.rule);
+  }
+  if (!resolver.resolveFuture) throw new Error(`${c.symbol}: the instrument master has no futures lookup`);
+  return resolver.resolveFuture(c.underlying ?? c.symbol, istDateOf(now), c.rollDaysBeforeExpiry ?? 0, isTradingDay ? { isTradingDay } : {});
 }
 
 /** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */

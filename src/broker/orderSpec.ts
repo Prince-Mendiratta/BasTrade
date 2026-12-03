@@ -8,8 +8,9 @@
 //     exactly what their names say, regardless of what the policy currently chooses.
 
 import type { OrderSpec } from "./types.ts";
-import type { Product } from "../engine/types.ts";
+import type { Product, QtyUnit } from "../engine/types.ts";
 import { BrokerError } from "./smartApiRest.ts";
+import { qtyPerLot } from "../market/segment.ts";
 import type { Database } from "bun:sqlite";
 import { auditRepo } from "../store/repositories.ts";
 
@@ -103,6 +104,119 @@ export function assertNfoOrder(spec: OrderSpec, facts: NfoContractFacts, prices:
     }
     if (Math.abs(l - t) > (t * NFO_SL_LIMIT_GAP_MAX_PCT) / 100 + 1e-9) {
       throw new BrokerError("NFO_SL_LIMIT_GAP", `NFO: SL-L limit ${l} is more than ${NFO_SL_LIMIT_GAP_MAX_PCT}% from its trigger ${t} (exchange error 16448)`);
+    }
+  }
+  return { exitAboveFreeze };
+}
+
+// ── MCX M6 — MCX commodity-futures order checks, shared by AngelBroker and PaperBroker ──────────
+// Facts: docs/research/2026-12-03-mcx/02-angel-tradingview-mcx.md §1.4, §1.6, §2; 2026-11-28-algo/
+// 09-mcx.md §6. Run BEFORE anything is sent / stored, after the prices are rounded to the contract tick.
+//   • MCX refuses algo MARKET and IOC orders (CTCL master §11.4.6); SL-M is a market order at its
+//     trigger. Only LIMIT and STOPLOSS_LIMIT go out (SL-L acceptance: canary C5).
+//   • INTRADAY only: carry-forward (NRML) stays hard-disabled for MCX (03 §7), like NFO until F7.
+//   • quantity = lots × the master's lotsize, in the master's units (02 §1.4) — UNVERIFIED until the
+//     canary (C2/C3). It is read in ONE place, mcxQtyPerLot, from the snapshot's qtyUnit (M3a's spec
+//     table: src/market/mcx/specs.ts). If the canary says "lots", only that table changes.
+//   • freeze_qty = MCX's maximum order size, in master units, with no "+1" (02 §1.6, UNVERIFIED). One
+//     order stays strictly BELOW it (as M1's cap: freezeQty − 1; CRUDEOIL 99 lots), conservative.
+//   • MCX's SL-L trigger–limit gap cap is UNVERIFIED (09 U14, canary C5): NSE's 2% is used as the bound.
+
+/** MCX's SL-L |limit − trigger| cap, % of the trigger. UNVERIFIED (09 U14; canary C5): NSE's 2% as a conservative bound. */
+export const MCX_SL_LIMIT_GAP_MAX_PCT = 2;
+
+/** What the adapter knows about the MCX contract a spec trades (the master's, else the snapshot's). */
+export interface McxContractFacts {
+  /** The resolved contract's exchange (must be MCX). */
+  exchange?: string;
+  /** The master's lotsize (its own unit: bbl, g, kg, t, mmBtu). */
+  lotSize?: number;
+  /** What the order quantity counts (the snapshot / spec table). Absent or null = UNKNOWN: refused. */
+  qtyUnit?: QtyUnit | null;
+  /** MCX's maximum order size in master (lotsize) units: min(Angel's freeze_qty, the spec's). Absent = unknown. */
+  freezeQty?: number;
+  /** ₹. */
+  tickSize?: number;
+}
+
+/**
+ * THE ONE PLACE the MCX order-quantity unit is read: the broker quantity of ONE lot — the master's
+ * lotsize when the quantity counts units (today's reading, UNVERIFIED), 1 when it counts lots; null when
+ * the unit is unknown (never assumed).
+ */
+export function mcxQtyPerLot(facts: { lotSize: number; qtyUnit?: QtyUnit | null | undefined }): number | null {
+  return qtyPerLot({ exchange: "MCX", lotSize: facts.lotSize, qtyUnit: facts.qtyUnit });
+}
+
+/** True when `p` is a positive multiple of `tick` (up to float noise: 0.1 × 3003 is on the tick). */
+function onTick(p: number, tick: number): boolean {
+  if (!(Number.isFinite(p) && p > 0)) return false;
+  const n = p / tick;
+  return Math.abs(n - Math.round(n)) < 1e-6;
+}
+
+/**
+ * Throw a BrokerError if an MCX spec must not be sent (see the codes in
+ * tests/unit/mcx.m6.orderSpec.test.ts). `prices` are the tick-rounded trigger / limit the broker would
+ * hold. An EXIT at or above the freeze is never blocked locally (as NFO, review LOW-7): the caller sends
+ * it and pages P1 exit_above_freeze.
+ */
+export function assertMcxOrder(spec: OrderSpec, facts: McxContractFacts, prices: { trigger?: number; limit?: number }): { exitAboveFreeze: boolean } {
+  const what = `${spec.symbol} ${spec.purpose}`;
+  if (facts.exchange !== "MCX" || spec.instrument?.exchange !== "MCX") {
+    throw new BrokerError("MCX_EXCHANGE", `MCX: ${what} is not keyed to an MCX contract (spec ${spec.instrument?.exchange ?? "none"}, contract ${facts.exchange ?? "none"}); refusing to send`);
+  }
+  if (spec.kind !== "LIMIT" && spec.kind !== "STOPLOSS_LIMIT") {
+    throw new BrokerError("MCX_ORDER_TYPE", `MCX: ${spec.kind} is not sent (MCX refuses algo MARKET; SL-M is a market order at trigger); the policy must use LIMIT / STOPLOSS_LIMIT (${what})`);
+  }
+  if (spec.product !== "MIS") {
+    throw new BrokerError("MCX_PRODUCT", `MCX: product ${spec.product} is refused — MCX is intraday (INTRADAY / MIS) only; carry-forward stays disabled (${what})`);
+  }
+  const lot = facts.lotSize;
+  if (lot === undefined || !Number.isInteger(lot) || lot <= 0) {
+    throw new BrokerError("MCX_LOT_UNKNOWN", `MCX: no lot size for ${what}; refusing to send`);
+  }
+  const perLot = mcxQtyPerLot({ lotSize: lot, qtyUnit: facts.qtyUnit });
+  if (perLot === null) {
+    throw new BrokerError("MCX_QTY_UNIT_UNKNOWN", `MCX: the quantity unit of ${spec.symbol}'s contract is unknown (no qtyUnit); the quantity cannot be checked — refusing the ${spec.purpose}`);
+  }
+  if (!Number.isInteger(spec.qty) || spec.qty <= 0 || spec.qty % perLot !== 0) {
+    throw new BrokerError("MCX_LOT_MULTIPLE", `MCX: qty ${spec.qty} is not a positive multiple of one lot (${perLot} in ${facts.qtyUnit}) (${what})`);
+  }
+  let exitAboveFreeze = false;
+  const isEntry = spec.purpose === "entry" || spec.purpose === "roll_entry";
+  const freeze = facts.freezeQty;
+  if (freeze === undefined || !Number.isInteger(freeze) || freeze <= 0) {
+    if (isEntry) throw new BrokerError("MCX_FREEZE_UNKNOWN", `MCX: the maximum order size of ${spec.symbol}'s contract is unknown; refusing the ${spec.purpose}`);
+  } else {
+    // In broker quantity: master units as they are; in lots, whole lots of it.
+    const max = facts.qtyUnit === "lots" ? Math.floor(freeze / lot) : freeze;
+    if (spec.qty >= max) {
+      if (!isEntry) exitAboveFreeze = true;
+      else {
+        throw new BrokerError(
+          "MCX_FREEZE_QTY",
+          `MCX: qty ${spec.qty} is not below the maximum order size ${max} (freeze_qty ${freeze}); one order cannot carry it and slicing is not built (${what})`,
+        );
+      }
+    }
+  }
+  const tick = facts.tickSize;
+  if (tick === undefined || !(Number.isFinite(tick) && tick > 0)) {
+    throw new BrokerError("MCX_TICK_UNKNOWN", `MCX: no tick for ${spec.symbol}'s contract; refusing the ${spec.purpose}`);
+  }
+  for (const [name, p] of [["trigger", prices.trigger], ["limit", prices.limit]] as const) {
+    if (p !== undefined && !onTick(p, tick)) throw new BrokerError("MCX_TICK", `MCX: ${name} ${p} is not on the contract tick ₹${tick} (${what})`);
+  }
+  if (spec.kind === "LIMIT" && prices.limit === undefined) throw new BrokerError("MCX_TICK", `MCX: a LIMIT ${what} carries no price`);
+  if (spec.kind === "STOPLOSS_LIMIT" && prices.trigger !== undefined && prices.limit !== undefined) {
+    const t = prices.trigger;
+    const l = prices.limit;
+    if ((spec.side === "SELL" && l > t) || (spec.side === "BUY" && l < t)) {
+      throw new BrokerError("MCX_SL_LIMIT_SIDE", `MCX: SL-L ${spec.side} limit ${l} is on the wrong side of its trigger ${t}`);
+    }
+    if (Math.abs(l - t) > (t * MCX_SL_LIMIT_GAP_MAX_PCT) / 100 + 1e-9) {
+      throw new BrokerError("MCX_SL_LIMIT_GAP", `MCX: SL-L limit ${l} is more than ${MCX_SL_LIMIT_GAP_MAX_PCT}% from its trigger ${t} (the cap is UNVERIFIED for MCX; NSE's is used)`);
     }
   }
   return { exitAboveFreeze };

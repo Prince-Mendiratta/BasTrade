@@ -275,6 +275,12 @@ export interface OpenPosition {
   underlying?: string;
   /** Absent = "EQ". Only FUT rows count toward the margin and notional gates. */
   kind?: ContractKind;
+  /**
+   * MCX M4 — the snapshot's exchange (positions.inst_exchange). It picks the margin budget a FUT row's
+   * capitalCharge uses: MCX → mcxMarginBudget; anything else → futMarginBudget. Absent / null = UNKNOWN:
+   * the row counts against BOTH budgets (the safe side). An MCX row's pointValue must be set (absent = unknown).
+   */
+  exchange?: InstrumentExchange | null;
   lotSize?: number;
   /** ₹ this position holds against capital: margin (incl. buffer) for FUT, notional for EQ. */
   capitalCharge?: number;

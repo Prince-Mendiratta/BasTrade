@@ -47,6 +47,7 @@ interface Core {
   ticks: Ticks;
   angel: AngelBroker;
   paper: PaperBroker;
+  broker: RoutingBroker;
   mgr: OrderManager;
   resolver: FullInstrumentResolver;
   clock: { t: number };
@@ -89,7 +90,7 @@ function buildCore(): Core {
     cancelConfirm: { sleep: async () => {}, delaysMs: [0, 0] },
   });
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
-  return { db, ticks, angel, paper, mgr, resolver, clock };
+  return { db, ticks, angel, paper, broker, mgr, resolver, clock };
 }
 
 let core: Core;
@@ -333,11 +334,11 @@ describe("the Angel adapter's MCX checks (assertMcxOrder): nothing reaches Smart
   });
 
   it("rounds to the contract tick before sending (6012.4 ↓ → 6012); the modify of an SL-L carries MCX's identifiers", async () => {
-    await core.angel.placeOrder(spec());
+    const { orderId } = await core.angel.placeOrder(spec());
     expect(places()[0]).toMatchObject({ price: "6012", quantity: "100", exchange: "MCX" });
-    await core.angel.modifyOrder("A000001", spec({ purpose: "stop", side: "SELL", kind: "STOPLOSS_LIMIT", triggerPrice: 5945.2, triggerRounding: "up", limitPrice: 5915.7, limitRounding: "down" }));
+    await core.angel.modifyOrder(orderId, spec({ purpose: "stop", side: "SELL", kind: "STOPLOSS_LIMIT", triggerPrice: 5945.2, triggerRounding: "up", limitPrice: 5915.7, limitRounding: "down" }));
     const m = api.hits.find((h) => h.path.endsWith("/modifyOrder"))!.body;
-    expect(m).toMatchObject({ variety: "STOPLOSS", ordertype: "STOPLOSS_LIMIT", triggerprice: "5946", price: "5915", quantity: "100", exchange: "MCX", symboltoken: "576264", orderid: "A000001" });
+    expect(m).toMatchObject({ variety: "STOPLOSS", ordertype: "STOPLOSS_LIMIT", triggerprice: "5946", price: "5915", quantity: "100", exchange: "MCX", symboltoken: "576264", orderid: orderId });
   });
 
   it("gate shut (a resolver without MCX): an MCX ENTRY is refused (freeze unknown); an exit of a held position still goes out", async () => {

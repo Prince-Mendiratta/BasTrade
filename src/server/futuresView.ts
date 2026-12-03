@@ -402,6 +402,8 @@ export interface MarginHealth {
   fallbackPct: number | null;
   contracts: {
     contract: string;
+    /** MCX M6 — the contract's exchange: NFO, or MCX (MCX margin health on /api/metrics). */
+    exchange: string;
     underlying: string;
     expiry: string | null;
     lotSize: number;
@@ -429,6 +431,8 @@ export function marginHealth(p: {
       const ageS = q ? Math.max(0, Math.round((p.nowMs - q.asOf) / 1000)) : null;
       return {
         contract: c.tradingsymbol,
+        // MCX M6 — the contract's exchange (NFO / MCX), so MCX margin health reads apart.
+        exchange: c.exchange,
         underlying: c.underlying,
         expiry: c.expiry ?? null,
         lotSize: c.lotSize,

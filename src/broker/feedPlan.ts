@@ -18,11 +18,20 @@
 // Nothing here throws: an unresolvable symbol is skipped and reported in `problems` (P2). MCX M1 — a
 // HELD contract on an exchange the feed cannot subscribe is never skipped silently: it is an `alarm`
 // (P1 — an open position with no price has no software stop, no exit reprice, no paper fill).
+//
+// MCX M6 — an MCX FUT symbol (FutFeedConfig.exchange "MCX") plans through the MCX resolver (M3b:
+// resolveMcxFuture — Angel's pre-tender block, roll days, nth / explicit contract), never the NFO
+// name lookup: its ACTIVE contract, the NEXT listed one (the roll target, kept warm) and, for bandRef
+// chart_contract, TradingView's front contract (nth 1). bandRef "spot" is refused for MCX (no spot
+// index: 02 §1.8). Every contract is labelled "MCX:<token>" on exchangeType 5. Any contract on an
+// exchange the feed cannot subscribe (no exchangeType, or no LTP divisor) is a problem, never skipped
+// silently. With the gate shut (production's resolver has no MCX) every MCX symbol is a P2 problem.
 
 import type { FeedSubscription } from "./feed.ts";
-import type { InstrumentResolver, ResolveFutureOptions } from "./instruments.ts";
+import type { InstrumentResolver, McxFutureRule, ResolveFutureOptions } from "./instruments.ts";
 import type { BandRef, InstrumentKey } from "../engine/types.ts";
 import { isDerivativeExchange } from "../market/segment.ts";
+import { ltpDivisor } from "./wsTick.ts";
 
 /**
  * SmartAPI WebSocket 2.0 exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm, 5 mcx_fo — MCX M1;
@@ -50,6 +59,10 @@ export interface FutFeedConfig {
   rollDays?: number;
   /** Absent = "traded". */
   bandRef?: BandRef;
+  /** MCX M6 — "MCX": an MCX commodity future, planned through the MCX resolver. Absent = NFO. */
+  exchange?: "MCX";
+  /** MCX M6 — how the MCX contract is picked (M3b's McxFutureRule: nth / explicit contract, roll days). */
+  mcxRule?: McxFutureRule;
 }
 
 export interface HeldInstrument {
@@ -66,7 +79,7 @@ export interface FeedPlanInput {
   held: readonly HeldInstrument[];
   /** IST date "YYYY-MM-DD". */
   today: string;
-  resolver: Pick<InstrumentResolver, "resolve" | "resolveFuture">;
+  resolver: Pick<InstrumentResolver, "resolve" | "resolveFuture" | "resolveMcxFuture" | "mcxMaster">;
   resolveOptions?: ResolveFutureOptions;
 }
 
@@ -94,14 +107,23 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
     seen.add(k);
     subscriptions.push(s);
   };
-  const addKey = (key: InstrumentKey): void => {
+  /** MCX M6 — a contract the feed cannot subscribe is reported against `symbol`, never skipped silently. */
+  const addKey = (key: InstrumentKey, symbol: string): void => {
     const exchangeType = EXCHANGE_TYPE[key.exchange];
-    if (exchangeType !== undefined) add({ symbol: feedLabel(key), token: key.token, exchangeType });
+    if (exchangeType === undefined || ltpDivisor(exchangeType) === undefined) {
+      problems.push(`${symbol}: ${key.exchange}:${key.token} is on an exchange the feed cannot subscribe — no price for it`);
+      return;
+    }
+    add({ symbol: feedLabel(key), token: key.token, exchangeType });
   };
 
   for (const e of input.equities) add({ symbol: e.symbol, token: e.token, exchangeType: 1 });
 
   for (const f of input.futures) {
+    if (f.exchange === "MCX") {
+      planMcx(f, input, addKey, problems);
+      continue;
+    }
     // Bound to its resolver: production's DeferredResolver is a class whose methods use `this`.
     const r = input.resolver;
     const resolveFuture = r.resolveFuture ? (u: string, d: string, n: number, o: ResolveFutureOptions) => r.resolveFuture!(u, d, n, o) : undefined;
@@ -117,22 +139,22 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
       problems.push(`${f.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       continue;
     }
-    addKey({ exchange: active.exchange, token: active.symboltoken });
+    addKey({ exchange: active.exchange, token: active.symboltoken }, f.symbol);
     try {
       const next = resolveFuture(f.underlying, dayAfter(active.expiry!), 0, opts);
-      addKey({ exchange: next.exchange, token: next.symboltoken });
+      addKey({ exchange: next.exchange, token: next.symboltoken }, f.symbol);
     } catch {
       /* the last listed contract: no next one yet (the master adds it before the roll window) */
     }
     const ref = f.bandRef ?? "traded";
     if (ref === "spot") {
       const token = SPOT_INDEX_TOKENS[f.underlying];
-      if (token) addKey({ exchange: "NSE", token });
+      if (token) addKey({ exchange: "NSE", token }, f.symbol);
       else problems.push(`${f.symbol}: no NSE index token known for ${f.underlying} (bandRef spot) — its reference price stays missing`);
     } else if (ref === "chart_contract") {
       try {
         const near = resolveFuture(f.underlying, input.today, 0, opts);
-        addKey({ exchange: near.exchange, token: near.symboltoken });
+        addKey({ exchange: near.exchange, token: near.symboltoken }, f.symbol);
       } catch (e) {
         problems.push(`${f.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -146,8 +168,50 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
       continue;
     }
     // Equity keeps its symbol label (pre-F3 behaviour); a contract (NFO, MCX) its key label.
-    if (isDerivativeExchange(h.exchange)) addKey({ exchange: h.exchange as InstrumentKey["exchange"], token: h.token });
+    if (isDerivativeExchange(h.exchange)) addKey({ exchange: h.exchange as InstrumentKey["exchange"], token: h.token }, h.symbol);
     else add({ symbol: h.symbol, token: h.token, exchangeType: EXCHANGE_TYPE[h.exchange]! });
   }
   return { subscriptions, problems, alarms };
+}
+
+/** MCX M6 — the active, next and reference contracts of one MCX FUT symbol (see the header). Never throws. */
+function planMcx(
+  f: FutFeedConfig,
+  input: FeedPlanInput,
+  addKey: (key: InstrumentKey, symbol: string) => void,
+  problems: string[],
+): void {
+  const r = input.resolver;
+  if (!r.resolveMcxFuture) {
+    problems.push(`${f.symbol}: the instrument master has no MCX futures lookup`);
+    return;
+  }
+  const rule = f.mcxRule ?? {};
+  let active;
+  try {
+    active = r.resolveMcxFuture(f.underlying, input.today, rule);
+  } catch (e) {
+    problems.push(`${f.symbol}: ${e instanceof Error ? e.message : String(e)}`);
+    return;
+  }
+  addKey({ exchange: active.exchange, token: active.symboltoken }, f.symbol);
+  // The NEXT listed contract after the active one (the roll target), kept warm from day one.
+  try {
+    const listed = r.mcxMaster?.()?.contracts(f.underlying.startsWith("MCX:") ? f.underlying.slice(4) : f.underlying) ?? [];
+    const next = [...listed].sort((a, b) => (a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0)).find((c) => c.expiry > active.expiry!);
+    if (next) addKey({ exchange: "MCX", token: next.symboltoken }, f.symbol);
+  } catch {
+    /* a poisoned commodity: the active contract above could not have resolved either */
+  }
+  const ref = f.bandRef ?? "traded";
+  if (ref === "spot") {
+    problems.push(`${f.symbol}: bandRef spot is refused for MCX (no spot index) — its reference price stays missing`);
+  } else if (ref === "chart_contract") {
+    try {
+      const front = r.resolveMcxFuture(f.underlying, input.today, { ...(rule.calendar ? { calendar: rule.calendar } : {}), nth: 1 });
+      addKey({ exchange: front.exchange, token: front.symboltoken }, f.symbol);
+    } catch (e) {
+      problems.push(`${f.symbol}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 }

@@ -3047,7 +3047,7 @@ export class OrderManager {
 
   /**
    * The nearest limit to `limit` the exchange's SL-L gap cap allows. MCX M1 — the cap is the position's
-   * SEGMENT's (NFO: 2%; equity: none known; MCX: none known until M6).
+   * SEGMENT's (NFO: 2%; equity: none known; MCX M6: MCX_SL_LIMIT_GAP_MAX_PCT, 2%, UNVERIFIED).
    */
   private clampToSlLimitGap(pos: PositionRecord, trigger: number, limit: number, side: "BUY" | "SELL"): number {
     const cap = this.slLimitGapCap(pos);
@@ -3437,8 +3437,8 @@ export class OrderManager {
         flatten: (r) => p.flatten({ ...r, ...op, ...tickOf(r), quote: r.quote ?? this.exitQuote(r.symbol, r) }),
       };
     }
-    // MCX M1 — the contract view also tells the policy the exchange (an MCX request is refused there
-    // until MCX M6 — it must never fall onto the equity policy).
+    // MCX M1 — the contract view also tells the policy the exchange (MCX M6: the MCX policy; a policy
+    // without one refuses it — it must never fall onto the equity policy).
     const exchange = instrument!.exchange as InstrumentExchange;
     const label = `${instrument!.exchange}:${instrument!.token}`;
     const quote = (): number => this.broker.getLtp(label);
@@ -3560,6 +3560,9 @@ function withInstrument(spec: OrderSpec, instrument: ContractSnapshot | null): O
     if (instrument.kind === "FUT") {
       spec.instrument.kind = "FUT";
       spec.instrument.lotSize = instrument.lotSize;
+      // MCX M6 — the quantity unit rides along (assertMcxOrder checks the quantity in it); absent on
+      // every NSE / NFO snapshot, so their specs stay byte-identical.
+      if (instrument.qtyUnit !== undefined) spec.instrument.qtyUnit = instrument.qtyUnit;
     }
   }
   return spec;

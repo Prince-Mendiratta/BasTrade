@@ -12,10 +12,12 @@
 // no lapse). HOOK POINTS (one place each, marked "MCX M7 hook" / "MCX M6 hook" below):
 //   • squareOffWindow(date, input) → squareOffWindowFor("MCX_FUT", date, input) — WIRED by MCX M7a; the
 //     caller passes the trader's MCX offsets in `input.mcx` (M2's SquareOffWindowInput; pending);
-//   • dayOrderLapse(date) → dayOrderLapse("MCX_FUT", date) (the MCX close of that date);
+//   • dayOrderLapse(date) → dayOrderLapse("MCX_FUT", date) (the MCX close of that date) — WIRED by MCX M6
+//     (the paper broker's DAY lapse: a paper MCX stop survives the NSE close);
 //   • inOrderBlock / inRearmHold → inOrderBlock("MCX_FUT", at) (no MCX block: 09 §5.3) — already false;
-//   • slLimitGapMaxPct → M6, from 02 and the M0 canary (MCX's SL-L rules are unconfirmed).
-// MCX_FUT joins SQUARE_OFF_SEGMENTS only in M7, together with its MCX calendar.
+//   • slLimitGapMaxPct → MCX_SL_LIMIT_GAP_MAX_PCT — WIRED by MCX M6 (2%, UNVERIFIED: canary C5).
+// MCX_FUT joins the PAPER sweep in M6 (PAPER_SQUARE_OFF_SEGMENTS) and the live SQUARE_OFF_SEGMENTS only in
+// M7, together with the evening supervision and Angel's MCX cut-off.
 
 import type { InstrumentExchange } from "../engine/types.ts";
 import type { SquareOffWindow } from "../execution/eodTimes.ts";
@@ -28,7 +30,7 @@ import {
   type SegmentCalendars,
   type SquareOffWindowInput,
 } from "../util/segmentTimes.ts";
-import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
+import { MCX_SL_LIMIT_GAP_MAX_PCT, NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
 import { segmentOf, type Segment, type SegmentInput } from "./segment.ts";
 
 export type { SquareOffWindowInput };
@@ -128,10 +130,10 @@ const MCX_FUT: SegmentProfile = Object.freeze({
   // MCX M7 hook — no SmartAPI order-entry block exists for MCX (02 §4; 09 §5.3); NSE's never applies.
   inOrderBlock: () => false,
   inRearmHold: () => false,
-  // MCX M7 hook — DAY orders lapse at that date's MCX close (23:30 / 23:55). Unknown here → null.
-  dayOrderLapse: () => null,
-  // MCX M6 hook — MCX's SL-L limit-gap rule is unconfirmed (02 §5; the M0 canary).
-  slLimitGapMaxPct: null,
+  // MCX M6 — DAY orders lapse at that date's MCX close (23:30 / 23:55; "00:00" on a day MCX is closed).
+  dayOrderLapse: (date: string) => segDayOrderLapse("MCX_FUT", date),
+  // MCX M6 — MCX's SL-L limit-gap cap is UNVERIFIED (09 U14; canary C5): NSE's 2% as the conservative bound.
+  slLimitGapMaxPct: MCX_SL_LIMIT_GAP_MAX_PCT,
 } satisfies SegmentProfile);
 
 const PROFILES: Readonly<Record<Segment, SegmentProfile>> = Object.freeze({ NSE_EQ, NSE_FUT, MCX_FUT });
@@ -151,6 +153,14 @@ export function profileOf(inst: SegmentInput): SegmentProfile {
  * never swept at an NSE time — the square-off pages P1 squareoff_segment_unwired instead.
  */
 export const SQUARE_OFF_SEGMENTS: readonly Segment[] = Object.freeze(["NSE_EQ", "NSE_FUT"] as const);
+
+/**
+ * MCX M6 — the segments the PAPER lane's end-of-day sweep runs: the live ones plus MCX_FUT, at the MCX
+ * square-off time (M2's window: Angel's cut-off − the offset; 23:00 on a normal winter day). Paper has
+ * no Angel cut-off to miss, and without it a paper MCX MIS row would never be squared off. LIVE MCX
+ * joins SQUARE_OFF_SEGMENTS in M7 (evening supervision, the session, the missed branch).
+ */
+export const PAPER_SQUARE_OFF_SEGMENTS: readonly Segment[] = Object.freeze(["NSE_EQ", "NSE_FUT", "MCX_FUT"] as const);
 
 /** The segments whose PAPER orders carry DAY validity (they lapse at dayOrderLapse), in lapse order. */
 export const DAY_ORDER_SEGMENTS: readonly Segment[] = Object.freeze(["NSE_FUT", "MCX_FUT"] as const);
