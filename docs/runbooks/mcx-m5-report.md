@@ -6,15 +6,15 @@ Branch `feat/v2-mcx-m5`, from `c053c25` (`feat/v2` 168a47a + v3 939dfac). M4 was
 
 ## 1. Results
 
-Final, after the review fixes (`b28dce9`) and the merge of `feat/v2` a48cf81 (M6 included; `728d03b`).
+Final, after the review fixes (`b28dce9`) and the merge of `feat/v2` 835bde3 (M6 and the v3 re-arm fix included).
 
 | Check | Result |
 |---|---|
 | New tests: `mcx.alertExchange`, `mcx.m5.routing`, `decide.mcx.m5.oneUnderlying` (unit), `mcx.m5.webhook`, `mcx.m5.worker` (integration) | **52 pass, 0 fail**, five runs in a row |
 | Contract and emulator additions: `alertContract` (f), `tvEmulate` "MCX M5 scenarios" | pass |
-| `bun run test:core` (whole suite, parallel, plus the typecheck and the serial latency lane) | **4019 pass, 0 fail, 1 skip**; typecheck clean; **latency lane 10 pass, 0 fail** |
+| `bun run test:core` (whole suite, parallel, plus the typecheck and the serial latency lane) | **4020 pass, 0 fail, 1 skip**; typecheck clean; **latency lane 10 pass, 0 fail** |
 | `bun run test:sims` (equity and futures golden days) | **both PASS**; no unexplained P1 |
-| The v3 golden day (`sim-run --day v3`; M5 touches `{{exchange}}` and EXIT routing) | **V01–V07 PASS** in every run. The day's verdict is **flaky, and the flake is not from M5**: in about half the runs, `exit_capacity_refused` + `rearm_held` P1s fire at 10:40:02 and are not explained by any scenario. The same flake reproduces on plain `feat/v2` c0c0b5b, without M5: 2 of 4 runs. Reported to the lead for v3. |
+| The v3 golden day (`sim-run --day v3`; M5 touches `{{exchange}}` and EXIT routing) | **PASS, 3 of 3 runs**, no unexplained P1, on the merged tree. Earlier the day had a flake that was not from M5: unexplained `exit_capacity_refused` + `rearm_held` P1s in about half the runs, also seen on `feat/v2` c0c0b5b without M5. v3's re-arm fix (`7c5559a`, merged here) closed it. |
 | Existing webhook, idempotency, v3 and futures-worker tests (unmodified) | pass |
 | `test:web` | not run: `web/node_modules` is missing in this worktree. M5 changes nothing under `web/`; `src/server/webhook.ts` changes only `/webhook`, not the dashboard API. |
 
@@ -151,7 +151,7 @@ TradingView's placeholder help names both suffixes (02 §8.2 [M33]). v3's `isDel
   - URI-encoding `:` and `!` in symbol routes.
 - **The one-position rule (gate 9)** still matches FUT rows by underlying across exchanges. It over-blocks, which is the safe side; M4 noted it. Only v3's close match was made exchange-aware (and, on MCX, ticker-scoped).
 - **NFO v3 across tickers (for the lead):** a v3 `NIFTY2!` GO SHORT still reverses an open `NIFTY1!` long, and its EXIT closes it, through F2's underlying match. M5 left that unchanged on purpose (NSE byte-identical). Apply MCX's own-key rule to NFO too only if the trader wants it.
-- **The v3 golden day's flake** (`exit_capacity_refused` + `rearm_held` at 10:40:02, about 1 run in 2, also on `feat/v2` without M5) belongs to v3.
+- **The v3 golden day's flake** (`exit_capacity_refused` + `rearm_held`) was fixed by v3 (`7c5559a`); it is merged here.
 - **The trader:** widen the Intraday Session input on MCX charts (now in the setup doc).
 
 ## 5. Files
