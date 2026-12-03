@@ -108,6 +108,12 @@ Data: `symbols.signal_mode / target_mode`, `positions.target_mode / exit_signal`
 - **L7** (documented only) — an EXIT followed at once by a GO LONG while the EXIT's close still works:
   the GO LONG is skipped `position_exists` and not retried.
 
+- **Re-review HIGH (from the L4 fix)** — the broker-holds check now runs BEFORE any leg is cancelled;
+  `data:null` / unreadable → unknown → the normal close; carried CNC holdings count; flat → P1, legs left.
+- **Race found by the v3 day (once):** the supervisor re-armed from a snapshot taken before the order
+  manager's own re-arm of a failed close → the guard refused a second stop (P1 noise). `rearm` now skips a
+  leg placed after the caller's `snapshotAt`.
+
 ## After the order-types (OT) merge
 
 - `insertPending` writes BOTH `order_policy` (OT) and `target_mode` (v3), 31 columns / placeholders; v3's
@@ -124,9 +130,9 @@ Data: `symbols.signal_mode / target_mode`, `positions.target_mode / exit_signal`
 
 | Run | Result |
 |---|---|
-| `bun run test:core` (batch, typecheck, latency lane) | 3624 pass, 0 fail, 1 skip (276 files); tsc clean; latency lane 10/10 |
+| `bun run test:core` (batch, typecheck, latency lane) | 3690 pass, 0 fail, 1 skip (281 files); tsc clean; latency lane 10/10 (one earlier run: a flaky R5 `ops.deploy` case, 3/3 alone) |
 | web `tsc` + vitest | clean; 47 files, 400 tests (before the OT merge); `v3-symbols` 7/7 after |
-| `v3Signals` alone ×5 | 33/33 each time |
+| `v3Signals` alone ×5 | 35/35 each time |
 | v3 day `bun scripts/sim-run.ts --day v3` | **PASS** — V01–V07, I1–I8 + I3 hold, P1s exactly as required |
 | equity golden day `bun scripts/sim-run.ts` | **PASS** — 19/19, I1–I8 + I3 hold, no unexplained P1 |
 
