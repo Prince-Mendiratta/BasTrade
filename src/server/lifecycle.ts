@@ -20,7 +20,10 @@
 //   3. background idle  — wait for a supervisor pass already running, then for every fill / exit
 //                         handler holding a position lock (orderManager.idle).
 //   4. stopFeeds        — order-update push client, LTP feed (a later fill is caught at next boot).
-//   5. stopServer       — stop accepting connections; in-flight requests complete.
+//   5. stopServer       — stop accepting NEW connections (`server.stop(false)`). It does NOT wait
+//                         for requests on already-open keep-alive connections (Bun keeps serving
+//                         those for ~10 s); one cut off before its inbox commit is a Caddy 502,
+//                         which TradingView resends, never a lost accepted alert.
 //   6. flush            — recorders + the tracer's final synchronous flush.
 //   7. closeDb          — WAL checkpoint (TRUNCATE) + close.
 //   8. exit             — 0 when everything finished in time, 1 when the deadline cut it short.

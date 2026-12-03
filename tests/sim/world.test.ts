@@ -4,7 +4,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { SimWorld, OWNER_FILE, shutdownAllWorlds } from "../../src/sim/world.ts";
 
 const opts = (keepDir = false) => ({
@@ -24,7 +24,9 @@ describe("SimWorld temp dir hygiene", () => {
     const w = new SimWorld(opts());
     const owner = JSON.parse(readFileSync(join(w.dir, OWNER_FILE), "utf8")) as Record<string, unknown>;
     expect(owner.pid).toBe(process.pid);
-    expect(String(owner.repoRoot)).toContain("BasTrade");
+    // The checkout it ran from — NOT a path containing "BasTrade": release folders live under
+    // /home/prince/bastrade/releases/<name> (lower case), and the deploy pre-flight runs this suite there.
+    expect(owner.repoRoot).toBe(resolve(import.meta.dir, "..", ".."));
     expect(Array.isArray(owner.argv)).toBe(true);
     await w.shutdown();
   });

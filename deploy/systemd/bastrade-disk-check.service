@@ -1,0 +1,20 @@
+# BasTrade — disk-free and release-integrity check (Wave 2 R5). TEMPLATE ONLY. Monitoring, not hardening:
+#   disk_low         free space on /home/prince/bastrade/shared's filesystem < DISK_MIN_FREE_GB (default 50)
+#   release_damaged  the current release lost node_modules / its runtime / its build, or a shared link
+# Both raise an alert:P1 audit row (→ R4's Notifier) and a journald line; disk_low repeats every 6 h.
+
+[Unit]
+Description=BasTrade disk-free and release-integrity check
+
+[Service]
+Type=oneshot
+User=prince
+WorkingDirectory=/home/prince/bastrade/current
+ExecStart=/home/prince/bastrade/current/runtime/bun scripts/ops/disk-check.ts
+TimeoutStartSec=2min
+# Exit 1 = a check failed and was alerted; not a unit failure.
+SuccessExitStatus=1
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastrade-disk-check

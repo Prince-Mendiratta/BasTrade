@@ -1,0 +1,52 @@
+{
+  "rules": [
+    {
+      "enabled": true,
+      "name": "bastrade-daily-14d",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["bastrade-backups/daily/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 14 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 14 } }
+        }
+      }
+    },
+    {
+      "enabled": true,
+      "name": "bastrade-onchange-14d",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["bastrade-backups/onchange/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 14 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 14 } }
+        }
+      }
+    },
+    {
+      "enabled": true,
+      "name": "bastrade-weekly-8w",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["bastrade-backups/weekly/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 56 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 56 } }
+        }
+      }
+    },
+    {
+      "enabled": true,
+      "name": "bastrade-monthly-6m",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["bastrade-backups/monthly/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 183 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 183 } }
+        }
+      }
+    }
+  ]
+}

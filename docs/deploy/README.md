@@ -630,3 +630,20 @@ held rather than skipped `outside_price_band`. Paper is unchanged.
   (once a day). It is retried every 5 minutes. The resolver is never emptied.
 - Open positions keep their stored contract snapshots (F1), so a refresh never changes an open
   position's contract.
+
+## Release-folder deploys (Wave 2 R5)
+
+After the one-time [first migration](../runbooks/first-migration.md) (run by the lead with Prince):
+- production runs from `/home/prince/bastrade/current`, an immutable, self-contained release with its
+  own `node_modules` and pinned bun / node;
+- state lives in `/home/prince/bastrade/shared`;
+- §4–6 above (`npm run build` + restart in the worktree) are **superseded**.
+
+| Task | Runbook |
+|---|---|
+| Deploy, emergency deploy (the quiet-window guard: 08:40–15:40 IST NSE default, configurable for MCX), rollback, the maintenance flag | [`docs/runbooks/deploy.md`](../runbooks/deploy.md) |
+| The one-time move off the dev checkout + worktrees (step-by-step, a rollback per step) | [`docs/runbooks/first-migration.md`](../runbooks/first-migration.md) |
+
+The tools are in `scripts/ops/`; the unit templates are in `deploy/systemd/`. Backups and hardening
+are PARKED (Prince, 3 Dec 2026): `deploy/parked/`. A full dry run, all under /tmp:
+`bun scripts/ops/dry-run-deploy.ts`.

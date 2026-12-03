@@ -1,0 +1,51 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
+# BasTrade — monthly restore drill (Wave 2 R5). TEMPLATE ONLY.
+# The server holds NO private key, so this is the STRUCTURAL drill: download the newest backup of each
+# DB from Blob, check its age, its sha256 against the local ledger and its key id against the configured
+# public key. A failure raises P1 restore_drill_failed. The FULL drill (decrypt, integrity_check, open
+# with the core's openDb, row counts) is Prince's, with his key: docs/runbooks/backups.md.
+
+[Unit]
+Description=BasTrade monthly restore drill (structural)
+After=network-online.target
+Wants=network-online.target
+# No OnFailure: a failure already raises its own P1 (backup_failed / restore_drill_failed).
+
+[Service]
+Type=oneshot
+User=prince
+Group=prince
+WorkingDirectory=/home/prince/bastrade/current
+ExecStart=/home/prince/bastrade/current/runtime/bun scripts/ops/restore-drill.ts
+TimeoutStartSec=15min
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/prince/bastrade/shared /home/prince/bastrade/logs
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+UMask=0077
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastrade-restore-drill
