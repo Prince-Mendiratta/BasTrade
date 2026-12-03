@@ -175,7 +175,7 @@ characters. Anything else is flagged on the trace (`firedAtInvalid`) and not ech
 | Sizing | fixed shares per symbol | per-symbol `qty` |
 | Stop-loss | fixed %, default **1%** | per-symbol `sl_pct` |
 | Target | fixed %, **2%** | per-symbol `target_pct` |
-| Order type | **MARKET** entry; SL-M stop; LIMIT target (both sides) — chosen in ONE place | `src/execution/orderPolicy.ts` |
+| Order type | Equity (Dec 2026): marketable **LIMIT** entry, **SL-L** stop, LIMIT target, LIMIT flatten / square-off (`limit_sll`; v1's MARKET / SL-M kept as the `market_slm` rollback; `docs/runbooks/order-types.md`). Futures: LIMIT / SL-L. Chosen in ONE place | `src/execution/orderPolicy.ts` |
 | Exits | SL or target hit only (+ EOD square-off for MIS) | Execution/OCO |
 | Direction | `BUY` → long; `SELL` → short (MIS only); per-symbol `allow_long` (default on) / `allow_short` (default **off**) | engine + `symbols` |
 | Short exits | stop = `F·(1+sl%)` (BUY SL-M), target = `F·(1−target%)` (BUY LIMIT), P&L = (entry − exit) × qty, EOD buys back | Execution/OCO |
@@ -299,6 +299,9 @@ loudly) if the session is missing/expired or today's capital is unconfirmed.
 ## 14. Decisions (all resolved)
 
 1. **Order type** — MARKET entry (the price-band guard is the price protection), SL-M stop, LIMIT target. ✅
+   **Superseded Dec 2026:** NSE refuses algo MARKET orders, so equity defaults to a marketable LIMIT entry
+   + SL-L stop (`limit_sll`), with MARKET / SL-M kept as the `market_slm` rollback
+   (`docs/runbooks/order-types.md`).
 2. **Re-entry** — locked out for the rest of the day after a **stop-loss** exit; a **target** exit may re-enter. ✅
 3. **Dedup** — proper **idempotency key** (`symbol+action+barTime`) with a UNIQUE sqlite insert + "Once Per Bar Close" alerts; not a time window. ✅
 4. **Total capital** — **re-confirmed each morning** (entries blocked until confirmed). ✅

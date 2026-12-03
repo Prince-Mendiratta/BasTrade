@@ -23,10 +23,11 @@ describe("sim-run args", () => {
 });
 
 describe("the golden day", () => {
-  it("covers the 15 golden scenarios of the plan (+ the bad-secret and last-entry probes), each with a focus window", () => {
+  it("covers the 15 golden scenarios of the plan (+ the bad-secret and last-entry probes, + the equity order-type swap's S18 entry TTL and S19 SL-L gap-through), each with a focus window", () => {
     const s = goldenScenarios();
-    expect(s.length).toBe(17);
-    expect(new Set(s.map((x) => x.id)).size).toBe(17);
+    expect(s.length).toBe(19);
+    expect(new Set(s.map((x) => x.id)).size).toBe(19);
+    expect(s.map((x) => x.id)).toEqual(expect.arrayContaining(["S18", "S19"]));
     for (const x of s) expect(x.focus.length).toBeGreaterThan(0);
     // every symbol is owned by exactly one scenario
     const syms = s.flatMap((x) => x.symbols.map((y) => y.symbol));

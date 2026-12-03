@@ -43,6 +43,7 @@ describe("protect_failed settlement — by the position's own flatten order", ()
     ).run();
     dayStateRepo.ensureToday(db, TODAY);
     b = new MockBroker();
+    b.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     om = new OrderManager(b, db, () => NOW);
     b.onOrderUpdate((u) => om.handleOrderUpdate(u));
   });

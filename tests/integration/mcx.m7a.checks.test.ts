@@ -148,16 +148,68 @@ describe("MCX M7a — McxDailyChecks", () => {
     expect(alerts.filter((a) => a.code === "mcx_devolvement_expected_missing")).toEqual([]);
   });
 
-  it("M2 (c): mcxCalendar().configIssues → P1 while MCX is enabled, listing the issues; once a day", () => {
-    calendar = cal(['MCX_CLOSE_SWITCHES: ignored "2027-03-15=25:00" (expected …)', 'MCX_HOLIDAYS: "2026-12-25" reopens the morning and evening that MCX\'s list closes (Christmas); applied, check it']);
+  // Review nit 1 — an IGNORED entry is a P1 while MCX is enabled (the calendar MCX trades on is not
+  // what was configured); an entry APPLIED with a warning ("applied, check it": a deliberate override)
+  // is a P2, so it never pages P1 every day for as long as the override stands.
+  const IGNORED = 'MCX_CLOSE_SWITCHES: ignored "2027-03-15=25:00" (expected …)';
+  const APPLIED = 'MCX_HOLIDAYS: "2026-12-25" reopens the morning and evening that MCX\'s list closes (Christmas); applied, check it';
+
+  it("M2 (c): configIssues while MCX is enabled → P1 mcx_calendar_config_ignored for the IGNORED entries, P2 mcx_calendar_config_issue for the APPLIED ones; once a day each", () => {
+    calendar = cal([IGNORED, APPLIED]);
     clock = at("2027-01-04");
     checks().tick();
     checks().tick();
-    const pages = alerts.filter((a) => a.code === "mcx_calendar_config_issue");
-    expect(pages).toHaveLength(1);
-    expect(pages[0]!.level).toBe("P1");
-    expect(pages[0]!.payload.issues).toHaveLength(2);
-    expect(String(pages[0]!.payload.fix)).toMatch(/MCX_/);
+    const config = alerts.filter((a) => a.code.startsWith("mcx_calendar_config"));
+    expect(config.map((a) => `${a.level}:${a.code}`)).toEqual(["P1:mcx_calendar_config_ignored", "P2:mcx_calendar_config_issue"]);
+    expect(config[0]!.payload.issues).toEqual([IGNORED]);
+    expect(config[1]!.payload.issues).toEqual([APPLIED]);
+    for (const a of config) expect(String(a.payload.fix)).toMatch(/MCX_/);
+  });
+
+  it("M2 (c): only applied overrides while enabled → a P2 only, never a P1", () => {
+    calendar = cal([APPLIED]);
+    clock = at("2027-01-04");
+    checks().tick();
+    expect(alerts.filter((a) => a.code.startsWith("mcx_calendar_config")).map((a) => `${a.level}:${a.code}`)).toEqual(["P2:mcx_calendar_config_issue"]);
+  });
+
+  it("M2 (c): MCX disabled → every issue (ignored or applied) is one P2 mcx_calendar_config_issue", () => {
+    enabled = false;
+    calendar = cal([IGNORED, APPLIED]);
+    clock = at("2027-01-04");
+    checks().tick();
+    expect(codes()).toEqual(["P2:mcx_calendar_config_issue"]);
+    expect(alerts[0]!.payload.issues).toEqual([IGNORED, APPLIED]);
+  });
+
+  it("review nit 2 — mcx_checks_error is P2 only: a failing step pages it and the other steps still run; a failure before the steps never throws out of tick()", () => {
+    calendar = cal([IGNORED]);
+    const c = new McxDailyChecks({
+      db, now: () => clock, enabled: () => true, master: () => master, calendar: () => calendar, devolvement: () => devolvement,
+      symbols: () => {
+        throw new Error("symbols store unreadable");
+      },
+      alert: (a) => void alerts.push(a),
+    });
+    c.tick();
+    expect(codes()).toEqual(["P1:mcx_calendar_config_ignored", "P2:mcx_checks_error"]);
+    expect(alerts[1]!.payload).toMatchObject({ step: "review" });
+    alerts = [];
+    const broken = new McxDailyChecks({
+      db, now: () => at("2027-01-05"), enabled: () => true,
+      calendar: () => {
+        throw new Error("calendar build failed");
+      },
+      alert: (a) => void alerts.push(a),
+    });
+    expect(() => broken.tick()).not.toThrow();
+    expect(codes()).toEqual(["P2:mcx_checks_error"]);
+  });
+
+  it("review nit 2 — bootstrap does not re-page mcx_checks_error as a P1 through tickAlert", async () => {
+    const src = await Bun.file(new URL("../../src/bootstrap.ts", import.meta.url)).text();
+    expect(src).toContain("mcxChecks.tick()");
+    expect(src).not.toContain('tickAlert("mcx_checks_error"');
   });
 
   it("is throttled: a second tick within 5 minutes does not re-read the master", () => {
@@ -176,9 +228,25 @@ describe("MCX M7a — McxDailyChecks", () => {
     expect(reads).toBeGreaterThan(after);
   });
 
-  it("every kind it raises has a trader label", () => {
-    for (const k of ["mcx_review_expiring", "mcx_review_expired", "mcx_review_check_failed", "mcx_devolvement_expected_missing", "mcx_calendar_config_issue", "mcx_checks_error"]) {
+  it("every kind it raises has a trader label, and ONE level per kind with a matching tone (P1 → urgent, P2 → warn)", async () => {
+    const LEVEL: Record<string, "P1" | "P2"> = {
+      mcx_review_expired: "P1",
+      mcx_devolvement_expected_missing: "P1",
+      mcx_calendar_config_ignored: "P1",
+      mcx_review_expiring: "P2",
+      mcx_review_check_failed: "P2",
+      mcx_calendar_config_issue: "P2",
+      mcx_checks_error: "P2",
+    };
+    for (const [k, level] of Object.entries(LEVEL)) {
       expect(ALERT_LABELS[k]).toBeDefined();
+      expect(`${k}:${ALERT_LABELS[k]!.tone}`).toBe(`${k}:${level === "P1" ? "urgent" : "warn"}`);
     }
+    // Every emit site in the class uses exactly that level (no `cond ? "P1" : "P2"` left).
+    const src = await Bun.file(new URL("../../src/execution/mcxChecks.ts", import.meta.url)).text();
+    expect(src).not.toMatch(/\?\s*"P1"\s*:\s*"P2"/);
+    const sites = [...src.matchAll(/alertOnce\([^,]+,\s*"(P[12])",\s*"([a-z0-9_]+)"/g)].map((m) => [m[2]!, m[1]!] as const);
+    expect(sites.length).toBeGreaterThanOrEqual(7);
+    for (const [k, level] of sites) expect(`${k}:${level}`).toBe(`${k}:${LEVEL[k]}`);
   });
 });

@@ -16,7 +16,9 @@ Equity + **index futures** (fixed lots, **intraday MIS only** — carry-forward/
 futures entries are LIMIT and stops SL-L because algo MARKET is refused on NFO; see `docs/plans/2026-11-28-v2-wave2.md`
 Futures) · entry-only · **BUY opens a LONG, SELL opens a SHORT** (SELL never closes a long; TradingView
 never sends exits) · per-symbol `allowLong` (default on) / `allowShort` (default **off**) · **shorts MIS only** ·
-MIS + CNC longs · fixed shares/symbol · **MARKET** entry (order types live ONLY in `src/execution/orderPolicy.ts`) ·
+MIS + CNC longs · fixed shares/symbol · equity entries a marketable **LIMIT** and stops **SL-L** (one stored setting,
+`eq_order_policy`: `limit_sll` default, `market_slm` = the legacy MARKET / SL-M rollback; a switch never touches an open
+position; see `docs/runbooks/order-types.md`; order types live ONLY in `src/execution/orderPolicy.ts`) ·
 SL 1% / target 2% (per symbol; a short's stop is above the fill, target below) · exits only via SL/target
 (+ intraday EOD square-off / buy-back) · **day-lockout after a stop-loss exit, per symbol, either side**
 (target exits may re-enter) · one position/symbol (either side; an opposite alert is skipped) + global
@@ -37,8 +39,8 @@ WebSocket feed warm so LTP is in-memory (low latency, no REST round-trip on the 
 
 ## Broker — Angel One SmartAPI
 Free; official Node client `smartapi-javascript`. Auth = TOTP `generateSession(client_code, mpin, totp)` —
-scriptable, no OAuth redirect. Products: `INTRADAY`≈MIS, `DELIVERY`≈CNC. Orders: `MARKET`, `STOPLOSS_MARKET`,
-`LIMIT`. Symbols use a numeric `symboltoken`. The broker lives behind `src/broker/` and is swappable.
+scriptable, no OAuth redirect. Products: `INTRADAY`≈MIS, `DELIVERY`≈CNC. Orders: `LIMIT`, `STOPLOSS_LIMIT` (what we
+send), `MARKET`, `STOPLOSS_MARKET` (legacy rollback only). Symbols use a numeric `symboltoken`. The broker lives behind `src/broker/` and is swappable.
 Verify `smartapi-javascript` runs under Bun early (fall back to lean `fetch` + native WebSocket if not).
 
 ## Infra

@@ -30,10 +30,12 @@ import {
   auditRepo,
   ordersRepo,
   angelSessionRepo,
+  orderSettingsRepo,
 } from "../store/repositories.ts";
 import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
 import { parseFuturesSettings } from "./futuresSettings.ts";
 import { DEFAULT_V3_STOP_POINTS, MAX_V3_EQ_STOP_PCT } from "../engine/signals.ts";
+import { effectiveOrderSettings, equityOrderPolicyOf, parseOrderSettings } from "./orderSettings.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -583,6 +585,29 @@ export async function handleDashboardApi(
       futuresSettingsRepo.update(db, parsed.partial);
       auditRepo.append(db, "order", JSON.stringify(parsed.partial), "FUT_SETTINGS", null);
       return Response.json({ ok: true, settings: futuresSettingsRepo.get(db) });
+    }
+  }
+
+  // ── Equity order-type swap — the ONE switch + equity LIMIT / SL-L settings ──
+  // (docs/runbooks/order-types.md). A switch applies to positions opened after it; open positions keep
+  // the policy their entry used, so no working order changes — nothing to refuse here.
+  if (pathname === "/api/order-settings") {
+    if (method === "GET") {
+      const stored = orderSettingsRepo.get(db);
+      return Response.json({ settings: stored, effective: effectiveOrderSettings(stored) });
+    }
+    if (method === "PUT") {
+      const raw = await readJson(req);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
+      const before = orderSettingsRepo.get(db);
+      const parsed = parseOrderSettings(raw, before);
+      if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      orderSettingsRepo.update(db, parsed.partial);
+      const after = orderSettingsRepo.get(db);
+      const from = equityOrderPolicyOf(before);
+      const to = equityOrderPolicyOf(after);
+      auditRepo.append(db, "order", JSON.stringify({ partial: parsed.partial, ...(from !== to ? { orderPolicy: { from, to } } : {}) }), "ORDER_SETTINGS", null);
+      return Response.json({ ok: true, settings: after, effective: effectiveOrderSettings(after) });
     }
   }
 

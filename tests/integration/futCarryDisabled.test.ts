@@ -56,7 +56,9 @@ describe("HIGH-1 (2) OrderManager.reserveEntry refuses FUT + NRML in both lanes"
   it("an equity CNC intent is unaffected", () => {
     const db = openDb(":memory:");
     settingsRepo.ensureDefault(db);
-    const mgr = new OrderManager(new MockBroker(), db);
+    const broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
+    const mgr = new OrderManager(broker, db);
     expect(mgr.reserveEntry({ symbol: "RELIANCE", side: "BUY", qty: 1, product: "CNC", slPct: 1, targetPct: 2, mode: "paper" }).positionId).toBe(1);
   });
 });

@@ -49,7 +49,8 @@ export function parseFuturesSettings(
   const partial: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(raw)) {
     if (key === "futCarryEnabled") return { error: "futCarryEnabled cannot be set: carry-forward (NRML) futures stay off until overnight protection (F7)" };
-    if (!(key in FUTURES_SETTINGS_COLUMNS)) return { error: `unknown futures setting: ${key}` };
+    // Review — an OWN key only: `in` also matches inherited names ("hasOwnProperty" → a 500).
+    if (!Object.hasOwn(FUTURES_SETTINGS_COLUMNS, key)) return { error: `unknown futures setting: ${key}` };
     if (v === null) {
       partial[key] = null;
       continue;

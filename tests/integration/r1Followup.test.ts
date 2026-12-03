@@ -28,6 +28,7 @@ function build() {
   settingsRepo.ensureDefault(db);
   dayStateRepo.ensureToday(db, "2026-11-30");
   const broker = new MockBroker();
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   const slept: number[] = [];
   const mgr = new OrderManager(broker, db, () => NOW, undefined, undefined, {
     unknownLookup: { sleep: async (ms) => void slept.push(ms), ordertagEchoVerified: true },

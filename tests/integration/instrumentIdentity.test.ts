@@ -17,12 +17,14 @@ import { PaperBroker } from "../../src/broker/paper.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { OrderManager } from "../../src/execution/orderManager.ts";
-import { CURRENT_ORDER_POLICY } from "../../src/execution/orderPolicy.ts";
+import { MARKET_SLM_LIMIT_POLICY } from "../../src/execution/orderPolicy.ts";
 import { dayStateRepo, paperOrdersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
 import type { Contract, Instrument, InstrumentKey, InstrumentResolver } from "../../src/broker/instruments.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 
-const P = CURRENT_ORDER_POLICY;
+// The adapter tests below pin the v1 payload BYTES, so they build specs with the legacy policy
+// (market_slm); the equity limit_sll payloads are pinned in tests/integration/eqOrderTypes.test.ts.
+const P = MARKET_SLM_LIMIT_POLICY;
 const NOW = new Date("2026-05-23T04:30:00.000Z");
 const TODAY = "2026-05-23";
 
@@ -267,7 +269,8 @@ describe("OrderManager — follow-up orders use the position's instrument", () =
 
     const [entry, stop, target] = placements();
     expect(entry!.body).toMatchObject({ symboltoken: "2885", transactiontype: "BUY" });
-    expect(stop!.body).toMatchObject({ symboltoken: "2885", tradingsymbol: "RELIANCE-EQ", ordertype: "STOPLOSS_MARKET" });
+    // Equity order-type swap: the default stop is an SL-L (was STOPLOSS_MARKET).
+    expect(stop!.body).toMatchObject({ symboltoken: "2885", tradingsymbol: "RELIANCE-EQ", ordertype: "STOPLOSS_LIMIT" });
     expect(target!.body).toMatchObject({ symboltoken: "2885", tradingsymbol: "RELIANCE-EQ", ordertype: "LIMIT" });
     expect(positionsRepo.getById(db, 1)!.status).toBe("open");
   });
@@ -283,13 +286,14 @@ describe("OrderManager — follow-up orders use the position's instrument", () =
     const { entryOrderId } = await mgr.placeEntry(INTENT);
     resolver.remap();
     // The stop is rejected (a definite business error); the flatten must go to token 2885.
+    // Equity order-type swap: the default stop is an SL-L and the flatten a marketable LIMIT SELL.
     responder = (c) =>
-      c.body.ordertype === "STOPLOSS_MARKET"
+      c.body.ordertype === "STOPLOSS_LIMIT"
         ? { status: false, message: "rms reject", errorcode: "AB4008", data: null }
         : placeOk();
     await angel.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500 });
 
-    const flatten = placements().find((c) => c.body.ordertype === "MARKET" && c.body.transactiontype === "SELL");
+    const flatten = placements().find((c) => c.body.ordertype === "LIMIT" && c.body.transactiontype === "SELL");
     expect(flatten!.body).toMatchObject({ symboltoken: "2885", tradingsymbol: "RELIANCE-EQ" });
     expect(positionsRepo.getById(db, 1)!.status).toBe("closed");
   });
@@ -298,6 +302,7 @@ describe("OrderManager — follow-up orders use the position's instrument", () =
     const db = openDb(":memory:");
     seed(db);
     const broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); broker.setLtp("SBIN", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const mgr = new OrderManager(broker, db, () => NOW);
     const { positionId } = await mgr.placeEntry(INTENT);
     expect(positionsRepo.getById(db, positionId)!.instrument).toBeNull();

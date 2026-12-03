@@ -75,6 +75,15 @@ CREATE TABLE IF NOT EXISTS settings (
   xw_exit_reprice_after_s     REAL,
   xw_exit_reprice_attempts    INTEGER,
   xw_fut_entry_ttl_s          REAL,
+  -- Equity order-type swap (Dec 2026) — ALL NULLABLE: NULL = the code default. THE TRADER'S DECISION.
+  -- eq_order_policy: 'limit_sll' (default: marketable LIMIT entry + SL-L stop) | 'market_slm' (legacy
+  -- MARKET / SL-M, kept for rollback). The buffers / gap feed equityLimitSllPolicy; xw_eq_entry_ttl_s
+  -- is the exit watchdog's equity LIMIT-entry TTL. docs/runbooks/order-types.md.
+  eq_order_policy             TEXT,
+  eq_entry_buffer_pct         REAL,
+  eq_exit_buffer_pct          REAL,
+  eq_stop_limit_gap_pct       REAL,
+  xw_eq_entry_ttl_s           REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).
@@ -186,7 +195,12 @@ CREATE TABLE IF NOT EXISTS positions (
   -- v3: the PURPOSE of the current square-off-style close (written with eod_state 'squaring'):
   -- 'signal_exit' (an EXIT alert) | 'reversal' (the close half of a reversal) | NULL (the EOD
   -- square-off). Its fill books exit_reason = this value (NULL → 'eod').
-  exit_signal        TEXT
+  exit_signal        TEXT,
+  -- Equity order-type swap (Dec 2026): the equity order policy this row's ENTRY used ('limit_sll' |
+  -- 'market_slm'). Every later order of the row (stop, target, re-arm, modify, flatten, square-off) is
+  -- built with it, so switching settings.eq_order_policy never changes an order already working.
+  -- NULL = a row from before the swap (all equity was market_slm) or a FUT row (always LIMIT / SL-L).
+  order_policy       TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a

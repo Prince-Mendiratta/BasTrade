@@ -230,6 +230,10 @@ describe("replay harness — gauntlet skips mirrored through decide()", () => {
           buy({ symbol: "AAA", barTime: barTimeAt("11:00"), price: 100 }),
         ],
         candlesBySymbol: { AAA: candles },
+        // Equity order-type swap: these candles run away from the 100 signal (the next minute's low
+        // 101 is above a 100.2 LIMIT), so the limit_sll default would book the entries 'unfilled'.
+        // This pins the lockout rule, so it models the legacy MARKET entry explicitly.
+        orderPolicy: "market_slm",
       }),
     );
     expect(result.outcomes[0]!.exitReason).toBe("target");
@@ -305,6 +309,7 @@ describe("replay harness — gauntlet skips mirrored through decide()", () => {
       makeInput({
         signals: [dup, { ...dup }],
         candlesBySymbol: { AAA: candles },
+        orderPolicy: "market_slm", // equity order-type swap: the next minute runs away from a 100.2 LIMIT (see above)
       }),
     );
     expect(result.outcomes[0]!.decision.type).toBe("PLACE");

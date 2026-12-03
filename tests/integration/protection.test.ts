@@ -51,6 +51,7 @@ describe("no-naked-position protection + restart-recoverable fills", () => {
   beforeEach(() => {
     db = openDb(":memory:");
     broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     mgr = new OrderManager(broker, db, () => NOW);
     broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
     seedSettings();

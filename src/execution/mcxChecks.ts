@@ -11,7 +11,12 @@
 //     mcx_devolvement_expected_missing naming the underlyings, with the remedy. Silent while MCX is
 //     disabled (only the MCX square-off reads it).
 //   • M2 review (c) — mcxCalendar().configIssues (MCX_* env entries ignored or applied with a
-//     warning): P1 while MCX is enabled, P2 while it is not (fix it before enabling).
+//     warning). An IGNORED entry while MCX is enabled → P1 mcx_calendar_config_ignored (the calendar
+//     MCX trades on is not what was configured). An entry APPLIED with a warning ("applied, check
+//     it": a deliberate override), and every issue while MCX is disabled → P2 mcx_calendar_config_issue
+//     (a standing override never pages P1 every day).
+// ONE LEVEL PER KIND (review nit 2), and the trader label's tone matches it (P1 urgent, P2 warn). A
+// failing check is P2 mcx_checks_error, raised here only: tick() never throws.
 //
 // The scrip refresh feeding setMcxDevolvementFromMaster is M3b's; this reads whatever the process
 // calendar holds (mcxDevolvementFromMaster()). "MCX enabled" today is gate 1 (TRADED_EXCHANGES
@@ -63,37 +68,70 @@ export class McxDailyChecks {
     this.alertSink = deps.alert ?? defaultAlert(deps.db);
   }
 
-  /** One pass (throttled). Never throws for one check: a failing check pages mcx_checks_error and the others still run. */
+  /**
+   * One pass (throttled). NEVER throws: a failing check (or a failure before the checks, e.g. the
+   * calendar cannot be built) pages P2 mcx_checks_error once a day per step, and the other checks
+   * still run.
+   */
   tick(): void {
-    const now = this.deps.now();
-    const date = istDate(now);
-    if (date === this.lastDate && now.getTime() - this.lastRunMs < this.everyMs) return;
-    this.lastDate = date;
-    this.lastRunMs = now.getTime();
-    const enabled = (this.deps.enabled ?? mcxGateOpen)();
-    const cal = (this.deps.calendar ?? mcxCalendar)();
-    for (const [step, run] of [
-      ["config_issues", () => this.configIssues(date, cal, enabled)],
-      ["devolvement", () => this.devolvement(date, enabled)],
-      ["review", () => this.review(date, cal, enabled)],
-    ] as const) {
-      try {
-        run();
-      } catch (e) {
-        this.alertOnce(`mcx_checks_error:${step}:${date}`, "P2", "mcx_checks_error", { step, date, message: errMsg(e) });
+    let date: string | null = null;
+    try {
+      const now = this.deps.now();
+      date = istDate(now);
+      if (date === this.lastDate && now.getTime() - this.lastRunMs < this.everyMs) return;
+      this.lastDate = date;
+      this.lastRunMs = now.getTime();
+      const d = date;
+      const enabled = (this.deps.enabled ?? mcxGateOpen)();
+      const cal = (this.deps.calendar ?? mcxCalendar)();
+      for (const [step, run] of [
+        ["config_issues", () => this.configIssues(d, cal, enabled)],
+        ["devolvement", () => this.devolvement(d, enabled)],
+        ["review", () => this.review(d, cal, enabled)],
+      ] as const) {
+        try {
+          run();
+        } catch (e) {
+          this.checkFailed(step, d, e);
+        }
       }
+    } catch (e) {
+      this.checkFailed("setup", date ?? "unknown", e);
+    }
+  }
+
+  private checkFailed(step: string, date: string, e: unknown): void {
+    try {
+      this.alertOnce(`mcx_checks_error:${step}:${date}`, "P2", "mcx_checks_error", { step, date, message: errMsg(e) });
+    } catch {
+      getLogger().error("mcx_checks_error", { step, date, message: errMsg(e) }); // the DB itself failed: the log line stands
     }
   }
 
   private configIssues(date: string, cal: McxCalendar, enabled: boolean): void {
-    const issues = [...cal.configIssues];
-    if (issues.length === 0) return;
-    this.alertOnce(`mcx_calendar_config_issue:${date}`, enabled ? "P1" : "P2", "mcx_calendar_config_issue", {
-      date,
-      issues,
-      why: `${issues.length} MCX calendar setting(s) ignored or applied with a warning: ${issues[0]}`.slice(0, 160),
-      fix: "correct MCX_HOLIDAYS / MCX_CLOSE_SWITCHES / MCX_DEVOLVEMENT_DAYS / MCX_CALENDAR_COMPLETE_UNTIL in .env and restart; tell Prince",
-    });
+    const all = [...cal.configIssues];
+    if (all.length === 0) return;
+    const fix = "correct MCX_HOLIDAYS / MCX_CLOSE_SWITCHES / MCX_DEVOLVEMENT_DAYS / MCX_CALENDAR_COMPLETE_UNTIL in .env and restart; tell Prince";
+    // An entry applied with a warning is a deliberate override (mcxCalendar(): "…; applied, check it").
+    const applied = all.filter((i) => /applied, check it/.test(i));
+    const ignored = all.filter((i) => !/applied, check it/.test(i));
+    const p2 = enabled ? applied : all;
+    if (enabled && ignored.length > 0) {
+      this.alertOnce(`mcx_calendar_config_ignored:${date}`, "P1", "mcx_calendar_config_ignored", {
+        date,
+        issues: ignored,
+        why: `${ignored.length} MCX calendar setting(s) IGNORED, so MCX trades on the built-in calendar there: ${ignored[0]}`.slice(0, 160),
+        fix,
+      });
+    }
+    if (p2.length > 0) {
+      this.alertOnce(`mcx_calendar_config_issue:${date}`, "P2", "mcx_calendar_config_issue", {
+        date,
+        issues: p2,
+        why: `${p2.length} MCX calendar setting(s) to check${enabled ? " (applied)" : " (MCX is off)"}: ${p2[0]}`.slice(0, 160),
+        fix,
+      });
+    }
   }
 
   private devolvement(date: string, enabled: boolean): void {
