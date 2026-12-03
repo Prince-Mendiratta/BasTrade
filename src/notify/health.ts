@@ -81,7 +81,7 @@ const istDate = (d: Date): string => new Date(d.getTime() + IST_OFFSET_MS).toISO
 
 export class HealthModel {
   private draining: () => boolean = () => false;
-  private scripMaster: () => { asOf: string | null; stale?: boolean } | null = () => null;
+  private scripMaster: () => { asOf: string | null; ageH?: number | null; stale?: boolean } | null = () => null;
   private lastWriteOk: boolean | null = null;
   private lastWriteAt: string | null = null;
 
@@ -93,7 +93,7 @@ export class HealthModel {
   }
 
   /** index.ts: the scrip master's freshness (it lives with the refresher). */
-  setScripMaster(fn: () => { asOf: string | null; stale?: boolean } | null): void {
+  setScripMaster(fn: () => { asOf: string | null; ageH?: number | null; stale?: boolean } | null): void {
     this.scripMaster = fn;
   }
 

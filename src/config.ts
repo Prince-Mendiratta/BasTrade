@@ -181,7 +181,10 @@ export interface AlertingConfig {
   feedFreshMs: number;
   /** DIGEST_AT — IST time of the daily digest on trading days. */
   digestAt: string;
-  /** CAPITAL_ALERT_AT — IST time of the P1 when today's capital is still unconfirmed. */
+  /**
+   * CAPITAL_ALERT_AT — IST time of the P1 when today's capital is still unconfirmed. Default 09:10,
+   * the same moment as no_session (the audit's 09:05 would race a confirm made at 09:05 itself).
+   */
   capitalAlertAt: string;
 }
 
@@ -237,7 +240,7 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
     processingAlertMs: numberFromEnv(env.INBOX_PROCESSING_ALERT_S, 300, 30) * 1000,
     feedFreshMs: numberFromEnv(env.HEALTH_FEED_FRESH_S, 60, 10) * 1000,
     digestAt: hhmmFromEnv(env.DIGEST_AT, "15:45"),
-    capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:05"),
+    capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:10"),
   };
 }
 

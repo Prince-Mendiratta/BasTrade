@@ -160,9 +160,10 @@ let scripStale = false;
 wired.health.setDraining(() => shuttingDown);
 wired.health.setScripMaster(() => {
   try {
-    return { asOf: statSync(config.angel.instrumentMasterCachePath).mtime.toISOString(), stale: scripStale };
+    const mtime = statSync(config.angel.instrumentMasterCachePath).mtime;
+    return { asOf: mtime.toISOString(), ageH: Math.round((Date.now() - mtime.getTime()) / 360_000) / 10, stale: scripStale };
   } catch {
-    return { asOf: null, stale: scripStale };
+    return { asOf: null, ageH: null, stale: scripStale };
   }
 });
 const alerting = startAlerting({
@@ -177,15 +178,14 @@ const alerting = startAlerting({
   p1,
 });
 const systemd = sdNotify();
-// R26 — a crash is logged and paged before the process exits (through the bounded drain).
+// R26 — a crash is logged and paged before the process exits (through the bounded drain). The hooks
+// are registered next to SIGTERM/SIGINT, once the drain exists.
 function onCrash(kind: "uncaught_exception" | "unhandled_rejection", e: unknown): void {
   const payload = { kind, message: safeMsg(e).slice(0, 300) };
   log.error("process_crash", { ...payload, stack: e instanceof Error ? (e.stack ?? "").slice(0, 2_000) : undefined });
   if (!p1("process_crash", payload)) alerting.notifyDirect({ level: "P1", kind: "process_crash", payload });
   void shutdown(kind, { failed: true });
 }
-process.on("uncaughtException", (e) => onCrash("uncaught_exception", e));
-process.on("unhandledRejection", (e) => onCrash("unhandled_rejection", e));
 // ── end R4 ──
 const drain = makeShutdown({
   worker: wired.app.worker,
@@ -232,6 +232,8 @@ function shutdown(signal: string, opts?: { failed?: boolean }): Promise<void> {
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("uncaughtException", (e) => onCrash("uncaught_exception", e)); // R4 (R26)
+process.on("unhandledRejection", (e) => onCrash("unhandled_rejection", e));
 
 await listenFirstBoot({
   listen: () => {

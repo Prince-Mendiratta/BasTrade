@@ -153,7 +153,7 @@ without `--i-mean-it`**. Development tooling never runs it.
 | `INBOX_PROCESSING_ALERT_S` | 300 | The same for the oldest `processing` row. |
 | `HEALTH_FEED_FRESH_S` | 60 | In market hours the newest tick must be younger than this (checked from 2 min after the open). |
 | `DIGEST_AT` | 15:45 | IST time of the daily digest (trading days only). |
-| `CAPITAL_ALERT_AT` | 09:05 | IST time of the P1 when today's capital is still unconfirmed. |
+| `CAPITAL_ALERT_AT` | 09:10 | IST time of the P1 when today's capital is still unconfirmed (with `no_session`: one morning moment; 09:05 would race a confirm made at 09:05). |
 
 The sim guard (src/sim/guard.ts) refuses every `TELEGRAM_*` and `HEALTHCHECKS*` variable, so a
 practice session can never page. The test suite's network guard blocks api.telegram.org,
@@ -169,7 +169,7 @@ label there. The required pages:
 | Kind | When | Do this |
 |---|---|---|
 | `no_session` | 09:10 IST on a trading day, no Angel session today | **Press Generate Session on Setup now.** Until then every alert is skipped. |
-| `capital_not_confirmed` | 09:05 IST, an enabled symbol, capital not confirmed | Confirm today's capital on Setup. |
+| `capital_not_confirmed` | 09:10 IST, an enabled symbol, capital not confirmed | Confirm today's capital on Setup. |
 | `boot_not_ready` | The core is taking alerts but has not started deciding them 60 s after boot | Tell Prince (check `journalctl -u bastrade`). |
 | `scrip_master_stale` | The instrument list did not download; yesterday's copy is in use | Usually harmless for equity; tell Prince. |
 | `fired_at_skew` | Three alerts in a row looked late only by TradingView's time stamp | The clock or TradingView's queue is off; tell Prince. |
@@ -212,7 +212,7 @@ Sent silently on NSE trading days only (the shared calendar), once a day, even a
 It contains: live and paper trades with P&L (target/stop counts), the halt flags, whether capital was
 confirmed, the reasons alerts were not traded (coalesced reject rows counted in full), the day's
 P2 notes and P1 alerts, anything still open, and tomorrow's checklist (the next trading day, "Press
-Generate Session before 09:10", "Confirm the capital before 09:05", overnight positions, and
+Generate Session before 09:10", "Confirm the capital before 09:10", overnight positions, and
 calendar coverage).
 
 ## 7. Journal hygiene

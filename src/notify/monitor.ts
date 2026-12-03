@@ -3,10 +3,10 @@
 //   • inbox_backlog_stale (P1): the oldest 'received' row older than INBOX_BACKLOG_ALERT_S (the
 //     worker is not draining it) or the oldest 'processing' row older than INBOX_PROCESSING_ALERT_S.
 //     Once per episode, re-raised every `realertMs` while it lasts; a silent "resolved" when it clears.
-//   • capital_not_confirmed (P1): on a trading day from CAPITAL_ALERT_AT (09:05 IST) until the close,
+//   • capital_not_confirmed (P1): on a trading day from CAPITAL_ALERT_AT (09:10 IST) until the close,
 //     with an enabled symbol and today's capital not confirmed. Once a day.
-//   • db_unwritable (P1, DIRECT to the notifier — no audit row can be written): the write probe fails.
-//     A "writable again" message when it recovers.
+//   • db_unwritable (P1, DIRECT to the notifier — no audit row can be written): the write probe (at
+//     most once a minute: one tiny fsync) fails. A "writable again" message when it recovers.
 //
 // The P1s go through the same `alert` sink as every other P1 (an `alert:P1:<kind>` audit row + a log
 // line), so the dashboard shows them and the audit tail sends them. Runs on its own timer (15 s).
@@ -31,6 +31,8 @@ export interface HealthMonitorDeps {
   dayEndAt?: string;
   realertMs?: number;
   intervalMs?: number;
+  /** The DB write probe's period while healthy (default 60 s). */
+  probeEveryMs?: number;
   log?: Logger;
 }
 
@@ -40,6 +42,7 @@ export class HealthMonitor {
   private backlogLastPage = 0;
   private dbBad = false;
   private capitalPagedFor: string | null = null;
+  private lastProbeAt: number | null = null;
   private readonly realertMs: number;
   private readonly capitalAt: number;
   private readonly dayEnd: number;
@@ -76,6 +79,10 @@ export class HealthMonitor {
   }
 
   private dbProbe(): void {
+    const nowMs = this.deps.now().getTime();
+    // Once a minute while healthy; every tick while failing (to notice the recovery quickly).
+    if (!this.dbBad && this.lastProbeAt !== null && nowMs - this.lastProbeAt < (this.deps.probeEveryMs ?? 60_000)) return;
+    this.lastProbeAt = nowMs;
     const ok = this.deps.health.writeProbe();
     if (!ok && !this.dbBad) {
       this.dbBad = true;

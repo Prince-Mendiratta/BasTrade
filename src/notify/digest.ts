@@ -123,7 +123,7 @@ export function buildDigest(db: Database, o: DigestOptions): string {
   lines.push("", `<b>Next trading day: ${prettyDate(next)}</b>`);
   if (o.autoMint) lines.push("• The Angel auto-login runs at 08:45; check the dashboard shows a session by 09:10.");
   else lines.push("• Press Generate Session before 09:10 (the Angel login is manual).");
-  lines.push("• Confirm the capital before 09:05 (Setup).");
+  lines.push("• Confirm the capital before 09:10 (Setup).");
   const carried = open.filter((p) => p.product !== "MIS").length;
   if (carried > 0) lines.push(`• ${carried} position${carried === 1 ? "" : "s"} carr${carried === 1 ? "ies" : "y"} overnight: check ${carried === 1 ? "it" : "them"} at 09:15.`);
   const cov = o.calendar.coverageWarning(o.date);

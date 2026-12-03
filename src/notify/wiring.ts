@@ -1,10 +1,11 @@
 // Wave 2 R4 — everything that tells Prince, started with ONE call from src/index.ts:
 //   the Notifier (+ Telegram sender when configured), the audit tail (every `alert:*` row → the
-//   notifier), the health monitor (inbox backlog age, capital at 09:05, the DB write probe), the
+//   notifier), the health monitor (inbox backlog age, capital at 09:10, the DB write probe), the
 //   15:45 digest, and the Healthchecks.io pinger (when configured).
 // With no TELEGRAM_* / HEALTHCHECKS_* set (tests, the sim — whose guard refuses those variables —
 // and any box not yet configured) the monitor still writes its P1 audit rows for the dashboard;
-// nothing is sent anywhere.
+// nothing is sent anywhere, and the audit tail does not run at all (nothing to send to). When
+// Telegram is switched on later, the tail starts at the newest row (no history blast).
 
 import type { Database } from "bun:sqlite";
 import type { AlertingConfig, Instance } from "../config.ts";
@@ -76,8 +77,8 @@ export function startAlerting(d: AlertingDeps): Alerting {
         .query<{ symbol: string; tradingsymbol: string | null; mode: string | null }, [number]>("SELECT symbol, inst_tradingsymbol AS tradingsymbol, mode FROM positions WHERE id = ?")
         .get(id) ?? undefined,
   });
-  const tail = new AuditTail({ db, notifier, pollMs: cfg.pollMs, log });
-  tail.start();
+  const tail = sender ? new AuditTail({ db, notifier, pollMs: cfg.pollMs, log }) : null;
+  tail?.start();
   const monitor = new HealthMonitor({
     health: d.health,
     db,
@@ -131,10 +132,10 @@ export function startAlerting(d: AlertingDeps): Alerting {
     stopBackground,
     async flush(timeoutMs) {
       stopBackground();
-      tail.poll();
+      tail?.poll();
       const ok = await notifier.flush(timeoutMs);
-      tail.poll(); // persist the final cursor
-      tail.stop();
+      tail?.poll(); // persist the final cursor
+      tail?.stop();
       notifier.stop();
       return ok;
     },
