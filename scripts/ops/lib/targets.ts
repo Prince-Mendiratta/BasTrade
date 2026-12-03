@@ -193,7 +193,7 @@ export class AzureRestTarget implements BackupTarget {
     const out: RemoteEntry[] = [];
     let marker = "";
     for (let page = 0; page < 1000; page++) {
-      const q = new URLSearchParams({ restype: "container", comp: "list", prefix, ...(marker ? { marker } : {}) });
+      const q = new URLSearchParams({ restype: "container", comp: "list", ...(prefix ? { prefix } : {}), ...(marker ? { marker } : {}) });
       const res = await this.call(`list ${prefix}`, `${this.endpoint}/${this.o.container}?${q.toString()}&${this.sas}`, { method: "GET" });
       if (res.status !== 200) await this.fail(`list ${prefix}`, res);
       const xml = await res.text();
