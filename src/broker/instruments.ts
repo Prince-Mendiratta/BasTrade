@@ -54,7 +54,8 @@ export interface Contract extends Instrument {
    */
   freezeQty?: number;
   /**
-   * MCX M1 — what the order quantity counts and the ₹ per point per unit of it (ContractSnapshot).
+   * MCX M1 — what the order quantity counts, and the ₹ per point PER UNIT OF ORDER QUANTITY (not per
+   * lot; ContractSnapshot.pointValue: GOLDM 0.1, GOLD 100, ZINC 1000).
    * Absent on every NSE / NFO contract (= "units" / 1). MCX M3 fills them from the MCX contract-spec
    * table (the master does not carry the multiplier: 02 §1.4); snapshotOf carries them to the position.
    */

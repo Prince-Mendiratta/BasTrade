@@ -224,7 +224,7 @@ export class ExitWatchdog {
     const date = istDate(now);
     // MCX M1 — the row's segment (NSE: exactly today's FUT / EQ windows). No window known → past it.
     const profile = profileOf(pos.instrument);
-    const w = profile.squareOffWindow(settingsRepo.get(this.db), date, profile.futures && pos.instrument?.expiry === date);
+    const w = profile.squareOffWindow(date, { settings: settingsRepo.get(this.db), expiryToday: profile.futures && pos.instrument?.expiry === date });
     if (!w) return true;
     const deadline = istMidnight(date).getTime() + (hhmmMinutes(w.deadline) ?? 0) * 60_000;
     return now.getTime() >= deadline - marginS * 1000;

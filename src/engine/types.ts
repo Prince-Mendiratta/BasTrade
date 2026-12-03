@@ -53,11 +53,12 @@ export interface ContractSnapshot extends InstrumentKey {
    */
   qtyUnit?: QtyUnit;
   /**
-   * MCX M1 (03 §3.9) — ₹ of P&L per 1.0 price move per ONE unit of quantity (per `qtyUnit`). Absent = 1
-   * (every EQ and NFO snapshot). On MCX the master's lotsize is NOT the rupee multiplier (02 §1.4):
-   * GOLDM (lotsize 100 g, ₹10 per point per lot) is 0.1; ZINC (lotsize 5 t, ₹5,000) is 1000. Every ₹
-   * figure (P&L, notional, risk) is price × qty × pointValue. FUT only; never inferred — the MCX
-   * contract-spec table (M3) supplies it.
+   * MCX M1 (03 §3.9) — ₹ of P&L per 1.0 price move PER UNIT OF ORDER QUANTITY (per `qtyUnit`) — NOT
+   * per lot. Absent = 1 (every EQ and NFO snapshot). On MCX the master's lotsize is not the rupee
+   * multiplier (02 §1.4), so per unit = ₹ per point per lot ÷ lotsize: GOLDM 10 / 100 = 0.1; GOLD
+   * 100 / 1 = 100; ZINC 5000 / 5 = 1000; CRUDEOIL 100 / 100 = 1. (Feeding the per-lot figure — M3a's
+   * `pointValuePerLot` — would be a 100× error on GOLDM.) Every ₹ figure (P&L, notional, risk) is
+   * price × qty × pointValue. FUT only; never inferred — the MCX contract-spec table (M3) supplies it.
    */
   pointValue?: number;
 }

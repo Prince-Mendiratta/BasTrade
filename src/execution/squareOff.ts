@@ -145,7 +145,7 @@ export class SquareOffWatchdog {
     const segment = profile.eodLabel;
     /** The segment's window today (`expiryToday`: that contract expires today). Wired segments always have one. */
     const windowOf = (expiryToday: boolean): SquareOffWindow => {
-      const w = profile.squareOffWindow(settings, date, expiryToday);
+      const w = profile.squareOffWindow(date, { settings, expiryToday });
       if (!w) throw new Error(`square-off: segment ${profile.segment} has no square-off window on ${date}`);
       return w;
     };
@@ -316,7 +316,7 @@ export class SquareOffWatchdog {
 
   /** NRML positions in a contract that expires today: P1 once, from the segment's (expiry-day) square-off time. */
   private expiringCarry(lane: PositionMode, profile: SegmentProfile, date: string, hhmm: string, settings: ReturnType<typeof settingsRepo.get>): void {
-    const w = profile.squareOffWindow(settings, date, true);
+    const w = profile.squareOffWindow(date, { settings, expiryToday: true });
     if (!w || hhmm < w.at) return;
     const rows = this.db
       .query<{ id: number; symbol: string }, [string, string]>(

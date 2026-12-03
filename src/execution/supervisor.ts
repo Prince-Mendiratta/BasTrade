@@ -404,7 +404,7 @@ export class PositionSupervisor {
     // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd). MCX M1 — the
     // row's segment's square-off (NSE: exactly today's FUT / EQ); none known here (MCX) → the old rule.
     const afterClose = (p: PositionRecord): boolean => {
-      const w = p.product === "MIS" ? profileOf(p.instrument).squareOffWindow(settings, this.today(), false) : null;
+      const w = p.product === "MIS" ? profileOf(p.instrument).squareOffWindow(this.today(), { settings }) : null;
       return hhmm >= (w ? minHHMM(w.at, settings.tradingEnd) : settings.tradingEnd);
     };
     const ids = this.db
