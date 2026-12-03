@@ -106,6 +106,19 @@ describe("encryptor / decryptor selection", () => {
     expect(() => encryptorFromRecipient(join(d, "missing.pub"))).toThrow();
   });
 
+  test("a passphrase-protected private key (what the runbook has Prince generate) works with its passphrase only", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+      modulusLength: 3072,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: "correct horse" },
+    });
+    const d = tmp();
+    writeFileSync(join(d, "r.pub"), publicKey);
+    const sealed = await sealBackup(Buffer.from("guarded"), encryptorFromRecipient(join(d, "r.pub")), "x");
+    expect((await openBackup(sealed, decryptorFromKey(privateKey, { passphrase: "correct horse" }))).toString()).toBe("guarded");
+    await expect(openBackup(sealed, decryptorFromKey(privateKey))).rejects.toThrow();
+  });
+
   const age = Bun.which("age");
   const ageKeygen = Bun.which("age-keygen");
   test.skipIf(!age || !ageKeygen)("age round-trip (only where age is installed)", async () => {
