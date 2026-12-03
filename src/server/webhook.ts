@@ -25,7 +25,7 @@ import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 import { buildOrderPolicy } from "../execution/orderPolicy.ts";
-import { orderSettingsOf } from "./futuresSettings.ts";
+import { mcxOrderSettingsOf, orderSettingsOf } from "./futuresSettings.ts";
 import { equityOrderPolicyOf, equityOrderSettingsOf } from "./orderSettings.ts";
 import { RejectTally } from "./rejectTally.ts";
 import { LogSampler } from "../observability/logSampler.ts";
@@ -339,6 +339,8 @@ export function createApp(deps: AppDeps): App {
     equityPolicy: () => equityOrderPolicyOf(orderSettingsRepo.get(db)),
     equitySettings: () => equityOrderSettingsOf(orderSettingsRepo.get(db)),
     futuresSettings: () => orderSettingsOf(futuresSettingsRepo.get(db)),
+    // MCX M6 — the MCX buffers / gap (their own stored keys; never the NFO ones).
+    mcxSettings: () => mcxOrderSettingsOf(futuresSettingsRepo.get(db)),
   });
   // v3 — an exit that settled wakes a reversal waiting on it (the worker is built just below).
   let workerRef: AlertWorker | null = null;

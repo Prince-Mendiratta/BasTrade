@@ -186,9 +186,10 @@ describe("the square-off and the exit watchdog over an MCX row", () => {
     expect(broker.getOrders().filter((o) => o.symbol.startsWith("MCX:"))).toEqual([]);
     // The paper MCX row has a known point value: no point-value P1.
     expect(alerts.filter((a) => a.code === "mcx_point_value_missing")).toEqual([]);
-    // One P1 per MCX row per day, across ticks.
+    // One P1 per LIVE MCX row per day, across ticks. MCX M6 — the PAPER lane sweeps MCX at the MCX
+    // square-off time (PAPER_SQUARE_OFF_SEGMENTS), so the paper row is wired: untouched at 15:01, no P1.
     const unwired = alerts.filter((a) => a.code === "squareoff_segment_unwired");
-    expect(unwired.map((a) => a.payload.positionId).sort()).toEqual([live, paperRow, pending].sort());
+    expect(unwired.map((a) => a.payload.positionId).sort()).toEqual([live, pending].sort());
     expect(unwired.every((a) => a.level === "P1" && a.payload.segment === "MCX_FUT")).toBe(true);
     // eod_run: the NSE segments only (today's EQ label), never an MCX row.
     expect(eodRunRepo.get(db, TODAY, "live", "EQ")).not.toBeNull();

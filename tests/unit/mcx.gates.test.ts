@@ -5,9 +5,10 @@
 //   1. the resolver loads NSE + NFO only (TRADED_EXCHANGES), and keeps no MCX contract even if asked;
 //   2. the engine refuses any contract whose exchange is not NFO (contractResolved → contract_unresolved);
 //   3. the dashboard offers only the four NSE indices.
-// Behind them, defence in depth for the order paths M1 touches: the order policy refuses an MCX
-// request, and both adapters refuse an MCX order before anything is sent or stored (M6 replaces
-// these with assertMcxOrder and the MCX policy).
+// Behind them, defence in depth for the order paths M1 touches. MCX M6 replaced M1's blanket refusals
+// with the MCX order policy (LIMIT / SL-L, never MARKET) and assertMcxOrder in both adapters: an MCX
+// order the adapter cannot fully vouch for (no quantity unit, no freeze quantity — the production
+// resolver has no MCX contract) is still refused before anything is sent or stored.
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -94,17 +95,24 @@ describe("GATE 3 — the dashboard offers only the NSE indices", () => {
   });
 });
 
-describe("defence in depth — no MCX order can be built or sent in M1", () => {
+describe("defence in depth — an MCX order is built only as LIMIT / SL-L, and refused unless fully vouched for (M6)", () => {
   const mcxReq = { symbol: "MCX:GOLDM1!", qty: 100, product: "MIS" as const, kind: "FUT" as const, exchange: "MCX" as const, mode: "paper" as const };
 
-  it("the order policy refuses every MCX purpose (no MCX policy until M6); NFO and equity are unchanged", () => {
+  it("MCX M6 — CURRENT_ORDER_POLICY builds MCX as LIMIT / SL-L / LIMIT / LIMIT (never MARKET; no rollover legs); a policy without an MCX one still refuses; NFO and equity are unchanged", () => {
     for (const p of [CURRENT_ORDER_POLICY, kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, futuresOrderPolicy())]) {
       for (const side of ["LONG", "SHORT"] as const) {
         const r = { ...mcxReq, positionSide: side };
-        expect(() => p.entry({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
-        expect(() => p.stop({ ...r, level: 128_700 })).toThrow(/MCX/);
-        expect(() => p.target({ ...r, level: 132_600 })).toThrow(/MCX/);
-        expect(() => p.flatten({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
+        if (p === CURRENT_ORDER_POLICY) {
+          expect(p.entry({ ...r, quote: () => 130_000 }).kind).toBe("LIMIT");
+          expect(p.stop({ ...r, level: 128_700 }).kind).toBe("STOPLOSS_LIMIT");
+          expect(p.target({ ...r, level: 132_600 }).kind).toBe("LIMIT");
+          expect(p.flatten({ ...r, quote: () => 130_000 }).kind).toBe("LIMIT");
+        } else {
+          expect(() => p.entry({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
+          expect(() => p.stop({ ...r, level: 128_700 })).toThrow(/MCX/);
+          expect(() => p.target({ ...r, level: 132_600 })).toThrow(/MCX/);
+          expect(() => p.flatten({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
+        }
         expect(() => p.rollExit!({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
         expect(() => p.rollEntry!({ ...r, quote: () => 130_000 })).toThrow(/MCX/);
         // NFO (with or without the exchange) and equity still build.
@@ -118,7 +126,7 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
     }
   });
 
-  describe("the adapters refuse an MCX order before anything is sent or stored", () => {
+  describe("the adapters refuse an MCX order they cannot vouch for before anything is sent or stored", () => {
     let api: MockSmartApi;
     let baseUrl: string;
     beforeAll(() => {
@@ -136,7 +144,7 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
       purpose: "entry", positionSide: "LONG", symbol: "MCX:GOLDM1!", qty: 100, product: "MIS", side: "BUY", kind: "LIMIT", limitPrice: 130_000, instrument: mcxRef, ...over,
     });
 
-    it("AngelBroker: placeOrder and modifyOrder of an MCX spec throw MCX_NOT_ENABLED; no request reaches SmartAPI", async () => {
+    it("AngelBroker (gate-shut resolver; a snapshot with no quantity unit): place and modify throw MCX_QTY_UNIT_UNKNOWN; no request reaches SmartAPI", async () => {
       const db = openDb(":memory:");
       const angel = new AngelBroker({
         rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", readMinIntervalMs: 0 }),
@@ -144,9 +152,11 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
         ltpSource: { getLtp: () => 130_000 },
         db,
       });
-      await expect(angel.placeOrder(spec())).rejects.toMatchObject({ errorcode: "MCX_NOT_ENABLED" });
-      await expect(angel.placeOrder(spec({ purpose: "flatten", side: "SELL", limitPrice: 129_800 }))).rejects.toMatchObject({ errorcode: "MCX_NOT_ENABLED" });
-      await expect(angel.modifyOrder("X1", spec({ purpose: "stop", side: "SELL", kind: "STOPLOSS_LIMIT", triggerPrice: 128_700, limitPrice: 128_000 }))).rejects.toMatchObject({ errorcode: "MCX_NOT_ENABLED" });
+      await expect(angel.placeOrder(spec())).rejects.toMatchObject({ errorcode: "MCX_QTY_UNIT_UNKNOWN" });
+      await expect(angel.placeOrder(spec({ purpose: "flatten", side: "SELL", limitPrice: 129_800 }))).rejects.toMatchObject({ errorcode: "MCX_QTY_UNIT_UNKNOWN" });
+      await expect(angel.modifyOrder("X1", spec({ purpose: "stop", side: "SELL", kind: "STOPLOSS_LIMIT", triggerPrice: 128_700, limitPrice: 128_000 }))).rejects.toMatchObject({ errorcode: "MCX_QTY_UNIT_UNKNOWN" });
+      // With the unit, the ENTRY is still refused: the gate-shut master has no freeze quantity for it.
+      await expect(angel.placeOrder(spec({ instrument: { ...mcxRef, qtyUnit: "units" } }))).rejects.toMatchObject({ errorcode: "MCX_FREEZE_UNKNOWN" });
       expect(api.hits.filter((h) => h.path.endsWith("/placeOrder") || h.path.endsWith("/modifyOrder"))).toEqual([]);
       // An NFO order still goes out.
       await angel.placeOrder({ ...spec({ symbol: "NIFTY1!", qty: 65, limitPrice: 25_700 }), instrument: refOf(NIFTY_SNAP) });
@@ -154,11 +164,12 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
       db.close();
     });
 
-    it("PaperBroker: placeOrder and modifyOrder of an MCX spec throw MCX_NOT_ENABLED; nothing is stored", async () => {
+    it("PaperBroker (no contract facts; a snapshot with no quantity unit): place and modify throw MCX_QTY_UNIT_UNKNOWN; nothing is stored", async () => {
       const db = openDb(":memory:");
       const paper = new PaperBroker({ db, ltpSource: { getLtp: () => 130_000, onTick: () => () => {} }, slippageTicksFor: () => 1, tickSizeFor: () => 0.05, now: () => NOW });
-      await expect(paper.placeOrder(spec({ mode: "paper" }))).rejects.toMatchObject({ errorcode: "MCX_NOT_ENABLED" });
-      await expect(paper.modifyOrder("paper-x", spec({ mode: "paper" }))).rejects.toMatchObject({ errorcode: "MCX_NOT_ENABLED" });
+      await expect(paper.placeOrder(spec({ mode: "paper" }))).rejects.toMatchObject({ errorcode: "MCX_QTY_UNIT_UNKNOWN" });
+      await expect(paper.modifyOrder("paper-x", spec({ mode: "paper" }))).rejects.toMatchObject({ errorcode: "MCX_QTY_UNIT_UNKNOWN" });
+      await expect(paper.placeOrder(spec({ mode: "paper", instrument: { ...mcxRef, qtyUnit: "units" } }))).rejects.toMatchObject({ errorcode: "MCX_FREEZE_UNKNOWN" });
       expect(paperOrdersRepo.listAll(db)).toEqual([]);
       paper.close();
       db.close();
