@@ -162,6 +162,8 @@ export interface WorldOptions {
   mcxSession?: { open: string; close: string } | null;
   /** MCX M7 Part B — IST "HH:MM" Angel's RMS squares off MCX intraday (its cut-off); absent = never. */
   mcxRmsAt?: string;
+  /** MCX M7 Part B — angel-sim's NSE/NFO post-close tick window (absent = silent at the close). */
+  postClose?: { from: string; to: string };
   /**
    * MCX M7 Part B — the stored MCX settings to seed (`mcxEnabled`, `mcxMarginBudget`, …). Only a build
    * that stores the MCX switch (Part A) can take them; on one that does not they are NOT seeded, MCX
@@ -388,6 +390,7 @@ export class SimWorld {
       ...(opts.nseSession !== undefined ? { session: opts.nseSession } : {}),
       ...(opts.mcxSession ? { mcxSession: opts.mcxSession } : {}),
       ...(opts.mcxRmsAt ? { mcxRmsAt: opts.mcxRmsAt } : {}),
+      ...(opts.postClose ? { postClose: opts.postClose } : {}),
       ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws, cadenceSpeedAt: (t: number) => this.cadence.speedAt(t) } : {}),
     });
   }

@@ -74,6 +74,13 @@ export interface AngelSimOptions {
    * answers with a snapshot tick of the last price.
    */
   preOpen?: { from: string; to: string };
+  /**
+   * MCX M7 Part B — a post-close window (IST) in which NSE / NFO tokens keep ticking (no matching), the
+   * mirror of the pre-open. Default none: they fall silent at the close (the days that end before 15:30
+   * never see it). A day that runs past 15:30 needs it: the core counts the whole 15:30 minute as market
+   * hours (inclusive HH:MM), and NFO trades to 15:45 from 7 Dec 2026 (nfoCloseTime).
+   */
+  postClose?: { from: string; to: string } | null;
   /** Reject REST / socket auth unless it carries the CURRENT session's tokens. Default true. */
   checkAuth?: boolean;
   clientCode?: string;
@@ -180,6 +187,8 @@ export class AngelSim extends MockSmartApi {
   private served: readonly ScripMasterRow[];
   private readonly preOpenFrom: number;
   private readonly preOpenTo: number;
+  private readonly postCloseFrom: number;
+  private readonly postCloseTo: number;
   urls: AngelSimUrls | null = null;
   ltpFeed!: SocketControl;
   orderFeed!: SocketControl;
@@ -193,6 +202,7 @@ export class AngelSim extends MockSmartApi {
       session: { open: "09:15", close: "15:30" },
       mcxSession: null,
       mcxRmsAt: "",
+      postClose: null,
       preOpen: { from: "09:00", to: "09:08" },
       checkAuth: true,
       clientCode: "SIM001",
@@ -221,6 +231,9 @@ export class AngelSim extends MockSmartApi {
     this.closeMs = nse ? hm(nse.close) : 0;
     this.preOpenFrom = nse ? hm(this.opts.preOpen.from) : 0;
     this.preOpenTo = nse ? hm(this.opts.preOpen.to) : 0;
+    const pc = nse ? this.opts.postClose : null;
+    this.postCloseFrom = pc ? hm(pc.from) : 0;
+    this.postCloseTo = pc ? hm(pc.to) : 0;
     const mcx = this.opts.mcxSession;
     this.mcxOpenMs = mcx ? hm(mcx.open) : 0;
     this.mcxCloseMs = mcx ? hm(mcx.close) : 0;
@@ -850,7 +863,7 @@ export class AngelSim extends MockSmartApi {
   }
 
   private inPreOpen(t: number): boolean {
-    return t >= this.preOpenFrom && t < this.preOpenTo;
+    return (t >= this.preOpenFrom && t < this.preOpenTo) || (t >= this.postCloseFrom && t < this.postCloseTo);
   }
 
   /** May a token of `exchangeType` tick at `t`? MCX in its session; the rest in NSE's session or pre-open. */

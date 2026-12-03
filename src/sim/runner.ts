@@ -42,6 +42,8 @@ export interface SimDay {
   mcxSession?: { open: string; close: string } | null;
   /** MCX M7 Part B — Angel's MCX cut-off (its RMS square-off of MCX intraday), IST "HH:MM". */
   mcxRmsAt?: string;
+  /** MCX M7 Part B — angel-sim's NSE/NFO post-close tick window (a day that runs past 15:30). */
+  postClose?: { from: string; to: string };
   /** MCX M7 Part B — the stored MCX settings (mcxEnabled, mcxMarginBudget, …), seeded where the build stores them. */
   mcxSettings?: Record<string, unknown>;
   /** MCX M7 Part B — the day's own core env (e.g. MCX_HOLIDAYS for a configured MCX holiday); --poller etc. still apply. */
@@ -209,6 +211,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     ...(day.nseSession !== undefined ? { nseSession: day.nseSession } : {}),
     ...(day.mcxSession ? { mcxSession: day.mcxSession } : {}),
     ...(day.mcxRmsAt ? { mcxRmsAt: day.mcxRmsAt } : {}),
+    ...(day.postClose ? { postClose: day.postClose } : {}),
     ...(day.mcxSettings ? { mcxSettings: day.mcxSettings } : {}),
     ...(o.fill ? { fill: o.fill } : {}),
     orderUpdateShape: o.orderUpdateShape,

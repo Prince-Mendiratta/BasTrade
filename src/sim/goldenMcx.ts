@@ -138,8 +138,14 @@ const MCX_ON = { mcxEnabled: true, mcxMarginBudget: 2_000_000 };
 const WINTER = { open: "09:00", close: "23:55" } as const;
 const SUMMER = { open: "09:00", close: "23:30" } as const;
 
+/**
+ * NSE / NFO keep ticking 15:30–15:45 (no matching) on a day that runs past the NSE close: the core's feed
+ * watchdog counts the whole 15:30 minute as market hours, and NFO trades to 15:45 from 7 Dec 2026.
+ */
+const POST_CLOSE = { from: "15:30", to: "15:45" } as const;
+
 function mcxDay(d: Omit<SimDay, "settings" | "capital" | "futMarginBudget" | "futuresSettings" | "mcxSettings">): SimDay {
-  return { settings: SETTINGS, capital: 5_000_000, futMarginBudget: 2_000_000, futuresSettings: FUTURES, mcxSettings: MCX_ON, ...d };
+  return { settings: SETTINGS, capital: 5_000_000, futMarginBudget: 2_000_000, futuresSettings: FUTURES, mcxSettings: MCX_ON, postClose: POST_CLOSE, ...d };
 }
 
 // ── mcx-winter (Mon 7 Dec 2026) ───────────────────────────────────────────────────────────
