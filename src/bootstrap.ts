@@ -702,8 +702,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
 
   // MCX M7a — the daily MCX checks (review dates, the devolvement expected set, MCX_* config issues),
   // on every supervisor tick, throttled inside; silent while MCX is disabled (config issues: P2).
-  // MCX M3b: pass `master` (the parsed MCX master) once the refresh loads it.
-  const mcxChecks = new McxDailyChecks({ db, now });
+  // MCX M3b — `master`: the MCX index of the resolver in use (the boot load or the last refresh;
+  // null while MCX is not a traded exchange). Check (b) reads the devolvement derivation the scrip
+  // loads feed (refreshMcxDevolvement → setMcxDevolvementFromMaster).
+  const mcxChecks = new McxDailyChecks({ db, now, master: () => cfg.resolver.mcxMaster?.() ?? null });
 
   // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
   // rows live in our own paper_orders table and never need broker-side reconcile.
