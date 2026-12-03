@@ -155,6 +155,8 @@ export class SimWorld {
   readonly clock: SimClock;
   /** The skip-idle coordinator (clock "skip"), else null. */
   readonly skip: SkipCoordinator | null = null;
+  /** The focus / warp schedule (pure mapping): the speed the OLD mode ran at, at a sim time. */
+  readonly cadence: SimClock;
   readonly paths: ScriptedPaths;
   readonly sim: AngelSim;
   readonly secret = `sim-${randomBytes(12).toString("hex")}`;
@@ -174,10 +176,15 @@ export class SimWorld {
     );
     liveWorlds.add(this);
     this.dbPath = join(this.dir, "bastrade.db");
-    const spec = buildDaySchedule({ date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) });
+    const sched = { date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) };
+    const spec = buildDaySchedule(sched);
+    this.cadence = new SimClock(spec);
     if (opts.clock === "skip") {
+      // ONE flow speed (the focus speed): idle stretches are jumped, so the warp speed would only
+      // ever apply while something is in flight — where a slower clock is safer under load. The
+      // focus / warp schedule still sets the price loop's cadence and the poll pauses (this.cadence).
       const shm = new SkipShm(join(this.dir, "simclock.shm"), true);
-      this.clock = new SimClock(spec, undefined, { offset: () => shm.offset() });
+      this.clock = new SimClock(buildDaySchedule({ ...sched, warpSpeed: opts.speed }), undefined, shm.source());
       this.skip = new SkipCoordinator(shm, this.clock);
       this.skip.hold("boot");
     } else this.clock = new SimClock(spec);
@@ -241,7 +248,7 @@ export class SimWorld {
       date: opts.date,
       fill: { seed: opts.seed, ...(opts.fill ?? {}) },
       orderUpdateShape: opts.orderUpdateShape ?? "nested",
-      ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws } : {}),
+      ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws, cadenceSpeedAt: (t: number) => this.cadence.speedAt(t) } : {}),
     });
   }
 
@@ -256,7 +263,7 @@ export class SimWorld {
    */
   pollPause(wallMs = 50): Promise<void> {
     if (!this.skip) return new Promise((r) => setTimeout(r, wallMs));
-    return this.clock.sleep(wallMs * this.clock.speedAt(this.clock.now()));
+    return this.clock.sleep(wallMs * this.cadence.speedAt(this.clock.now()));
   }
 
   /** Sim epoch ms of IST "HH:MM[:SS]" on the sim date. */

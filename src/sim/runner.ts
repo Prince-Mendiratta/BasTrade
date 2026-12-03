@@ -164,6 +164,8 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const all = day.scenarios();
   const scenarios = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
   const focus = [["09:14", "09:16"] as [string, string], ...scenarios.flatMap((s) => s.focus)];
+  /** The fastest speed sim time FLOWS at (skip clock: idle time is jumped, so only the focus speed). */
+  const flowSpeed = o.clock === "skip" ? o.speed : Math.max(o.speed, o.warpSpeed);
   const w = new SimWorld({
     date: day.date,
     start: "08:40",
@@ -196,17 +198,18 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     priceSource: "scripted golden paths",
     settings: day.settings,
     ...(day.futuresSettings ? { futuresSettings: day.futuresSettings, futMarginBudget: day.futMarginBudget ?? null } : {}),
-    // The sim-scaled REST timeouts in WALL ms at the fastest speed (N1: a sim timeout is STRICTER in wall time).
-    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed), read: REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) },
-    timerResolutionSimMs: { focus: o.speed, warp: o.warpSpeed },
+    // The sim-scaled REST timeouts in WALL ms at the fastest speed time FLOWS at (N1: a sim timeout is
+    // STRICTER in wall time). Skip clock: one flow speed (the focus speed); the warp stretches are jumped.
+    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / flowSpeed, read: REST_READ_TIMEOUT_MS / flowSpeed },
+    timerResolutionSimMs: o.clock === "skip" ? { flow: o.speed } : { focus: o.speed, warp: o.warpSpeed },
     capitalConfirmed: day.capital,
     coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
     scenarios: scenarios.map((s) => s.id),
   };
   let invariants: string[] = [];
   const warnings: string[] = [];
-  if (REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) < MIN_WALL_TIMEOUT_MS) {
-    warnings.push(`at ${Math.max(o.speed, o.warpSpeed)}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed)).toFixed(1)} ms of wall time: a busy machine can make it fire`);
+  if (REST_READ_TIMEOUT_MS / flowSpeed < MIN_WALL_TIMEOUT_MS) {
+    warnings.push(`at ${flowSpeed}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / flowSpeed).toFixed(1)} ms of wall time: a busy machine can make it fire`);
   }
   let p1s: Record<string, number> = {};
   let p1Rows: P1Row[] = [];
@@ -366,7 +369,10 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   L.push(
     `config: date ${String(r.config.date)} · clock ${String(r.config.clockMode ?? "warp")} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`,
   );
-  if (r.config.skip) L.push(`skip-idle clock: ${JSON.stringify(r.config.skip)} (jumps only to the next pending timer of either process, when nothing is in flight)`);
+  if (r.config.skip)
+    L.push(
+      `skip-idle clock: ${JSON.stringify(r.config.skip)} (jumps only to the next pending timer of either process, when nothing is in flight; flows at ${String(r.config.speed)}× otherwise; a stall freezes the time)`,
+    );
   L.push(`fill model: ${JSON.stringify(r.config.fillModel)} · exchange latency ${String(r.config.exchangeLatencyMs)} ms (sim)`);
   L.push(`settings (seeded): ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
   L.push(`settings (in force, from the DB): ${JSON.stringify(r.config.effectiveSettings ?? null)}`);

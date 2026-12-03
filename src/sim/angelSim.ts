@@ -68,6 +68,11 @@ export interface AngelSimOptions {
   tickOnSimClock?: boolean;
   /** Skip-idle clock: count every socket message sent to / received from the core. */
   wsCounters?: { sentToCore: () => void; receivedFromCore: () => void };
+  /**
+   * Skip-idle clock: the speed that sets the price loop's cadence (tickWallMs × it), i.e. the OLD
+   * mode's focus / warp schedule — the skip clock itself flows at one speed. Default: the clock's.
+   */
+  cadenceSpeedAt?: (sim: number) => number;
 }
 
 const NO_WS_COUNTERS = { sentToCore: (): void => {}, receivedFromCore: (): void => {} };
@@ -160,6 +165,7 @@ export class AngelSim extends MockSmartApi {
       fill: {},
       tickOnSimClock: false,
       wsCounters: NO_WS_COUNTERS,
+      cadenceSpeedAt: (sim: number) => opts.clock.speedAt(sim),
       ...opts,
     };
     this.engine = new MatchingEngine(this.opts.fill);
@@ -190,11 +196,12 @@ export class AngelSim extends MockSmartApi {
     this.orderFeed = this.control("ou");
     if (this.opts.tickOnSimClock) {
       const clock = this.opts.clock;
+      const period = (): number => Math.max(1, this.opts.tickWallMs * this.opts.cadenceSpeedAt(clock.now()));
       const step = (): void => {
-        this.simLoop = clock.setTimeout(step, Math.max(1, this.opts.tickWallMs * clock.speedAt(clock.now())));
+        this.simLoop = clock.setTimeout(step, period());
         this.pass();
       };
-      this.simLoop = clock.setTimeout(step, Math.max(1, this.opts.tickWallMs * clock.speedAt(clock.now())));
+      this.simLoop = clock.setTimeout(step, period());
     } else this.loop = setInterval(() => this.pass(), this.opts.tickWallMs);
     this.urls = { rest, ws: wsUrl, orderUpdates: ouUrl, scripMaster: `${rest}${SCRIP_MASTER_PATH}` };
     this.log("sim_started", undefined, { ...this.urls, fill: this.engine.model, source: this.opts.source.label });

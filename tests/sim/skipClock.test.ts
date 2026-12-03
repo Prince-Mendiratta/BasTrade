@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SimClock, type RealTime } from "../../src/sim/clock.ts";
-import { LOSS_WALL_MS, SLOT, SkipCoordinator, SkipShm } from "../../src/sim/skipClock.ts";
+import { BEAT_STALE_MS, LEASE_AHEAD_WALL_MS, LOSS_WALL_MS, SLOT, SkipCoordinator, SkipShm } from "../../src/sim/skipClock.ts";
 
 const T0 = Date.parse("2026-11-30T09:00:00+05:30");
 
@@ -64,6 +64,24 @@ describe("SimClock offset (skip source)", () => {
     expect(c.nextDue()).toBe(Infinity);
   });
 
+  it("the lease clamps the time: a clock never reports past it (a stalled process freezes the day)", () => {
+    const real = fakeReal();
+    let lease = T0 + 5_000;
+    const c = new SimClock({ wallEpochMs: real.t, segments: [{ at: T0, speed: 10 }] }, real, { offset: () => 0, lease: () => lease });
+    real.advance(100); // 1 sim s
+    expect(c.now()).toBe(T0 + 1_000);
+    real.advance(10_000); // 100 sim s of wall-mapped time…
+    expect(c.now()).toBe(T0 + 5_000); // …but frozen at the lease
+    const fired: number[] = [];
+    c.setTimeout(() => fired.push(c.now()), 1_000); // due T0 + 6 s, past the lease: never early
+    real.advance(5_000);
+    expect(fired).toEqual([]);
+    lease = Infinity;
+    real.advance(1);
+    expect(fired).toHaveLength(1);
+    expect(fired[0]!).toBeGreaterThanOrEqual(T0 + 6_000);
+  });
+
   it("without a skip source nothing changes (offset 0, the old mode)", () => {
     const real = fakeReal();
     const c = new SimClock({ wallEpochMs: real.t, segments: [{ at: T0, speed: 10 }] }, real);
@@ -101,7 +119,7 @@ describe("SkipCoordinator (the driver's half)", () => {
   const setup = () => {
     dir = mkdtempSync(join(tmpdir(), "bastrade-skip-"));
     const shm = new SkipShm(join(dir, "simclock.shm"), true);
-    const clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: T0, speed: 10 }] }, undefined, { offset: () => shm.offset() });
+    const clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: T0, speed: 10 }] }, undefined, shm.source());
     coord = new SkipCoordinator(shm, clock);
     return { shm, clock, coord };
   };
@@ -167,5 +185,45 @@ describe("SkipCoordinator (the driver's half)", () => {
     expect(coord.stats().jumps).toBe(1); // to the core's timer (earlier than the driver's), then it waits for the core
     expect(clock.now()).toBeGreaterThanOrEqual(f[SLOT.CORE_NEXT_DUE]!);
     expect(clock.now()).toBeLessThan(f[SLOT.CORE_NEXT_DUE]! + 5_000);
+  });
+
+  it("a stalled CORE (stale heartbeat) freezes the time; a fresh beat resumes it from there, with no catch-up", async () => {
+    const { clock, coord, shm } = setup();
+    const f = shm.f;
+    coord.start();
+    coord.coreStarting();
+    f[SLOT.CORE_PID] = process.pid;
+    f[SLOT.CORE_BUSY] = 1; // busy: no jumps, time only flows (at 10×)
+    f[SLOT.CORE_BEAT] = clock.wallNow();
+    coord.coreReady();
+    await Bun.sleep(20);
+    f[SLOT.CORE_BEAT] = clock.wallNow() - BEAT_STALE_MS - 50; // the core stops beating
+    await Bun.sleep(10);
+    const frozenAt = clock.now();
+    await Bun.sleep(150); // 1.5 sim s if the time still flowed
+    expect(clock.now() - frozenAt).toBeLessThanOrEqual(LEASE_AHEAD_WALL_MS * 10 + 1);
+    const beatAgain = setInterval(() => (f[SLOT.CORE_BEAT] = clock.wallNow()), 2);
+    try {
+      await Bun.sleep(50);
+      const resumed = clock.now() - frozenAt;
+      expect(resumed).toBeLessThan(150 * 10); // the stall was NOT caught up
+      expect(resumed).toBeGreaterThan(0); // and the time flows again
+      expect(coord.stats().freezes).toBeGreaterThanOrEqual(1);
+    } finally {
+      clearInterval(beatAgain);
+    }
+  });
+
+  it("a stalled DRIVER (its event loop blocked) cannot let time race ahead either", () => {
+    const { clock, coord } = setup();
+    coord.hold("flow only"); // no jumps: just the flowing time and the lease
+    coord.start();
+    const before = clock.now();
+    const end = performance.now() + 120;
+    while (performance.now() < end) {
+      /* block this process's event loop: no lease tick can run */
+    }
+    // 120 ms at 10× would be 1.2 sim s; the lease capped it at ~LEASE_AHEAD_WALL_MS of wall time
+    expect(clock.now() - before).toBeLessThanOrEqual(LEASE_AHEAD_WALL_MS * 10 + 1);
   });
 });

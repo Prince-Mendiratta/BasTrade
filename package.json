@@ -16,6 +16,7 @@
     "test:core": "bun scripts/test-core.ts",
     "test:web": "bun scripts/test-web.ts",
     "test:sims": "bun scripts/test-sims.ts",
+    "test:sims:stress": "bun scripts/test-sims.ts --stress",
     "test:release": "bun scripts/test-release.ts",
     "test:timings": "bun scripts/test-timings.ts"
   },

@@ -16,9 +16,11 @@
 // is placed exactly by inverting the mapping.
 //
 // SKIP-IDLE MODE (src/sim/skipClock.ts, `sim-run --clock skip`): an optional shared OFFSET is added
-// to the wall clock before the mapping (sim = simAt(wall + offset)). The driver JUMPS it forward,
-// only when both processes are idle and only up to the earliest pending timer, then every pending
-// timer is re-armed (rearmAll). Without a skip source the offset is 0 and nothing above changes.
+// to the wall clock before the mapping, and the result is clamped to a shared LEASE
+// (sim = min(simAt(wall + offset), lease)). The driver JUMPS the offset forward, only when both
+// processes are idle and only up to the earliest pending timer, then every pending timer is re-armed
+// (rearmAll). The lease freezes the time while a process stalls. Without a skip source there is no
+// offset and no lease, and nothing above changes.
 //
 // installSimClock() makes the CURRENT PROCESS live in sim time — Date, performance.now/timeOrigin,
 // setTimeout/setInterval (+ clear*), Bun.sleep and AbortSignal.timeout — so the production core runs
@@ -48,10 +50,12 @@ export interface RealTime {
   clearImmediate?: (h: unknown) => void;
 }
 
-/** Skip-idle mode: where the shared virtual-wall offset comes from (src/sim/skipClock.ts). */
+/** Skip-idle mode: where the shared virtual-wall offset and lease come from (src/sim/skipClock.ts). */
 export interface SkipSource {
-  /** Wall ms added before the mapping; never decreases. */
+  /** Wall ms added before the mapping (jumps forward; re-based after a stall). */
   offset: () => number;
+  /** The highest sim time this clock may report (time freezes there while a process stalls). */
+  lease?: () => number;
 }
 
 const MAX_TIMER_MS = 2_147_483_647;
@@ -245,7 +249,9 @@ export class SimClock {
 
   /** Current sim epoch ms (fractional). */
   now(): number {
-    return this.simAt(this.real.now() + this.offset());
+    const t = this.simAt(this.real.now() + this.offset());
+    const lease = this.skip?.lease?.();
+    return lease !== undefined && lease < t ? lease : t;
   }
 
   /** Current sim time as a Date (constructed from the REAL Date, safe inside a patched process). */

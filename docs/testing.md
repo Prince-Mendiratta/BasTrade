@@ -17,7 +17,8 @@ no test can reach production, Angel One, or the VM's live services on :8080 / :3
 | `bun run test:core` | The **whole** core suite **once**: typecheck ‖ every test file in parallel, then the serial latency lane. | 15–20 s (up to ~27 s when the VM is busy) | Before every commit you hand over. Before every merge into `feat/v2`. |
 | `bun run test:web` | Web typecheck + Vitest. Add `-- --e2e` for both Playwright suites. | ~15 s (+ Playwright) | Any change under `web/`. Playwright uses fixed ports 47613–47616 (`E2E_*_PORT` to override), so run only one Playwright suite at a time on this VM. |
 | `bun run test:sims` | Both golden days (equity + futures) **concurrently**, on the skip-idle sim clock. | ~1 min (was 7 + 9 min) | When the table says so (order flow, timing, session/feeds, square-off, the sim, the scrip master). |
-| `bun run test:release` | `test:core` **×2** (the flake check) → `test:web --e2e` → `test:sims`, one after another. | ~3 min + Playwright | Before every production deploy. Nightly. |
+| `bun run test:sims:stress` | Both golden days **under load**: the core suite runs in parallel, back to back, until the days end. `-- --pairs 3` runs 3 pairs (6 sims) at once. Zero unexplained P1s required. | ~2 min | After a change to the sim clock or to anything timing-related; part of `test:release`. |
+| `bun run test:release` | `test:core` **×2** (the flake check) → `test:web --e2e` → `test:sims:stress`, one after another. | ~4 min + Playwright | Before every production deploy. Nightly. |
 | `bun run test:timings` | The core suite with a per-file and per-test timing report. `-- --write` refreshes `tests/timings.json`. | ~25 s | When the suite feels slow, or after adding slow tests. |
 | `bun test` | Plain Bun: the whole core suite, serially, in one process (tmpfs and the guard still apply). | ~70 s (was ~130 s) | Still works (the deploy pre-flight may use it). Prefer `test:core`. |
 
@@ -155,10 +156,19 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
   - every socket message has been received;
   - both event loops have settled.
 
-  While anything is in flight, time flows at the spec speed (10× focus / 100× warp), exactly as
-  before, so the sim-scaled REST timeouts keep their wall-time margin. Details are in
-  `src/sim/skipClock.ts`.
+  While anything is in flight, time FLOWS. In skip mode it flows at ONE speed, the focus speed
+  (10×), all day. The idle stretches are jumped anyway, so the warp speed only ever applied while
+  something was in flight. That is exactly where 100× hurt: a 5 s REST read was 50 ms of wall
+  time. The warp speed still paces angel-sim's price loop and the poll pauses, as before.
+- **Stalls freeze time (the lease).** Every clock is clamped to a lease that the driver extends only
+  ~20 ms of wall time ahead, and only while the core's heartbeat is fresh. If either process stalls
+  (a loaded VM, GC), the time freezes instead of racing ahead, and it resumes from where it froze.
+  This is the fix for the "golden day flakes under load" P1s (`ltp_no_ticks`, `ltp_symbol_stale`,
+  `positions_unreadable` at random times): in the old mode, a 150 ms stall at 100× was 15 s of sim
+  time with no ticks. The report's `skip-idle clock` line counts the freezes. The P1 rules are
+  unchanged. Details are in `src/sim/skipClock.ts`.
 - **`--clock warp`: the old mode.** Fast-forward only: 10× in the focus windows, 100× between them.
+  It has no lease, so it still flakes under load. A futures run failed that way on a busy VM.
 - **`--days equity,futures`** runs both days concurrently, each in its own process tree with its own
   ports and temp dir. `test:sims` is exactly that.
 - **The in-suite sim e2e** (`tests/sim/simRun.e2e.test.ts`, part of `test:core`) runs a short day on

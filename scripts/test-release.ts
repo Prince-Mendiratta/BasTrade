@@ -3,13 +3,14 @@
 //
 //   1. test:core ×2  — the core suite twice in a row (the flake check) + the typecheck;
 //   2. test:web --e2e — web typecheck + Vitest + both Playwright suites;
-//   3. test:sims     — both golden days, concurrently, on the skip-idle clock.
+//   3. test:sims:stress — both golden days, concurrently, on the skip-idle clock, UNDER LOAD (the core
+//      suite running in parallel meanwhile): zero unexplained P1s required.
 //
 //   bun scripts/test-release.ts              # all three, in order, stopping at nothing (a full report)
 //   bun scripts/test-release.ts --no-web     # skip the web lane (no Node toolchain on this host)
 //
-// The phases run one after another, never together: the golden days and the latency lane measure
-// wall-clock behaviour, so they must not share the CPU with 8 test workers. Exit 0 only if all passed.
+// The phases run one after another: the latency lane must not share the CPU with anything. The
+// golden days DO run under load, on purpose (the --stress form adds it). Exit 0 only if all passed.
 
 import { join } from "node:path";
 import { REPO_ROOT, run, secs } from "./test-lib.ts";
@@ -21,7 +22,7 @@ const s = (f: string): string => join(REPO_ROOT, "scripts", f);
 const phases: { name: string; cmd: string[] }[] = [
   { name: "test:core ×2", cmd: [bun, s("test-core.ts"), "--repeat", "2"] },
   ...(web ? [{ name: "test:web --e2e", cmd: [bun, s("test-web.ts"), "--e2e"] }] : []),
-  { name: "test:sims", cmd: [bun, s("test-sims.ts")] },
+  { name: "test:sims:stress", cmd: [bun, s("test-sims.ts"), "--stress"] },
 ];
 const results: { name: string; code: number; wallMs: number }[] = [];
 const t0 = performance.now();

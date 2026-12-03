@@ -2,7 +2,7 @@
 // the golden days): the same deterministic wall → sim mapping as src/sim/clock.ts, plus a shared
 // "virtual wall" OFFSET that JUMPS forward whenever both processes are provably idle.
 //
-//   sim time = spec.simAt(real wall + offset)          offset ≥ 0, only ever grows
+//   sim time = min(spec.simAt(real wall + offset), lease)      sim time only ever moves forward
 //
 // WHO: the driver (sim-run: angel-sim + tv-emulate + the scenarios) and the REAL core (a child process
 // on the clock preload) share one small memory-mapped file (<run dir>/simclock.shm). The driver's
@@ -21,8 +21,18 @@
 //   • the sockets: every WebSocket message angel-sim sent has been received by the core and vice
 //     versa (counted at both ends). A message the fault proxy dropped is forgiven after LOSS_WALL_MS
 //     of wall time (time flows at the spec speed meanwhile, exactly as in the old mode).
-// While anything is in flight the offset is frozen, so time flows at the spec speed (10× focus /
-// 100× warp) and every sim-scaled REST timeout keeps its old wall-time margin.
+// While anything is in flight the offset is frozen, so time flows at the spec speed. The world builds
+// the skip clock's spec at ONE speed (the focus speed, 10× by default) all day: idle stretches are
+// jumped anyway, so the warp speed would only ever apply while something is in flight, where a
+// slower clock gives every sim-scaled timeout more wall time (a 5 s REST read = 500 ms, not 50 ms).
+//
+// STALLS FREEZE TIME (the LEASE). A process the OS does not schedule for a while (a loaded VM, GC)
+// must not see sim time race ahead without it: a 150 ms stall at 100× was 15 s of sim time — no
+// ticks → ltp_no_ticks, or a REST read past its 5 s timeout. So every clock is clamped to a LEASE
+// (sim = min(mapping, lease)) that only the driver extends, ~LEASE_AHEAD_WALL_MS of wall time ahead,
+// on a 2 ms tick, and ONLY while the core's heartbeat (every 5 ms) is fresh. If the driver stalls,
+// its tick stops; if the core stalls, its heartbeat goes stale: either way time freezes within
+// ~LEASE_AHEAD_WALL_MS, and resumes FROM where it froze (the offset is re-based, no catch-up jump).
 //
 // HOW THE PROCESSES TALK: the shared file (state) and SIGUSR2 (wake-ups: the core → the driver
 // "I am idle", the driver → the core "the offset jumped: re-arm your timers"). A jump re-arms every
@@ -61,12 +71,24 @@ export const SLOT = {
   DRIVER_PID: 11,
   /** Sim ms skipped by jumps (driver). */
   SKIPPED_MS: 12,
+  /** The highest sim time any clock may report (driver); Infinity = no lease yet. */
+  LEASE: 13,
+  /** The core's heartbeat: real wall epoch ms of its last sign of life, 0 before it starts (core). */
+  CORE_BEAT: 14,
 } as const;
 export const SLOTS = 16;
 const BYTES = SLOTS * 8;
 
 /** A dropped WebSocket message is forgiven after this much wall time. */
 export const LOSS_WALL_MS = 50;
+/** The core's heartbeat period (wall ms). */
+export const BEAT_MS = 5;
+/** A core heartbeat older than this (wall ms) means the core is stalled: the lease stops growing. */
+export const BEAT_STALE_MS = 25;
+/** The driver re-grants the lease this often (wall ms)… */
+export const LEASE_TICK_MS = 2;
+/** …this far ahead (wall ms at the speed in force). */
+export const LEASE_AHEAD_WALL_MS = 20;
 /** Jump to just past the due time, so float rounding can never leave the due timer "early". */
 const EPS_SIM_MS = 0.001;
 
@@ -84,10 +106,18 @@ export class SkipShm {
     if (create) {
       this.f[SLOT.CORE_NEXT_DUE] = Infinity;
       this.f[SLOT.DRIVER_PID] = process.pid;
+      this.f[SLOT.LEASE] = Infinity;
     }
   }
   offset(): number {
     return this.f[SLOT.OFFSET]!;
+  }
+  lease(): number {
+    return this.f[SLOT.LEASE]!;
+  }
+  /** The SimClock skip source: the shared offset and lease. */
+  source(): { offset: () => number; lease: () => number } {
+    return { offset: () => this.offset(), lease: () => this.lease() };
   }
 }
 
@@ -111,7 +141,7 @@ type AnyFn = (...a: never[]) => unknown;
  * after installSimClock). Wraps fetch, Response/Request body reads, Bun.serve's handler, the `ws`
  * client (handshakes, sends, received messages), Bun.spawn, Bun.write and node:fs/promises.
  */
-export function installSkipAgent(clock: SimClock, shm: SkipShm): void {
+export function installSkipAgent(clock: SimClock, shm: SkipShm, real: { setInterval: typeof setInterval }): void {
   const f = shm.f;
   const realSetImmediate = globalThis.setImmediate;
   let seq = f[SLOT.CORE_SEQ]!; // a restarted core continues the counters
@@ -120,10 +150,14 @@ export function installSkipAgent(clock: SimClock, shm: SkipShm): void {
   let idleSaid = false;
   f[SLOT.CORE_BUSY] = 0;
 
+  const beat = (): void => {
+    f[SLOT.CORE_BEAT] = clock.wallNow();
+  };
   const activity = (): void => {
     seq += 1;
     f[SLOT.CORE_SEQ] = seq;
     idleSaid = false;
+    beat();
     queueCheck();
   };
   const begin = (): void => {
@@ -287,6 +321,9 @@ export function installSkipAgent(clock: SimClock, shm: SkipShm): void {
     clock.rearmAll();
     queueCheck();
   });
+  // the heartbeat (a REAL interval: the sim clock's would freeze with the time it guards)
+  const hb = real.setInterval(beat, BEAT_MS);
+  (hb as { unref?: () => void }).unref?.();
   f[SLOT.CORE_PID] = process.pid;
   activity();
 }
@@ -311,6 +348,9 @@ export interface SkipStats {
   jumps: number;
   skippedSimMs: number;
   forgivenFrames: number;
+  /** Stalls during which the lease froze the time, and the sim time they would have lost. */
+  freezes: number;
+  frozenSimMs: number;
 }
 
 /**
@@ -330,6 +370,8 @@ export class SkipCoordinator {
   private recheck: ReturnType<typeof setTimeout> | null = null;
   private poll: ReturnType<typeof setInterval> | null = null;
   private forgiven = 0;
+  private freezes = 0;
+  private frozenSimMs = 0;
 
   constructor(
     readonly shm: SkipShm,
@@ -346,8 +388,12 @@ export class SkipCoordinator {
     this.clock.onFire = () => this.activity();
     ensureDriverSignal();
     activeCoordinators.add(this);
-    // A safety net only: every state change already queues an evaluation.
-    this.poll = setInterval(() => this.queue(), 5);
+    this.grantLease();
+    // The lease tick; also a safety net for evaluations (every state change already queues one).
+    this.poll = setInterval(() => {
+      this.grantLease();
+      this.queue();
+    }, LEASE_TICK_MS);
     (this.poll as { unref?: () => void }).unref?.();
   }
 
@@ -361,7 +407,35 @@ export class SkipCoordinator {
   }
 
   stats(): SkipStats {
-    return { jumps: this.f[SLOT.JUMPS]!, skippedSimMs: Math.round(this.f[SLOT.SKIPPED_MS]!), forgivenFrames: this.forgiven };
+    return {
+      jumps: this.f[SLOT.JUMPS]!,
+      skippedSimMs: Math.round(this.f[SLOT.SKIPPED_MS]!),
+      forgivenFrames: this.forgiven,
+      freezes: this.freezes,
+      frozenSimMs: Math.round(this.frozenSimMs),
+    };
+  }
+
+  /**
+   * Extend the lease — unless the core is stalled (stale heartbeat). If the time was frozen at the
+   * lease (this driver or the core stalled), first re-base the offset so the mapping resumes FROM
+   * the lease: a stall never turns into a burst of sim time.
+   */
+  grantLease(): void {
+    if (this.stopped) return;
+    const f = this.f;
+    const real = this.clock.wallNow();
+    const beat = f[SLOT.CORE_BEAT]!;
+    if (!this.coreDown && beat > 0 && real - beat > BEAT_STALE_MS) return; // the core is stalled: freeze
+    const lease = f[SLOT.LEASE]!;
+    const mapped = this.clock.simAt(real + f[SLOT.OFFSET]!);
+    if (mapped > lease) {
+      this.freezes += 1;
+      this.frozenSimMs += mapped - lease;
+      f[SLOT.OFFSET] = this.clock.specWallAt(lease) - real; // the mapping now resumes at the lease
+    }
+    const now = this.clock.simAt(real + f[SLOT.OFFSET]!);
+    f[SLOT.LEASE] = now + LEASE_AHEAD_WALL_MS * this.clock.speedAt(now);
   }
 
   /** No jumps while any hold is set (boot, a core start / stop). */
@@ -395,6 +469,7 @@ export class SkipCoordinator {
     const f = this.f;
     this.coreDown = true;
     f[SLOT.CORE_PID] = 0;
+    f[SLOT.CORE_BEAT] = 0; // a starting core is not "stalled" until its agent has beaten once
     f[SLOT.CORE_BUSY] = 0;
     f[SLOT.CORE_NEXT_DUE] = Infinity;
     this.base = { to: f[SLOT.WS_TO_CORE_SENT]! - f[SLOT.WS_TO_CORE_RECV]!, from: f[SLOT.WS_FROM_CORE_SENT]! - f[SLOT.WS_FROM_CORE_RECV]! };
@@ -518,9 +593,10 @@ export class SkipCoordinator {
 
   private jump(to: number, now: number): void {
     const f = this.f;
-    const offset = this.clock.specWallAt(to) - this.clock.wallNow();
-    if (!(offset > f[SLOT.OFFSET]!)) return;
-    f[SLOT.OFFSET] = offset;
+    if (!(to > now)) return;
+    // the lease first, then the offset: a reader in between still sees time move forward only
+    f[SLOT.LEASE] = to + LEASE_AHEAD_WALL_MS * this.clock.speedAt(to);
+    f[SLOT.OFFSET] = this.clock.specWallAt(to) - this.clock.wallNow();
     f[SLOT.JUMPS] = f[SLOT.JUMPS]! + 1;
     f[SLOT.SKIPPED_MS] = f[SLOT.SKIPPED_MS]! + (to - now);
     this.clock.rearmAll();

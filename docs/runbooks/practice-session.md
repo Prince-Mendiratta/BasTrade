@@ -87,7 +87,10 @@ trader-facing results always state their configuration). It also shows:
    flight in either process (requests, response bodies, socket handshakes and messages, child
    processes, file writes), and only up to the earliest pending timer of either process. So every
    timer still fires at its due sim time, in order: the rate-based checks see the same time line.
-   While anything is in flight, time flows at the spec speed, exactly as in warp mode.
+   While anything is in flight, time flows at ONE speed, `--speed` (10×) all day. The warp speed
+   only paces angel-sim's price loop. A stall of either process FREEZES the time: a shared lease
+   is extended only while both are responsive. So a loaded machine slows the day down, but it
+   does not make it fail with no-tick or REST-timeout P1s.
 2. **The guard** (`src/sim/guard.ts`). Sim time is switched on ONLY by the preload. The preload
    refuses to start (exit 78) unless:
    - all four Angel URLs (`ANGEL_REST_BASE_URL`, `ANGEL_WS_URL`, `ANGEL_ORDER_UPDATE_URL`,

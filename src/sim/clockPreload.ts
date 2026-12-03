@@ -18,9 +18,10 @@ import { SkipShm, installSkipAgent } from "./skipClock.ts";
 try {
   assertSimSafe(process.env);
   const shm = process.env.SIM_CLOCK_SKIP_SHM ? new SkipShm(process.env.SIM_CLOCK_SKIP_SHM, false) : null;
-  const clock = SimClock.fromEnv(process.env, undefined, shm ? { offset: () => shm.offset() } : undefined);
+  const clock = SimClock.fromEnv(process.env, undefined, shm ? shm.source() : undefined);
+  const realSetInterval = globalThis.setInterval; // before the install patches it (the agent's heartbeat)
   installSimClock(clock);
-  if (shm) installSkipAgent(clock, shm);
+  if (shm) installSkipAgent(clock, shm, { setInterval: realSetInterval });
   process.stderr.write(`[sim-clock] installed: ${clock.date().toISOString()} at ${clock.speedAt(clock.now())}x${shm ? " (skip-idle)" : ""}\n`);
 } catch (e) {
   process.stderr.write(`[sim-clock] ${e instanceof Error ? e.message : String(e)}\n`);
