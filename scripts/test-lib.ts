@@ -38,6 +38,16 @@ export const SPAWNED_ENTRIES: Readonly<Record<string, readonly string[]>> = {
   // R4: the real core with a preload that crashes it on cue
   "tests/e2e/crashHook.e2e.test.ts": ["src/index.ts"],
   "tests/integration/canary.dryRun.test.ts": ["scripts/live-canary.ts"],
+  // R5: the ops CLIs, each run as a child process against a temp --root
+  // R5: the deployer's fake releases (tests/helpers/fakeRelease.ts) and the migrate-on-a-copy step
+  // (the release's own src/store/db.ts); the process-manager tests spawn throwaway bun processes.
+  "tests/integration/ops.deploy.test.ts": ["src/store/db.ts", "tests/helpers/fakeRelease.ts"],
+  "tests/unit/ops.build.test.ts": ["tests/helpers/fakeRelease.ts"],
+  "tests/unit/ops.maintenance.test.ts": ["scripts/ops/lib/maintenance.ts"],
+  "tests/unit/ops.maintenance.contract.test.ts": ["scripts/ops/lib/maintenance.ts"],
+  "tests/unit/ops.templates.test.ts": ["deploy/systemd/bastrade.service"],
+  "tests/unit/ops.snapshotCli.test.ts": ["scripts/ops/snapshot-db.ts"],
+  "tests/integration/ops.cli.test.ts": ["backup.ts", "decrypt.ts", "deploy.ts", "disk-check.ts", "restore-drill.ts", "rollback.ts", "schedule.ts"].map((f) => `scripts/ops/${f}`),
   "tests/integration/inbox.capital.review.test.ts": ["tests/helpers/lockHolder.ts"],
   // M2: the MCX margin probe and the live canary's MCX dry run
   "tests/integration/mcxCli.test.ts": ["scripts/mcx-margin-probe.ts", "scripts/live-canary.ts"],
@@ -57,6 +67,9 @@ export const SPAWNS_SYSTEM_ONLY: readonly string[] = [
   "src/observability/clock.ts", // timedatectl / chronyc (the clock-health check)
   "scripts/ops/lib/crypto.ts", // age (backup encryption)
   "scripts/ops/lib/targets.ts", // the az CLI (off-site backup target)
+  "scripts/ops/lib/git.ts", // git / tar (the release source)
+  "tests/integration/ops.gitSource.test.ts", // git (a throwaway repo)
+  "tests/unit/ops.crypto.test.ts", // age-keygen
 ];
 
 /** Tests whose import closure holds a repo-code spawner they never call — and why. */
