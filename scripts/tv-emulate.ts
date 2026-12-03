@@ -17,6 +17,8 @@
 //   … --duplicate   --symbol … --action … --price …   same body twice → 2nd is SKIP duplicate
 //   … --bad-secret  --symbol … --action … --price …   wrong secret   → 401 unauthorized
 //   … --text-plain  --symbol … --action … --price …   script.pine's plain-text message → 400 invalid_json
+//   … --one --symbol 'CRUDEOIL1!' --exchange MCX …   MCX M5: filed under MCX:CRUDEOIL1! (the plan prints the key)
+//   … --one --exchange NFO …                          an exchange the core does not trade → 400 invalid_exchange (expected)
 //   … --csv <List-of-Trades.csv> --symbol KALYANKJIL [--speed 60|max] [--sides both|long|short]
 //
 //   Common: --url <webhook url> (default http://127.0.0.1:8799/webhook) · --bar-time <ISO>
@@ -49,6 +51,7 @@ import { isIP } from "node:net";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { join } from "node:path";
 import { parseTradeList, type SideFilter } from "../src/backtest/ingest.ts";
+import { configKeyOf, parseAlertExchange } from "../src/market/alertExchange.ts";
 import {
   LOCAL_PROD_PORTS,
   PROD_IP,
@@ -477,6 +480,9 @@ const expectSkip =
       : `expected 200 SKIP ${reason}, got ${status} ${JSON.stringify(json)}`;
 const expectInvalidJson: Expect = (status, json) =>
   status === 400 && json.error === "invalid_json" ? null : `expected 400 invalid_json, got ${status} ${JSON.stringify(json)}`;
+/** MCX M5 — an `--exchange` the core does not accept (src/market/alertExchange.ts) is refused before storing. */
+const expectInvalidExchange: Expect = (status, json) =>
+  status === 400 && json.error === "invalid_exchange" ? null : `expected 400 invalid_exchange, got ${status} ${JSON.stringify(json)}`;
 
 const JSON_CT = "application/json; charset=utf-8";
 /** --follow: how often / how many times to re-read a trace until the worker has decided. */
@@ -555,16 +561,20 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
     price,
     offsetMs,
   });
+  // MCX M5 — the row the core files the alert under (MCX:<ticker> for an MCX chart, else the ticker), and
+  // whether the core accepts the exchange at all (an unknown one is a 400 invalid_exchange by design).
+  const exParse = parseAlertExchange(opts.exchange ?? "NSE");
+  const keyNote = exParse.kind === "invalid" ? " (exchange not traded → 400 invalid_exchange)" : ` → config key ${configKeyOf(opts.symbol, exParse.kind === "ok" ? exParse.value : null)}`;
   switch (opts.mode) {
     case "one": {
       const t = barDate();
       steps.push({
-        label: `${opts.action} ${opts.symbol}`,
+        label: `${opts.action} ${opts.symbol}${keyNote}`,
         plan: plan(opts.action, t, opts.price),
         contentType: JSON_CT,
         body: () => render(opts.action, opts.price, t, secret),
         printable: () => render(opts.action, opts.price, t, "***"),
-        check: expect200,
+        check: exParse.kind === "invalid" ? expectInvalidExchange : expect200,
       });
       break;
     }
@@ -573,7 +583,7 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
       const body = memo(() => render(opts.action, opts.price, t, secret));
       const printable = memo(() => render(opts.action, opts.price, t, "***"));
       for (const [suffix, check] of [["first", expect200], ["duplicate", expectSkip("duplicate")]] as const) {
-        steps.push({ label: `${opts.action} ${opts.symbol} (${suffix})`, plan: plan(opts.action, t, opts.price), contentType: JSON_CT, body, printable, check });
+        steps.push({ label: `${opts.action} ${opts.symbol}${keyNote} (${suffix})`, plan: plan(opts.action, t, opts.price), contentType: JSON_CT, body, printable, check });
       }
       break;
     }
