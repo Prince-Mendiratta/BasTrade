@@ -4,9 +4,9 @@
 
 ## The exact setup this guide describes
 
-- **Code:** BasTrade as of 3 Dec 2026 (`feat/v2`, commit `9b0da2a`), installed on Saturday 5 Dec
-  and trading from Monday 7 Dec. If Saturday installs a later version, Prince will confirm that
-  nothing in this guide changed.
+- **Code:** the BasTrade version frozen on Friday 4 Dec, installed on Saturday 5 Dec and trading
+  from Monday 7 Dec. The exact commit is **to be confirmed Friday**. This guide was checked against
+  `feat/v2` at `b93726a`, plus the Setup-page alert-message fix on `feat/v2-trader-guide`.
 - **Kept exactly as they are:**
   - your symbols, share counts and lots;
   - each symbol's SL % and target %, and its Long / Short switches;
@@ -45,7 +45,8 @@
 
 **One condition.** On Friday 4 Dec, Prince tests whether Angel accepts these new order types. **If
 Angel refuses them, Monday trades with MARKET and SL-M orders, as today**, and section 2 does not
-apply yet. Prince will tell you the result by Saturday.
+apply yet. Prince will tell you the result by Saturday. The Home page shows which order types are in
+use (section 5).
 
 ---
 
@@ -99,26 +100,41 @@ Futures already worked this way, because Angel refuses algo MARKET orders on fut
 
 ### The numbers (your decision; see section 6)
 
-| Setting | Default | Allowed |
-|---|---|---|
-| Entry buffer (how far past the price a LIMIT entry goes) | 0.2% | 0.05% to 0.5% |
-| Exit buffer (the same, for square-off and exits) | 0.2% | 0.05% to 0.5% |
-| Stop-limit gap (how far past the trigger the stop may fill) | 0.5% | above 0%, below 2% |
-| Entry wait before cancelling | 30 s | 5 s to 600 s |
+They are on **Settings → Share order types**. Change a box, then press **Save order prices**. An empty
+box means the default.
+
+| On the Settings page | What it is | Default | Allowed |
+|---|---|---|---|
+| Entry price buffer | How far past the price a LIMIT entry goes | 0.2% | 0.05% to 0.5% |
+| Exit price buffer | The same, for exits and the day-end square-off | 0.2% | 0.05% to 0.5% |
+| Stop-loss limit gap | How far past the trigger the stop may fill | 0.5% | above 0%, below 2% |
+| Cancel an unfilled entry after | The entry wait | 30 s | 5 s to 600 s |
 
 0.5% is the most allowed because that is Angel's price-protection band for shares.
 
 ### The one switch back to MARKET orders
 
-- **What it does:** there is one setting with two values.
-  - "LIMIT / stop-limit" (`limit_sll`) is the new default.
-  - "MARKET / SL-M" (`market_slm`) is exactly how stock orders worked until Friday.
-- **Where it is:** **it is not on the dashboard yet.** Phone Prince, and he switches it in one step.
+There is one setting with two choices:
+- **LIMIT entry + stop-limit (default)**: the new order types.
+- **MARKET + stop-market (fallback)**: exactly how stock orders worked until Friday (MARKET entry and
+  exits, SL-M stop).
+
+**To switch:**
+1. Go to **Settings → Share order types**.
+2. Under *Order types in use*, click **MARKET + stop-market (fallback)**.
+3. The dashboard asks "Switch to MARKET + stop-market?". Press **Switch**.
+4. Check the result:
+   - that choice now shows **In use**;
+   - on **Home**, the *Readiness* card reads **"Order types: MARKET + stop-market (fallback)"** in red.
+
+Switching back works the same way, with **LIMIT entry + stop-limit (default)**.
+
 - **When it applies:** from the next order, with no restart.
 - **Trades already open** keep the order types they opened with. If one of them must change, close it
   by hand.
+- **Tell Prince** whenever you switch.
 
-Ask Prince to switch to MARKET orders if, on Monday:
+Switch to MARKET orders if, on Monday:
 
 - Angel **rejects a stop**. BasTrade then closes that trade at once, because it never holds a trade
   without a stop;
@@ -235,14 +251,19 @@ to BasTrade.
 1. Open the chart, then press **Alert** (or `Alt + A`).
 2. **Condition:** choose the condition from the table above.
 3. **Trigger:** choose **Once Per Bar Close**.
-4. **Message:** delete everything in the box and paste the message.
+4. **Message:** delete everything in the box and paste the message. Either copy it from this page,
+   or get it from the dashboard:
+   - go to **Setup → TradingView webhook**;
+   - under *Indicator*, pick **Anjana Reversal (s1)**;
+   - under *Signal*, pick the alert;
+   - press **Copy** next to *Alert message*.
+
+   Both give exactly the same text.
 5. In the pasted text, replace `PASTE-YOUR-WEBHOOK-SECRET-HERE` with the webhook secret Prince
    gives you. Keep the quote marks around it.
    - Never put the secret anywhere else: not in a chat, a screenshot or the alert's name.
 6. **Notifications:** tick **Webhook URL** and paste the address from the dashboard: **Setup → TradingView
    webhook → Webhook URL → Copy**.
-   - Do **not** use the "Copy alert message" button on that panel. It is an old template, without
-     the `exchange` line and with the wrong time field.
 7. Name the alert, for example `RELIANCE GO LONG`, then press **Create**.
 
 **Things to check:**
@@ -299,11 +320,17 @@ Telegram sends a warning at 09:10 if either step 1 or step 2 is not done.
 3. **Home page.**
    - **Mode:** the top line reads "PAPER mode global" (practice; no real orders) or "LIVE mode armed".
      Make sure it is the one you expect.
+   - **Order types**, in the *Readiness* card:
+     - "Order types: LIMIT + stop-limit" if Friday's Angel test passed;
+     - "Order types: MARKET + stop-market (fallback)", in red, if it failed.
+
+     It must match what Prince told you on Saturday.
    - **Kill switch:** ARMED, "Trading allowed".
    - **Readiness:**
      - Angel session: **Valid**;
      - Capital confirmed: **Yes**;
-     - Market window: **Open** (from 09:15).
+     - NSE market window: **Open** (from 09:15).
+   - **MCX (commodities):** **OFF**.
    - **System health:**
      - Angel session reads "Logged in today";
      - the *Live prices* table shows fresh prices for your symbols.
@@ -321,7 +348,8 @@ Telegram sends a warning at 09:10 if either step 1 or step 2 is not done.
 2. **The stop is an SL (stop-loss limit) order**, waiting as "trigger pending". It must not be
    rejected.
 3. **The target is placed** (for "Entry only" symbols. "Long / short / exit" symbols have no target).
-4. **If any of this goes wrong, call Prince** and ask to switch back to MARKET orders (section 2).
+4. **If any of this goes wrong, switch to MARKET orders** (section 2: Settings → Share order types),
+   then call Prince.
 
 ### What the Telegram messages mean
 
@@ -338,7 +366,7 @@ Each message ends with a code such as `#1234`. Quote it to Prince.
 
 **Prince**, for:
 - any URGENT or ACT BY HAND message you cannot fix from its "Do this" line;
-- switching back to MARKET orders;
+- after any switch to MARKET orders;
 - the webhook secret.
 
 If you cannot reach him and a trade has no working stop, close it yourself in the Angel app.
