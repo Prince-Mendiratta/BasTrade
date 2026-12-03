@@ -139,11 +139,14 @@ describe("HealthMonitor — capital not confirmed by 09:05", () => {
 });
 
 describe("HealthMonitor — DB write probe", () => {
-  it("a failing write goes DIRECT to the notifier (no audit row can be written), once per episode", () => {
+  it("a failing write goes DIRECT to the notifier (no audit row can be written), once per episode; probed once a minute", () => {
     const t = setup("2026-12-03T05:00:00.000Z");
     t.mon.tick();
     expect(t.direct).toHaveLength(0);
     t.db.query("DROP TABLE health_probe").run();
+    t.mon.tick(); // inside the probe's 60 s period: not probed yet
+    expect(t.direct).toHaveLength(0);
+    t.advance(60_000);
     t.mon.tick();
     t.mon.tick();
     expect(t.direct.map((e) => [e.level, e.kind])).toEqual([["P1", "db_unwritable"]]);

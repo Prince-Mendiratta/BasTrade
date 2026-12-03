@@ -23,7 +23,7 @@ describe("alertingConfigFromEnv", () => {
     expect(c.processingAlertMs).toBe(300_000);
     expect(c.feedFreshMs).toBe(60_000);
     expect(c.digestAt).toBe("15:45");
-    expect(c.capitalAlertAt).toBe("09:05");
+    expect(c.capitalAlertAt).toBe("09:10"); // with no_session: one morning moment, after the 09:05 ritual
   });
 
   it("token + chat id → Telegram on (default API base)", () => {

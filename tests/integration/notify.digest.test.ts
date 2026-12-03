@@ -67,7 +67,7 @@ describe("buildDigest", () => {
     // Tomorrow (Friday is a holiday in this calendar → Monday) + the manual-login reminder.
     expect(html).toContain("Mon 7 Dec");
     expect(html).toMatch(/Generate Session before 09:10/);
-    expect(html).toMatch(/Confirm the capital before 09:05/);
+    expect(html).toMatch(/Confirm the capital before 09:10/);
     expect(html.length).toBeLessThan(4_000);
   });
 
