@@ -2,6 +2,8 @@
 # Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
 # BasTrade site for Caddy (Wave 2 R5; audit R11, R27, §4.9–4.10). TEMPLATE ONLY — nothing installs it.
 # Written for the VM's Caddy v2.6.2 (`remote_ip`, not 2.7's `client_ip`; `trusted_ca_cert_file`).
+# Never deployed. `caddy adapt` parses it and a test checks the adapted route order; it has not been
+# exercised against real TradingView traffic.
 #
 # Install (docs/runbooks/first-migration.md, step 9), as a separate site file BasTrade owns, so the
 # shared /etc/caddy/Caddyfile (link-stack, brain) keeps exactly one import line for us:
@@ -34,51 +36,58 @@ bastrade.princem.si {
 		-Server
 	}
 
-	# ── 1. TradingView alerts ─────────────────────────────────────────────────────────────
-	@tradingview {
-		path /webhook
-		method POST
-		remote_ip 52.89.214.238 34.212.75.30 54.218.53.128 52.32.178.7
-	}
-	handle @tradingview {
-		# TradingView alert bodies are well under 1 KB; the core also caps at WEBHOOK_MAX_BODY_BYTES.
-		request_body {
-			max_size 16KB
+	# `route` keeps these blocks in the WRITTEN order. Without it Caddy sorts `handle` blocks (path
+	# matchers by length), and `handle /webhook*` (403) ran before `handle @tradingview`, refusing every
+	# TradingView alert (review-r5 CRITICAL-1; tests/unit/ops.templates.test.ts pins the order).
+	# Inside `route` the blocks are not a mutually exclusive group, so EVERY block must end in a
+	# responder (reverse_proxy / respond): the first matching block answers and ends the chain.
+	route {
+		# ── 1. TradingView alerts ─────────────────────────────────────────────────────────────
+		@tradingview {
+			path /webhook
+			method POST
+			remote_ip 52.89.214.238 34.212.75.30 54.218.53.128 52.32.178.7
 		}
-		reverse_proxy 127.0.0.1:8080 {
-			# During a core restart (a deploy), hold the alert and retry the dial for up to 2 s
-			# (TradingView gives up after 3 s). The core listens first on boot (~300 ms), and its
-			# inbox makes a late alert safe. Buffer the small body so a retried dial can replay it
-			# (Caddy 2.6 syntax; on Caddy ≥ 2.7 write `request_buffers 16KB` instead).
-			lb_try_duration 2s
-			lb_try_interval 100ms
-			buffer_requests
-			transport http {
-				dial_timeout 500ms
-				response_header_timeout 2500ms
+		handle @tradingview {
+			# TradingView alert bodies are well under 1 KB; the core also caps at WEBHOOK_MAX_BODY_BYTES.
+			request_body {
+				max_size 16KB
+			}
+			reverse_proxy 127.0.0.1:8080 {
+				# During a core restart (a deploy), hold the alert and retry the dial for up to 2 s
+				# (TradingView gives up after 3 s). The core listens first on boot (~300 ms), and its
+				# inbox makes a late alert safe. Buffer the small body so a retried dial can replay it
+				# (Caddy 2.6 syntax; on Caddy ≥ 2.7 write `request_buffers 16KB` instead).
+				lb_try_duration 2s
+				lb_try_interval 100ms
+				buffer_requests
+				transport http {
+					dial_timeout 500ms
+					response_header_timeout 2500ms
+				}
 			}
 		}
-	}
-	handle /webhook* {
-		respond "forbidden" 403
-	}
+		handle /webhook* {
+			respond "forbidden" 403
+		}
 
-	# ── 2. Health: public liveness only ───────────────────────────────────────────────────
-	handle /health {
-		reverse_proxy 127.0.0.1:8080
-	}
-	handle /health/live {
-		reverse_proxy 127.0.0.1:8080
-	}
-	handle /health/* {
-		respond "not found" 404
-	}
+		# ── 2. Health: public liveness only ───────────────────────────────────────────────────
+		handle /health {
+			reverse_proxy 127.0.0.1:8080
+		}
+		handle /health/live {
+			reverse_proxy 127.0.0.1:8080
+		}
+		handle /health/* {
+			respond "not found" 404
+		}
 
-	# ── 3. Everything else: the dashboard ─────────────────────────────────────────────────
-	handle {
-		reverse_proxy 127.0.0.1:3000 {
-			transport http {
-				dial_timeout 2s
+		# ── 3. Everything else: the dashboard ─────────────────────────────────────────────────
+		handle {
+			reverse_proxy 127.0.0.1:3000 {
+				transport http {
+					dial_timeout 2s
+				}
 			}
 		}
 	}

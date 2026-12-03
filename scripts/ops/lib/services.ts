@@ -25,10 +25,18 @@ export const START = {
 /** Where each service reads its env (systemd EnvironmentFile=), relative to <root>/shared. */
 export const ENV_FILES: Record<Unit, string> = { core: ".env", web: "web.env" };
 
+/** Who is running a unit now: a changed pid or restart count means it crashed (and came back). */
+export interface ServiceIdentity {
+  pid: number | null;
+  restarts: number | null;
+}
+
 export interface ServiceController {
   describe(): string;
   restart(unit: Unit): Promise<void>;
   stop(unit: Unit): Promise<void>;
+  /** MainPID + NRestarts (systemd), or the child's pid + our restart count (dry runs, tests). */
+  identity(unit: Unit): Promise<ServiceIdentity>;
 }
 
 /** Parse a systemd-style EnvironmentFile / dotenv file (KEY=VALUE, # comments, optional quotes). */
@@ -110,6 +118,13 @@ export class SystemdServices implements ServiceController {
     if (before !== "0" && after.MainPID === before) throw new Error(`${this.units[unit]} kept MainPID ${before}: it did not restart`);
   }
 
+  async identity(unit: Unit): Promise<ServiceIdentity> {
+    const p = await this.show(unit, ["MainPID", "NRestarts"]);
+    const pid = Number(p.MainPID ?? 0);
+    const n = Number(p.NRestarts);
+    return { pid: pid > 0 ? pid : null, restarts: Number.isFinite(n) ? n : null };
+  }
+
   async stop(unit: Unit): Promise<void> {
     await this.ctl("stop", unit);
     const after = await this.show(unit, ["ActiveState"]);
@@ -130,6 +145,7 @@ export interface ProcessServicesOptions {
 
 export class ProcessServices implements ServiceController {
   private readonly procs = new Map<Unit, ReturnType<typeof Bun.spawn>>();
+  private readonly starts = new Map<Unit, number>();
 
   constructor(private readonly o: ProcessServicesOptions) {}
 
@@ -139,7 +155,11 @@ export class ProcessServices implements ServiceController {
 
   pid(unit: Unit): number | null {
     const p = this.procs.get(unit);
-    return p && p.exitCode === null ? p.pid : null;
+    return p && p.exitCode === null && p.signalCode === null ? p.pid : null;
+  }
+
+  async identity(unit: Unit): Promise<ServiceIdentity> {
+    return { pid: this.pid(unit), restarts: this.starts.get(unit) ?? 0 };
   }
 
   async stop(unit: Unit): Promise<void> {
@@ -179,6 +199,7 @@ export class ProcessServices implements ServiceController {
     try {
       const proc = Bun.spawn([exec, ...spec.args], { cwd, env, stdin: "ignore", stdout: fd, stderr: fd });
       this.procs.set(unit, proc);
+      this.starts.set(unit, (this.starts.get(unit) ?? 0) + 1);
     } finally {
       closeSync(fd);
     }

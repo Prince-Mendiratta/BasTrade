@@ -47,7 +47,7 @@ import {
   selectPrunable,
   selectRollbackTarget,
 } from "./releases.ts";
-import { START, type ServiceController } from "./services.ts";
+import { START, type ServiceController, type ServiceIdentity, type Unit } from "./services.ts";
 import { snapshotSqlite } from "./snapshot.ts";
 
 export type Log = (event: string, data?: Record<string, unknown>) => void;
@@ -73,7 +73,14 @@ export interface DeployDeps {
   /** null = tests skipped (needs DeployOptions.skipTestsReason). */
   preflight: { run(releaseDir: string, log: Log): Promise<{ steps: { name: string; ms: number }[] }> } | null;
   services: ServiceController;
-  health: { wait(): Promise<HealthResult> };
+  /** wait(): poll until healthy or the deadline. once(): a single check (the stability window). */
+  health: { wait(): Promise<HealthResult>; once?(): Promise<HealthResult> };
+  /**
+   * After the health gate passes, keep watching this long (default 30 s): every check must stay
+   * healthy (when health.once exists) and both units must keep the SAME pid and restart count — a
+   * release that crashes and is restarted by systemd right after the gate is caught (review MED-5).
+   */
+  stabilityMs?: number;
   /** The SHARED database paths (what the running core and dashboard use). */
   db: { coreDb: string; authDb: string | null };
   /** Releases to keep (≥ 2). */
@@ -212,7 +219,44 @@ async function switchAndCheck(deps: DeployDeps, to: string): Promise<HealthResul
   }
   const h = await deps.health.wait();
   deps.log(h.ok ? "health_ok" : "health_failed", { release: to, core: h.core, web: h.web, ms: h.ms });
+  if (!h.ok) return h;
+  const unstable = await stabilityProblem(deps);
+  if (unstable) {
+    deps.log("stability_failed", { release: to, problem: unstable });
+    return { ok: false, core: { ok: false, via: null, detail: `unstable after the health gate: ${unstable}` }, web: h.web, ms: h.ms };
+  }
+  deps.log("stability_ok", { release: to, ms: deps.stabilityMs ?? DEFAULT_STABILITY_MS });
   return h;
+}
+
+export const DEFAULT_STABILITY_MS = 30_000;
+
+/** null when both units kept their pid / restart count and stayed healthy for stabilityMs. */
+async function stabilityProblem(deps: DeployDeps): Promise<string | null> {
+  const total = deps.stabilityMs ?? DEFAULT_STABILITY_MS;
+  if (total <= 0) return null;
+  const units: Unit[] = ["core", "web"];
+  const fmt = (i: ServiceIdentity): string => `pid ${i.pid ?? "(none)"}, restarts ${i.restarts ?? "?"}`;
+  const base = new Map<Unit, ServiceIdentity>();
+  for (const u of units) base.set(u, await deps.services.identity(u));
+  for (const u of units) if (base.get(u)!.pid === null) return `${u} is not running`;
+  const step = Math.max(100, Math.min(2000, Math.floor(total / 5)));
+  const t0 = performance.now();
+  while (performance.now() - t0 < total) {
+    await new Promise((r) => setTimeout(r, Math.min(step, Math.max(0, total - (performance.now() - t0)))));
+    for (const u of units) {
+      const now = await deps.services.identity(u);
+      const was = base.get(u)!;
+      if (now.pid !== was.pid || (was.restarts !== null && now.restarts !== was.restarts)) {
+        return `${u} changed from ${fmt(was)} to ${fmt(now)} within ${Math.round((performance.now() - t0) / 1000)} s (it crashed)`;
+      }
+    }
+    if (deps.health.once) {
+      const h = await deps.health.once();
+      if (!h.ok) return healthProblem(h);
+    }
+  }
+  return null;
 }
 
 // ── deploy ──────────────────────────────────────────────────────────────────────────────────
@@ -243,6 +287,13 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
     if (g1) return g1;
     if (!deps.preflight && !opts.skipTestsReason?.trim()) {
       return { status: "refused", message: "refused: skipping the tests needs a reason (--skip-tests --tests-reason \"<why>\")" };
+    }
+    // Review MED-6: a release already runs, so the core DB must exist. A missing file means a wrong
+    // DB_PATH (a typo), and the new core would start on an EMPTY DB (no positions, no lockouts).
+    const running = readCurrent(deps.root);
+    if (!opts.buildOnly && running && !existsSync(deps.db.coreDb)) {
+      deps.log("refused_db_missing", { coreDb: deps.db.coreDb, current: running });
+      return { status: "refused", message: `refused: the core DB ${deps.db.coreDb} does not exist, but ${running} is running — check DB_PATH in shared/.env (a new core would start on an empty DB)` };
     }
 
     const src = await deps.source.resolve();
@@ -455,32 +506,62 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
     deps.log("maintenance_flag", { path: maint.path, created: maint.created });
     try {
       let restoredFrom: string | undefined;
-      if (opts.restoreDb && snap) {
-        await deps.services.stop("web");
-        await deps.services.stop("core");
-        const stamp = deps.now().toISOString().replace(/[-:.]/g, "");
-        const safetyDir = join(shared, "backups", "prerestore", stamp);
-        mkdirSync(safetyDir, { recursive: true, mode: 0o700 });
-        if (existsSync(deps.db.coreDb)) snapshotSqlite(deps.db.coreDb, join(safetyDir, "core.db"));
-        swapDbFile(deps.db.coreDb, snap);
-        restoredFrom = snap;
-        deps.log("db_restored", { from: snap, safety: safetyDir });
-      }
-      if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
-      const h = await switchAndCheck(deps, sel.name);
-      appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
-      if (!h.ok) {
+      // Review HIGH: once the services are stopped, ANY failure before the switch restarts them (from
+      // whatever `current` is) and raises rollback_failed — never leave production silently down.
+      let stopped = false;
+      let switched = false;
+      try {
+        if (opts.restoreDb && snap) {
+          stopped = true;
+          await deps.services.stop("web");
+          await deps.services.stop("core");
+          const stamp = deps.now().toISOString().replace(/[-:.]/g, "");
+          const safetyDir = join(shared, "backups", "prerestore", stamp);
+          mkdirSync(safetyDir, { recursive: true, mode: 0o700 });
+          if (existsSync(deps.db.coreDb)) snapshotSqlite(deps.db.coreDb, join(safetyDir, "core.db"));
+          swapDbFile(deps.db.coreDb, snap);
+          restoredFrom = snap;
+          deps.log("db_restored", { from: snap, safety: safetyDir });
+        }
+        if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
+        switched = true;
+        const h = await switchAndCheck(deps, sel.name);
+        appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
+        if (!h.ok) {
+          await deps.alert?.("rollback_failed", {
+            why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,
+            fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` and try another release (docs/runbooks/deploy.md §5).",
+            from: current,
+            to: sel.name,
+            core: h.core.detail,
+            web: h.web?.detail ?? null,
+          });
+          return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
+        }
+        return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
+      } catch (e) {
+        if (!stopped || switched) throw e;
+        // Stopped, then failed before the switch: bring the services back on the release that was running.
+        deps.log("rollback_aborted_restarting", { error: errText(e), current: readCurrent(deps.root) });
+        let back: HealthResult | null = null;
+        let restartError: string | null = null;
+        try {
+          await restartAll(deps.services);
+          back = await deps.health.wait();
+        } catch (r) {
+          restartError = errText(r);
+        }
         await deps.alert?.("rollback_failed", {
-          why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,
-          fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` and try another release (docs/runbooks/deploy.md §5).",
+          why: `rollback --restore-db failed after stopping the services (${errText(e)}); restarted ${readCurrent(deps.root) ?? "(no current)"}: ${restartError ?? (back?.ok ? "healthy" : healthProblem(back!))}`,
+          fix: back?.ok
+            ? "The DB was NOT restored and the old release runs again. Check logs/deploy.log before retrying (docs/runbooks/deploy.md §5)."
+            : "ACT NOW: the services may be down. `systemctl status bastrade bastrade-web`, then check the positions in the Angel app.",
           from: current,
           to: sel.name,
-          core: h.core.detail,
-          web: h.web?.detail ?? null,
+          error: errText(e),
         });
-        return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
+        return { status: "failed", from: current, to: sel.name, message: `rollback --restore-db failed (${errText(e)}); the services were restarted on ${readCurrent(deps.root) ?? "(no current)"} (${restartError ?? (back?.ok ? "healthy" : healthProblem(back!))})` };
       }
-      return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
     } finally {
       maint.release();
     }

@@ -18,6 +18,8 @@
 //   --keep <n>               releases to keep (default 5, min 2)
 //   --bun <path> --node <path> --npm-cli <path>   runtimes to pin (default: this bun, `which node`)
 //   --health-timeout <s>     health gate deadline (default 120)
+//   --stability-s <s>        after the gate passes, keep watching this long: still healthy, same pid,
+//                            same restart count (default 30; 0 = off)
 //   --no-fetch               do not `git fetch` before checking origin (offline; still checks)
 //   --build-only             build + pre-flight + finalize the release, then stop (no DB step, no switch,
 //                            no restart; the first migration uses this before the units exist)
@@ -27,16 +29,17 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
 import { loadSchedule } from "./lib/schedule.ts";
-import { maintenancePath, releaseAllMaintenance } from "./lib/maintenance.ts";
+import { maintenancePath, releaseOnSignals } from "./lib/maintenance.ts";
 import { deploy } from "./lib/deployer.ts";
 import { exportTree, resolveDeploySource } from "./lib/git.ts";
 import { realBuilder, realPreflight, defaultNpmCli } from "./lib/build.ts";
 import { SystemdServices } from "./lib/services.ts";
 import { waitHealthy } from "./lib/health.ts";
+import { DEFAULT_STABILITY_MS } from "./lib/deployer.ts";
 import { UsageError, bool, fileLog, int, opsAlert, parseArgs, rejectUnknown, rootFrom, sharedEnv, str } from "./lib/cli.ts";
 
 const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "help"];
-const VALUES = ["ref", "repo", "root", "reason", "tests-reason", "keep", "bun", "node", "npm-cli", "health-timeout"];
+const VALUES = ["ref", "repo", "root", "reason", "tests-reason", "keep", "bun", "node", "npm-cli", "health-timeout", "stability-s"];
 
 async function gitTop(cwd: string): Promise<string> {
   const p = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "pipe" });
@@ -44,13 +47,9 @@ async function gitTop(cwd: string): Promise<string> {
   return p.stdout.toString().trim();
 }
 
-// A ^C / SIGTERM mid-run must not leave R4's watchdog muted: drop our maintenance flag first.
-for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => {
-    releaseAllMaintenance();
-    process.exit(130);
-  });
-}
+// A ^C, SIGTERM or an SSH drop (SIGHUP) mid-run must not leave R4's watchdog muted. Run deploys in
+// tmux anyway (docs/runbooks/deploy.md): a dropped SSH session then does not kill the deploy at all.
+releaseOnSignals();
 
 async function main(): Promise<number> {
   const a = parseArgs(process.argv.slice(2), BOOLEANS);
@@ -100,7 +99,9 @@ async function main(): Promise<number> {
             { coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` },
             { timeoutMs: int(a, "health-timeout", 120, 10) * 1000, intervalMs: 1000 },
           ),
+        once: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 0 }),
       },
+      stabilityMs: int(a, "stability-s", DEFAULT_STABILITY_MS / 1000, 0) * 1000,
       db: { coreDb: existsSync(coreDb) ? realpathSync(coreDb) : coreDb, authDb },
       keep: int(a, "keep", 5, 2),
       alert: opsAlert(coreDb, "deploy"),

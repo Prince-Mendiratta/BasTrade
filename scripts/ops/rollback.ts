@@ -14,7 +14,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
 import { loadSchedule } from "./lib/schedule.ts";
-import { maintenancePath, releaseAllMaintenance } from "./lib/maintenance.ts";
+import { maintenancePath, releaseOnSignals } from "./lib/maintenance.ts";
 import { rollback } from "./lib/deployer.ts";
 import { listReleases, readCurrent } from "./lib/releases.ts";
 import { SystemdServices } from "./lib/services.ts";
@@ -24,13 +24,9 @@ import { UsageError, bool, confirmTyped, fileLog, opsAlert, parseArgs, rejectUnk
 const BOOLEANS = ["list", "allow-failed", "restore-db", "emergency", "yes", "help"];
 const VALUES = ["root", "to", "reason"];
 
-// A ^C / SIGTERM mid-run must not leave R4's watchdog muted: drop our maintenance flag first.
-for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => {
-    releaseAllMaintenance();
-    process.exit(130);
-  });
-}
+// A ^C, SIGTERM or an SSH drop (SIGHUP) mid-run must not leave R4's watchdog muted. Run deploys in
+// tmux anyway (docs/runbooks/deploy.md): a dropped SSH session then does not kill the deploy at all.
+releaseOnSignals();
 
 async function main(): Promise<number> {
   const a = parseArgs(process.argv.slice(2), BOOLEANS);
@@ -72,6 +68,8 @@ async function main(): Promise<number> {
             { coreUrl: `http://127.0.0.1:${Number(env.core.PORT ?? 8080)}`, webUrl: `http://127.0.0.1:${Number(env.web.PORT ?? 3000)}` },
             { timeoutMs: 120_000, intervalMs: 1000 },
           ),
+        once: () =>
+          waitHealthy({ coreUrl: `http://127.0.0.1:${Number(env.core.PORT ?? 8080)}`, webUrl: `http://127.0.0.1:${Number(env.web.PORT ?? 3000)}` }, { timeoutMs: 0 }),
       },
       db: { coreDb, authDb: null },
       keep: 5,

@@ -34,6 +34,11 @@ export function snapshotSqlite(src: string, dest: string): { bytes: number; ms: 
   if (!existsSync(src)) throw new Error(`snapshot: source ${src} does not exist`);
   if (resolve(src) === resolve(dest)) throw new Error("snapshot: destination is the source");
   if (existsSync(dest)) throw new Error(`snapshot: destination ${dest} already exists (never overwritten)`);
+  // A stray -wal / -shm beside the destination (a half-undone earlier attempt) would be replayed onto
+  // the fresh copy the first time it is opened, corrupting it: refuse until it is cleaned up.
+  for (const ext of ["-wal", "-shm"]) {
+    if (existsSync(`${dest}${ext}`)) throw new Error(`snapshot: a stray ${dest}${ext} exists (from an earlier attempt?); remove it first`);
+  }
   const t0 = performance.now();
   const db = openSource(src);
   try {
