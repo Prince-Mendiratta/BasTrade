@@ -6,7 +6,10 @@
 // last-entry time, caps, the price band). It is refused only when it cannot be done safely:
 //   exit_strategy_mismatch     another indicator (strategyId) opened the position
 //   exit_older_than_position   the position came from the SAME or a LATER bar than the alert (a late
-//                              EXIT must never close a newer position) — or the order cannot be proven
+//                              EXIT must never close a newer position) — or the order cannot be proven.
+//                              Same-bar tie-break: an EXIT (not a reversal's close) on the opening
+//                              alert's own bar closes when its firedAt is >= SAME_BAR_EXIT_MIN_GAP_MS
+//                              (2 s) after that alert's (a strategy's intrabar stop exit)
 //   (a PENDING entry is not refused: the caller cancels the working entry, then closes what filled)
 //   outside_hours              the exchange is closed (outside tradingStart..tradingEnd; an MCX symbol:
 //                              outside MCX's session up to M2's latestSquareOff — src/engine/mcx.ts)
@@ -94,6 +97,26 @@ export function positionFor(open: readonly OpenPosition[], cfg: SymbolConfig): O
   return open.find((p) => p.symbol === cfg.symbol || (isFut && p.exchange !== "MCX" && (p.underlying ?? p.symbol) === underlying));
 }
 
+/**
+ * The same-bar EXIT tie-break: an EXIT on the opening alert's own bar closes only when it fired
+ * ({{timenow}}) at least this long after that alert. The indicator's EXIT + GO SHORT pair fires on one
+ * bar close (~1 s apart, {{timenow}} has second resolution) and stays refused; a strategy's intrabar
+ * stop / trailing exit fires later in the bar.
+ */
+export const SAME_BAR_EXIT_MIN_GAP_MS = 2_000;
+
+/**
+ * May an EXIT close a position whose opening alert carries the EXIT's own bar time? Only an EXIT (a
+ * reversal's close half keeps the strict rule), only with the position's bar time known, and only when
+ * both firedAt values read and the EXIT's is SAME_BAR_EXIT_MIN_GAP_MS or more after the opening alert's.
+ */
+function sameBarExitAllowed(signal: Signal, pos: OpenPosition): boolean {
+  if (signal.action !== "EXIT" || !pos.signalBarTime) return false;
+  const exitFired = barTimeMs(signal.firedAt);
+  const openFired = barTimeMs(pos.signalFiredAt);
+  return Number.isFinite(exitFired) && Number.isFinite(openFired) && exitFired - openFired >= SAME_BAR_EXIT_MIN_GAP_MS;
+}
+
 /** The position side an entry action opens. */
 export function sideOfAction(action: Action): PositionSide {
   return action === "SELL" ? "SHORT" : "LONG";
@@ -114,11 +137,14 @@ export function closeGate(
   // A late EXIT never closes a position opened after its bar — nor on the SAME bar: the indicator fires
   // "EXIT (opposite signal)" and "GO SHORT" on one bar close, and if the GO SHORT arrives first the
   // short it opens carries that bar's time; the EXIT is for the position BEFORE it. So the position's
-  // bar must be strictly earlier. Without its bar time, its FILL must precede the alert's bar opening.
-  // Unreadable → refused (the order cannot be proven; the stop protects).
+  // bar must be strictly earlier — except an EXIT (not a reversal's close) on the opening alert's own
+  // bar that fired SAME_BAR_EXIT_MIN_GAP_MS or more after it (sameBarExitAllowed). Without its bar
+  // time, its FILL must precede the alert's bar opening. Unreadable → refused (the order cannot be
+  // proven; the stop protects).
   const alertBar = barTimeMs(signal.barTime);
   const posBar = pos.signalBarTime ? barTimeMs(pos.signalBarTime) : pos.openedAt.getTime();
-  if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar >= alertBar) return { skip: "exit_older_than_position" };
+  if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar > alertBar) return { skip: "exit_older_than_position" };
+  if (posBar === alertBar && !sameBarExitAllowed(signal, pos)) return { skip: "exit_older_than_position" };
   // A PENDING entry (a LIMIT still working, since the order-types batch) is closed too: the caller
   // cancels it (proven) first — whatever filled is protected, then closed.
   if (!windowOpen) return { skip: "outside_hours" };

@@ -30,7 +30,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { decide } from "../../src/engine/decide.ts";
-import { DEFAULT_V3_STOP_POINTS } from "../../src/engine/signals.ts";
+import { DEFAULT_V3_STOP_POINTS, SAME_BAR_EXIT_MIN_GAP_MS } from "../../src/engine/signals.ts";
 import type { Decision, DayState, MarketContext, OpenPosition, Settings, Signal, SymbolConfig } from "../../src/engine/types.ts";
 import { runFut, reason as futReason } from "../helpers/futures.ts";
 
@@ -288,6 +288,56 @@ describe("v3 — EXIT", () => {
     expect(reason(run({ signal: { action: "EXIT" }, open: [same] }))).toBe("exit_older_than_position");
     const earlier = open("LONG", { signalBarTime: "2026-05-23T04:20:00Z" });
     expect(reason(run({ signal: { action: "EXIT" }, open: [earlier] }))).toBe("EXIT");
+  });
+
+  describe("same-bar EXIT tie-break on firedAt ({{timenow}}): a strategy's intrabar stop exit", () => {
+    // A strategy's entry fills at the bar's open and its stop can fill inside the SAME bar: its EXIT
+    // carries the entry's {{time}}. It closes when it fired >= SAME_BAR_EXIT_MIN_GAP_MS after the
+    // opening alert; the indicator's same-bar-close pair (EXIT + GO SHORT, ~1 s apart) stays refused.
+    const ENTRY_FIRED = "2026-05-23T04:25:00Z"; // the opening alert, on the 09:55 bar
+    const sameBar = (over: Partial<OpenPosition> = {}) => open("LONG", { signalBarTime: signal.barTime, signalFiredAt: ENTRY_FIRED, ...over });
+    const exitAt = (firedAt: string | null | undefined, pos: OpenPosition) =>
+      reason(run({ signal: { action: "EXIT", firedAt }, open: [pos], market: { now: ist("10:01") } }));
+
+    it("(a) same bar, the EXIT fired 5 min after the entry → closes", () => {
+      expect(exitAt("2026-05-23T04:30:00Z", sameBar())).toBe("EXIT");
+      // epoch-ms {{timenow}} reads too
+      expect(exitAt(String(Date.parse("2026-05-23T04:30:00Z")), sameBar())).toBe("EXIT");
+    });
+
+    it("(b) same bar, the EXIT fired 0.5 s after (the indicator's EXIT + GO SHORT pair) → skipped", () => {
+      expect(exitAt("2026-05-23T04:25:00.500Z", sameBar())).toBe("exit_older_than_position");
+      // the boundary: just under the gap is refused, the gap itself closes
+      expect(SAME_BAR_EXIT_MIN_GAP_MS).toBe(2000);
+      expect(exitAt("2026-05-23T04:25:01.999Z", sameBar())).toBe("exit_older_than_position");
+      expect(exitAt("2026-05-23T04:25:02Z", sameBar())).toBe("EXIT");
+      // an EXIT that fired BEFORE the opening alert is refused
+      expect(exitAt("2026-05-23T04:24:00Z", sameBar())).toBe("exit_older_than_position");
+    });
+
+    it("(c) same bar, a firedAt missing or unreadable on either side → skipped (today's rule)", () => {
+      expect(exitAt(undefined, sameBar())).toBe("exit_older_than_position");
+      expect(exitAt(null, sameBar())).toBe("exit_older_than_position");
+      expect(exitAt("junk", sameBar())).toBe("exit_older_than_position");
+      expect(exitAt("2026-05-23T04:30:00Z", sameBar({ signalFiredAt: null }))).toBe("exit_older_than_position");
+      expect(exitAt("2026-05-23T04:30:00Z", sameBar({ signalFiredAt: undefined }))).toBe("exit_older_than_position");
+      expect(exitAt("2026-05-23T04:30:00Z", sameBar({ signalFiredAt: "junk" }))).toBe("exit_older_than_position");
+      // without the position's bar time there is no "same bar" to break a tie on (the fill-time rule)
+      expect(exitAt("2026-05-23T04:30:00Z", sameBar({ signalBarTime: null, openedAt: ist("09:55") }))).toBe("exit_older_than_position");
+    });
+
+    it("(d) an EARLIER bar → closes (unchanged, firedAt not needed)", () => {
+      expect(exitAt(null, sameBar({ signalBarTime: "2026-05-23T04:20:00Z" }))).toBe("EXIT");
+    });
+
+    it("(e) a LATER bar → skipped (unchanged), however late the EXIT fired", () => {
+      expect(exitAt("2026-05-23T05:00:00Z", sameBar({ signalBarTime: "2026-05-23T04:30:00Z" }))).toBe("exit_older_than_position");
+    });
+
+    it("a reversal's close half is unchanged: the same bar is refused whatever the firedAt gap", () => {
+      const d = run({ signal: { action: "SELL", firedAt: "2026-05-23T04:30:00Z" }, open: [sameBar()], market: { now: ist("10:01") } });
+      expect(reason(d)).toBe("exit_older_than_position");
+    });
   });
 
   it("without the entry's bar time its fill time must be BEFORE the EXIT's bar opened (a fill during or after it is kept)", () => {

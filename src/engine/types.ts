@@ -406,6 +406,11 @@ export interface OpenPosition {
   /** `{{time}}` (bar time) of the alert that opened it; null/absent = unknown (openedAt is used). */
   signalBarTime?: string | null;
   /**
+   * `{{timenow}}` (firedAt) of the alert that opened it (a reversal's new side: its own alert);
+   * null/absent = unknown. Only the same-bar EXIT tie-break reads it (closeGate).
+   */
+  signalFiredAt?: string | null;
+  /**
    * MCX M1 — the snapshot's ₹ per point per unit of qty (ContractSnapshot.pointValue). Absent = 1 (NSE /
    * NFO); null = UNKNOWN (an MCX row without a usable value): its open risk and notional are unknown, and
    * the futures gates fail closed.

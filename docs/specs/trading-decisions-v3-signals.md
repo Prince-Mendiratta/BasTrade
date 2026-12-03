@@ -61,7 +61,10 @@ keeps **one position per symbol** (plus the global max-open cap).
   trader is alerted (`reverse_close_failed`).
 - **An EXIT or a reversal closes only a position from an earlier candle** than its own alert. The
   indicator fires "EXIT (opposite signal)" and "GO SHORT" on the same candle; whichever arrives first,
-  the EXIT never closes the short the reversal has just opened.
+  the EXIT never closes the short the reversal has just opened. **Exception (strategy alerts):** an EXIT
+  on the opening alert's own candle closes the position when its `firedAt` (`{{timenow}}`) is at least
+  2 seconds after the opening alert's (a strategy's stop can fill inside the entry's candle); either
+  `firedAt` missing → ignored as before. A reversal's close keeps the strict rule.
 - **The day lockout after a stop-loss is kept** (assumed): if the 30-point stop fills first, a later
   EXIT does nothing and a later GO LONG / GO SHORT on that symbol is skipped for the day.
 - **A late EXIT is honoured** past the 60-second limit; a late GO LONG / GO SHORT is not (nothing
