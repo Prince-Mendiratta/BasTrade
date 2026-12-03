@@ -11,7 +11,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { replayMcx, type McxTrade } from "../../src/backtest/mcxReplay.ts";
-import { rupeesPerPointPerLot } from "../../src/backtest/mcxSpec.ts";
+import { rupeesPerPointPerLot, specFromPointValuePerLot } from "../../src/backtest/mcxSpec.ts";
 import {
   CRUDE_DEC,
   CRUDE_JAN,
@@ -33,19 +33,31 @@ const D1 = "2026-12-01"; // Tue, US-winter timetable (close 23:55)
 const CRUDE = "CRUDEOIL1!";
 const trades = (r: { trades: McxTrade[] }) => r.trades;
 
-describe("rupeesPerPointPerLot — the multiplier, never the lotsize", () => {
-  it("CRUDEOIL: pointValue 1 per barrel × lotsize 100 = ₹100 per point per lot", () => {
+describe("rupeesPerPointPerLot — the multiplier, never the lotsize (M3a's spec semantics)", () => {
+  it("CRUDEOIL: ₹100 per point per lot (lotsize 100 bbl, ₹1 per unit)", () => {
     expect(rupeesPerPointPerLot(stubMcxSpec("CRUDEOIL")!, 100)).toBe(100);
   });
-  it("GOLDM: pointValue 0.1 per gram × lotsize 100 g = ₹10 per point per lot (not 100)", () => {
+  it("GOLDM: ₹10 per point per lot, not its lotsize 100 (g)", () => {
     expect(rupeesPerPointPerLot(stubMcxSpec("GOLDM")!, 100)).toBe(10);
   });
-  it("a qtyUnit 'lots' spec counts lots: pointValue is already per lot", () => {
-    expect(rupeesPerPointPerLot({ ...stubMcxSpec("GOLDM")!, qtyUnit: "lots", pointValue: 10 }, 100)).toBe(10);
+  it("a qtyUnit 'lots' spec counts lots: per qty unit = per lot", () => {
+    expect(rupeesPerPointPerLot({ ...stubMcxSpec("GOLDM")!, qtyUnit: "lots", pointValuePerQtyUnit: 10 }, 100)).toBe(10);
+  });
+  it("a master lotsize other than the spec's expected one fails closed (null)", () => {
+    expect(rupeesPerPointPerLot(stubMcxSpec("CRUDEOIL")!, 10)).toBeNull();
+  });
+  it("per-lot and per-unit values that disagree fail closed", () => {
+    expect(rupeesPerPointPerLot({ ...stubMcxSpec("GOLDM")!, pointValuePerQtyUnit: 1 }, 100)).toBeNull(); // 1 × 100 ≠ 10
+  });
+  it("the CLI's --point-value-per-lot builds a spec with M3a's field meanings", () => {
+    const s = specFromPointValuePerLot("GOLDM", 10, 100, "--point-value-per-lot");
+    expect(s).toMatchObject({ underlying: "GOLDM", pointValue: 10, pointValuePerQtyUnit: 0.1, qtyUnit: "units", lotsizeExpected: 100 });
+    expect(rupeesPerPointPerLot(s, 100)).toBe(10);
   });
   it("an unusable multiplier is null (fail closed), never guessed", () => {
     expect(rupeesPerPointPerLot({ ...stubMcxSpec("CRUDEOIL")!, pointValue: 0 }, 100)).toBeNull();
-    expect(rupeesPerPointPerLot({ ...stubMcxSpec("CRUDEOIL")!, pointValue: 0.15 }, 10)).toBeNull(); // ₹1.5/lot: not whole
+    const fractional = { underlying: "X", pointValue: 1.5, pointValuePerQtyUnit: 0.15, qtyUnit: "units" as const };
+    expect(rupeesPerPointPerLot(fractional, 10)).toBeNull(); // ₹1.5 per lot: not whole
   });
 });
 

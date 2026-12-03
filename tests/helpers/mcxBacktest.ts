@@ -5,8 +5,9 @@
 // 100 (GRAMS), quoted per 10 g, ₹1 tick, ₹10 per 1.0 move per lot — the case where lotsize is not
 // the multiplier.
 //
-// STUB pending M3a: `stubMcxSpec` stands in for `mcxSpec(underlying)` from src/market/mcx/specs.ts
-// (M3a, not merged yet). Test-only; the product code takes the spec through McxSpecLike.
+// STUB pending M3a's merge: `stubMcxSpec` stands in for `mcxSpec(underlying)` from
+// src/market/mcx/specs.ts. Test-only; the product code takes the spec through McxSpecLike, whose
+// fields are a subset of M3a's McxSpec.
 
 import type { Candle } from "../../src/broker/candles.ts";
 import type { BacktestSignal } from "../../src/backtest/replay.ts";
@@ -18,12 +19,16 @@ import { futSettings, SECRET } from "./futures.ts";
 
 export { futSettings, SECRET };
 
-/** STUB of M3a's mcxSpec(): pointValue = ₹ per 1.0 price move per 1 unit of broker quantity. */
+/**
+ * STUB of M3a's mcxSpec() with M3a's field semantics (src/market/mcx/specs.ts on feat/v2-mcx-m3a):
+ * `pointValue` = ₹ per 1.0 move per LOT (TradingView's pointvalue); `pointValuePerQtyUnit` = ₹ per 1.0
+ * move per unit of Angel's order quantity (= pointValue ÷ lotsize); qtyUnit "units".
+ */
 const STUB_SPECS: Record<string, McxSpecLike> = {
-  CRUDEOIL: { underlying: "CRUDEOIL", pointValue: 1, qtyUnit: "units", tickSize: 1, settlement: "cash" },
-  CRUDEOILM: { underlying: "CRUDEOILM", pointValue: 1, qtyUnit: "units", tickSize: 1, settlement: "cash" },
-  GOLDM: { underlying: "GOLDM", pointValue: 0.1, qtyUnit: "units", tickSize: 1, settlement: "delivery" },
-  NATURALGAS: { underlying: "NATURALGAS", pointValue: 1, qtyUnit: "units", tickSize: 0.1, settlement: "cash" },
+  CRUDEOIL: { underlying: "CRUDEOIL", pointValue: 100, pointValuePerQtyUnit: 1, qtyUnit: "units", lotsizeExpected: 100, tick: 1, settlement: "cash" },
+  CRUDEOILM: { underlying: "CRUDEOILM", pointValue: 10, pointValuePerQtyUnit: 1, qtyUnit: "units", lotsizeExpected: 10, tick: 1, settlement: "cash" },
+  GOLDM: { underlying: "GOLDM", pointValue: 10, pointValuePerQtyUnit: 0.1, qtyUnit: "units", lotsizeExpected: 100, tick: 1, settlement: "delivery" },
+  NATURALGAS: { underlying: "NATURALGAS", pointValue: 1250, pointValuePerQtyUnit: 1, qtyUnit: "units", lotsizeExpected: 1250, tick: 0.1, settlement: "cash" },
 };
 export function stubMcxSpec(underlying: string): McxSpecLike | undefined {
   return STUB_SPECS[underlying];
