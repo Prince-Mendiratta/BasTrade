@@ -609,18 +609,20 @@ describe("v3 signals — PaperBroker (the paper lane supports EXIT and reversal)
       await tick(2500);
       expect(rows(db)[0]).toMatchObject({ status: "open", side: "LONG", sl_price: 2470, target_order_id: null });
 
+      // Since the order-types batch the equity exits are marketable LIMITs (limit_sll): the price moves
+      // stay inside their buffer so each fills on the next tick.
       clock = ist("10:05:00");
       expect((await alert({ action: "SELL", barTime: bar("10:00") })).held).toBe("reverse_closing");
-      await tick(2490); // the close fills → booked → the short entry is sent
-      await tick(2490); // the short entry fills → protected
+      await tick(2499); // the close fills → booked → the short entry is sent
+      await tick(2499); // the short entry fills → protected
       const all = rows(db);
-      expect(all[0]).toMatchObject({ status: "closed", exit_reason: "reversal" });
-      expect(all[1]).toMatchObject({ status: "open", side: "SHORT", sl_price: 2520, target_order_id: null });
+      expect(all[0]).toMatchObject({ status: "closed", exit_reason: "reversal", pnl: -10 });
+      expect(all[1]).toMatchObject({ status: "open", side: "SHORT", sl_price: 2529, target_order_id: null });
 
       clock = ist("10:10:00");
       expect((await alert({ action: "EXIT", barTime: bar("10:05") })).decision).toBe("EXIT");
-      await tick(2480);
-      expect(rows(db)[1]).toMatchObject({ status: "closed", exit_reason: "signal_exit", pnl: 100 });
+      await tick(2498);
+      expect(rows(db)[1]).toMatchObject({ status: "closed", exit_reason: "signal_exit", pnl: 10 });
       const working = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM paper_orders WHERE status = 'open'").get()!.n;
       expect(working).toBe(0);
     } finally {
