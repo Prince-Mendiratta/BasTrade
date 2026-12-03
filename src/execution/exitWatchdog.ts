@@ -60,9 +60,10 @@ export const FAST_STOPS_OFF_HOURS_MS = 5 * 60_000;
  * The fast pass's cadence: 2 s in the supervisor's market window (a trading day, 09:00–15:35 IST),
  * else 5 min — a 2 s timer around the clock would also cut every idle stretch of a skip-idle sim
  * (src/sim/skipClock.ts jumps only up to the earliest pending timer) into 2 s slices.
+ * MCX M7 — the same union as the supervisor's: also the MCX session while MCX is supervised.
  */
-export function fastStopsInterval(now: Date, isTradingDay?: (istDate: string) => boolean): number {
-  return supervisorInterval(now, ...(isTradingDay ? [isTradingDay] : [])) === MARKET_SUPERVISOR_MS ? DEFAULT_FAST_STOPS_MS : FAST_STOPS_OFF_HOURS_MS;
+export function fastStopsInterval(now: Date, isTradingDay?: (istDate: string) => boolean, mcxSupervised?: () => boolean): number {
+  return supervisorInterval(now, isTradingDay, mcxSupervised) === MARKET_SUPERVISOR_MS ? DEFAULT_FAST_STOPS_MS : FAST_STOPS_OFF_HOURS_MS;
 }
 /**
  * Review nit — a fast pass that READ the book and found nothing to do for a stop (its order is not

@@ -419,6 +419,14 @@ export const settingsRepo = {
  * An absent key = the code default (policy / watchdog) or "not configured" (risk → futures off).
  */
 export interface FuturesStoredSettings {
+  /**
+   * MCX M7 — the trader's MCX end-of-day OFFSETS in whole minutes (M2's McxEodOffsets; NULL = M2's
+   * defaults 15 / 70 / 40): entries from the day's first open + entryStartAfterOpen; the last entry and
+   * our square-off at Angel's MCX cut-off − the offset (right on every date across the US DST switch).
+   */
+  mcxEntryStartAfterOpenMin?: number;
+  mcxLastEntryBeforeCutoffMin?: number;
+  mcxSquareOffBeforeCutoffMin?: number;
   futLeverageCap?: number;
   maxRiskPerTrade?: number;
   riskBudgetMode?: "daily" | "off";
@@ -458,6 +466,9 @@ export interface FuturesStoredSettings {
 export type FuturesSettingsUpdate = { [K in keyof FuturesStoredSettings]?: FuturesStoredSettings[K] | null };
 
 export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: string } = {
+  mcxEntryStartAfterOpenMin: "mcx_entry_start_after_open_min",
+  mcxLastEntryBeforeCutoffMin: "mcx_last_entry_before_cutoff_min",
+  mcxSquareOffBeforeCutoffMin: "mcx_square_off_before_cutoff_min",
   futLeverageCap: "fut_leverage_cap",
   maxRiskPerTrade: "fut_max_risk_per_trade",
   riskBudgetMode: "fut_risk_budget_mode",

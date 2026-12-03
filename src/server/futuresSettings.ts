@@ -13,6 +13,7 @@ import {
   type FuturesOrderSettings,
   type McxOrderSettings,
 } from "../execution/orderPolicy.ts";
+import { DEFAULT_MCX_EOD_OFFSETS, MCX_ENTRY_START_MAX_MIN, MCX_OFFSET_MAX_MIN, validateSegmentEod, type McxEodOffsets } from "../util/segmentTimes.ts";
 import type { ExitWatchdogSettings } from "../execution/exitWatchdog.ts";
 import { validateEodOrder } from "../execution/eodTimes.ts";
 import type { McxSettings } from "../engine/types.ts";
@@ -47,6 +48,11 @@ const mcxHhmm: Check = (v) =>
   typeof v === "string" && HHMM_RE.test(v) && v >= MCX_ENTRY_START_MIN && v <= MCX_LAST_ENTRY_MAX ? null : `must be HH:MM (IST), from ${MCX_ENTRY_START_MIN} to ${MCX_LAST_ENTRY_MAX}`;
 
 const CHECKS: { [K in keyof FuturesStoredSettings]-?: Check } = {
+  // MCX M7 — the trader's MCX offsets: whole minutes inside M2's bounds; their order (and the square-off's
+  // undetected-devolvement floor) is checked together below (validateSegmentEod).
+  mcxEntryStartAfterOpenMin: int(0, MCX_ENTRY_START_MAX_MIN),
+  mcxLastEntryBeforeCutoffMin: int(0, MCX_OFFSET_MAX_MIN),
+  mcxSquareOffBeforeCutoffMin: int(0, MCX_OFFSET_MAX_MIN),
   futLeverageCap: num(0, 20),
   maxRiskPerTrade: num(0, 10_000_000),
   riskBudgetMode: (v) => (v === "daily" || v === "off" ? null : "must be daily or off"),
@@ -110,6 +116,11 @@ export function parseFuturesSettings(
     stopLimitGapPct: (merged.futStopLimitGapPct as number | undefined) ?? DEFAULT_FUTURES_ORDER_SETTINGS.stopLimitGapPct,
   });
   if (policyError) return { error: policyError };
+  // MCX M7 — the MCX offsets, merged with the stored values (absent = M2's defaults), as M2 validates them.
+  if ("mcxEntryStartAfterOpenMin" in partial || "mcxLastEntryBeforeCutoffMin" in partial || "mcxSquareOffBeforeCutoffMin" in partial) {
+    const eodError = validateSegmentEod({ segment: "MCX_FUT", ...mcxEodOffsetsOf(merged as FuturesStoredSettings) }, squareOffDeadlineMarginS);
+    if (eodError) return { error: eodError };
+  }
   const mcxPolicyError = validateMcxOrderSettings(mcxOrderSettingsOf(merged as FuturesStoredSettings));
   if (mcxPolicyError) return { error: mcxPolicyError };
   // MCX M8 — the MCX entry window, merged with the stored values (absent = the engine defaults).
@@ -163,4 +174,17 @@ export function exitWatchdogSettingsOf(stored: FuturesStoredSettings): Partial<E
     if (v !== undefined) out[k] = v;
   }
   return out;
+}
+
+/**
+ * MCX M7 — the trader's MCX end-of-day offsets (M2's McxEodOffsets) from the stored ones: each unset field
+ * is M2's default. What the square-off, the supervisor, the exit watchdog and the alert worker resolve the
+ * day's MCX times with (mcxDayTimes / squareOffWindowFor).
+ */
+export function mcxEodOffsetsOf(stored: FuturesStoredSettings): McxEodOffsets {
+  return {
+    entryStartAfterOpenMin: stored.mcxEntryStartAfterOpenMin ?? DEFAULT_MCX_EOD_OFFSETS.entryStartAfterOpenMin,
+    lastEntryBeforeCutoffMin: stored.mcxLastEntryBeforeCutoffMin ?? DEFAULT_MCX_EOD_OFFSETS.lastEntryBeforeCutoffMin,
+    squareOffBeforeCutoffMin: stored.mcxSquareOffBeforeCutoffMin ?? DEFAULT_MCX_EOD_OFFSETS.squareOffBeforeCutoffMin,
+  };
 }

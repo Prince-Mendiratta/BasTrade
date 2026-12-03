@@ -151,6 +151,33 @@ describe("MCX enabled — the download is validated for MCX too", () => {
     expect(fetches).toBe(1);
   });
 
+  it("MCX M7 — SCRIP_REFRESH_AT at/after the MCX open leaves NO daily window: P1 scrip_refresh_window_empty once a day (MCX off: silent)", async () => {
+    const today = at("07:00").getTime() / 1000;
+    utimesSync(cachePath, today, today); // today's cache: no boot catch-up
+    clock = at("09:30");
+    const off = make(["NSE", "NFO"], { refreshAt: "09:00", noRefreshAfter: "11:00" });
+    await off.tick();
+    expect(alerts.map((a) => a.kind)).not.toContain("scrip_refresh_window_empty");
+    const r = make(MCX_ON, { refreshAt: "09:00" });
+    await r.tick();
+    await r.tick();
+    const pages = alerts.filter((a) => a.kind === "scrip_refresh_window_empty");
+    expect(pages).toHaveLength(1);
+    expect(pages[0]!.payload).toMatchObject({ refreshAt: "09:00", windowEnd: "09:00" });
+    expect(String(pages[0]!.payload.fix)).toMatch(/SCRIP_REFRESH_AT/);
+  });
+
+  it("MCX M7 — `exchanges` may be a getter, re-read at every refresh (switching MCX on loads it at the next refresh)", async () => {
+    let on = false;
+    clock = at("08:45");
+    const r = make(["NSE", "NFO"], { exchanges: () => (on ? MCX_ON : ["NSE", "NFO"]), requiredMcxFutures: () => [] });
+    await r.refresh("test");
+    expect(resolver.mcxMaster()).toBeNull();
+    on = true;
+    await r.refresh("test");
+    expect(resolver.mcxMaster()).not.toBeNull();
+  });
+
   it("refreshes on union trading days: an NSE holiday with an MCX evening session (24 Nov 2026) gets the daily run", async () => {
     const early = at("07:00", "2026-11-24").getTime() / 1000;
     utimesSync(cachePath, early, early);

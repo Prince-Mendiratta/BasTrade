@@ -21,9 +21,10 @@
 
 import type { InstrumentExchange } from "../engine/types.ts";
 import type { SquareOffWindow } from "../execution/eodTimes.ts";
-import { nseCalendar } from "../util/calendar.ts";
+import { istDate, istHHMM, nseCalendar } from "../util/calendar.ts";
 import type { McxCalendar } from "../util/mcxCalendar.ts";
 import {
+  brokerCutoff,
   dayOrderLapse as segDayOrderLapse,
   inOrderBlock as segInOrderBlock,
   squareOffWindowFor,
@@ -129,7 +130,17 @@ const MCX_FUT: SegmentProfile = Object.freeze({
   squareOffWindow: (date: string, input: SquareOffWindowInput) => squareOffWindowFor("MCX_FUT", date, input),
   // MCX M7 hook — no SmartAPI order-entry block exists for MCX (02 §4; 09 §5.3); NSE's never applies.
   inOrderBlock: () => false,
-  inRearmHold: () => false,
+  // MCX M7 — from Angel's MCX cut-off of the day (close − 15, − 45 on a devolvement day) Angel accepts no
+  // fresh intraday order and its RMS owns the row: a re-arm then would only be refused (and cascade into a
+  // refused flatten). Before the cut-off, and on a day MCX does not trade, nothing is held.
+  inRearmHold: (now: Date) => {
+    try {
+      const cutoff = brokerCutoff("MCX_FUT", istDate(now));
+      return cutoff !== null && istHHMM(now) >= cutoff;
+    } catch {
+      return false; // the calendar failed: never hold a stop back on a guess
+    }
+  },
   // MCX M6 — DAY orders lapse at that date's MCX close (23:30 / 23:55; "00:00" on a day MCX is closed).
   dayOrderLapse: (date: string) => segDayOrderLapse("MCX_FUT", date),
   // MCX M6 — MCX's SL-L limit-gap cap is UNVERIFIED (09 U14; canary C5): NSE's 2% as the conservative bound.

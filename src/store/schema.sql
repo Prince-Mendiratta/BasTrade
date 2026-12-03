@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS settings (
   eq_exit_buffer_pct          REAL,
   eq_stop_limit_gap_pct       REAL,
   xw_eq_entry_ttl_s           REAL,
+  -- MCX M7 — the trader's MCX end-of-day OFFSETS (minutes; M2's McxEodOffsets): first entry = the day's
+  -- first open + entry_start_after_open; last entry / our square-off = Angel's MCX cut-off − the offset.
+  -- NULL = M2's defaults (15 / 70 / 40). THE TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them too.)
+  mcx_entry_start_after_open_min   INTEGER,
+  mcx_last_entry_before_cutoff_min INTEGER,
+  mcx_square_off_before_cutoff_min INTEGER,
   -- MCX M6 — the MCX order-policy buffers / SL-L gap (mcxOrderPolicy) and the exit watchdog's MCX
   -- LIMIT-entry TTL. ALL NULLABLE: NULL = the code default (DEFAULT_MCX_ORDER_SETTINGS, 30 s). THE
   -- TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them to an older database.)

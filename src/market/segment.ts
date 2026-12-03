@@ -42,6 +42,12 @@ export function isDerivativeExchange(v: unknown): boolean {
  */
 export const TRADED_EXCHANGES = ["NSE", "NFO"] as const satisfies readonly InstrumentExchange[];
 
+/** MCX M7 — gate 1 opened by the trader's stored switch (`mcxEnabled`): + MCX when on; exactly TRADED_EXCHANGES when off. */
+const TRADED_WITH_MCX = Object.freeze([...TRADED_EXCHANGES, "MCX"] as const);
+export function tradedExchanges(mcxEnabled: boolean): readonly InstrumentExchange[] {
+  return mcxEnabled ? TRADED_WITH_MCX : TRADED_EXCHANGES;
+}
+
 /** Anything that names an instrument: a snapshot, a broker row key, a spec's instrument, a raw row. */
 export type SegmentInput = { kind?: ContractKind | string | null; exchange?: InstrumentExchange | string | null } | null | undefined;
 

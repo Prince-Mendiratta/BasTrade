@@ -3121,7 +3121,9 @@ export class OrderManager {
   private lockOut(today: string, pos: PositionRecord): void {
     lockoutRepo.add(this.db, today, pos.symbol);
     // F4 review low 3 — the underlying under its namespaced key (never a bare name).
-    if (pos.instrument?.kind === "FUT" && pos.instrument.underlying) lockoutRepo.add(this.db, today, lockoutKeyFor(pos.instrument.underlying));
+    // MCX M7 — an MCX contract locks FUT:MCX:<u> (M4's key; the engine honours it and the legacy FUT:<u>);
+    // NFO keeps FUT:<u>.
+    if (pos.instrument?.kind === "FUT" && pos.instrument.underlying) lockoutRepo.add(this.db, today, lockoutKeyFor(pos.instrument.underlying, pos.instrument.exchange));
   }
 
   /** F4 — the warm LTP of a futures contract by its feed label, or null. */

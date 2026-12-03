@@ -16,6 +16,10 @@
 //     after a late boot and retries with backoff. It becomes MANDATORY once any symbol carries a
 //     position overnight (the 09:15 re-arm needs a session before the open).
 //   • P1 no_session once a day at 09:10 IST on a trading day without a session.
+//   • MCX M7 — the UNION day (`extraSession`: MCX's session while MCX is supervised): an NSE day runs to
+//     the later close (an MCX evening session lost at 20:00 is auto-minted again); an MCX-only day (an NSE
+//     holiday with an MCX evening session) auto-mints at the MCX open − 15 min and pages no_session at the
+//     MCX open + 10 min (09:10's analogue). No extra session = exactly the NSE day.
 //   • Hot-swap: every new session goes to `onSession` (bootstrap: the FeedManager re-auths the LTP
 //     feed and the order-update socket; in-flight REST calls keep the JWT they were sent with).
 //   • It NEVER confirms capital. The morning capital confirm stays a manual click (locked rule).
@@ -23,10 +27,15 @@
 import type { Database } from "bun:sqlite";
 import { angelSessionRepo, auditRepo, type AngelSession } from "../store/repositories.ts";
 import { Backoff } from "../util/backoff.ts";
-import { isEarlierIstDay, istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
+import { hhmmMinutes, isEarlierIstDay, istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
 import { getLogger } from "../observability/logger.ts";
 
 export type MintReason = "manual" | "auto" | "remint";
+
+/** MCX M7 — an extra (MCX) session's auto-mint is this long before its open (08:45 for NSE's 09:00 pre-open). */
+const EXTRA_MINT_BEFORE_OPEN_MIN = 15;
+/** …and its no-session page this long after its open (09:10 for MCX's 09:00). */
+const EXTRA_ALERT_AFTER_OPEN_MIN = 10;
 
 export interface SessionManagerDeps {
   db: Database;
@@ -49,6 +58,11 @@ export interface SessionManagerDeps {
   noSessionAlertAt?: string;
   /** No auto-mint (or no_session alert) at or after this IST time. Default 15:30. */
   dayEndAt?: string;
+  /**
+   * MCX M7 — another market's session on IST `date` that also needs today's Angel session (bootstrap: MCX's
+   * first open / last close while MCX is supervised; null = none). A throw counts as none.
+   */
+  extraSession?: (isoDate: string) => { open: string; close: string } | null;
   /**
    * R3a review H2 — automatic login ATTEMPTS (auto-mint + re-mint, successful or not) per IST day.
    * Default 5. A manual Generate Session is not counted. Reaching it → P1, then manual only.
@@ -312,23 +326,45 @@ export class SessionManager {
       const now = this.now();
       const nowMs = now.getTime();
       const minute = istMinute(now);
-      const trading = this.isTradingDay(istDate(now));
-      const inDay = trading && minute < this.dayEnd;
+      const plan = this.dayPlan(istDate(now));
+      const inDay = plan !== null && minute < plan.end;
       const valid = this.isValidToday();
       const due = nowMs >= this.nextAttemptAt;
-      if (this.autoMintEnabled && inDay && minute >= this.autoMintAt && !valid && due && this.canAutoAttempt()) {
+      if (this.autoMintEnabled && inDay && minute >= plan.mintAt && !valid && due && this.canAutoAttempt()) {
         await this.mint("auto").catch(() => {});
       } else if (
         this.remintOwed && due && this.remintEnabled && this.remintsToday < this.maxPerDay && (valid || this.autoMintEnabled) && this.canAutoAttempt()
       ) {
         await this.mint("remint").catch(() => {});
       }
-      if (inDay && minute >= this.noSessionAt && !this.isValidToday()) {
+      if (inDay && minute >= plan.alertAt && !this.isValidToday()) {
         this.alertOnce("no_session", { autoMint: this.autoMintEnabled, lastError: this.lastError });
       }
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * The day's schedule (IST minutes): when to auto-mint, when to page no_session, and the end. An NSE day
+   * alone: exactly the configured AUTO_MINT_AT / NO_SESSION_ALERT_AT / dayEnd. MCX M7 — with an extra
+   * session: the union (see the header). null = nothing to do today.
+   */
+  private dayPlan(date: string): { mintAt: number; alertAt: number; end: number } | null {
+    const nse = this.isTradingDay(date);
+    let extra: { open: string; close: string } | null = null;
+    try {
+      extra = this.deps.extraSession?.(date) ?? null;
+    } catch {
+      extra = null;
+    }
+    const open = extra ? hhmmMinutes(extra.open) : null;
+    const close = extra ? hhmmMinutes(extra.close) : null;
+    if (open === null || close === null) return nse ? { mintAt: this.autoMintAt, alertAt: this.noSessionAt, end: this.dayEnd } : null;
+    const mintAt = open - EXTRA_MINT_BEFORE_OPEN_MIN;
+    const alertAt = open + EXTRA_ALERT_AFTER_OPEN_MIN;
+    if (nse) return { mintAt: Math.min(this.autoMintAt, mintAt), alertAt: Math.min(this.noSessionAt, alertAt), end: Math.max(this.dayEnd, close) };
+    return { mintAt, alertAt, end: close };
   }
 
   start(intervalMs = 15_000): void {
