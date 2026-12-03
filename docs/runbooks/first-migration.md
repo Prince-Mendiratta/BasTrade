@@ -5,19 +5,26 @@ production layout **as of 3 Dec 2026**: v2 deployed by hand, tag `prod-v2-202612
 
 **Scope (Prince, 3 Dec 2026).** Move production into release folders, with shared state outside
 them. The systemd units change **only their paths**: `WorkingDirectory`, `EnvironmentFile`, and the
-binary in `ExecStart`. There is no hardening, and no backup or Caddy change.
+binary in `ExecStart`, plus `Environment=BASTRADE_ROOT` (and `User=` when production moves to another
+user). There is no hardening, and no backup or Caddy change.
+
+**Nothing is hand-edited.** The units are rendered from `deploy/systemd/*.service.in` for the root
+`$R` and the user `$U` by the release build itself (step 2, into `$R/releases/$REL/units/`); this
+runbook installs those files as they are (`docs/runbooks/deploy.md` §9). The root and user are not
+fixed: `$R` is any clean absolute path (default `~/bastrade`), `$U` the user production runs as
+(`prince-dev` from 5 Dec 2026).
 
 | | Today (3 Dec 2026) | After |
 |---|---|---|
-| core code | `/home/prince/BasTrade`: the dev checkout, branch `main` @ 23a91b2, `~/.bun/bin/bun run start` | `/home/prince/bastrade/current` → an immutable release, `runtime/bun src/index.ts` |
-| core env | `/home/prince/BasTrade/.env` (has `RECORDER_ENABLED=1`) | `/home/prince/bastrade/shared/.env` |
-| core DB | `/home/prince/BasTrade/data/bastrade.db` (WAL mode) | `/home/prince/bastrade/shared/data/bastrade.db` |
-| recordings, scrip cache | `/home/prince/BasTrade/data/recordings/`, `data/scripmaster.json` | `/home/prince/bastrade/shared/data/` |
-| dashboard code | the detached worktree `/home/prince/BasTrade/.worktrees/prod/web`, built in place (`dist/`, `node_modules`), fnm's node | `/home/prince/bastrade/current/web`, `runtime/node server.mjs` |
-| dashboard env | `/home/prince/BasTrade/.worktrees/prod/web/.env` | `/home/prince/bastrade/shared/web.env` |
-| dashboard auth DB | `AUTH_DB_PATH` → the OLD worktree's `/home/prince/BasTrade/.worktrees/tanstack-control-plane/web/data/auth.db` | `/home/prince/bastrade/shared/web-data/auth.db` |
-| units | `bastrade.service` (June, no drop-in); `bastrade-web.service` + drop-in `bastrade-web.service.d/20-prod-v2.conf` (WorkingDirectory + EnvironmentFile → `.worktrees/prod/web`) | `deploy/systemd/bastrade.service` and `bastrade-web.service`: the same units with the release-layout paths (the drop-in is retired), plus the disk-check timer |
-| manual backups | `/home/prince/bastrade-backups/` (mode 700) | **untouched**. A different path from the new root `/home/prince/bastrade` |
+| core code | `/home/prince/BasTrade`: the dev checkout, branch `main` @ 23a91b2, `~/.bun/bin/bun run start` | `$R/current` → an immutable release, `runtime/bun src/index.ts` |
+| core env | `/home/prince/BasTrade/.env` (has `RECORDER_ENABLED=1`) | `$R/shared/.env` |
+| core DB | `/home/prince/BasTrade/data/bastrade.db` (WAL mode) | `$R/shared/data/bastrade.db` |
+| recordings, scrip cache | `/home/prince/BasTrade/data/recordings/`, `data/scripmaster.json` | `$R/shared/data/` |
+| dashboard code | the detached worktree `/home/prince/BasTrade/.worktrees/prod/web`, built in place (`dist/`, `node_modules`), fnm's node | `$R/current/web`, `runtime/node server.mjs` |
+| dashboard env | `/home/prince/BasTrade/.worktrees/prod/web/.env` | `$R/shared/web.env` |
+| dashboard auth DB | `AUTH_DB_PATH` → the OLD worktree's `/home/prince/BasTrade/.worktrees/tanstack-control-plane/web/data/auth.db` | `$R/shared/web-data/auth.db` |
+| units | `bastrade.service` (June, no drop-in, `User=prince`); `bastrade-web.service` + drop-in `bastrade-web.service.d/20-prod-v2.conf` (WorkingDirectory + EnvironmentFile → `.worktrees/prod/web`) | rendered into `$R/releases/$REL/units/` for `$U` and `$R`: the same units with the release-layout paths, `User=$U` and `BASTRADE_ROOT=$R` (the drop-in is retired), plus the disk-check timer |
+| manual backups | `/home/prince/bastrade-backups/` (mode 700) | **untouched**. A different path from the new root `$R` |
 
 **When:** a weekend, or a weekday after 15:40 IST, with no open positions. About 45 minutes; the
 downtime (steps 4–7) is about 10 minutes.
@@ -31,9 +38,9 @@ them one by one. Everything else is ordinary user work.
 
 **Run everything in tmux** (`tmux new -s migrate`), so an SSH drop cannot kill a step midway.
 
-**The maintenance flag.** Step 4 creates `/home/prince/bastrade/shared/MAINTENANCE` before anything
-is stopped, and step 7 removes it once both services pass their checks. While it exists, R4's
-watchdog does not restart or page. If R4's watchdog timer is already installed, you may instead
+**The maintenance flag.** Step 4 creates `$R/shared/MAINTENANCE` before anything is stopped, and
+step 7 removes it once both services pass their checks. While it exists, R4's watchdog does not
+restart or page. If R4's watchdog timer is already installed, you may instead
 `sudo systemctl stop bastrade-watchdog.timer` for the duration. **Never leave the flag behind:** while
 it exists, a crashed core is not restarted (R4's watchdog pages after 30 min). Every rollback below
 removes it too.
@@ -42,24 +49,32 @@ removes it too.
 `.env` files with the live credentials) to `*.pre-r5` after snapshotting them. Nothing can then
 start a second core on the old DB or the old credentials by accident. The rollbacks rename them back.
 
-Conventions:
+Conventions. **Run this runbook as the user production will run as** (`$U`): `$R` and everything in
+it must belong to that user, and the units are rendered for it.
 
 ```bash
-export R=/home/prince/bastrade                         # the new root
-export OLD=/home/prince/BasTrade                       # the dev checkout (today's core runtime)
-export WEB=$OLD/.worktrees/prod/web                    # today's dashboard runtime
+export U=$(id -un)                                     # the production user: the units' User= (prince-dev from 5 Dec 2026)
+export R=$HOME/bastrade                                # the new root (any clean absolute path; the tools default to ~/bastrade)
+export BASTRADE_ROOT=$R                                # every ops tool below then uses $R, even without --root
+export OLD=/home/prince/BasTrade                       # the dev checkout (the core runtime on 3 Dec 2026)
+export WEB=$OLD/.worktrees/prod/web                    # the dashboard runtime on 3 Dec 2026
 export AUTHDB=$(sed -n 's/^AUTH_DB_PATH=//p' $WEB/.env); echo $AUTHDB   # today: …/tanstack-control-plane/web/data/auth.db
-export BUN=/home/prince/.bun/bin/bun
+export BUN=$(command -v bun); echo $BUN                # the bun that builds the first release (the release pins a copy)
 export PRE=$R/shared/backups/pre-migration             # this migration's own rollback copies
 export FLAG=$R/shared/MAINTENANCE                      # R4's watchdog stands down while it exists
 ```
+
+`OLD`, `WEB` and `AUTHDB` are where production runs on 3 Dec 2026, as `prince`. When `$U` is another
+user, `$U` must be able to read them for steps 3 and 5 (`/home/prince` is not world-readable); the
+user move arranges that, or runs those copies as `prince`.
 
 ---
 
 ## Step 0 — Decide what goes live (before the day)
 
 The first release is a **pushed tag** of a commit that contains R5 (`scripts/ops/`,
-`deploy/systemd/`). It should also contain R4 (alerting) if R4 has merged. `prod-v2-20261203`
+`deploy/systemd/`) and the unit templates (`deploy/systemd/*.service.in`,
+`scripts/ops/render-units.ts`). It should also contain R4 (alerting) if R4 has merged. `prod-v2-20261203`
 predates R5, so tag the merged `feat/v2`:
 
 ```bash
@@ -94,10 +109,27 @@ trading days), because the test run loads the shared VM.
 git -C $OLD fetch origin --tags
 git -C $OLD worktree add --detach $R/src $TAG          # the deploy source (only ever used for builds)
 cd $R/src
-$BUN scripts/ops/deploy.ts --ref $TAG --root $R --repo $R/src --build-only
+$BUN scripts/ops/deploy.ts --ref $TAG --root $R --repo $R/src --unit-user $U --build-only
 export REL=$(ls $R/releases | grep -v '^\.' | tail -1); echo $REL
-head -40 $R/releases/$REL/RELEASE.json   # sha, runtimes (bun, node + ABI), lockfile hashes, pre-flight
+head -40 $R/releases/$REL/RELEASE.json   # sha, runtimes (bun, node + ABI), lockfile hashes, units (user, root), pre-flight
 ```
+
+The build rendered the release's systemd units for `$U` and `$R` into `$R/releases/$REL/units/`.
+Check them now (no sudo; nothing is installed):
+
+```bash
+cd $R/releases/$REL/units
+grep -h -E '^(User|WorkingDirectory|EnvironmentFile|Environment=BASTRADE_ROOT|ExecStart)=' bastrade.service bastrade-web.service
+#   User=$U, WorkingDirectory=$R/current(/web), EnvironmentFile=$R/shared/(.env|web.env),
+#   Environment=BASTRADE_ROOT=$R, ExecStart=$R/current/runtime/(bun src/index.ts|node server.mjs)
+grep -h '^User=' *.service | sort -u                    # exactly one line: User=$U
+cd -
+```
+
+(`systemd-analyze verify` comes in step 6: it checks `$R/current/runtime/bun` exists, and `current`
+is only created there.)
+
+`--unit-user` defaults to `$BASTRADE_USER`, else whoever runs the deploy; it is spelled out here.
 
 If the pre-flight fails on a test timeout while the shared VM is busy (it runs the whole suite
 serially, with a 20 s per-test limit), just run the same command again; it builds a fresh release.
@@ -132,17 +164,19 @@ sha256sum $OLD/.env $WEB/.env > $PRE/env.sha256
 Each snapshot prints `integrity_check ok` and its row counts. Note the counts.
 
 **Edit `$R/shared/.env`** so every path is absolute and points into `shared/`. Add or replace these
-lines:
+lines (the command prints them with `$R` expanded):
 
+```bash
+printf 'DB_PATH=%s\nANGEL_INSTRUMENT_MASTER_CACHE_PATH=%s\nRECORDER_DIR=%s\n' \
+  "$R/shared/data/bastrade.db" "$R/shared/data/scripmaster.json" "$R/shared/data/recordings"
 ```
-DB_PATH=/home/prince/bastrade/shared/data/bastrade.db
-ANGEL_INSTRUMENT_MASTER_CACHE_PATH=/home/prince/bastrade/shared/data/scripmaster.json
-RECORDER_DIR=/home/prince/bastrade/shared/data/recordings
-```
+
+Do **not** add `BASTRADE_ROOT` (or `BASTRADE_USER`) to it: the units set the root themselves, and a
+value here would override theirs (deploy and rollback refuse a `BASTRADE_ROOT` naming another root).
 
 **Edit `$R/shared/web.env`:**
-- `AUTH_DB_PATH=/home/prince/bastrade/shared/web-data/auth.db` — today it points at the OLD
-  tanstack worktree;
+- `AUTH_DB_PATH=$R/shared/web-data/auth.db`, with `$R` expanded (`echo $R/shared/web-data/auth.db`)
+  — today it points at the OLD tanstack worktree;
 - `BETTER_AUTH_URL=https://bastrade.princem.si` (unchanged);
 - `PORT=3000`;
 - `HOST=127.0.0.1`.
@@ -151,6 +185,8 @@ Then check both files. **Never print the secrets: count, don't cat.**
 
 ```bash
 grep -n /home/prince/BasTrade $R/shared/*.env && echo "FIX THE PATHS ABOVE" || echo "no old paths left"
+grep -n '\$R' $R/shared/*.env && echo "EXPAND \$R ABOVE" || echo "no literal \$R"
+grep -c '^BASTRADE_ROOT=' $R/shared/.env         # 0
 grep -c '^TELEGRAM_' $R/shared/.env              # 2 if R4 alerting is on (bot token + chat id), else 0
 grep -c '^HEALTHCHECKS' $R/shared/.env
 grep -E '^(PORT|BIND_HOST|RECORDER_ENABLED)=' $R/shared/.env  # 8080, 127.0.0.1, 1 — values that are not secret
@@ -219,30 +255,39 @@ ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*            # only *.pre
   stray `-wal`/`-shm`. The prepared env files stay (step 3's rollback removes them). Then do step 4's
   rollback.
 
-## Step 6 — Install the core unit (new paths only) and start it from the release
+## Step 6 — Install the core unit (rendered; new paths only) and start it from the release
 
 ```bash
-sudo install -m 0644 $R/releases/$REL/deploy/systemd/bastrade.service /etc/systemd/system/bastrade.service
-diff $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service   # only WorkingDirectory, EnvironmentFile, ExecStart (+ comments)
 ln -s releases/$REL $R/current                       # first time: a plain symlink
+cd $R/current/units && systemd-analyze verify --man=no *.service *.timer && echo VERIFIED && cd -   # silent + VERIFIED, else stop
+diff $PRE/etc/bastrade.service $R/current/units/bastrade.service   # only User= (if $U is not prince), WorkingDirectory,
+                                                                  # EnvironmentFile, ExecStart, Environment=BASTRADE_ROOT (+ comments)
+sudo install -m 0644 $R/current/units/bastrade.service /etc/systemd/system/bastrade.service
 sudo systemctl daemon-reload
 sudo systemctl start bastrade
 journalctl -u bastrade -n 60 --no-pager              # boot_listening_first … the worker started
 curl -s http://127.0.0.1:8080/health                 # {"ok":true,"service":"bastrade",…,"ready":true}
 readlink /proc/$(systemctl show -p MainPID --value bastrade)/cwd   # → $R/releases/$REL
+systemctl show -p User -p Environment bastrade        # User=$U, … BASTRADE_ROOT=$R
 ```
 
 - **If the core fails on a path** (the DB, the scrip cache, the recordings): fix the absolute paths in
   `$R/shared/.env` (step 5) and restart.
-- **R4 alerting** (if R4 has merged):
-  1. Install from the release, per R4's `docs/runbooks/alerts.md`:
-     - `deploy/systemd/bastrade-alert@.service`;
-     - the drop-ins `deploy/systemd/bastrade.service.d/r4-alerting.conf` and
-       `deploy/systemd/bastrade-web.service.d/r4-alerting.conf` (they add `OnFailure`);
-     - `bastrade-watchdog.{service,timer}`.
-  2. `daemon-reload`.
-  3. Enable `bastrade-watchdog.timer` **after step 7**. Until then the flag keeps the watchdog quiet
-     anyway.
+- **R4 alerting** (if R4 has merged). Install from the release's rendered units, per R4's
+  `docs/runbooks/alerts.md`:
+  ```bash
+  cd $R/current/units
+  sudo install -m 0644 -t /etc/systemd/system bastrade-alert@.service bastrade-watchdog.service bastrade-watchdog.timer
+  sudo install -D -m 0644 bastrade.service.d/r4-alerting.conf     /etc/systemd/system/bastrade.service.d/r4-alerting.conf
+  sudo install -D -m 0644 bastrade-web.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
+  sudo systemctl daemon-reload
+  cd -
+  BASTRADE_ROOT=$R $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # → $FLAG
+  ```
+  The last line asks the watchdog which flag it obeys (it exits at once, probing nothing): it must
+  print `$FLAG`, the file the deploy tools use.
+  Enable `bastrade-watchdog.timer` **after step 7**. Until then the flag keeps the watchdog quiet
+  anyway.
 - **Rollback:**
   ```bash
   sudo systemctl stop bastrade
@@ -262,12 +307,12 @@ reads `*.conf` there, and renaming keeps it for the rollback.
 
 ```bash
 sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5
-sudo install -m 0644 $R/releases/$REL/deploy/systemd/bastrade-web.service /etc/systemd/system/bastrade-web.service
+sudo install -m 0644 $R/current/units/bastrade-web.service /etc/systemd/system/bastrade-web.service
 sudo systemctl daemon-reload
-systemctl cat bastrade-web | grep -E '^# /|WorkingDirectory|EnvironmentFile|ExecStart'
+systemctl cat bastrade-web | grep -E '^# /|^User|WorkingDirectory|EnvironmentFile|ExecStart'
 #   must show ONLY /etc/systemd/system/bastrade-web.service (plus R4's r4-alerting.conf if installed),
-#   WorkingDirectory=/home/prince/bastrade/current/web, EnvironmentFile=/home/prince/bastrade/shared/web.env,
-#   ExecStart=/home/prince/bastrade/current/runtime/node server.mjs
+#   User=$U, WorkingDirectory=$R/current/web, EnvironmentFile=$R/shared/web.env,
+#   Environment=BASTRADE_ROOT=$R, ExecStart=$R/current/runtime/node server.mjs
 sudo systemctl start bastrade-web
 journalctl -u bastrade-web -n 30 --no-pager           # "[bastrade-web] listening on http://127.0.0.1:3000"
 curl -s -o /dev/null -w '%{http_code}\n' -L http://127.0.0.1:3000/login     # 200
@@ -300,7 +345,7 @@ DOWNTIME ENDS here: the core and the dashboard both run from the release.
 ```bash
 sudo -v
 # From now on the deploy TOOL runs from the current release; the SOURCE is the $R/src worktree.
-$R/current/runtime/bun $R/current/scripts/ops/deploy.ts --root $R --repo $R/src --ref $TAG   # a 2nd release of the same tag
+$R/current/runtime/bun $R/current/scripts/ops/deploy.ts --root $R --repo $R/src --unit-user $U --ref $TAG   # a 2nd release of the same tag
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --root $R --list
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --root $R    # back to $REL; type ROLLBACK
 ls $FLAG 2>/dev/null || echo "no flag left behind"
@@ -314,10 +359,12 @@ ls $FLAG 2>/dev/null || echo "no flag left behind"
 ## Step 9 — The disk-free alert (monitoring)
 
 ```bash
-sudo install -m 0644 $R/current/deploy/systemd/bastrade-disk-check.service $R/current/deploy/systemd/bastrade-disk-check.timer /etc/systemd/system/
+sudo install -m 0644 $R/current/units/bastrade-disk-check.service $R/current/units/bastrade-disk-check.timer /etc/systemd/system/
+grep -E '^(User|Environment|ExecStart)=' /etc/systemd/system/bastrade-disk-check.service   # User=$U, BASTRADE_ROOT=$R, … --root $R
 sudo systemctl daemon-reload && sudo systemctl enable --now bastrade-disk-check.timer
 sudo systemctl start bastrade-disk-check.service && journalctl -u bastrade-disk-check -n 5 --no-pager
 #   "disk N GB free (floor 50 GB …): ok; release: ok"
+#   "usage: …/shared does not exist — wrong root?" (exit 2, the unit FAILS) means the unit names the wrong root
 ```
 
 It raises P1 `disk_low` below 50 GB free (`DISK_MIN_FREE_GB` in an optional `$R/shared/ops.env`; see
@@ -337,11 +384,14 @@ runtime, its build or a shared link.
 read `systemctl show`, which needs no sudo. R4's watchdog runs `sudo -n systemctl restart bastrade.service`.
 
 Either run `sudo -v` before each deploy (the watchdog then cannot restart anything), or allow exactly
-those commands with `sudo visudo -f /etc/sudoers.d/bastrade-deploy`:
+those commands with `sudo visudo -f /etc/sudoers.d/bastrade-deploy`, with `<user>` replaced by `$U`
+(sudoers does not expand variables):
 
 ```
-prince ALL=(root) NOPASSWD: /usr/bin/systemctl restart bastrade, /usr/bin/systemctl restart bastrade.service, /usr/bin/systemctl restart bastrade-web, /usr/bin/systemctl stop bastrade, /usr/bin/systemctl stop bastrade-web
+<user> ALL=(root) NOPASSWD: /usr/bin/systemctl restart bastrade, /usr/bin/systemctl restart bastrade.service, /usr/bin/systemctl restart bastrade-web, /usr/bin/systemctl stop bastrade, /usr/bin/systemctl stop bastrade-web
 ```
+
+When production later moves to another user, this rule must name the new user.
 
 - **Rollback:** `sudo rm /etc/sudoers.d/bastrade-deploy`.
 
@@ -405,23 +455,25 @@ Both layouts run the same v2 schema, so either way the DB is compatible.
 
 ## Appendix — the live units vs the templates
 
-Generated 2026-12-03 (after the manual v2 deploy) from `/etc/systemd/system/bastrade*.service` and its drop-in, read-only, and from `deploy/systemd/`. Comments and blank lines are stripped. The live dashboard lines show what is in effect: the base unit with `20-prod-v2.conf` applied. Only the paths change.
+Generated 2026-12-03 (after the manual v2 deploy) from `/etc/systemd/system/bastrade*.service` and its drop-in, read-only, and from `deploy/systemd/` (now the `*.service.in` templates: `@USER@` and `@ROOT@` become `$U` and `$R` when rendered). Comments and blank lines are stripped. The live dashboard lines show what is in effect: the base unit with `20-prod-v2.conf` applied. Only the paths change, plus `BASTRADE_ROOT` and the user.
 
 ### bastrade.service
 
 ```diff
 --- live/bastrade.service
-+++ deploy/systemd/bastrade.service
-@@ -5,9 +5,9 @@
++++ deploy/systemd/bastrade.service.in
+@@ -4,10 +4,11 @@
  [Service]
  Type=simple
- User=prince
+-User=prince
 -WorkingDirectory=/home/prince/BasTrade
 -EnvironmentFile=/home/prince/BasTrade/.env
 -ExecStart=/home/prince/.bun/bin/bun run start
-+WorkingDirectory=/home/prince/bastrade/current
-+EnvironmentFile=/home/prince/bastrade/shared/.env
-+ExecStart=/home/prince/bastrade/current/runtime/bun src/index.ts
++User=@USER@
++WorkingDirectory=@ROOT@/current
++EnvironmentFile=@ROOT@/shared/.env
++Environment=BASTRADE_ROOT=@ROOT@
++ExecStart=@ROOT@/current/runtime/bun src/index.ts
  Restart=always
  RestartSec=3
  StandardOutput=journal
@@ -431,8 +483,8 @@ Generated 2026-12-03 (after the manual v2 deploy) from `/etc/systemd/system/bast
 
 ```diff
 --- live/bastrade-web.service (+20-prod-v2.conf)
-+++ deploy/systemd/bastrade-web.service
-@@ -1,14 +1,13 @@
++++ deploy/systemd/bastrade-web.service.in
+@@ -1,14 +1,14 @@
  [Unit]
  Description=BasTrade control-plane dashboard (TanStack Start / Node)
 -Documentation=file:///home/prince/BasTrade/.worktrees/tanstack-control-plane/docs/deploy/README.md
@@ -440,13 +492,15 @@ Generated 2026-12-03 (after the manual v2 deploy) from `/etc/systemd/system/bast
  Wants=network-online.target
  [Service]
  Type=simple
- User=prince
+-User=prince
 -WorkingDirectory=/home/prince/BasTrade/.worktrees/prod/web
 -EnvironmentFile=/home/prince/BasTrade/.worktrees/prod/web/.env
 -ExecStart=/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node server.mjs
-+WorkingDirectory=/home/prince/bastrade/current/web
-+EnvironmentFile=/home/prince/bastrade/shared/web.env
-+ExecStart=/home/prince/bastrade/current/runtime/node server.mjs
++User=@USER@
++WorkingDirectory=@ROOT@/current/web
++EnvironmentFile=@ROOT@/shared/web.env
++Environment=BASTRADE_ROOT=@ROOT@
++ExecStart=@ROOT@/current/runtime/node server.mjs
  Restart=always
  RestartSec=2
  TimeoutStopSec=15

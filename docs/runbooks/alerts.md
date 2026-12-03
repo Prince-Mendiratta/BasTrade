@@ -212,7 +212,7 @@ Watchdog and systemd messages (sent without the core):
 
 | Message | Meaning | Do this |
 |---|---|---|
-| `maintenance_stale` (watchdog) | The maintenance flag (`/home/prince/bastrade/shared/MAINTENANCE`) has been on for more than `BASTRADE_MAINTENANCE_MAX_MIN` / `MAINTENANCE_MAX_MIN` (default 30) min; re-paged every 10 min. A flag whose `pid=` is dead on this host (kill -9, OOM, SSH drop) is ignored instead | If no deploy or migration is running, remove the flag. |
+| `maintenance_stale` (watchdog) | The maintenance flag (`$R/shared/MAINTENANCE`, the release root's; `deploy.md` §7) has been on for more than `BASTRADE_MAINTENANCE_MAX_MIN` / `MAINTENANCE_MAX_MIN` (default 30) min; re-paged every 10 min. A flag whose `pid=` is dead on this host (kill -9, OOM, SSH drop) is ignored instead | If no deploy or migration is running, remove the flag. |
 | `core_unresponsive` (watchdog) | `/health/live` failed 3× in a row; the watchdog restarted the core (at most every 5 min) | Watch for "core started"; check open positions in the Angel app if it repeats. |
 | `core_not_ready` (watchdog) | In market hours `/health/ready` fails (the reasons are listed) | As for the reason (e.g. `no_session` → Generate Session). |
 | `unit_failed` (OnFailure) | systemd stopped restarting `bastrade.service` (crash loop) | Check positions in the Angel app; tell Prince (`journalctl -u bastrade -n 200`). |
@@ -249,17 +249,24 @@ journal. The metrics counters and the coalesced reject audit rows still count ev
 
 ## 8. systemd templates (for R5 to install; R4 installs nothing)
 
+The `.service` files are rendered from `deploy/systemd/*.service.in` for the production user and
+root: each release carries them in `$R/releases/<name>/units/` (`deploy.md` §9). Install those, never
+the templates.
+
 | File | Install to | Purpose |
 |---|---|---|
-| `deploy/systemd/bastrade-alert@.service` | `/etc/systemd/system/` | OnFailure handler: `scripts/notify-unit-failed.ts %i` |
-| `deploy/systemd/bastrade.service.d/r4-alerting.conf` | `/etc/systemd/system/bastrade.service.d/` | `OnFailure=bastrade-alert@%n.service`; the opt-in sd_notify watchdog (commented out) |
-| `deploy/systemd/bastrade-web.service.d/r4-alerting.conf` | `/etc/systemd/system/bastrade-web.service.d/` | `OnFailure=` for the dashboard |
-| `deploy/systemd/bastrade-watchdog.service` + `.timer` | `/etc/systemd/system/`; `systemctl enable --now bastrade-watchdog.timer` | The 15 s on-VM watchdog (`scripts/health-watchdog.ts`) |
+| `units/bastrade-alert@.service` (template `deploy/systemd/bastrade-alert@.service.in`) | `/etc/systemd/system/` | OnFailure handler: `scripts/notify-unit-failed.ts %i` |
+| `units/bastrade.service.d/r4-alerting.conf` (copied from `deploy/systemd/`) | `/etc/systemd/system/bastrade.service.d/` | `OnFailure=bastrade-alert@%n.service`; the opt-in sd_notify watchdog (commented out) |
+| `units/bastrade-web.service.d/r4-alerting.conf` (copied from `deploy/systemd/`) | `/etc/systemd/system/bastrade-web.service.d/` | `OnFailure=` for the dashboard |
+| `units/bastrade-watchdog.service` + `.timer` (template `deploy/systemd/bastrade-watchdog.service.in`) | `/etc/systemd/system/`; `systemctl enable --now bastrade-watchdog.timer` | The 15 s on-VM watchdog (`scripts/health-watchdog.ts`) |
 
 Notes for R5:
-- The templates use R5's final layout: `/home/prince/bastrade/current` (the pinned
-  `runtime/bun` inside each release), `/home/prince/bastrade/shared/.env`, `User=prince` and
-  `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`. The alert unit is sandboxed like R5's units
+- The templates use R5's final layout: `@ROOT@/current` (the pinned `runtime/bun` inside each
+  release), `@ROOT@/shared/.env`, `User=@USER@`, `Environment=BASTRADE_ROOT=@ROOT@` and
+  `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`; `scripts/ops/render-units.ts` fills in the root and user.
+  The watchdog finds the maintenance flag through `BASTRADE_ROOT`, the same root and the same
+  function as the deploy tools (`scripts/ops/lib/root.ts`); `health-watchdog.ts
+  --print-maintenance-file` prints the file it obeys. The alert unit is sandboxed like R5's units
   (`ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges`). The watchdog keeps sudo
   working, so it has no `NoNewPrivileges` and no `ProtectSystem=strict`.
 - R5's runbook installs `bastrade.service.d/r4-alerting.conf` for `OnFailure=`; R5's unit keeps its
@@ -267,8 +274,8 @@ Notes for R5:
 - **OnFailure only fires when the start limit can trip.** The core unit needs
   `StartLimitIntervalSec=300`, `StartLimitBurst=10`, `Restart=always` and `RestartSec=2`
   (audit 05 §4.8). Today's `RestartSec=3s` with 5 starts per 10 s never trips.
-- The watchdog runs as `prince` and restarts through `sudo -n systemctl restart bastrade.service`,
-  the same sudoers rule as the deployer.
+- The watchdog runs as the production user (`User=`) and restarts through
+  `sudo -n systemctl restart bastrade.service`, the same sudoers rule as the deployer.
 - The optional sd_notify watchdog: uncomment `Type=notify`, `NotifyAccess=all` and `WatchdogSec=60`
   together. The core then sends `READY=1` once it listens and `WATCHDOG=1` every 30 s from its event
   loop (src/notify/sdNotify.ts, via `systemd-notify`; systemd 255 on this VM). With none of them

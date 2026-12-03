@@ -13,7 +13,8 @@ scenarios are asserted through the trace API, and the §6 invariants I1–I7 mus
 ## 1. Commands cheat-sheet
 
 ```bash
-cd /home/prince/BasTrade            # any checkout; nothing is read from .env
+CHECKOUT=$(git rev-parse --show-toplevel)   # run from inside any BasTrade checkout
+cd "$CHECKOUT"                      # any checkout; nothing is read from .env
 
 # The golden day: 10× in the action windows, 100× in the quiet stretches between, and idle time
 # SKIPPED (--clock skip, the default; see docs/testing.md)
@@ -41,7 +42,7 @@ bun scripts/angel-sim.ts --symbols RELIANCE:2885 --ticks ./data/recordings --tic
 #   cd "$(mktemp -d)" && env -i PATH="$PATH" HOME="$HOME" \
 #     BASTRADE_INSTANCE=test PORT=<free> DB_PATH=$PWD/bt.db ANGEL_INSTRUMENT_MASTER_CACHE_PATH=$PWD/sm.json \
 #     ANGEL_…=… SIM_CLOCK='…' DASHBOARD_PASSWORD=… SESSION_SECRET=… ORDERTAG_ECHO_VERIFIED=1 \
-#     bun --preload /home/prince/BasTrade/src/sim/clockPreload.ts --env-file=/dev/null /home/prince/BasTrade/src/index.ts
+#     bun --preload "$CHECKOUT"/src/sim/clockPreload.ts --env-file=/dev/null "$CHECKOUT"/src/index.ts
 #   Faults:  curl -s -XPOST 127.0.0.1:<rest>/sim/fault -d '{"kind":"ltp_refuse","ms":20000}'
 #   State:   curl -s 127.0.0.1:<rest>/sim/state     Clock: curl -s 127.0.0.1:<rest>/sim/clock
 ```
