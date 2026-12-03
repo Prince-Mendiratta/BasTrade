@@ -29,6 +29,7 @@ import type { AlertSink } from "./alert.ts";
 import { migrateOnCopy, predeployBackup, predeployDir, prunePredeploy, swapDbFile } from "./dbstep.ts";
 import type { HealthResult } from "./health.ts";
 import { deployWindow, guardDecision } from "./marketGuard.ts";
+import type { OpsSchedule } from "./schedule.ts";
 import {
   MANIFEST,
   FAILED_MARKER,
@@ -79,6 +80,8 @@ export interface DeployDeps {
   alert?: AlertSink;
   /** Pre-deploy DB snapshots to keep (default 10). */
   keepPredeploy?: number;
+  /** The quiet windows (deploy/ops-schedule.json + OPS_* env); default: the NSE rule. */
+  schedule?: OpsSchedule;
 }
 
 export interface DeployOptions {
@@ -225,9 +228,9 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
   let buildDir: string | null = null;
   try {
     const guard = (stage: string): DeployOutcome | null => {
-      const d = guardDecision(deployWindow(deps.now(), deps.calendar), { emergency: opts.emergency, reason: opts.reason });
+      const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
       if (!d.allow) {
-        deps.log("refused_market_hours", { stage, message: d.message });
+        deps.log("refused_market_hours", { stage, message: d.message, schedule: deps.schedule?.source ?? "built-in default" });
         return { status: "refused", message: d.message };
       }
       if (d.emergencyUsed) deps.log("emergency_override", { stage, reason: opts.reason?.trim(), user, message: d.message });
@@ -417,7 +420,7 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
   }
   const user = whoami();
   try {
-    const d = guardDecision(deployWindow(deps.now(), deps.calendar), { emergency: opts.emergency, reason: opts.reason });
+    const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
     if (!d.allow) return { status: "refused", message: d.message };
     if (d.emergencyUsed) deps.log("emergency_override", { stage: "rollback", reason: opts.reason?.trim(), user });
     const current = readCurrent(deps.root);

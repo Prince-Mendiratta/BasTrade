@@ -1,9 +1,11 @@
-# The 1st of every month, 17:00 IST (after the close). TEMPLATE ONLY.
+# The 1st of every month, 07:30 IST: after the 00:30 backup, before the 08:40 quiet window, outside
+# MCX hours too. deploy/ops-schedule.json `restoreDrill` (or OPS_RESTORE_DRILL); re-render the drop-in
+# with `bun scripts/ops/schedule.ts --render-timers <dir>` after a change. TEMPLATE ONLY.
 [Unit]
 Description=BasTrade monthly restore drill
 
 [Timer]
-OnCalendar=*-*-01 17:00:00 Asia/Kolkata
+OnCalendar=*-*-01 07:30:00 Asia/Kolkata
 Persistent=true
 Unit=bastrade-restore-drill.service
 

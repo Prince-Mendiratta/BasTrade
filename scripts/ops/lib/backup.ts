@@ -9,8 +9,8 @@
 //      target as <tier>/<label>/<file> (never overwriting);
 //   5. one ledger line per DB (<localDir>/ledger.jsonl): when, tiers, sha256, size, key id, target;
 //   6. expired copies are pruned locally (and on the target when it allows deletes).
-// Outside market hours by default (the same 08:40–15:40 IST window as deploys); `allowMarketHours`
-// permits a read-only snapshot during the session. Any failure raises P1 `backup_failed`.
+// Outside the quiet windows by default (the same ops schedule as deploys: deploy/ops-schedule.json,
+// NSE 08:40–15:40 by default, wider with MCX); `allowMarketHours` permits a read-only snapshot then. Any failure raises P1 `backup_failed`.
 //
 // On-change backups (runOnChange): a fingerprint of the config the trader sets by hand — settings,
 // symbols and the recent days' capital confirm — is compared with the last backed-up one; a change is
@@ -24,6 +24,7 @@ import type { TradingCalendar } from "../../../src/util/calendar.ts";
 import type { AlertSink } from "./alert.ts";
 import { sealBackup, type Encryptor } from "./crypto.ts";
 import { deployWindow } from "./marketGuard.ts";
+import type { OpsSchedule } from "./schedule.ts";
 import {
   TIERS,
   backupFileName,
@@ -60,6 +61,8 @@ export interface BackupDeps {
   log: (event: string, data?: Record<string, unknown>) => void;
   /** Injectable for tests. */
   snapshot?: (src: string, dest: string) => { bytes: number; ms: number };
+  /** The quiet windows (deploy/ops-schedule.json + OPS_* env); default: the NSE rule. */
+  schedule?: OpsSchedule;
 }
 
 export interface BackupOptions {
@@ -136,7 +139,7 @@ function listLocalStore(localDir: string): StoredBackup[] {
 export async function runBackup(deps: BackupDeps, opts: BackupOptions): Promise<BackupResult> {
   const now = deps.now();
   const result: BackupResult = { status: "ok", files: [], errors: [], pruned: { local: [], remote: [] } };
-  const window = deployWindow(now, deps.calendar);
+  const window = deployWindow(now, deps.calendar, deps.schedule ? { schedule: deps.schedule } : {});
   if (window.blocked && !opts.allowMarketHours) {
     deps.log("backup_skipped_market_hours", { reason: window.reason });
     return { ...result, status: "skipped", reason: `market hours: ${window.reason} (pass --allow-market-hours for a read-only snapshot)` };

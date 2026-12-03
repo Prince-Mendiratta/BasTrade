@@ -1,12 +1,14 @@
-# Nightly backups: 16:10 IST (after the close) and 08:15 IST (before the no-deploy window).
-# Persistent=true: a run missed while the VM was down happens at the next boot (and skips itself if
-# that is inside market hours). TEMPLATE ONLY.
+# Nightly backups: 00:30 IST (after EVERY session, MCX's 23:30/23:55 close included) and 08:15 IST
+# (before the 08:40 quiet window). These are deploy/ops-schedule.json's defaults (`backupTimes`); to
+# change them, edit the schedule (or OPS_BACKUP_TIMES in shared/ops.env) and install the drop-in from
+# `bun scripts/ops/schedule.ts --render-timers <dir>`. Persistent=true: a run missed while the VM was
+# down happens at the next boot (and skips itself inside a quiet window). TEMPLATE ONLY.
 
 [Unit]
 Description=BasTrade nightly encrypted backup
 
 [Timer]
-OnCalendar=*-*-* 16:10:00 Asia/Kolkata
+OnCalendar=*-*-* 00:30:00 Asia/Kolkata
 OnCalendar=*-*-* 08:15:00 Asia/Kolkata
 Persistent=true
 RandomizedDelaySec=120

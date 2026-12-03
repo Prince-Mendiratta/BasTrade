@@ -13,6 +13,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
+import { loadSchedule } from "./lib/schedule.ts";
 import { rollback } from "./lib/deployer.ts";
 import { listReleases, readCurrent } from "./lib/releases.ts";
 import { SystemdServices } from "./lib/services.ts";
@@ -49,6 +50,7 @@ async function main(): Promise<number> {
       root,
       now: () => new Date(),
       calendar: calendarFromEnv(env.core),
+      schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
       log: fileLog(root, "deploy.log"),
       source: { resolve: () => Promise.reject(new Error("unused")), export: () => Promise.reject(new Error("unused")) },
       builder: { build: () => Promise.reject(new Error("unused")) },

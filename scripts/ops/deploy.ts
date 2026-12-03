@@ -26,6 +26,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
+import { loadSchedule } from "./lib/schedule.ts";
 import { deploy } from "./lib/deployer.ts";
 import { exportTree, resolveDeploySource } from "./lib/git.ts";
 import { realBuilder, realPreflight, defaultNpmCli } from "./lib/build.ts";
@@ -74,6 +75,7 @@ async function main(): Promise<number> {
       root,
       now: () => new Date(),
       calendar: calendarFromEnv(env.core),
+      schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
       log,
       source: {
         resolve: () => resolveDeploySource({ repo, ref, fetch: !bool(a, "no-fetch") }),
