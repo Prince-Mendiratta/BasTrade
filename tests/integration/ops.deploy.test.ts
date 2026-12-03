@@ -15,6 +15,7 @@ import { ProcessServices } from "../../scripts/ops/lib/services.ts";
 import { waitHealthy } from "../../scripts/ops/lib/health.ts";
 import { listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MARKER } from "../../scripts/ops/lib/releases.ts";
 import { freePort, linkFakeRuntimes, writeFakeApp, type FakeAppOptions } from "../helpers/fakeRelease.ts";
+import { loadSchedule } from "../../scripts/ops/lib/schedule.ts";
 
 const ist = (date: string, time: string): Date => new Date(`${date}T${time}+05:30`);
 // Real child processes and a real health-gate wait (a broken release waits out its 4 s deadline).
@@ -168,6 +169,20 @@ describe("deploy", () => {
     expect(override?.data?.reason).toBe("hotfix: naked stop");
     const hist = readFileSync(join(r.root, "logs", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(hist[0]).toMatchObject({ emergency: true, reason: "hotfix: naked stop" });
+  });
+
+  test("the quiet windows come from the ops schedule: an MCX evening window refuses a 20:00 deploy and a rollback", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const mcx = loadSchedule({ env: { OPS_QUIET_WINDOWS: "nse-trading@08:40-15:40,weekdays@08:40-24:00" } });
+    const evening = () => ist("2026-12-03", "20:00:00");
+    const out = await deploy(r.deps({ sha: A, now: evening, schedule: mcx }), { emergency: false });
+    expect(out.status).toBe("refused");
+    expect(out.message).toContain("24:00");
+    // The default (NSE) schedule leaves 20:00 open.
+    expect((await deploy(r.deps({ sha: A, now: evening }), { emergency: false })).status).toBe("deployed");
+    const rb = await rollback(r.deps({ now: evening, schedule: mcx }), { emergency: false, restoreDb: false, confirm: async () => true });
+    expect(rb.status).toBe("refused");
   });
 
   test("a pre-flight failure leaves current and the services alone; the build dir is removed", async () => {

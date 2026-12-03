@@ -13,6 +13,7 @@ import { DirTarget } from "../../scripts/ops/lib/targets.ts";
 import { configFingerprint, runBackup, runOnChange, type BackupDeps } from "../../scripts/ops/lib/backup.ts";
 import { restoreDrill } from "../../scripts/ops/lib/restoreDrill.ts";
 import type { AlertSink } from "../../scripts/ops/lib/alert.ts";
+import { loadSchedule } from "../../scripts/ops/lib/schedule.ts";
 
 const ist = (date: string, time: string): Date => new Date(`${date}T${time}+05:30`);
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
@@ -146,6 +147,15 @@ describe("runBackup", () => {
     expect(skipped.reason).toContain("market");
     expect(files(r.remote)).toEqual([]);
     const ok = await runBackup(r.deps(ist("2026-12-03", "11:00:00")), { allowMarketHours: true, onChange: false });
+    expect(ok.status).toBe("ok");
+  });
+
+  test("the nightly skip follows the ops schedule: an MCX evening window skips 20:00; 00:30 is outside every window", async () => {
+    const r = rig();
+    const mcx = loadSchedule({ env: { OPS_QUIET_WINDOWS: "nse-trading@08:40-15:40,weekdays@08:40-24:00" } });
+    const skipped = await runBackup(r.deps(ist("2026-12-03", "20:00:00"), { schedule: mcx }), { allowMarketHours: false, onChange: false });
+    expect(skipped.status).toBe("skipped");
+    const ok = await runBackup(r.deps(ist("2026-12-04", "00:30:00"), { schedule: mcx }), { allowMarketHours: false, onChange: false });
     expect(ok.status).toBe("ok");
   });
 

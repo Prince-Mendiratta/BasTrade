@@ -99,6 +99,17 @@ describe("ops CLIs", () => {
     expect(run("backup.ts", ["--nope"]).code).toBe(2);
   });
 
+  test("schedule.ts prints the effective schedule and renders the timer drop-ins", () => {
+    const p = run("schedule.ts", []);
+    expect(p.code).toBe(0);
+    expect(p.out).toContain("08:40");
+    expect(p.out).toContain("00:30");
+    const out = join(root, "dropins");
+    const r = run("schedule.ts", ["--render-timers", out]);
+    expect(r.code).toBe(0);
+    expect(require("node:fs").readFileSync(join(out, "bastrade-backup.timer.d", "schedule.conf"), "utf8")).toContain("OnCalendar=*-*-* 00:30:00 Asia/Kolkata");
+  });
+
   test("rollback.ts --list needs no services", () => {
     const r = run("rollback.ts", ["--list"]);
     expect(r.code).toBe(0);
