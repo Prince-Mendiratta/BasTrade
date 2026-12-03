@@ -21,7 +21,8 @@ import { DEFAULT_EXIT_WATCHDOG_SETTINGS } from "../execution/exitWatchdog.ts";
 import { futuresSettingsRepo } from "../store/repositories.ts";
 import { exitWatchdogSettingsOf } from "./futuresSettings.ts";
 import { istDate } from "../util/calendar.ts";
-import { qtyPerLot, storedPointValue, storedValuePair } from "../market/segment.ts";
+import { pointValueOf, qtyPerLot, storedPointValue, storedValuePair } from "../market/segment.ts";
+import { isMcxUnderlying, parseMcxTvTicker } from "../market/mcx/index.ts";
 
 // ── protection ─────────────────────────────────────────────────────────────────
 
@@ -278,19 +279,49 @@ export interface FuturesQuoteDeps {
 
 const UNDERLYING_RE = /^[A-Z0-9&-]{1,32}$/;
 
-/** GET /api/futures-quote?underlying=NIFTY&rollDays=0 */
+/**
+ * GET /api/futures-quote?underlying=NIFTY&rollDays=0 — and, MCX M8, `&exchange=MCX` (with an optional
+ * `&ticker=CRUDEOIL2!` for the 2nd contract / an explicit contract): the contract a new MCX entry trades
+ * (M3a's resolver: roll window, Angel's pre-tender block), with its ₹ per point. MCX not loaded (production
+ * until M7) → 503 mcx_not_loaded. Every quote carries pointValue / qtyPerLot / pointValuePerLot.
+ */
 export function futuresQuote(url: URL, deps: FuturesQuoteDeps): Response {
   const underlying = (url.searchParams.get("underlying") ?? "").trim().toUpperCase();
   if (!UNDERLYING_RE.test(underlying)) return Response.json({ ok: false, error: "underlying required (e.g. NIFTY)" }, { status: 400 });
   const rollRaw = url.searchParams.get("rollDays");
   const rollDays = rollRaw === null || rollRaw === "" ? 0 : Number(rollRaw);
   if (!Number.isInteger(rollDays) || rollDays < 0 || rollDays > 20) return Response.json({ ok: false, error: "rollDays must be an integer 0–20" }, { status: 400 });
-  if (!deps.resolver?.resolveFuture) return Response.json({ ok: false, error: "futures_resolver_unavailable" }, { status: 503 });
+  const exchange = (url.searchParams.get("exchange") ?? "NFO").trim().toUpperCase() || "NFO";
+  if (exchange !== "NFO" && exchange !== "MCX") return Response.json({ ok: false, error: "exchange must be NFO or MCX" }, { status: 400 });
   let contract: ContractSnapshot;
-  try {
-    contract = snapshotOf(deps.resolver.resolveFuture(underlying, istDate(deps.now()), rollDays, deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}));
-  } catch {
-    return Response.json({ ok: false, error: "contract_unresolved" }, { status: 404 });
+  if (exchange === "MCX") {
+    if (!isMcxUnderlying(underlying)) return Response.json({ ok: false, error: `${underlying} is not an MCX commodity we trade` }, { status: 400 });
+    const rule: { nth?: 1 | 2; contract?: string; rollDays?: number } = rollDays > 0 ? { rollDays } : {};
+    const tickerRaw = url.searchParams.get("ticker");
+    if (tickerRaw) {
+      let t;
+      try {
+        t = parseMcxTvTicker(tickerRaw.trim());
+      } catch {
+        return Response.json({ ok: false, error: "ticker is not a TradingView MCX ticker" }, { status: 400 });
+      }
+      if (t.underlying !== underlying) return Response.json({ ok: false, error: `ticker ${t.ticker} is not ${underlying}` }, { status: 400 });
+      if (t.form === "continuous") rule.nth = t.nth;
+      else rule.contract = t.ticker;
+    }
+    if (!deps.resolver?.resolveMcxFuture || !deps.resolver.mcxMaster?.()) return Response.json({ ok: false, error: "mcx_not_loaded" }, { status: 503 });
+    try {
+      contract = snapshotOf(deps.resolver.resolveMcxFuture(underlying, istDate(deps.now()), rule));
+    } catch {
+      return Response.json({ ok: false, error: "contract_unresolved" }, { status: 404 });
+    }
+  } else {
+    if (!deps.resolver?.resolveFuture) return Response.json({ ok: false, error: "futures_resolver_unavailable" }, { status: 503 });
+    try {
+      contract = snapshotOf(deps.resolver.resolveFuture(underlying, istDate(deps.now()), rollDays, deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}));
+    } catch {
+      return Response.json({ ok: false, error: "contract_unresolved" }, { status: 404 });
+    }
   }
   const read = (label: string): number | null => {
     try {
@@ -300,11 +331,20 @@ export function futuresQuote(url: URL, deps: FuturesQuoteDeps): Response {
       return null;
     }
   };
-  const spotToken = SPOT_INDEX_TOKENS[underlying];
+  const spotToken = exchange === "MCX" ? undefined : SPOT_INDEX_TOKENS[underlying];
   const q = deps.margins?.get(contract);
+  // MCX M8 — ₹ per point per unit of order quantity, one lot in order quantity, and ₹ per point per lot
+  // (null = unknown: the dashboard then shows no ₹ figure, never one at × 1).
+  const pointValue = pointValueOf(contract);
+  const perLot = qtyPerLot(contract);
   return Response.json({
     ok: true,
+    exchange,
     underlying,
+    pointValue,
+    qtyUnit: contract.qtyUnit ?? "units",
+    qtyPerLot: perLot,
+    pointValuePerLot: pointValue !== null && perLot !== null ? round2(pointValue * perLot) : null,
     contract: { tradingsymbol: contract.tradingsymbol, expiry: contract.expiry ?? null, lotSize: contract.lotSize, tickSize: contract.tickSize, label: feedLabel(contract) },
     ltp: read(feedLabel(contract)),
     spotLtp: spotToken ? read(feedLabel({ exchange: "NSE", token: spotToken })) : null,
@@ -331,6 +371,8 @@ export function futMarginUsed(db: Database): { paper: number; live: number } {
 
 export interface FuturesBreakdownRow {
   underlying: string;
+  /** MCX M8 — NFO (index futures) or MCX (commodity futures). */
+  exchange: "NFO" | "MCX";
   contract: string;
   expiry: string | null;
   mode: "paper" | "live";
@@ -345,13 +387,16 @@ export interface FuturesBreakdownRow {
 }
 
 /** Closed FUT trades by underlying + contract (+ lane) over closed_at [from, to] (IST-agnostic, as the strategy report). */
-export function futuresBreakdown(db: Database, f: { from: string; to: string; mode?: "paper" | "live" }): { rows: FuturesBreakdownRow[]; byUnderlying: Omit<FuturesBreakdownRow, "contract" | "expiry" | "mode">[] } {
+export function futuresBreakdown(db: Database, f: { from: string; to: string; mode?: "paper" | "live"; exchange?: string }): { rows: FuturesBreakdownRow[]; byUnderlying: Omit<FuturesBreakdownRow, "contract" | "expiry" | "mode">[] } {
   const params: (string | number)[] = [`${f.from}T00:00:00.000Z`, `${f.to}T23:59:59.999Z`];
   let where = "status = 'closed' AND inst_kind = 'FUT' AND closed_at >= ? AND closed_at <= ?";
   if (f.mode) {
     where += " AND mode = ?";
     params.push(f.mode);
   }
+  // MCX M8 — one market (NFO / MCX); any other value keeps every futures row.
+  if (f.exchange === "MCX") where += " AND inst_exchange = 'MCX'";
+  else if (f.exchange === "NFO") where += " AND (inst_exchange IS NULL OR inst_exchange <> 'MCX')";
   const trades = db
     .query<
       { u: string | null; c: string | null; e: string | null; mode: string; qty: number; lot: number | null; pnl: number | null; inst_kind: string | null; inst_exchange: string | null; inst_point_value: number | null; inst_qty_unit: string | null },
@@ -366,8 +411,9 @@ export function futuresBreakdown(db: Database, f: { from: string; to: string; mo
     const underlying = t.u ?? "?";
     const contract = t.c ?? "?";
     const mode = t.mode === "live" ? "live" : "paper";
-    const key = `${underlying}|${contract}|${mode}`;
-    const g = groups.get(key) ?? { underlying, contract, expiry: t.e, mode, trades: 0, wins: 0, losses: 0, lots: 0, grossPnl: 0, pointsPnl: 0 };
+    const exchange = t.inst_exchange === "MCX" ? "MCX" : "NFO";
+    const key = `${exchange}|${underlying}|${contract}|${mode}`;
+    const g = groups.get(key) ?? { underlying, exchange, contract, expiry: t.e, mode, trades: 0, wins: 0, losses: 0, lots: 0, grossPnl: 0, pointsPnl: 0 };
     g.trades += 1;
     const pnl = t.pnl ?? 0;
     if (pnl > 0) g.wins += 1;
@@ -383,14 +429,15 @@ export function futuresBreakdown(db: Database, f: { from: string; to: string; mo
   const rows = [...groups.values()].sort((a, b) => a.underlying.localeCompare(b.underlying) || a.contract.localeCompare(b.contract) || a.mode.localeCompare(b.mode));
   const byU = new Map<string, Omit<FuturesBreakdownRow, "contract" | "expiry" | "mode">>();
   for (const r of rows) {
-    const u = byU.get(r.underlying) ?? { underlying: r.underlying, trades: 0, wins: 0, losses: 0, lots: 0, grossPnl: 0, pointsPnl: 0 };
+    const uKey = `${r.exchange}|${r.underlying}`;
+    const u = byU.get(uKey) ?? { underlying: r.underlying, exchange: r.exchange, trades: 0, wins: 0, losses: 0, lots: 0, grossPnl: 0, pointsPnl: 0 };
     u.trades += r.trades;
     u.wins += r.wins;
     u.losses += r.losses;
     u.lots += r.lots;
     u.grossPnl = round2(u.grossPnl + r.grossPnl);
     u.pointsPnl = round2(u.pointsPnl + r.pointsPnl);
-    byU.set(r.underlying, u);
+    byU.set(uKey, u);
   }
   return { rows, byUnderlying: [...byU.values()] };
 }

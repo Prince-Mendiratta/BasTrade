@@ -3,16 +3,24 @@
 // trivially testable. Shows the global PAPER/LIVE mode banner, today's paper +
 // live P&L SEPARATELY, deployed capital, open-position count, and the kill-switch
 // state. All colour comes from semantic tokens so it reads well in both themes.
+//
+// MCX M8: deployed capital reads the core's `deployedCapitalUnknown` flag (an open MCX position with no
+// ₹ per point: "Unknown", never "—" or ₹0), and an MCX card shows the evening segment — "MCX open until
+// 23:55; square-off 23:00; last entry 22:30", the day's notes and today's MCX lockouts.
 
 import {
   Activity,
   CircleDollarSign,
+  Factory,
   Layers,
+  Lock,
   ShieldCheck,
   ShieldAlert,
   TriangleAlert,
 } from "lucide-react";
 import type { CoreStatus } from "@/server/core-data";
+import { lockoutLabel } from "@/lib/futures";
+import { mcxDayNotes, mcxStatusLine } from "@/lib/mcx";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -151,10 +159,13 @@ function StatCard({
 export function HomeDashboard({
   status,
   globalPaperMode,
+  orderTypes,
   children,
 }: {
   status: CoreStatus;
   globalPaperMode: boolean;
+  /** The equity order types in force ("Order types: LIMIT + stop-limit"); null / absent = not known. */
+  orderTypes?: { line: string; fallback: boolean } | null;
   /** F6 — extra sections at the end (the route adds the System health panel). */
   children?: React.ReactNode;
 }) {
@@ -198,9 +209,14 @@ export function HomeDashboard({
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard
           label="Deployed capital"
-          value={formatInr(status.deployedCapital)}
+          value={status.deployedCapitalUnknown ? "Unknown" : formatInr(status.deployedCapital)}
           icon={CircleDollarSign}
-          hint="Live lane, today"
+          hint={
+            status.deployedCapitalUnknown
+              ? "Live lane: an open MCX position has no ₹ value per point, so new live entries are refused. Tell Prince."
+              : "Live lane, today"
+          }
+          tone={status.deployedCapitalUnknown ? "text-loss" : undefined}
           testId="deployed-capital"
         />
         <StatCard
@@ -242,6 +258,11 @@ export function HomeDashboard({
           <CardDescription>
             {status.date} · {status.nowIst} IST
           </CardDescription>
+          {orderTypes ? (
+            <p data-testid="order-types" className={cn("text-sm", orderTypes.fallback ? "font-medium text-loss" : "text-muted-foreground")}>
+              {orderTypes.line}
+            </p>
+          ) : null}
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-3">
           <ReadinessRow
@@ -257,13 +278,14 @@ export function HomeDashboard({
             badText="No"
           />
           <ReadinessRow
-            label="Market window"
+            label="NSE market window"
             ok={status.marketOpen}
             okText="Open"
             badText="Closed"
           />
         </CardContent>
       </Card>
+      {status.mcx ? <McxSegmentCard status={status} /> : null}
       {children}
     </div>
   );
@@ -293,5 +315,67 @@ function ReadinessRow({
         {ok ? okText : badText}
       </Badge>
     </div>
+  );
+}
+
+/** MCX M8 — the evening segment: open until / square-off / last entry, the day's notes, MCX lockouts. */
+function McxSegmentCard({ status }: { status: CoreStatus }) {
+  const mcx = status.mcx!;
+  const line = mcxStatusLine(mcx);
+  const notes = mcx.today ? mcxDayNotes(mcx.today) : [];
+  const lockouts = (status.stoppedOutToday ?? []).map(lockoutLabel).filter((l) => l.isMcx);
+  return (
+    <Card role="region" aria-label="MCX">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Factory className="size-4 text-muted-foreground" aria-hidden="true" />
+          MCX (commodities)
+          <Badge
+            variant="outline"
+            className={cn("ml-1 font-semibold", mcx.enabled ? "border-profit/40 text-profit" : "text-muted-foreground")}
+          >
+            {mcx.enabled ? "ON" : "OFF"}
+          </Badge>
+        </CardTitle>
+        <CardDescription>Evening session state. Every MCX trade is intraday: closed the same evening.</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <div data-testid="mcx-status">
+          <p
+            className={cn(
+              "text-lg font-semibold tracking-tight",
+              line.tone === "ok" && "text-profit",
+              line.tone === "muted" && "text-muted-foreground",
+            )}
+          >
+            {line.headline}
+          </p>
+          <p className="text-sm text-muted-foreground">{line.detail}</p>
+        </div>
+        {notes.length > 0 ? (
+          <ul className="list-disc pl-5 text-xs text-muted-foreground">
+            {notes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        ) : null}
+        {lockouts.length > 0 ? (
+          <section aria-label="MCX locked for today" className="flex flex-col gap-1.5">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <Lock className="size-4 text-muted-foreground" aria-hidden="true" />
+              Locked after a stop-loss
+            </h3>
+            <ul className="flex flex-col gap-1 text-sm">
+              {lockouts.map((l) => (
+                <li key={l.name} className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="font-medium">{l.name}</span>
+                  <span className="text-xs text-muted-foreground">{l.detail}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }

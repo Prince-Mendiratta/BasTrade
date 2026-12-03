@@ -36,8 +36,13 @@ export interface CoreStatus {
   totalCapital: number;
   /** Paper capital cap (₹). */
   paperTotalCapital: number;
-  /** Live-lane capital deployed today (₹). */
-  deployedCapital: number;
+  /** Live-lane capital deployed today (₹); null when unknown (see deployedCapitalUnknown). */
+  deployedCapital: number | null;
+  /**
+   * MCX M1 / M8 — the core could not value an open position (an MCX row with no ₹ per point): the deployed
+   * capital is UNKNOWN, and the live lane refuses new entries until it is fixed. false on an older core.
+   */
+  deployedCapitalUnknown?: boolean;
   /** Number of entries taken today. */
   tradesCount: number;
   /** Daily-loss halt tripped. */
@@ -58,14 +63,123 @@ export interface CoreStatus {
   futMarginBudget: number | null;
   /** Wave 2 F6 — margin held by active futures positions, per lane; null on an older core. */
   futMarginUsed: { paper: number; live: number } | null;
+  /** MCX M8 — the MCX segment today (src/server/mcxView.ts mcxStatus); null / absent on an older core. */
+  mcx?: CoreMcxStatus | null;
+}
+
+/** MCX M8 — one IST date's MCX times (src/server/mcxView.ts McxDayView). Every time is IST "HH:MM". */
+export interface CoreMcxDay {
+  date: string;
+  sessions: { open: string; close: string }[];
+  open: string;
+  close: string;
+  dayKind: "regular" | "evening_only" | "morning_only" | "split";
+  regime: string;
+  closeVerified: boolean;
+  devolvement: "yes" | "no" | "assumed";
+  /** Angel's own intraday square-off. */
+  brokerCutoff: string;
+  /** Our square-off. */
+  squareOffAt: string;
+  /** The first / last new entry the engine allows that day (the trader's window applied). */
+  entryStart: string;
+  lastEntry: string;
+  /** The day's own limits before the trader's window. */
+  dayEntryStart: string;
+  dayLastEntry: string;
+  hardLastEntry: string;
+  noEntries: boolean;
+  /** false = the day's calendar is not confirmed: no MCX entry that day. */
+  covered: boolean;
+}
+
+export type CoreMcxPhase = "closed_today" | "before_open" | "before_entries" | "open" | "no_new_entries" | "squared_off" | "closed";
+
+export interface CoreMcxStatus {
+  enabled: boolean;
+  date: string;
+  today: CoreMcxDay | null;
+  inSession: boolean;
+  phase: CoreMcxPhase;
 }
 
 export async function fetchStatus(client: CoreClient): Promise<CoreStatus> {
-  const res = await client.get<Omit<CoreStatus, "futMarginBudget" | "futMarginUsed"> & {
+  const res = await client.get<Omit<CoreStatus, "futMarginBudget" | "futMarginUsed" | "deployedCapitalUnknown" | "mcx"> & {
     futMarginBudget?: number | null;
     futMarginUsed?: { paper: number; live: number } | null;
+    deployedCapitalUnknown?: boolean;
+    mcx?: CoreMcxStatus | null;
   }>("/api/status");
-  return { ...res, futMarginBudget: res.futMarginBudget ?? null, futMarginUsed: res.futMarginUsed ?? null };
+  return {
+    ...res,
+    deployedCapital: typeof res.deployedCapital === "number" && Number.isFinite(res.deployedCapital) ? res.deployedCapital : null,
+    deployedCapitalUnknown: res.deployedCapitalUnknown === true,
+    futMarginBudget: res.futMarginBudget ?? null,
+    futMarginUsed: res.futMarginUsed ?? null,
+    mcx: res.mcx ?? null,
+  };
+}
+
+// ── MCX (GET /api/mcx — MCX M8) ──────────────────────────────────────────────
+
+/** One in-scope MCX commodity (src/server/mcxView.ts McxSpecView). */
+export interface CoreMcxSpec {
+  underlying: string;
+  group: "energy" | "bullion" | "base_metal";
+  settlement: "cash" | "delivery";
+  lotSize: number;
+  lotUnit: string;
+  qtyUnit: "units";
+  /** ₹ per 1-point move per lot. */
+  pointValuePerLot: number;
+  /** ₹ per 1-point move per unit of order quantity. */
+  pointValue: number;
+  tick: number;
+  /** The price is ₹ per this much ("1 bbl", "10 g"). */
+  quotation: string;
+  maxLotsPerOrder: number;
+  rollBasis: "expiry" | "tender_start";
+  tenderTradingDays: number;
+}
+
+export interface CoreMcxOverview {
+  enabled: boolean;
+  specs: CoreMcxSpec[];
+  defaults: {
+    entryStart: string;
+    lastEntry: string;
+    maxBasisPct: number;
+    rollDays: number;
+    blockDaysBeforeTender: number;
+    entryLimitBufferPct: number;
+    exitLimitBufferPct: number;
+    stopLimitGapPct: number;
+    entryTtlS: number;
+    v3StopPoints: number;
+    offsets: { entryStartAfterOpenMin: number; lastEntryBeforeCutoffMin: number; squareOffBeforeCutoffMin: number };
+  };
+  bounds: {
+    entryStartMin: string;
+    lastEntryMax: string;
+    bufferMaxPct: number;
+    stopGapMaxPct: number;
+    maxBasisPctMax: number;
+    marginBudgetMax: number;
+    lastEntryBeforeCutoffMin: number;
+  };
+  today: CoreMcxDay | null;
+  /** The next US daylight-saving switch: MCX's close moves (23:55 ↔ 23:30). */
+  nextSwitch: { date: string; close: string; regime: string; verified: boolean; day: CoreMcxDay | null } | null;
+}
+
+/** GET /api/mcx; null on a core without it (pre-M8: 404). */
+export async function fetchMcxOverview(client: CoreClient): Promise<CoreMcxOverview | null> {
+  try {
+    return await client.get<CoreMcxOverview>("/api/mcx");
+  } catch (e) {
+    if (e instanceof CoreClientError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 // ── symbols (GET /api/symbols → { symbols: SymbolConfig[] }) ─────────────────
@@ -337,7 +451,12 @@ export interface ReportFilters {
   strategyId?: string;
   /** v2 Batch B — only LONG or only SHORT trades; omitted = both. */
   side?: PositionSide;
+  /** MCX M8 — one market: NSE shares, NFO index futures, MCX commodity futures; omitted = all. */
+  exchange?: ReportExchange;
 }
+
+/** MCX M8 — the market a trade was on (the core's ReportExchange). */
+export type ReportExchange = "NSE" | "BSE" | "NFO" | "MCX";
 
 /** The operator-health snapshot (1:1 with buildSystemReport's return shape). */
 export interface CoreSystemReport {
@@ -358,6 +477,8 @@ export interface CoreSystemReport {
 /** One per-group row in the Strategy report (1:1 with StrategySummaryRow). */
 export interface CoreStrategyRow {
   symbol: string;
+  /** MCX M8 — the market (NSE / NFO / MCX). fetchStrategyReport fills it from the symbol on an older core. */
+  exchange?: ReportExchange;
   /** null = the "default" (no strategyId) bucket. */
   strategyId: string | null;
   mode: "paper" | "live";
@@ -377,7 +498,8 @@ export interface CoreStrategyRow {
   /** Max peak-to-trough decline of the cumulative-P&L curve, in rupees. */
   maxDrawdown: number;
   avgTimeInTradeSec: number;
-  exposureRupees: number;
+  /** ₹ exposure (price × qty × ₹ per point); null = unknown (an MCX row without its ₹ per point). */
+  exposureRupees: number | null;
 }
 
 /** Build `?from=&to=&mode=&symbol=&strategyId=` from the filters, omitting empties. */
@@ -389,6 +511,7 @@ function reportQuery(filters: ReportFilters, extra?: Record<string, string>): st
   if (filters.symbol) params.set("symbol", filters.symbol);
   if (filters.strategyId) params.set("strategyId", filters.strategyId);
   if (filters.side) params.set("side", filters.side);
+  if (filters.exchange) params.set("exchange", filters.exchange);
   if (extra) for (const [k, v] of Object.entries(extra)) params.set(k, v);
   const qs = params.toString();
   return qs ? `?${qs}` : "";
@@ -452,8 +575,13 @@ export async function fetchStrategyReport(
   const res = await client.get<{ rows?: CoreStrategyRow[]; bySide?: CoreBySide }>(
     `/api/reports/strategy${reportQuery(filters)}`,
   );
-  const rows = (res.rows ?? []).map((r) => ({ ...r, side: asSide(r.side) }));
+  const rows = (res.rows ?? []).map((r) => ({ ...r, side: asSide(r.side), exchange: r.exchange ?? exchangeOfSymbol(r.symbol) }));
   return { rows, bySide: res.bySide ?? summariseBySide(rows) };
+}
+
+/** MCX M8 — an "MCX:<ticker>" key is MCX; anything else defaults to NSE (an older core sends no exchange). */
+export function exchangeOfSymbol(symbol: string): ReportExchange {
+  return symbol.startsWith("MCX:") ? "MCX" : "NSE";
 }
 
 /** Stream the core's CSV export for a report kind (text passthrough, no JSON parse). */
@@ -667,6 +795,49 @@ export interface CoreFuturesSettings {
   exitRepriceAfterS?: number;
   exitRepriceAttempts?: number;
   futEntryTtlS?: number;
+  // ── MCX M6 — the MCX order prices and LIMIT-entry TTL (absent = the code defaults) ──
+  mcxEntryLimitBufferPct?: number;
+  mcxExitLimitBufferPct?: number;
+  mcxStopLimitGapPct?: number;
+  mcxEntryTtlS?: number;
+  // ── MCX M8 — the MCX segment (absent: MCX off / no margin budget / the engine defaults) ──
+  mcxEnabled?: boolean;
+  mcxEntryStart?: string;
+  mcxLastEntry?: string;
+  mcxMaxBasisPct?: number;
+  mcxMarginBudget?: number;
+}
+
+// ── equity order types (GET /api/order-settings; docs/runbooks/order-types.md) ─────
+
+/** limit_sll = LIMIT entry + stop-limit (default); market_slm = MARKET + stop-market (the fallback). */
+export type EquityOrderPolicy = "limit_sll" | "market_slm";
+
+/** The stored equity order settings: only the configured keys (absent = the code default). */
+export interface CoreOrderStoredSettings {
+  orderPolicy?: EquityOrderPolicy;
+  eqEntryBufferPct?: number;
+  eqExitBufferPct?: number;
+  eqStopLimitGapPct?: number;
+  eqEntryTtlS?: number;
+}
+
+export interface CoreOrderSettings {
+  settings: CoreOrderStoredSettings;
+  /** Every value as it is in force (the defaults filled in). */
+  effective: Required<CoreOrderStoredSettings>;
+}
+
+/** GET /api/order-settings; null on a core without it (404). */
+export async function fetchOrderSettings(client: CoreClient): Promise<CoreOrderSettings | null> {
+  try {
+    const res = await client.get<Partial<CoreOrderSettings>>("/api/order-settings");
+    if (!res.effective) return null;
+    return { settings: res.settings ?? {}, effective: res.effective };
+  } catch (e) {
+    if (e instanceof CoreClientError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 export async function fetchFuturesSettings(client: CoreClient): Promise<CoreFuturesSettings> {
@@ -678,7 +849,16 @@ export async function fetchFuturesSettings(client: CoreClient): Promise<CoreFutu
 export type CoreFuturesQuote =
   | {
       ok: true;
+      /** MCX M8 — NFO or MCX (absent on an older core = NFO). */
+      exchange?: "NFO" | "MCX";
       underlying: string;
+      /**
+       * MCX M8 — ₹ per 1-point move per unit of order quantity (1 for NFO; GOLDM 0.1), one lot in order
+       * quantity, and ₹ per point per lot. null = unknown (no ₹ figure). Absent on an older core (= NFO's).
+       */
+      pointValue?: number | null;
+      qtyPerLot?: number | null;
+      pointValuePerLot?: number | null;
       contract: { tradingsymbol: string; expiry: string | null; lotSize: number; tickSize: number; label: string };
       /** The contract's live price; null when the feed has none (not subscribed yet). */
       ltp: number | null;
@@ -690,15 +870,27 @@ export type CoreFuturesQuote =
       /** The paper-only estimate (% of one lot's notional); null = disabled. */
       fallbackPct: number | null;
     }
-  | { ok: false; error: "contract_unresolved" | "unavailable" };
+  | { ok: false; error: "contract_unresolved" | "unavailable" | "mcx_not_loaded" };
 
-export async function fetchFuturesQuote(client: CoreClient, underlying: string, rollDays: number): Promise<CoreFuturesQuote> {
+/** The quote's exchange and (MCX) TradingView ticker: NFO with no ticker = the request before M8. */
+export interface FuturesQuoteScope {
+  exchange?: "NFO" | "MCX";
+  /** MCX: the ticker without "MCX:" (CRUDEOIL1!, CRUDEOIL2!, GOLDMF2027) — picks the 1st / 2nd / an explicit contract. */
+  ticker?: string;
+}
+
+export async function fetchFuturesQuote(client: CoreClient, underlying: string, rollDays: number, scope: FuturesQuoteScope = {}): Promise<CoreFuturesQuote> {
   const qs = new URLSearchParams({ underlying, rollDays: String(rollDays) });
+  const mcx = scope.exchange === "MCX";
+  if (mcx) {
+    qs.set("exchange", "MCX");
+    if (scope.ticker) qs.set("ticker", scope.ticker);
+  }
   try {
     return await client.get<CoreFuturesQuote>(`/api/futures-quote?${qs.toString()}`);
   } catch (e) {
     if (e instanceof CoreClientError && e.status === 404) return { ok: false, error: "contract_unresolved" };
-    if (e instanceof CoreClientError && e.status === 503) return { ok: false, error: "unavailable" };
+    if (e instanceof CoreClientError && e.status === 503) return { ok: false, error: mcx ? "mcx_not_loaded" : "unavailable" };
     throw e;
   }
 }
@@ -706,6 +898,8 @@ export async function fetchFuturesQuote(client: CoreClient, underlying: string, 
 /** One group of GET /api/reports/futures (closed FUT trades by underlying + contract + lane). */
 export interface CoreFuturesReportRow {
   underlying: string;
+  /** MCX M8 — NFO (index futures) or MCX (commodity futures). Absent on an older core = NFO. */
+  exchange?: "NFO" | "MCX";
   contract: string;
   expiry: string | null;
   mode: "paper" | "live";
@@ -728,6 +922,7 @@ export async function fetchFuturesReport(client: CoreClient, filters: ReportFilt
   if (filters.from) params.set("from", filters.from);
   if (filters.to) params.set("to", filters.to);
   if (filters.mode) params.set("mode", filters.mode);
+  if (filters.exchange) params.set("exchange", filters.exchange);
   const qs = params.toString();
   try {
     const res = await client.get<Partial<CoreFuturesReport>>(`/api/reports/futures${qs ? `?${qs}` : ""}`);
@@ -772,6 +967,8 @@ export interface CoreMarginsHealth {
   contracts: Array<{
     contract: string;
     underlying: string;
+    /** MCX M6 — NFO or MCX (absent on an older core = NFO). */
+    exchange?: "NFO" | "MCX";
     expiry: string | null;
     lotSize: number;
     perLot: number | null;

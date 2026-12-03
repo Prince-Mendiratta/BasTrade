@@ -7,6 +7,7 @@ import { ModeChangeModal } from "@/components/symbols/mode-change-modal";
 import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, TableSkeleton } from "@/components/screen-state";
 import { useSymbols } from "@/lib/queries";
+import { symbolDisplay } from "@/lib/mcx";
 import {
   useToggleSymbolEnabled,
   useSaveSymbol,
@@ -55,6 +56,13 @@ export function errorMessage(
 
 /** The core's futures validation messages, in the trader's words (the raw text otherwise). */
 export function friendlySymbolError(raw: string): string {
+  // MCX M8 — the core's MCX symbol rules.
+  const taken = /^mcx_underlying_taken: (\S+) already trades (\S+)/.exec(raw);
+  if (taken) return `${symbolDisplay(taken[1]!).label} already trades ${taken[2]}. Only one MCX symbol per commodity can be on: switch ${symbolDisplay(taken[1]!).label} off first.`;
+  if (/is not an MCX TradingView ticker we trade/.test(raw)) return "That is not an MCX ticker we trade. Use the ticker from your TradingView chart, e.g. CRUDEOIL1! or GOLDM1!.";
+  if (/is an MCX commodity: key the symbol MCX:/.test(raw)) return "That is an MCX commodity: add it as a Commodity future (MCX).";
+  if (/bandRef spot is not available on MCX/.test(raw)) return "A commodity has no spot price: choose the chart's contract or the traded contract.";
+  if (/is an MCX commodity future: it needs kind FUT/.test(raw)) return "An MCX symbol must be a commodity future.";
   if (/bandRef is required/i.test(raw)) return "Choose which price your TradingView chart shows (band reference). It is required for futures.";
   if (/carry-forward|NRML/i.test(raw)) return "Carry-forward (NRML) futures are not available yet. Use intraday (MIS).";
   if (/lots must be/i.test(raw)) return "Lots must be a whole number from 1 to 100.";

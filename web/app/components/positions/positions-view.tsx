@@ -8,6 +8,7 @@
 // P&L (₹ and index points) and a protection state (src/server/futuresView.ts). An older core
 // sends none of them: those cells show "—".
 
+import { symbolDisplay } from "@/lib/mcx";
 import { Briefcase, Inbox, Lock, Hand } from "lucide-react";
 import type { CoreActivePosition, CoreClosedPosition } from "@/server/core-data";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -89,7 +90,7 @@ function SymbolCell({ p }: { p: CoreActivePosition | CoreClosedPosition }) {
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex items-center gap-2">
-        <span className="font-medium">{p.symbol}</span>
+        <span className="font-medium">{symbolDisplay(p.symbol).label}</span>
         <Badge variant="secondary">{fut ? "FUT" : p.product}</Badge>
         {p.mode ? (
           <span className={cn("text-[11px] font-semibold", p.mode === "live" ? "text-loss" : "text-profit")}>
@@ -173,7 +174,7 @@ export function PositionsView({
             <ul className="list-disc pl-5">
               {needsYou.map((p) => (
                 <li key={p.id ?? p.symbol}>
-                  <span className="font-semibold">{p.symbol}</span>
+                  <span className="font-semibold">{symbolDisplay(p.symbol).label}</span>
                   {p.contract ? ` (${p.contract})` : ""}
                   {p.mode ? ` · ${p.mode === "live" ? "LIVE" : "paper"}` : ""}: {PROTECTION_LABELS[p.protection!.state].label}.{" "}
                   {PROTECTION_REASONS[p.protection!.reason] ?? PROTECTION_LABELS[p.protection!.state].help}{" "}

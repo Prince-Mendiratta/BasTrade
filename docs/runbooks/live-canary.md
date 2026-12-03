@@ -20,7 +20,7 @@ actually sends back. The capture is saved as a redacted fixture that tests can p
 
 | Mode | Order | Price | Product |
 |---|---|---|---|
-| `equity` | BUY LIMIT, **1 share** of `--symbol` | `0.9 × LTP`, rounded **down** to the tick. Hard cap ≤ 0.9 × LTP, and never below the stock's lower circuit (read from the FULL quote). If the quote has no band, it aborts. | `DELIVERY` (default) or `INTRADAY` (`--product`) |
+| `equity` | BUY LIMIT, **1 share** of `--symbol`. Then **the SL-L probe** (below) | `0.9 × LTP`, rounded **down** to the tick. Hard cap ≤ 0.9 × LTP, and never below the stock's lower circuit (read from the FULL quote). If the quote has no band, it aborts. | `DELIVERY` (default) or `INTRADAY` (`--product`) |
 | `nfo` | BUY LIMIT, **1 lot** (qty = `lotsize` from the scrip master, in units, e.g. 65) of the **near-month NIFTY future** | **1.5 % below LTP**, rounded down to the contract tick (₹0.10; the master stores `10.000000` paise). It is allowed only between 1.0 % and 1.9 % below. | `INTRADAY` |
 | `mcx` | BUY LIMIT, **1 lot** of the near-month MCX future (default CRUDEOILM), in the unit `--qty-unit` names. Then probe orders. See §7. | Two ticks above the lower circuit, and at least 2 % below LTP | `INTRADAY` |
 
@@ -28,6 +28,29 @@ Steps: guards → session → quote → order-book preflight → start the order
 **place** → wait → order book → **fresh quote** → **modify** (equity −1 % and ≤ 0.9 × the fresh
 LTP; NFO to 1.75 % below the fresh LTP) → wait → order book → **cancel** → wait → **final
 order-book check**.
+
+**The equity SL-L probe (Dec 2026).** It asks Angel whether NSE equity takes a STOPLOSS_LIMIT
+through SmartAPI, which the `limit_sll` order policy sends for every stop. It runs only once the
+BUY LIMIT is cancelled and the final check proved it closed.
+1. The window is re-checked, and a **fresh quote** taken.
+2. It places **one SELL STOPLOSS_LIMIT** (variety `STOPLOSS`):
+   - **1 share**, `INTRADAY`, tag `BTCANARYS…`;
+   - **trigger 3 % below LTP**, rounded down to the tick; never closer than 2 %, so it cannot trigger
+     in the seconds it lives;
+   - **limit = trigger − max(1 tick, 0.5 %)**, the production SL-L gap;
+   - both inside the stock's band. If they do not fit, the probe is **skipped**, not sent.
+3. It reads the order back from the order book (expected: `trigger pending`).
+4. It cancels it, and proves the cancel with the same final check as every canary order.
+5. The verdict goes into the fixture (`equitySll`) and the summary:
+   - **ACCEPTED**: it rested (or filled);
+   - **REJECTED**: with Angel's errorcode and message, or the order book's text;
+   - **UNPROVEN**: skipped, or never visible; run it again.
+
+Notes:
+- `INTRADAY` always: a DELIVERY SELL needs holdings, so Angel would reject it for that, which says
+  nothing about SL-L. DELIVERY stops stay unprobed.
+- Never MARKET: the whole run sends only LIMIT and STOPLOSS_LIMIT.
+- `--dry-run` runs the probe against the mock.
 
 The modify is priced from a quote taken just before it, not from the first one, which is a few
 seconds old by then. The modify is skipped and the order cancelled at once in any of these
@@ -180,10 +203,13 @@ Exit codes:
 The script prints a summary like this one, from a dry run against the mock:
 
 ```
-[canary] equity: SBIN-EQ (NSE:3045) LTP 800 band 640–960 → BUY LIMIT 1 @ 720 DELIVERY, modify → 712.8, tag BTCANARYE1130103000
+[canary] equity: SBIN-EQ (NSE:3045) LTP 800 band 640–960 → BUY LIMIT 1 @ 720 DELIVERY, modify → 712.8, tag BTCANARYE1130103000; then the SL-L probe (SELL STOPLOSS_LIMIT 1, INTRADAY, ~3% below LTP)
 [canary] placed order 261130000000001
 [canary] modified 261130000000001 → 712.8
 [canary] cancel sent for 261130000000001
+[canary] equity SL-L probe: SELL STOPLOSS_LIMIT 1 SBIN-EQ INTRADAY, trigger 776 limit 772.1 (LTP 800)
+[canary] equity SL-L: placed 261130000000002
+[canary] equity SL-L: accepted (trigger pending); cancel sent for 261130000000002
 [canary] equity: ok (order 261130000000001)
 [canary] observed fields:
   place response : data.orderid, data.script, data.uniqueorderid, errorcode, message, status
@@ -191,6 +217,7 @@ The script prints a summary like this one, from a dry run against the mock:
   order updates  : error-message, order-status, orderData.orderid, orderData.orderstatus, …, user-id [4 message(s)]
   ordertag echoed: place=no orderbook=yes ws=yes
   mapOrderUpdate : understood 0 of 4 message(s) as terminal updates
+[canary] equity SL-L probe: ACCEPTED ("trigger pending"), cancel proven — SELL STOPLOSS_LIMIT 1 SBIN-EQ INTRADAY, trigger 776 limit 772.1 (LTP 800)
   open canary orders remaining: 0
 [canary] fixture: data/canary/2026-11-30/canary-equity-103000.json
 ```
@@ -221,11 +248,14 @@ Check these lines:
 7. **Equity order types (the Dec 2026 swap to `limit_sll`, `docs/runbooks/order-types.md`) — record
    before the first live equity trade:**
    - **Does Angel accept STOPLOSS_LIMIT on NSE equity?** variety `STOPLOSS`, producttype `INTRADAY`
-     (and `DELIVERY`). For acceptance at ₹0, canary-style: a BUY SL-L with its trigger far ABOVE the
-     LTP (it cannot trigger), limit just above the trigger, then cancel. For the trigger and fill
-     behaviour: a 1-share probe (buy 1, place its SELL SL-L, let it trigger or cancel it). If Angel
-     rejects SL-L, every stop is rejected and each position is flattened at once (`protect_failed`).
-     **Roll back to `market_slm` immediately** (`PUT /api/order-settings {"orderPolicy":"market_slm"}`).
+     (and `DELIVERY`).
+     - **INTRADAY: the equity canary's SL-L probe answers it at ₹0** (§1; the `SL-L probe:` line).
+     - DELIVERY is not probed: a DELIVERY SELL needs holdings.
+     - For the trigger and fill behaviour: a 1-share probe (buy 1, place its SELL SL-L, let it
+       trigger or cancel it).
+     - If Angel rejects SL-L, every stop is rejected and each position is flattened at once
+       (`protect_failed`). **Roll back to `market_slm` immediately**
+       (`PUT /api/order-settings {"orderPolicy":"market_slm"}`).
    - **What does Angel report while the SL-L waits for its trigger?** Record the order book's
      `orderstatus` string, and the order-update push's status and code. We assume "trigger pending" /
      AB10. Also record what both say once it has triggered: "open" while the limit works unfilled.
@@ -235,6 +265,16 @@ Check these lines:
    - **A marketable equity LIMIT** (BUY at LTP + 0.2 %): is it accepted and filled as a LIMIT, or
      converted or rejected (MPP)? And is a CANCEL of a working equity LIMIT entry accepted (the entry
      TTL)?
+8. **Equity: the `SL-L probe:` line** (item 7's first question). This is the move runbook's M0.7 gate:
+   - **`ACCEPTED ("…"), cancel proven`**: Angel takes NSE equity SL-L. Note the status in the
+     quotes; `trigger pending` is what the code assumes.
+   - **`REJECTED — <Angel's message>`**: read the message.
+     - A rejection of the order TYPE (SL-L not allowed) means **`market_slm`** (order-types.md).
+     - A rejection for another reason (margin, short-selling, the band) says nothing about SL-L:
+       fix the reason, or pick another symbol, and run it again.
+   - **`UNPROVEN`**: it was skipped (the window, a stale quote, a band too narrow for a stop 3 %
+     below), or never visible. Run it again.
+   - **`cancel NOT proven`** (exit 3): a pending SELL SL is still on Angel. Cancel it now (§5).
 
 ### Pin the fixture
 
@@ -258,9 +298,13 @@ therefore fails until it is reviewed. Still, look through it before committing i
   *without* cleanup; only send one if the script hangs, then do the next step. Under tmux an
   SSH drop does not reach the script at all: `tmux attach -t canary` and let it finish.
 - **Exit 3, or you are unsure.** Open the Angel One app → Orders. Cancel any open order tagged
-  `BTCANARY…`, or the order id the script printed. If it says **FILLED**: equity on DELIVERY
-  is 1 share sitting in holdings, so sell it whenever you like. On INTRADAY / NFO, square off
-  the position now (1 share / 1 lot) to avoid overnight or auto-square-off charges (~₹20 + GST).
+  `BTCANARY…`, or the order id the script printed. The SL-L probe's order is a pending **SELL SL**
+  tagged `BTCANARYS…`.
+- **If it says FILLED:**
+  - equity on DELIVERY is 1 share sitting in holdings, so sell it whenever you like;
+  - a filled SL-L probe is a **1-share INTRADAY SHORT**: buy it back now;
+  - on INTRADAY / NFO, square off the position now (1 share / 1 lot) to avoid overnight or
+    auto-square-off charges (~₹20 + GST).
 - **A rejection** (exit 4) needs no action. Read the `text` in the fixture's order-book row.
 
 ---

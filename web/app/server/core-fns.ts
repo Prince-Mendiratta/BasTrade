@@ -32,6 +32,8 @@ import {
   fetchCoreHealth,
   fetchFuturesSettings,
   fetchFuturesQuote,
+  fetchMcxOverview,
+  fetchOrderSettings,
   fetchFuturesReport,
   fetchSystemHealth,
   parseTraceId,
@@ -49,6 +51,8 @@ import {
   type CoreHealth,
   type CoreFuturesSettings,
   type CoreFuturesQuote,
+  type CoreMcxOverview,
+  type CoreOrderSettings,
   type CoreFuturesReport,
   type CoreSystemHealth,
   type ReportFilters,
@@ -63,7 +67,9 @@ import {
   confirmCapital,
   generateSession,
   updateFuturesSettings,
+  updateOrderSettings,
   FUTURES_SETTINGS_KEYS,
+  type OrderSettingsPatch,
   type FuturesSettingsPatch,
   type SymbolConfigInput,
   type SymbolSidesInput,
@@ -127,6 +133,8 @@ function asReportFilters(input: unknown): ReportFilters {
   const symbol = str(o.symbol);
   const strategyId = str(o.strategyId);
   const side = o.side === "LONG" || o.side === "SHORT" ? o.side : undefined;
+  const exchange = o.exchange === "NSE" || o.exchange === "BSE" || o.exchange === "NFO" || o.exchange === "MCX" ? o.exchange : undefined;
+  if (exchange) filters.exchange = exchange;
   if (from) filters.from = from;
   if (to) filters.to = to;
   if (mode) filters.mode = mode;
@@ -451,7 +459,9 @@ export const saveFuturesSettings = createServerFn({ method: "POST" })
       }
       if (key === "riskBudgetMode") {
         if (v !== "daily" && v !== "off") throw new Error("riskBudgetMode must be daily or off");
-      } else if (key === "futLastEntry" || key === "futExpiryCutoff") {
+      } else if (key === "mcxEnabled") {
+        if (typeof v !== "boolean") throw new Error("mcxEnabled must be true or false");
+      } else if (key === "futLastEntry" || key === "futExpiryCutoff" || key === "mcxEntryStart" || key === "mcxLastEntry") {
         if (typeof v !== "string" || !HHMM_RE.test(v)) throw new Error(`${key} must be HH:MM (24h)`);
       } else if (!isFiniteNumber(v)) {
         throw new Error(`${key} must be a number`);
@@ -466,19 +476,30 @@ export const saveFuturesSettings = createServerFn({ method: "POST" })
     return updateFuturesSettings(getCoreClient(), data);
   });
 
-/** The contract a new entry on an index would trade, with its lot size, LTP and margin per lot. */
+/**
+ * The contract a new entry on an index (or, MCX M8, an MCX commodity) would trade, with its lot size, LTP,
+ * margin per lot and ₹ per point.
+ */
 export const getFuturesQuote = createServerFn({ method: "GET" })
-  .validator((input: unknown): { underlying: string; rollDays: number } => {
+  .validator((input: unknown): { underlying: string; rollDays: number; exchange?: "MCX"; ticker?: string } => {
     const o = (input ?? {}) as Record<string, unknown>;
     const underlying = typeof o.underlying === "string" ? o.underlying.trim().toUpperCase() : "";
     if (!/^[A-Z0-9&-]{1,32}$/.test(underlying)) throw new Error("underlying required");
     const rollDays = typeof o.rollDays === "number" && Number.isInteger(o.rollDays) && o.rollDays >= 0 && o.rollDays <= 20 ? o.rollDays : 0;
-    return { underlying, rollDays };
+    if (o.exchange !== "MCX") return { underlying, rollDays };
+    const ticker = typeof o.ticker === "string" && /^[A-Z0-9]{1,32}!?$/.test(o.ticker) ? o.ticker : undefined;
+    return { underlying, rollDays, exchange: "MCX", ...(ticker ? { ticker } : {}) };
   })
   .handler(async ({ data }): Promise<CoreFuturesQuote> => {
     await requireOperatorSession();
-    return fetchFuturesQuote(getCoreClient(), data.underlying, data.rollDays);
+    return fetchFuturesQuote(getCoreClient(), data.underlying, data.rollDays, data.exchange === "MCX" ? { exchange: "MCX", ...(data.ticker ? { ticker: data.ticker } : {}) } : {});
   });
+
+/** MCX M8 — the MCX commodity table, defaults / bounds, today's MCX times and the next US-DST date's. */
+export const getMcxOverview = createServerFn({ method: "GET" }).handler(async (): Promise<CoreMcxOverview | null> => {
+  await requireOperatorSession();
+  return fetchMcxOverview(getCoreClient());
+});
 
 /** Closed futures trades by index and contract. */
 export const getFuturesReport = createServerFn({ method: "GET" })
@@ -493,3 +514,41 @@ export const getSystemHealth = createServerFn({ method: "GET" }).handler(async (
   await requireOperatorSession();
   return fetchSystemHealth(getCoreClient());
 });
+
+// ── equity order types (docs/runbooks/order-types.md) ─────────────────────────────────
+
+/** The equity order types and their LIMIT / SL-L settings (stored + in force); null on an older core. */
+export const getOrderSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreOrderSettings | null> => {
+  await requireOperatorSession();
+  return fetchOrderSettings(getCoreClient());
+});
+
+/**
+ * Switch the equity order types and / or set / clear the buffers and TTL. Values are type-checked here;
+ * the RANGES are the core's (src/server/orderSettings.ts), whose 400 reaches the page. The core audits it.
+ */
+export const saveOrderSettings = createServerFn({ method: "POST" })
+  .validator((input: unknown): OrderSettingsPatch => {
+    const o = (input ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    for (const key of ["orderPolicy", "eqEntryBufferPct", "eqExitBufferPct", "eqStopLimitGapPct", "eqEntryTtlS"] as const) {
+      const v = o[key];
+      if (v === undefined) continue;
+      if (v === null) {
+        patch[key] = null;
+        continue;
+      }
+      if (key === "orderPolicy") {
+        if (v !== "limit_sll" && v !== "market_slm") throw new Error('orderPolicy must be "limit_sll" or "market_slm"');
+      } else if (!isFiniteNumber(v)) {
+        throw new Error(`${key} must be a number`);
+      }
+      patch[key] = v;
+    }
+    if (Object.keys(patch).length === 0) throw new Error("nothing to save");
+    return patch as OrderSettingsPatch;
+  })
+  .handler(async ({ data }) => {
+    await requireOperatorSession();
+    return updateOrderSettings(getCoreClient(), data);
+  });

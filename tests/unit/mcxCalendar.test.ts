@@ -92,6 +92,38 @@ describe("mcxCalendar — the data (09-mcx.md §2, §3, §5.5)", () => {
     for (const s of MCX_CLOSE_SWITCHES) expect(s.source.length).toBeGreaterThan(0);
   });
 
+  // 2027 calendar batch (docs/research/2026-12-03-mcx/04-calendar-2027.md): the US clock changes are
+  // fixed by statute (15 U.S.C. §260a, as amended in 2005): DST starts the 2nd Sunday of March and
+  // ends the 1st Sunday of November. MCX moves its close the Monday after (9 Mar and 2 Nov 2026, by
+  // circular). Every DST row from March 2026 on must be exactly that Monday: a typo in an inferred
+  // row cannot hide.
+  it("every US-DST switch from Mar 2026 on is the Monday after the statutory US clock change", () => {
+    const nthSunday = (y: number, month: number, n: number): string => {
+      const first = new Date(Date.UTC(y, month - 1, 1)).getUTCDay(); // 0 = Sunday
+      return new Date(Date.UTC(y, month - 1, 1 + ((7 - first) % 7) + 7 * (n - 1))).toISOString().slice(0, 10);
+    };
+    const monday = (sunday: string) => new Date(Date.parse(`${sunday}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+    expect(nthSunday(2026, 3, 2)).toBe("2026-03-08"); // the rule reproduces the verified 2026 dates
+    expect(nthSunday(2026, 11, 1)).toBe("2026-11-01");
+    expect(nthSunday(2027, 3, 2)).toBe("2027-03-14");
+    expect(nthSunday(2027, 11, 1)).toBe("2027-11-07");
+    const dst = MCX_CLOSE_SWITCHES.filter((s) => s.from >= "2026-03-01");
+    expect(dst.length).toBe(4);
+    for (const s of dst) {
+      const y = Number(s.from.slice(0, 4));
+      const want = s.regime === "us_summer" ? monday(nthSunday(y, 3, 2)) : monday(nthSunday(y, 11, 1));
+      expect(`${s.from}:${s.regime}`).toBe(`${want}:${s.regime}`);
+      expect(s.close).toBe(s.regime === "us_summer" ? MCX_US_SUMMER_CLOSE : MCX_US_WINTER_CLOSE);
+    }
+    // The 2027 rows stay INFERRED until MCX's own circulars (Feb / Sep–Oct 2027), and cite the
+    // statute and the 2027 research note.
+    for (const s of dst.filter((x) => x.from >= "2027-01-01")) {
+      expect(s.verified).toBe(false);
+      expect(s.source).toContain("15 U.S.C. §260a");
+      expect(s.source).toContain("04-calendar-2027");
+    }
+  });
+
   it("option-devolvement days Dec 2026 – Feb 2027 (the static fallback: the scrip master's MCX OPTFUT + OPTIDX expiries of 3 Dec 2026)", () => {
     expect(MCX_DEVOLVEMENT_DAYS).toEqual([
       "2026-12-16",
@@ -284,6 +316,18 @@ describe("mcxCalendar — coverage", () => {
     expect(cal.coverageWarning("2027-01-01")).toEqual({ completeUntil: "2027-01-29", daysLeft: 28, limitedBy: "devolvement_days" });
     const c2 = new McxCalendar({ completeUntil: "2027-12-31", devolvementKnown: { from: "2026-12-03", until: "2027-04-30" } });
     expect(c2.coverageWarning("2027-03-01")).toEqual({ completeUntil: "2027-03-14", daysLeft: 13, limitedBy: "close_switches" });
+  });
+
+  // 2027 calendar batch — M7a's daily check ignores the devolvement range while MCX is off (only the
+  // master hook extends it, and that runs only with MCX on), so the warning can leave a dataset out.
+  it("coverageWarning can ignore a dataset: the next one is named instead", () => {
+    const cal = new McxCalendar({ completeUntil: "2027-12-31" });
+    expect(cal.coverageWarning("2027-01-20", 15)).toEqual({ completeUntil: "2027-01-29", daysLeft: 9, limitedBy: "devolvement_days" });
+    expect(cal.coverageWarning("2027-01-20", 15, ["devolvement_days"])).toBeNull(); // the close: 53 days
+    expect(cal.coverageWarning("2027-01-20", 60, ["devolvement_days"])).toEqual({ completeUntil: "2027-03-14", daysLeft: 53, limitedBy: "close_switches" });
+    expect(new McxCalendar().coverageWarning("2027-01-04", 15, ["devolvement_days"])).toEqual({ completeUntil: "2026-12-31", daysLeft: -4, limitedBy: "holidays" });
+    // Ignoring every dataset warns about nothing.
+    expect(cal.coverageWarning("2027-01-20", 999, ["holidays", "close_switches", "devolvement_days"])).toBeNull();
   });
 
   it("covered(date): every dimension known and verified for that date", () => {
