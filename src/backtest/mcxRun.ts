@@ -10,8 +10,9 @@
 // OFFSETS (M2's names and defaults): 15 min after the open, 70 and 40 min before Angel's cut-off,
 // so the square-off moves with the close (winter 23:00, summer 22:35; 09 §12.2).
 //
-// Fail-closed like the NFO runner: the futures risk settings have no defaults; the ₹ multiplier
-// has none either (--point-value-per-lot until M3a's mcxSpec merges). Intraday only.
+// Fail-closed like the NFO runner: the futures risk settings have no defaults. The ₹ multiplier and
+// the contract rules come only from M3a (src/market/mcx): a commodity outside its spec table is
+// refused here, never guessed. Intraday only.
 
 import type { EngineSettings, FuturesRiskSettings, SymbolConfig } from "../engine/types.ts";
 import type { CandleInterval } from "../broker/candles.ts";
@@ -19,7 +20,7 @@ import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
 import { MCX_COST_SCHEDULES } from "./mcxCosts.ts";
 import type { McxDayTimes } from "./mcxReplay.ts";
-import { lookupMcxSpec } from "./mcxSpec.ts";
+import { MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER, MCX_DEFAULT_ROLL_DAYS, isMcxUnderlying, mcxSpec } from "../market/mcx/index.ts";
 
 /** MCX non-agri open, and the open of an evening-only holiday (09-mcx.md §2.1, §3). Local until M2. */
 export const MCX_OPEN = "09:00";
@@ -77,11 +78,12 @@ export interface McxRunConfig {
   /** Caps, capital and the futures risk settings; the per-date MCX times are laid over them. */
   settings: EngineSettings;
   times: McxTimesFlags;
+  /** M3a's rollDays. */
   rollDays: number;
+  /** M3a's blockDaysBeforeTender (delivery commodities). */
+  blockDaysBeforeTender: number;
   marginPct: number;
   marginAsOf: string;
-  /** --point-value-per-lot: ₹ per 1.0 move per lot, by underlying (until M3a's mcxSpec). */
-  pointValuePerLot: Record<string, number>;
   recordedDir: string | null;
   contractsPath: string | null;
   maxRowsPerRequest: number;
@@ -199,6 +201,7 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
   if (holding !== undefined && holding.toLowerCase() !== "mis") {
     bad(`--holding ${holding}: the MCX backtest is intraday (MIS) only (MCX carry-forward is out of scope, 03 §7)`);
   }
+  if (m.has("point-value-per-lot")) bad("--point-value-per-lot does not exist: ₹ per point comes only from M3a's reviewed spec table (mcxSpec)");
   if (m.has("last-entry")) bad("--last-entry is a clock time; MCX times are offsets from Angel's cut-off: use --last-entry-before-cutoff <min>");
   if (m.has("square-off")) bad("--square-off is a clock time; MCX times are offsets from Angel's cut-off: use --square-off-before-cutoff <min>");
   if (m.has("expiry-cutoff")) bad("--expiry-cutoff does not apply to MCX: --roll-days keeps entries off a contract's last day(s)");
@@ -218,6 +221,9 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
   const symbols: McxSymbolRun[] = symbolsRaw.map((symbol, i) => {
     const underlying = (m.get("underlying") && symbolsRaw.length === 1 ? m.get("underlying")! : symbol.replace(/^MCX:/i, "").replace(/\d+!$/, "")).toUpperCase();
     if (!/^[A-Z][A-Z0-9]*$/.test(underlying)) bad(`cannot derive the MCX underlying from "${symbol}" (pass --underlying)`);
+    if (!isMcxUnderlying(underlying)) {
+      bad(`${underlying} (from "${symbol}") is not in M3a's MCX spec table (mcxSpec): not traded (agri, index futures and unlisted names are out of scope)`);
+    }
     return { symbol, underlying, tradesPath: trades[i]!, lots: lotsFor(i) };
   });
 
@@ -323,25 +329,10 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
     }
   }
 
-  // ₹ per point per lot: M3a's spec when merged, else --point-value-per-lot (never guessed).
-  const pointValuePerLot: Record<string, number> = {};
-  for (const x of list(m, "point-value-per-lot")) {
-    const mm = /^([A-Za-z][A-Za-z0-9]*)=(\d+(?:\.\d+)?)$/.exec(x);
-    const v = mm ? Number(mm[2]) : NaN;
-    if (!mm || !Number.isInteger(v) || v <= 0) bad(`--point-value-per-lot entries are UNDERLYING=<whole ₹ per 1.0 move per lot> (got "${x}")`);
-    pointValuePerLot[mm[1]!.toUpperCase()] = v;
-  }
-  for (const s of symbols) {
-    if (lookupMcxSpec(s.underlying) === undefined && pointValuePerLot[s.underlying] === undefined) {
-      bad(
-        `--point-value-per-lot is required for ${s.underlying} until M3a's mcxSpec merges: ₹ per 1.0 price move per lot ` +
-          "(TradingView's pointvalue; 02 §1.4: CRUDEOIL=100, CRUDEOILM=10, GOLDM=10, NATURALGAS=1250, SILVERM=5). The master lotsize is NOT it.",
-      );
-    }
-  }
-
-  const rollDays = numArg(m, "roll-days", 1);
+  const rollDays = numArg(m, "roll-days", MCX_DEFAULT_ROLL_DAYS);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
+  const blockDaysBeforeTender = numArg(m, "block-days-before-tender", MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER);
+  if (!Number.isInteger(blockDaysBeforeTender) || blockDaysBeforeTender < 0) bad("--block-days-before-tender must be a non-negative integer");
   const marginPct = numArg(m, "margin-pct", DEFAULT_MCX_MARGIN_PCT);
   if (!(marginPct > 0 && marginPct <= 100)) bad("--margin-pct must be in (0, 100]");
   const maxRowsPerRequest = numArg(m, "max-rows-per-request", 8000);
@@ -360,9 +351,9 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
     settings,
     times,
     rollDays,
+    blockDaysBeforeTender,
     marginPct,
     marginAsOf: m.get("margin-as-of") ?? DEFAULT_MCX_MARGIN_AS_OF,
-    pointValuePerLot,
     recordedDir: m.get("recorded-dir") ?? null,
     contractsPath: m.get("contracts") ?? null,
     maxRowsPerRequest,
@@ -402,9 +393,9 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
       "the signal price when the traded contract is the front contract (what <UNDERLYING>1! shows); else the traded contract's candle open at the signal minute",
     ],
     [
-      "Contract roll",
-      `${c.rollDays} MCX trading day(s) before expiry, expiry day = 1 (0 = never early) ${PENDING}; ` +
-        "bullion's tender roll (M3a) is not modelled: use ≥ 4 for GOLD*/SILVER*",
+      "Contract choice",
+      `M3a's resolveMcxFuture on the MCX trading days below: roll ${c.rollDays} trading day(s) before expiry (cash) or before Angel's block ` +
+        `(delivery-settled: the tender period from mcxSpec + Angel's ${c.blockDaysBeforeTender} trading days before it) ${PENDING}`,
     ],
     [
       "MCX session",
@@ -420,14 +411,14 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
     ["Square-off", `${o.squareOffBeforeCutoffMin} min before Angel's MCX cut-off, at that minute's candle close ${PENDING}`],
     [
       "₹ per point per lot",
-      c.symbols
-        .map((x) => {
-          const flag = c.pointValuePerLot[x.underlying];
-          return flag !== undefined ? `${x.underlying} ${flag} (--point-value-per-lot; TradingView pointvalue, 02 §1.4)` : `${x.underlying} from mcxSpec (M3a)`;
+      [...new Set(c.symbols.map((x) => x.underlying))]
+        .map((u) => {
+          const sp = mcxSpec(u);
+          return `${u} ${sp.pointValue} (= lotsize ${sp.lotsizeExpected} ${sp.lotsizeUnit} × ₹${sp.pointValuePerQtyUnit} per unit; ${sp.settlement})`;
         })
-        .join("; "),
+        .join("; ") + " — mcxSpec (M3a's reviewed table: MCX contract specs, Angel's master, TradingView pointvalue)",
     ],
-    ["Broker quantity", "lots × the master lotsize (02 §2: MCX order quantity is in lotsize units; canary pending)"],
+    ["Order quantity", "lots × Angel's lotsize (M3a qtyUnit \"units\"; canary pending). P&L = Δ × lots × pointValue"],
     ["Margin", `${c.marginPct}% of one lot's notional at entry; as of: ${c.marginAsOf}`],
     [
       "Engine",
@@ -469,16 +460,6 @@ export function mcxRunWarnings(c: McxRunConfig): string[] {
       "No --devolvement-days given: on MCX option-devolvement days Angel squares off intraday positions 45 min before the close " +
         "(Dec 2026: 16, 23, 28, 29, 31; 09-mcx.md §5.5). This run assumes the normal 15-min cut-off on every date.",
     );
-  }
-  const bullion = c.symbols.filter((x) => /^(GOLD|SILVER)/.test(x.underlying)).map((x) => x.underlying);
-  if (bullion.length > 0 && c.rollDays < 4) {
-    out.push(
-      `${bullion.join(", ")}: bullion is delivery-settled; Angel blocks fresh positions from the first tender day (the last 3 trading days incl. expiry, ` +
-        `09-mcx.md §1 item 7). --roll-days ${c.rollDays} may trade a contract Angel would refuse: use ≥ 4.`,
-    );
-  }
-  if (Object.keys(c.pointValuePerLot).length > 0) {
-    out.push("₹ per point per lot comes from --point-value-per-lot, not a reviewed spec table (M3a's mcxSpec is not merged yet).");
   }
   out.push("MCX session times come from flags (M2's MCX calendar is not merged): check each date's close against the US-DST switches.");
   return out;

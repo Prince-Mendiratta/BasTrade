@@ -3,30 +3,30 @@
 // the scrip-master download, file reads and the report writes around it.
 //
 //   parsed config (mcxRun.ts)
-//   → contracts: the master's MCX FUTCOM rows of each underlying, plus expired ones (--contracts)
-//   → the ₹ multiplier per underlying: M3a's mcxSpec (lookupSpec) and/or --point-value-per-lot,
-//     cross-checked; a disagreement or an unusable value stops the run (never guessed)
+//   → contracts: M3a's parseMcxMaster over the scrip master (validated against the spec table; a bad
+//     row poisons the commodity and stops the run), plus expired ones for recorded data (--contracts,
+//     built from mcxSpec). Each carries M3a's multiplier (pointValue per lot, pointValuePerQtyUnit).
 //   → trade lists → signals + the TradingView baseline, windowed to [from, to]
-//   → the (contract, date) candles needed (the traded and the front contract of each signal date)
+//   → the (contract, date) candles needed: the traded contract (M3a's resolveMcxFuture) and the front
+//     contract of each signal date
 //   → Angel MCX candles per contract, chunked under the row cap and paced (mcxCandles.ts); expired
 //     contracts are refused without a request and served from recorded candles
 //   → replayMcx → buildMcxReport (exact setup + data sources).
 
 import type { Candle, CandleDataRequest } from "../broker/candles.ts";
-import type { ScripMasterRow } from "../broker/instruments.ts";
+import { parseMcxMaster, type McxMasterRow } from "../market/mcx/index.ts";
 import { parseFuturesTradeList } from "./futuresIngest.ts";
 import type { BacktestSignal } from "./replay.ts";
 import type { DayCandleFetch } from "./multiday.ts";
 import { MCX_EXPIRED_HISTORY, fetchMcxCandles, makeMcxCandleSource, type McxSession } from "./mcxCandles.ts";
-import { mcxContractsFromRows, pickMcxContract, type McxBacktestContract } from "./mcxContracts.ts";
+import { mcxContractsFromMaster, pickMcxContract, type McxBacktestContract } from "./mcxContracts.ts";
 import { replayMcx, type McxReplayResult, type McxSymbolSetup } from "./mcxReplay.ts";
 import { buildMcxReport, type McxReport, type McxStrategyBaseline } from "./mcxReport.ts";
 import { mcxDayTimesFromFlags, mcxRunWarnings, mcxSetupLines, type McxRunConfig } from "./mcxRun.ts";
-import { lookupMcxSpec, rupeesPerPointPerLot, specFromPointValuePerLot, type McxSpecLike } from "./mcxSpec.ts";
 
 export interface McxPipelineDeps {
-  /** Scrip-master rows (any exchange; the MCX FUTCOM rows of the run's underlyings are used). */
-  masterRows: readonly ScripMasterRow[];
+  /** Scrip-master rows (any exchange; M3a's parseMcxMaster keeps the MCX FUTCOM rows). */
+  masterRows: readonly McxMasterRow[];
   /** Contracts the live master no longer lists (expired), for recorded candles (--contracts). */
   extraContracts?: readonly McxBacktestContract[];
   /** The TradingView List of Trades CSV at a path. */
@@ -40,8 +40,6 @@ export interface McxPipelineDeps {
   /** Today's IST date: a contract that expired before it has no Angel history. */
   asOf: string;
   sleep?: (ms: number) => Promise<void>;
-  /** Absent = lookupMcxSpec (M3a's mcxSpec once merged). */
-  lookupSpec?: (underlying: string) => McxSpecLike | undefined;
   log?: (line: string) => void;
 }
 
@@ -68,11 +66,13 @@ const istDateOf = (ts: string): string => {
 /** Run an MCX backtest. Configuration problems throw before any Angel request. */
 export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Promise<McxPipelineResult> {
   const log = deps.log ?? (() => {});
-  const lookupSpec = deps.lookupSpec ?? lookupMcxSpec;
   const underlyings = [...new Set(c.symbols.map((s) => s.underlying))];
 
-  // Contracts: the live master first; --contracts adds the months it no longer lists.
-  const live = underlyings.flatMap((u) => mcxContractsFromRows(deps.masterRows, u));
+  // Contracts: M3a's validated master first (a poisoned commodity throws master_invalid: the run
+  // stops); --contracts adds the months it no longer lists.
+  const master = parseMcxMaster(deps.masterRows);
+  for (const p of master.problems) log(`[backtest:mcx] master problem: ${p.symbol} (${p.token}): ${p.reason}`);
+  const live = underlyings.flatMap((u) => mcxContractsFromMaster(master, u));
   const known = new Set(live.map((k) => k.tradingsymbol));
   const contracts = [...(deps.extraContracts ?? []).filter((k) => !known.has(k.tradingsymbol)), ...live].sort((a, b) =>
     a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0,
@@ -81,33 +81,14 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     if (!contracts.some((k) => k.underlying === u)) throw new Error(`no MCX FUTCOM contracts for ${u} in the scrip master (or --contracts)`);
   }
 
-  // The ₹ multiplier: the reviewed spec and/or the flag, cross-checked on every lotsize in play.
-  const specs: Record<string, McxSpecLike> = {};
-  for (const u of underlyings) {
-    const lotSizes = [...new Set(contracts.filter((k) => k.underlying === u).map((k) => k.lotSize))];
-    const flag = c.pointValuePerLot[u];
-    const spec = lookupSpec(u);
-    if (spec) {
-      for (const ls of lotSizes) {
-        const perLot = rupeesPerPointPerLot(spec, ls);
-        if (perLot === null) throw new Error(`${u}: mcxSpec gives no usable ₹ per point for lotsize ${ls}`);
-        if (flag !== undefined && flag !== perLot) throw new Error(`${u}: --point-value-per-lot ${flag} disagrees with mcxSpec (₹${perLot} per point per lot)`);
-      }
-      specs[u] = spec;
-    } else {
-      if (flag === undefined) throw new Error(`${u}: no mcxSpec and no --point-value-per-lot`);
-      if (lotSizes.length !== 1) throw new Error(`${u}: contracts carry different lotsizes (${lotSizes.join(", ")}); --point-value-per-lot cannot cover them`);
-      specs[u] = specFromPointValuePerLot(u, flag, lotSizes[0]!, "--point-value-per-lot");
-    }
-  }
-
   const dayTimes = (d: string) => mcxDayTimesFromFlags(d, c.times);
   const sessionOf = (d: string): McxSession | null => {
     const t = dayTimes(d);
     return t ? { open: t.open, close: t.close } : null;
   };
-  const pick = (cs: readonly McxBacktestContract[], date: string) =>
-    pickMcxContract(cs, { date, rollDays: c.rollDays, holidays: c.times.holidays });
+  const isTradingDay = (d: string) => dayTimes(d) !== null;
+  const pick = (underlying: string, date: string) =>
+    pickMcxContract(contracts, { underlying, date, isTradingDay, rollDays: c.rollDays, blockDaysBeforeTender: c.blockDaysBeforeTender });
   const inWin = (ts: string) => {
     const d = istDateOf(ts);
     return d >= c.from && d <= c.to;
@@ -126,7 +107,7 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
         symbol: s.symbol,
         sides: c.sides,
         qtyUnit: c.qtyUnit,
-        lotSizeFor: (entryTime) => pick(own, istDateOf(entryTime))?.traded.lotSize ?? own[0]!.lotSize,
+        lotSizeFor: () => own[0]!.lotSize, // M3a validates every contract of a commodity to one lotsize
       });
     } catch (e) {
       throw new Error(`trade-list parse failed for ${s.symbol} ("${s.tradesPath}"): ${e instanceof Error ? e.message : String(e)}`);
@@ -136,7 +117,7 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     strategy.push({ symbol: s.symbol, trades: winTrades.length, netPnl: winTrades.reduce((a, t) => a + t.pnl, 0) });
     log(`[backtest:mcx] ${s.symbol}: ${win.length} signal(s) in window; qty unit ${c.qtyUnit} (the column reads like: ${ingest.unitHint})`);
     signals = signals.concat(win);
-    symbols[s.symbol] = { config: c.configs[s.symbol]!, spec: specs[s.underlying]! };
+    symbols[s.symbol] = { config: c.configs[s.symbol]! };
   }
 
   // The (contract, date) candles needed: the traded and the front contract of every signal date.
@@ -145,8 +126,8 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     const date = istDateOf(sg.barTime);
     if (!sessionOf(date)) continue;
     const u = symbols[sg.symbol]?.config.underlying;
-    const r = u ? pick(contracts.filter((k) => k.underlying === u), date) : null;
-    if (!r) continue;
+    const r = u ? pick(u, date) : null;
+    if (!r || "error" in r) continue;
     for (const k of [r.traded, r.front]) {
       const row = need.get(k.tradingsymbol) ?? need.set(k.tradingsymbol, { contract: k, dates: new Set() }).get(k.tradingsymbol)!;
       row.dates.add(date);
@@ -191,7 +172,7 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     dayTimes,
     contracts,
     rollDays: c.rollDays,
-    holidays: c.times.holidays,
+    blockDaysBeforeTender: c.blockDaysBeforeTender,
     pick,
     marginPct: c.marginPct,
     capitalConfirmed: true,
@@ -200,7 +181,9 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
   const setup = mcxSetupLines(c);
   setup.push([
     "Contracts considered",
-    contracts.map((k) => `${k.tradingsymbol} (exp ${k.expiry}, lotsize ${k.lotSize}, tick ₹${k.tickSize}${k.synthetic ? ", no Angel history" : ""})`).join("; "),
+    contracts
+      .map((k) => `${k.tradingsymbol} (exp ${k.expiry}, lotsize ${k.lotSize}, ₹${k.pointValue}/pt/lot, tick ₹${k.tickSize}${k.synthetic ? ", no Angel history" : ""})`)
+      .join("; "),
   ]);
   setup.push(["Angel requests", `${requests} getCandleData request(s) as of ${deps.asOf} (IST)`]);
   const report = buildMcxReport({

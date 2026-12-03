@@ -195,7 +195,7 @@ export async function fetchMcxCandles(o: FetchMcxCandlesOptions): Promise<Map<st
   for (const d of plan.closed) out.set(d, { ok: false, error: `no MCX session on ${d} (closed)` });
 
   for (const w of plan.windows) {
-    const req: CandleDataRequest = { exchange: "MCX", symboltoken: k.token, interval, fromdate: w.fromdate, todate: w.todate };
+    const req: CandleDataRequest = { exchange: "MCX", symboltoken: k.symboltoken, interval, fromdate: w.fromdate, todate: w.todate };
     let candles: Candle[] | null = null;
     let error = "";
     for (let attempt = 0; attempt < 2 && candles === null; attempt++) {
