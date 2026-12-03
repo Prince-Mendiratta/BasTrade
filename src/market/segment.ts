@@ -50,7 +50,11 @@ export type SegmentInput = { kind?: ContractKind | string | null; exchange?: Ins
  *   • anything on MCX → MCX_FUT (MCX is futures-only in scope; an MCX row is never swept as NSE equity);
  *   • an NFO contract, or any kind FUT → NSE_FUT (today's `kind === "FUT"` branch);
  *   • everything else, and no instrument at all (a legacy row) → NSE_EQ.
- * For every NSE / BSE / NFO snapshot this is exactly today's FUT / EQ split.
+ * For every NSE / BSE / NFO snapshot this is exactly today's FUT / EQ split. The one deliberate
+ * difference: the two IMPOSSIBLE stored shapes "exchange NFO with kind NULL or 'EQ'" (no writer
+ * produces them — kind and exchange come from one snapshot) are NSE_FUT, where the old
+ * `inst_kind IS NOT 'FUT'` SQL put them in the equity lane: an NFO token is a derivative whatever the
+ * kind column says (tests/unit/mcx.segment.test.ts "documented: the two IMPOSSIBLE shapes").
  */
 export function segmentOf(inst: SegmentInput): Segment {
   if (!inst) return "NSE_EQ";

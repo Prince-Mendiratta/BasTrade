@@ -22,7 +22,7 @@ import type {
   ContractSnapshot,
   InstrumentExchange,
 } from "../engine/types.ts";
-import { isInstrumentExchange, pointValueSql, storedPointValue, storedValuePair } from "../market/segment.ts";
+import { isInstrumentExchange, pointValueOf, pointValueSql, storedPointValue, storedValuePair } from "../market/segment.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
 
@@ -782,6 +782,11 @@ export const positionsRepo = {
     const side = p.side ?? "LONG";
     const traceId = p.traceId ?? null;
     const i = p.instrument ?? null;
+    // MCX M1 — FAIL-SAFE at the write: a contract whose ₹ per point is unknown (an MCX snapshot without a
+    // positive pointValue AND a qtyUnit, or one marked unusable) is never reserved: no order goes out.
+    if (i && pointValueOf(i) === null) {
+      throw new Error(`positionsRepo.insertPending: ${p.symbol} (${i.exchange}:${i.token}) has no usable point value / quantity unit; refused`);
+    }
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
                               inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,

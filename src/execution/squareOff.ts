@@ -306,6 +306,8 @@ export class SquareOffWatchdog {
   /**
    * Open (or pending) MIS rows of the lane and segment (MCX M1: segmentSql — for NSE exactly today's
    * `inst_kind = 'FUT'` / `IS NOT 'FUT'` split; a corrupt row of another segment never breaks this one).
+   * Deliberate: the two impossible shapes "inst_exchange NFO with inst_kind NULL / 'EQ'" now select into
+   * the FUT lane, not the EQ lane (an NFO token is a derivative; see segmentOf).
    */
   private openMis(lane: PositionMode, seg: Segment, status: "open" | "pending" = "open"): PositionRecord[] {
     return this.db
