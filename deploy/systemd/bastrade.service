@@ -1,0 +1,31 @@
+# BasTrade core — the TradingView → Angel One order bridge. RELEASE-FOLDER LAYOUT (Wave 2 R5).
+#
+# TEMPLATE ONLY: not installed by any script. Install per docs/runbooks/first-migration.md (step 6).
+# Compared with today's /etc/systemd/system/bastrade.service, ONLY the paths change: WorkingDirectory
+# and EnvironmentFile move to the release layout, and ExecStart runs the release's own pinned bun
+# (runtime/bun, copied at build time) directly instead of `~/.bun/bin/bun run start`. No hardening
+# (Prince, 3 Dec 2026). R4's alerting drop-in (bastrade.service.d/r4-alerting.conf) adds OnFailure.
+#
+# Restart=always with NO start limit, BY DESIGN (the lead's decision, 3 Dec 2026): a start limit would
+# leave a crash-looping core STOPPED, which is worse for a trading bridge than one that keeps retrying.
+# So OnFailure does NOT fire for a crash loop (the unit never reaches `failed`); crash loops are paged
+# by R4 instead: process_crash, the deduped core_started, and the watchdog's not-ready page.
+
+[Unit]
+Description=BasTrade order bridge (TradingView -> Angel One)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=prince
+WorkingDirectory=/home/prince/bastrade/current
+EnvironmentFile=/home/prince/bastrade/shared/.env
+ExecStart=/home/prince/bastrade/current/runtime/bun src/index.ts
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

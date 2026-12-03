@@ -44,6 +44,7 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
+import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
@@ -699,6 +700,11 @@ export function wireApp(cfg: WireConfig): WiredApp {
     deadlineMarginMs: config.squareOffDeadlineMarginS * 1000,
   });
 
+  // MCX M7a — the daily MCX checks (review dates, the devolvement expected set, MCX_* config issues),
+  // on every supervisor tick, throttled inside; silent while MCX is disabled (config issues: P2).
+  // MCX M3b: pass `master` (the parsed MCX master) once the refresh loads it.
+  const mcxChecks = new McxDailyChecks({ db, now });
+
   // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
   // rows live in our own paper_orders table and never need broker-side reconcile.
   const reconcileOnce = async (): Promise<ReconcileOutcome> => {
@@ -773,6 +779,11 @@ export function wireApp(cfg: WireConfig): WiredApp {
       } catch (e) {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
         tickAlert("exit_watchdog_error", e);
+      }
+      try {
+        mcxChecks.tick();
+      } catch (e) {
+        tickAlert("mcx_checks_error", e);
       }
       if (failure !== null) throw failure;
       return outcome;

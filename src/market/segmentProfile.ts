@@ -7,11 +7,11 @@
 // consumers moved here changed nothing for NSE (tests/unit/mcx.segment.test.ts checks every 30 s and
 // every settings shape against both). NFO's SL-L cap is NFO_SL_LIMIT_GAP_MAX_PCT.
 //
-// The MCX_FUT profile is DEFINED BUT UNUSED in M1. Its per-date times are null — "not wired in this
+// The MCX_FUT profile was DEFINED BUT UNUSED in M1. Its per-date times are null — "not wired in this
 // build" — and every consumer treats null as fail-closed (no square-off at an NSE time, no repricing,
 // no lapse). HOOK POINTS (one place each, marked "MCX M7 hook" / "MCX M6 hook" below):
-//   • squareOffWindow(date, input) → squareOffWindowFor("MCX_FUT", date, input) — the caller passes
-//     the trader's MCX offsets in `input.mcx` (M2's SquareOffWindowInput; the offsets are pending);
+//   • squareOffWindow(date, input) → squareOffWindowFor("MCX_FUT", date, input) — WIRED by MCX M7a; the
+//     caller passes the trader's MCX offsets in `input.mcx` (M2's SquareOffWindowInput; pending);
 //   • dayOrderLapse(date) → dayOrderLapse("MCX_FUT", date) (the MCX close of that date);
 //   • inOrderBlock / inRearmHold → inOrderBlock("MCX_FUT", at) (no MCX block: 09 §5.3) — already false;
 //   • slLimitGapMaxPct → M6, from 02 and the M0 canary (MCX's SL-L rules are unconfirmed).
@@ -118,10 +118,13 @@ const MCX_FUT: SegmentProfile = Object.freeze({
   futures: true,
   eodLabel: "MCX",
   calendar: "MCX",
-  // MCX M7 hook — squareOffWindowFor("MCX_FUT", date, input) with the trader's offsets in input.mcx
-  // (before Angel's cut-off: 23:15 / 23:40, devolvement days − 45 min; 02 §4.1). Not wired → null: the
-  // square-off pages instead of guessing.
-  squareOffWindow: () => null,
+  // MCX M7a — wired to M2's model: squareOffWindowFor("MCX_FUT", date, input), the trader's offsets in
+  // input.mcx (default DEFAULT_MCX_EOD_OFFSETS until decided): our square-off = Angel's cut-off − the
+  // offset; the deadline = Angel's cut-off (close − 15, or close − 45 on a devolvement day AND on one
+  // whose status is "assumed", so square-off retries stop at latestBeforeDeadline(close − 45) then).
+  // null on a day MCX does not trade. Read by the supervisor's afterClose and the exit watchdog; MCX is
+  // still not in SQUARE_OFF_SEGMENTS (no MCX square-off order until M7 opens the gates).
+  squareOffWindow: (date: string, input: SquareOffWindowInput) => squareOffWindowFor("MCX_FUT", date, input),
   // MCX M7 hook — no SmartAPI order-entry block exists for MCX (02 §4; 09 §5.3); NSE's never applies.
   inOrderBlock: () => false,
   inRearmHold: () => false,

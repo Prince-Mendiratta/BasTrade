@@ -3,7 +3,7 @@
 // the no-tick watchdog (reconnect + P1) during market hours, per-symbol stale P1s, the order-update
 // reconnect → supervisor kick, auth-suspect hand-off, and the health picture for /api/metrics.
 
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, setSystemTime } from "bun:test";
 import { FeedManager, type FeedManagerDeps } from "../../src/broker/feedManager.ts";
 import type { FeedSubscription } from "../../src/broker/feed.ts";
 import type { AngelSession } from "../../src/store/repositories.ts";
@@ -277,49 +277,86 @@ describe("R3a review low — tickless reconnects back off", () => {
 });
 
 describe("F-1 (T1) — no false alarm at the open: staleness counts from the market-open instant", () => {
+  // These two run on a FAKE clock (bun:test setSystemTime: Date.now() — which the watchdog, the feed
+  // and the order-update client all read — returns exactly what the test sets). The watchdog is
+  // stepped in 5 ms steps of fake time, so "before the window" and "after it" are exact instants,
+  // not 20 ms of real-time margin a loaded machine can eat (the real-clock version flaked 1 in 46
+  // under 6 concurrent sims + 8 test workers). Real timers still run: the sockets are real.
+  const T0 = Date.parse("2026-12-01T09:14:59.800+05:30"); // the open ("09:15:00") is T0 + 200
+  const at = (t: number): void => {
+    setSystemTime(t);
+  };
+  /** Wait on REAL time (the repo's waitFor times out on Date.now(), which is frozen here). */
+  const waitReal = async (pred: () => boolean, ms = 2000): Promise<void> => {
+    const end = performance.now() + ms;
+    while (!pred()) {
+      if (performance.now() > end) throw new Error("waitReal: timed out");
+      await Bun.sleep(5);
+    }
+  };
+
   it("ticks until the pre-open ends, then a lull: no P1 / reconnect before open + FEED_NO_TICK_RECONNECT_MS; a dead feed after the open alarms on time", async () => {
-    const openAt = Date.now() + 200; // "09:15:00"; the pre-open ticks stop well before it ("09:08")
-    const m = make({
-      marketOpen: () => Date.now() >= openAt,
-      marketOpenAt: () => openAt,
-      noTickReconnectMs: 120,
-      staleAlertMs: 160,
-    });
-    await m.ensureLtp();
-    ltpMock.emitLtp("2885", 250_000);
-    await waitFor(() => m.isLtpHealthy("RELIANCE", 1000));
-    // Watch through the pre-open and the first 100 ms of the market (< the 120 ms window).
-    while (Date.now() < openAt + 100) {
-      m.watchdogTick();
-      await Bun.sleep(5);
+    at(T0);
+    try {
+      const openAt = T0 + 200; // "09:15:00"; the pre-open ticks stop well before it ("09:08")
+      const m = make({
+        marketOpen: () => Date.now() >= openAt,
+        marketOpenAt: () => openAt,
+        noTickReconnectMs: 120,
+        staleAlertMs: 160,
+      });
+      await m.ensureLtp();
+      ltpMock.emitLtp("2885", 250_000);
+      await waitReal(() => m.isLtpHealthy("RELIANCE", 1000));
+      // Watch through the pre-open and the first 100 ms of the market (< the 120 ms window).
+      for (let t = T0; t < openAt + 100; t += 5) {
+        at(t);
+        m.watchdogTick();
+      }
+      expect(alerts).toEqual([]);
+      expect(ltpMock.connections.length).toBe(1);
+      // Still no tick: now it is a dead feed in market hours → alarms (and reconnects) on time. A
+      // forced reconnect completes (real I/O) while the fake clock stands still, as the real-clock
+      // version let it complete between its 5 ms ticks.
+      for (let t = openAt + 100; t < openAt + 400; t += 5) {
+        at(t);
+        m.watchdogTick();
+        if (m.health().ltp.state !== "open") await waitReal(() => m.health().ltp.state === "open");
+      }
+      expect(kinds()).toContain("ltp_no_ticks");
+      expect(kinds()).toContain("ltp_symbol_stale");
+      // on time: counted from the open (not from the last pre-open tick), the first step past each window
+      expect(alerts.find((a) => a.kind === "ltp_no_ticks")!.payload.ms).toBe(125);
+      expect(alerts.find((a) => a.kind === "ltp_symbol_stale")!.payload.ms).toBe(165);
+      await waitReal(() => ltpMock.connections.length >= 2);
+      expect(ltpMock.connections.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      setSystemTime(); // the real clock again
     }
-    expect(alerts).toEqual([]);
-    expect(ltpMock.connections.length).toBe(1);
-    // Still no tick: now it is a dead feed in market hours → alarms (and reconnects) on time.
-    while (Date.now() < openAt + 400) {
-      m.watchdogTick();
-      await Bun.sleep(5);
-    }
-    expect(kinds()).toContain("ltp_no_ticks");
-    expect(kinds()).toContain("ltp_symbol_stale");
-    expect(ltpMock.connections.length).toBeGreaterThanOrEqual(2);
   });
 
   it("an order-update socket down since before the open → order_updates_down only once it has been down orderDownAlertMs INTO the market", async () => {
-    const openAt = Date.now() + 200;
-    const m = make({ marketOpen: () => Date.now() >= openAt, marketOpenAt: () => openAt, orderDownAlertMs: 120 });
-    await m.ensureOrderUpdates();
-    ordMock.refuse(); // down from "08:50"
-    while (Date.now() < openAt + 80) {
-      m.watchdogTick();
-      await Bun.sleep(5);
+    at(T0);
+    try {
+      const openAt = T0 + 200;
+      const m = make({ marketOpen: () => Date.now() >= openAt, marketOpenAt: () => openAt, orderDownAlertMs: 120 });
+      await m.ensureOrderUpdates();
+      ordMock.refuse(); // down from "08:50"
+      await waitReal(() => (m.health().orderUpdates as { downSince?: number | null }).downSince != null);
+      for (let t = T0; t < openAt + 80; t += 5) {
+        at(t);
+        m.watchdogTick();
+      }
+      expect(kinds()).not.toContain("order_updates_down");
+      for (let t = openAt + 80; t < openAt + 300; t += 5) {
+        at(t);
+        m.watchdogTick();
+      }
+      expect(kinds().filter((k) => k === "order_updates_down")).toHaveLength(1);
+      expect(alerts.find((a) => a.kind === "order_updates_down")!.payload.ms).toBe(125); // from the open, on time
+    } finally {
+      setSystemTime();
     }
-    expect(kinds()).not.toContain("order_updates_down");
-    while (Date.now() < openAt + 300) {
-      m.watchdogTick();
-      await Bun.sleep(5);
-    }
-    expect(kinds().filter((k) => k === "order_updates_down")).toHaveLength(1);
   });
 
   it("a market-open instant in the FUTURE (a test override of marketOpen) is ignored — the feed still alarms", async () => {

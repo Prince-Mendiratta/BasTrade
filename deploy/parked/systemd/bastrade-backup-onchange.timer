@@ -1,0 +1,14 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
+# TEMPLATE ONLY.
+[Unit]
+Description=BasTrade on-change backup check (every 2 min)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=bastrade-backup-onchange.service
+
+[Install]
+WantedBy=timers.target
