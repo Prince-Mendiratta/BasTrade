@@ -1,41 +1,66 @@
 # Setting up the TradingView alerts for BasTrade
 
-> **⚠ PENDING: alert source being decided. Do not set these alerts up yet.**
-> `script.pine` (KK v9) is a TradingView **strategy** (`strategy(...)`), and TradingView ignores
-> `alertcondition()` in strategies. So "Condition 3" and "Condition 4" do not appear in the alert
-> dialog, and the steps below cannot be followed as written yet. Prince is deciding the fix. The
-> message templates themselves are final.
-
-This page says exactly what to type into TradingView so its alerts reach BasTrade. You set up
-**two alerts on each chart**: one for BUY and one for SELL.
+This page says exactly what to type into TradingView so its alerts reach BasTrade. The alerts come
+from the trader's **indicators** (scripts declared with `indicator(...)`), from their
+`alertcondition()` entries. You set up **one alert per signal on each chart**: GO LONG (BUY), GO
+SHORT (SELL) and, for symbols on the v3 rules, EXIT.
 
 The message text below is the only format BasTrade accepts. The project keeps it in
-`contracts/tv-alert.buy.json` and `contracts/tv-alert.sell.json`, and the automated tests check
-that this page matches those files.
+`contracts/tv-alert.buy.json`, `contracts/tv-alert.sell.json` and `contracts/tv-alert.exit.json`, and
+the automated tests check that this page matches those files.
+
+> **Always use "Once Per Bar Close".** Every alert must fire **once**, when the candle has
+> **finished**. Any other trigger ("Once Per Bar", "Every time") fires mid-candle on a signal that can
+> still disappear by the close, so BasTrade would trade signals the chart no longer shows. In the
+> alert dialog this is the trigger **Once Per Bar Close**.
 
 ## Why you have to paste a message
 
-The KK v9 script (`script.pine`) already has alert conditions, but their built-in messages are
-plain sentences, for example `BUY CONFIRMED | RELIANCE @ 1245.25 | …`. BasTrade cannot read a
-sentence. It rejects it with `invalid_json` and places **no order**.
+The indicators' built-in alert messages are plain sentences, for example
+`BUY CONFIRMED | RELIANCE @ 1245.25 | …`. BasTrade cannot read a sentence. It rejects it with
+`invalid_json` and places **no order**.
 
 So every time you create an alert, **replace the message box contents with the text below.** You
 do not need to change the script.
 
-## Step by step: the BUY alert (Condition 3)
+## What BasTrade does with each alert
 
-1. Open the chart of the stock with the **KK Intra and Positional version 9** script on it.
+Each symbol in the dashboard has a **signal mode**:
+
+- **v2 (entry only)**, the default: GO LONG opens a long, GO SHORT opens a short, and BasTrade
+  closes the trade itself at the stop-loss, the target or the end of the day. An opposite alert
+  while a trade is open is ignored. An EXIT alert is ignored (`exit_not_enabled`).
+- **v3 (long / short / exit)**, switched on per symbol:
+
+| Alert | No trade open | Long open | Short open |
+|---|---|---|---|
+| GO LONG (`"action": "BUY"`) | open a long | ignore | close the short, **then** open a long |
+| GO SHORT (`"action": "SELL"`) | open a short | close the long, **then** open a short | ignore |
+| EXIT (`"action": "EXIT"`) | ignore | close the long | close the short |
+
+  - The new side of a reversal opens only after the close is **confirmed** at the broker. If the
+    close fails, the old trade stays as it was, with its stop, and Prince is alerted.
+  - The stop-loss at the broker is **30 points** from the entry (per symbol). There is **no profit
+    target**: profit is taken only by the EXIT alert. The end-of-day square-off still applies.
+  - An EXIT closes only a trade that its **own** indicator opened (the `strategyId`), and only one
+    opened on an **earlier** candle.
+
+## Step by step: the GO LONG alert (BUY)
+
+1. Open the chart of the stock with the trader's indicator on it.
 2. Click **Alert** (the alarm-clock icon), or press `Alt + A`.
-3. **Condition:** choose the KK v9 script, then **"BUY — Breakout Retest Confirmed"**. This is
-   **Condition 3**.
-4. **Trigger / frequency:** choose **"Once per bar close"**. Then the alert fires only when the
-   candle has finished, and only once per candle.
+3. **Condition:** choose the indicator, then its **BUY** condition. For the KK v9 script this is
+   **"BUY — Breakout Retest Confirmed"** (**Condition 3**); for the Anjana Reversal indicator it is
+   **"1a - BUY signal (with SL)"**.
+4. **Trigger / frequency:** choose **Once Per Bar Close** ("once per bar close"). Then the alert
+   fires only when the candle has finished, and only once per candle.
 5. **Message:** delete everything in the box and paste this:
 
 ```json
 {
   "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
   "symbol": "{{ticker}}",
+  "exchange": "{{exchange}}",
   "price": {{close}},
   "barTime": "{{time}}",
   "action": "BUY",
@@ -52,17 +77,19 @@ do not need to change the script.
 
 8. Give the alert a name you will recognise, for example `RELIANCE BUY`. Click **Create**.
 
-## Step by step: the SELL alert (Condition 4)
+## Step by step: the GO SHORT alert (SELL)
 
 Do the same again on the same chart, with two differences:
 
-- **Condition:** choose **"SELL — Breakdown Retest Confirmed"**. This is **Condition 4**.
+- **Condition:** choose the indicator's **SELL** condition: KK v9 **"SELL — Breakdown Retest
+  Confirmed"** (**Condition 4**), Anjana Reversal **"1b - SELL signal (with SL)"**.
 - **Message:** paste this instead. It is the same as the BUY message except for `"action": "SELL"`:
 
 ```json
 {
   "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
   "symbol": "{{ticker}}",
+  "exchange": "{{exchange}}",
   "price": {{close}},
   "barTime": "{{time}}",
   "action": "SELL",
@@ -71,11 +98,35 @@ Do the same again on the same chart, with two differences:
 }
 ```
 
-Replace the secret in the same way, use **"Once per bar close"**, and use the same webhook URL.
+Replace the secret in the same way, use **Once Per Bar Close**, and use the same webhook URL.
 
-A SELL alert **opens a short**. It never closes a long. BasTrade closes every trade itself at the
-stop-loss, the target, or the end of the day. It only shorts a stock if shorts are switched on for
-that stock in the dashboard.
+A SELL alert on a v2 symbol **opens a short**. It never closes a long. BasTrade only shorts a stock
+if shorts are switched on for that stock in the dashboard (a v3 symbol too).
+
+## Step by step: the EXIT alert (v3 symbols only)
+
+Only for symbols switched to the v3 rules. Do the same again on the same chart:
+
+- **Condition:** choose the indicator's **exit** condition, for example Anjana Reversal
+  **"3 - Exit / book profit"**.
+- **Message:** paste this. It is the same as the BUY message except for `"action": "EXIT"`:
+
+```json
+{
+  "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+  "symbol": "{{ticker}}",
+  "exchange": "{{exchange}}",
+  "price": {{close}},
+  "barTime": "{{time}}",
+  "action": "EXIT",
+  "strategyId": "kk-v9",
+  "firedAt": "{{timenow}}"
+}
+```
+
+Replace the secret in the same way, use **Once Per Bar Close**, and use the same webhook URL. Keep
+the `strategyId` the same on all three alerts of one indicator: an EXIT closes only a trade opened
+by an alert with the same `strategyId`.
 
 ## Things to check
 
@@ -85,11 +136,16 @@ that stock in the dashboard.
     the names differ, BasTrade skips the alert (`symbol_not_allowed`);
   - `{{close}}` is the price;
   - `{{time}}` is the candle time;
-  - `{{timenow}}` is the time the alert fired.
-- **Leave `{{close}}` without quote marks.** It must stay `"price": {{close}},`. The other three
-  keep their quotes.
-- **Use only Condition 3 and Condition 4.** Conditions 1 and 2 ("Support Touch" and "Resistance
-  Touch") are early signals and are not wired to BasTrade.
+  - `{{timenow}}` is the time the alert fired;
+  - `{{exchange}}` is the chart's exchange, for example `NSE`. On a **delayed** chart TradingView
+    sends `NSE_DLY`: those signals are 15 minutes late, so BasTrade **refuses** them
+    (`delayed_data_alert`) and alerts Prince. Use a real-time chart.
+- **Leave `{{close}}` without quote marks.** It must stay `"price": {{close}},`. The others keep
+  their quotes.
+- Extra fields some indicators add (`sl`, `reason`, `interval`) are accepted and ignored.
+- **Use only the BUY, SELL and (v3) EXIT conditions.** Early-warning conditions (KK v9 Conditions 1
+  and 2, "Support Touch" and "Resistance Touch"; Anjana Reversal "2 - swing high/low") are not wired
+  to BasTrade.
 - **Never use strategy "order fills" alerts.** TradingView also offers alerts on the strategy's
   own trades ("order fills", or messages with `{{strategy.order.action}}`). **Do not use them.**
   The strategy sends a "sell" when it closes a long, and BasTrade would open a short in response.
@@ -105,10 +161,9 @@ that stock in the dashboard.
 
 ## Futures (later)
 
-These templates are for **NSE equity** (cash) charts. Futures alerts will come later. We have not
-yet decided whether to put alerts on the futures chart (e.g. `NIFTY1!`) or on the spot chart.
-`{{ticker}}` gives different names on each, so the message may need a change then. Until then, use
-the templates above only on equity charts.
+These templates are for **NSE equity** (cash) charts. For index futures and MCX, `{{ticker}}` names
+the chart (e.g. `NIFTY1!`), and that name must match the symbol in the dashboard exactly. Ask Prince
+before adding an alert on a futures chart.
 
 ---
 
@@ -128,6 +183,9 @@ read -rs TV_EMULATE_SECRET && export TV_EMULATE_SECRET     # prompts silently
 # …or put it in a file only you can read and pass --secret-file ./secret.txt (never --secret on argv).
 
 bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action BUY  --price 1245.25
+bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action EXIT --price 1250      # v3 symbol: closes
+bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action BUY  --price 1245.25 --exchange NSE_DLY  # → delayed_data_alert
+bun scripts/tv-emulate.ts --one        --symbol RELIANCE --action EXIT --price 1250 --strategy-id other   # → exit_strategy_mismatch
 bun scripts/tv-emulate.ts --duplicate  --symbol RELIANCE --action SELL --price 1245.25   # 2nd → SKIP duplicate
 bun scripts/tv-emulate.ts --bad-secret --symbol RELIANCE --action BUY  --price 1245.25   # → 401 unauthorized
 bun scripts/tv-emulate.ts --text-plain --symbol RELIANCE --action BUY  --price 1245.25   # Pine text → 400 invalid_json
@@ -146,6 +204,8 @@ The common options are:
 
 - `--url <webhook>`: the default is `http://127.0.0.1:8799/webhook`.
 - `--bar-time <ISO>`: sets `{{time}}`. The default is now.
+- `--action BUY|SELL|EXIT`, `--exchange <X>` (sets `{{exchange}}`, default `NSE`) and
+  `--strategy-id <id>` (replaces the template's `strategyId`).
 - `--interval <tf>`: for `--text-plain`.
 - `--speed <n>|max` and `--sides both|long|short`: for `--csv` only. Anywhere else they are an
   error rather than being silently ignored.

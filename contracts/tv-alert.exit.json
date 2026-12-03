@@ -1,0 +1,10 @@
+{
+  "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+  "symbol": "{{ticker}}",
+  "exchange": "{{exchange}}",
+  "price": {{close}},
+  "barTime": "{{time}}",
+  "action": "EXIT",
+  "strategyId": "kk-v9",
+  "firedAt": "{{timenow}}"
+}
