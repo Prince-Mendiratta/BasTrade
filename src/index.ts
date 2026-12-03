@@ -403,7 +403,8 @@ await listenFirstBoot({
     wired.app.worker.start();
     alerting.coreStarted(performance.now() - bootT0); // R4 — a silent "core started"
   },
-  onFatal: async () => {
+  onFatal: async (e) => {
+    p1("boot_fatal", { message: safeMsg(e).slice(0, 300) }); // R4 — paged before the exit (the drain flushes it)
     await shutdown("boot_fatal", { failed: true });
   },
 });

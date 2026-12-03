@@ -45,7 +45,8 @@ interface TradeRow {
 export function buildDigest(db: Database, o: DigestOptions): string {
   const from = istMidnight(o.date).toISOString();
   const to = new Date(istMidnight(o.date).getTime() + 86_400_000).toISOString();
-  const lines: string[] = [`${o.instance === "prod" ? "" : `[${o.instance}] `}<b>Daily digest · ${prettyDate(o.date)}</b>`];
+  // No [instance] tag here: the notifier tags every message from a non-production box.
+  const lines: string[] = [`<b>Daily digest · ${prettyDate(o.date)}</b>`];
 
   // ── Trades closed today, by lane ──
   const trades = db

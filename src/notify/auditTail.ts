@@ -9,7 +9,9 @@
 //     webhook rows cannot make one poll slow), filtered to reason LIKE 'alert:%'. A PK range scan on
 //     the timer: never on a request path.
 //   • The cursor is persisted (notify_state), held below the oldest row whose message the notifier has
-//     not delivered yet, so a restart re-reads exactly what was still owed.
+//     not delivered yet, so a restart re-reads exactly what was still owed. It is written when alert
+//     rows were handed over or a delivery moved it, else at most once a minute (a busy trading day's
+//     webhook rows do not cost an fsync every poll; re-scanning them after a restart is harmless).
 //   • First boot ever: start at the newest row (old history is not blasted). A cursor past the newest
 //     row (a restored older DB) re-anchors there.
 //   • A row older than `maxLookbackMs` at catch-up is skipped and counted: ONE info message says how
@@ -45,6 +47,8 @@ const REASON_RE = /^alert:(P1|P2):(.+)$/;
 export class AuditTail {
   private cursor = 0;
   private persisted = -1;
+  private persistedAt = -Infinity;
+  private lastPendingMin: number | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly batch: number;
   private readonly maxLookbackMs: number;
@@ -67,7 +71,7 @@ export class AuditTail {
     const max = this.maxId();
     const saved = readAuditCursor(this.deps.db);
     this.cursor = saved === null || saved > max ? max : saved;
-    this.persist();
+    this.persist(true);
     this.poll();
     if (this.timer) return;
     this.timer = setInterval(() => this.poll(), this.deps.pollMs);
@@ -128,20 +132,28 @@ export class AuditTail {
           html: `<b>Catching up after a restart</b>\n${skipped} older alert${skipped === 1 ? " was" : "s were"} not sent (more than ${Math.round(this.maxLookbackMs / 3_600_000)} h old). They are in the dashboard Activity log.`,
         });
       }
-      this.persist();
+      this.persist(handed > 0);
     } catch (e) {
       this.log.warn("notify_tail_error", { message: e instanceof Error ? e.message : String(e) });
     }
     return handed;
   }
 
-  /** Persist min(cursor, oldest undelivered − 1) when it moved. */
-  private persist(): void {
+  /**
+   * Persist min(cursor, oldest undelivered − 1) when it moved AND it matters now (alert rows handed
+   * over, or the undelivered set changed), else at most once a minute.
+   */
+  private persist(force: boolean): void {
     const pending = this.deps.notifier.pendingMinAuditId();
     const safe = pending === null ? this.cursor : Math.min(this.cursor, pending - 1);
     if (safe === this.persisted) return;
+    const now = this.now();
+    const due = force || pending !== this.lastPendingMin || now - this.persistedAt >= 60_000;
+    this.lastPendingMin = pending;
+    if (!due) return;
     writeAuditCursor(this.deps.db, safe);
     this.persisted = safe;
+    this.persistedAt = now;
   }
 
   /** Current in-memory cursor (tests / stats). */

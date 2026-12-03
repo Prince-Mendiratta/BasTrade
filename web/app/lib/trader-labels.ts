@@ -224,6 +224,7 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   inbox_backlog_stale: L("Alerts not being processed", "Alerts are waiting in the inbox and nothing is deciding them.", "Check Home → System health. If it does not clear in a few minutes, " + TELL_DEV.toLowerCase(), "urgent"),
   capital_not_confirmed: L("Capital not confirmed", "It is past 09:05 and today's capital is not confirmed, so every alert will be skipped.", "Confirm today's capital on Setup.", "urgent"),
   process_crash: L("Core crashed", "The core hit an unexpected error and is restarting.", "Wait for the 'core started' message. " + TELL_DEV, "urgent"),
+  boot_fatal: L("Core cannot start", "The core could not finish starting (for example no instrument list at all) and is restarting.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
   db_unwritable: L("Database not writable", "The core cannot write to its database, so new alerts cannot be stored.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
   alerting_misconfigured: L("Phone alerts misconfigured", "The Telegram or Healthchecks settings are incomplete, so phone alerts may be off.", TELL_DEV, "warn"),
 };

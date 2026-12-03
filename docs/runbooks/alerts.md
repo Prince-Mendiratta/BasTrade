@@ -181,6 +181,7 @@ label there. The required pages:
 | `ltp_no_ticks` / `ltp_symbol_stale` / `order_updates_down` / `feed_handshake_rejected` | The feed watchdogs | Watch Home → System health; tell Prince if it does not recover. |
 | `fut_margin_unavailable` / `margin_refresh_failed` | No usable Angel margin figure for a futures contract | Futures skip until it returns; check Home → System health (margin). |
 | `process_crash` | An uncaught error or rejection; the core drains and restarts | Wait for "core started"; tell Prince. |
+| `boot_fatal` | The boot could not finish (e.g. no instrument list at all); the core exits and systemd restarts it. Deduped across restarts, so a crash loop does not flood | Check positions in the Angel app; tell Prince. |
 | `db_unwritable` | The DB stopped taking writes (sent directly, since no audit row can be written) | Check positions in the Angel app; tell Prince. |
 | `alerting_misconfigured` | A half-set or malformed `TELEGRAM_*` / `HEALTHCHECKS_PING_URL` at boot (dashboard only) | Fix `.env` and restart. |
 
