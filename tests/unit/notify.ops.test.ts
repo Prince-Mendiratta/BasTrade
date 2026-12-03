@@ -88,6 +88,33 @@ describe("decideWatchdog", () => {
     expect(a.restart).toBe(true);
   });
 
+  it("MED-3: a core someone STOPPED (unit inactive / failed) is never restarted or paged by the watchdog", () => {
+    let st = initialWatchdogState();
+    for (let i = 0; i < 5; i += 1) {
+      const a = decideWatchdog(st, { live: false, ready: null, reasons: [], marketHours: true, now: T + i * 15_000, unitState: "inactive" });
+      expect(a.restart).toBe(false);
+      expect(a.page).toBeNull();
+      st = a.state;
+    }
+    const failed = decideWatchdog(st, { live: false, ready: null, reasons: [], marketHours: true, now: T + 90_000, unitState: "failed" });
+    expect(failed).toMatchObject({ restart: false, page: null }); // OnFailure pages a failed unit
+    // Activating (a hung start) still counts.
+    let a = decideWatchdog(initialWatchdogState(), { live: false, ready: null, reasons: [], marketHours: true, now: T, unitState: "activating" });
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 15_000, unitState: "activating" });
+    a = decideWatchdog(a.state, { live: false, ready: null, reasons: [], marketHours: true, now: T + 30_000, unitState: "activating" });
+    expect(a.restart).toBe(true);
+  });
+
+  it("MED-3: the maintenance flag (restore drill, migration) suspends the watchdog completely", () => {
+    let st = initialWatchdogState();
+    for (let i = 0; i < 5; i += 1) {
+      const a = decideWatchdog(st, { live: false, ready: false, reasons: ["worker_not_started"], marketHours: true, now: T + i * 15_000, unitState: "active", maintenance: true });
+      expect(a).toMatchObject({ restart: false, page: null });
+      st = a.state;
+    }
+    expect(st.liveFailures).toBe(0);
+  });
+
   it("a live answer resets the count", () => {
     let a = run(initialWatchdogState(), false, null, true, T);
     a = run(a.state, false, null, true, T + 15_000);

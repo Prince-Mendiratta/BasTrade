@@ -37,7 +37,7 @@ function model(over: Partial<HealthDeps> = {}, state: { started?: boolean; marke
     inMarketHours: () => s.market,
     marketOpenAt: () => NOW.getTime() - 75 * 60_000, // opened 09:15
     session: () => ({ validToday: s.session, state: s.session ? "valid" : "none" }),
-    feeds: () => ({ ltpState: "open", newestTickAgeMs: s.tickAgeMs, subscriptions: s.subs, orderUpdates: "open" }),
+    feeds: () => ({ ltpState: "open", newestTickAgeMs: s.tickAgeMs, subscriptions: s.subs, orderUpdates: "open", expected: s.subs }),
     calendarCoverage: () => ({ completeUntil: "2026-12-31", daysLeft: 28 }),
     thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000, feedGraceMs: 120_000 },
     ...over,
@@ -132,6 +132,47 @@ describe("HealthModel.ready — reflects reality", () => {
     expect(h.writeProbe()).toBe(false);
     expect(h.live().ok).toBe(false);
     expect(h.ready().reasons).toContain("db_unwritable");
+  });
+});
+
+describe("HealthModel — supervisor staleness and a feed that never opened (R4 review HIGH-1, LOW-3)", () => {
+  it("market hours + a session: the last good supervisor pass older than 60 s → supervisor_stale, in ready AND heartbeat", () => {
+    const stale = model({ supervisorLastOkAt: () => NOW.getTime() - 90_000 }, { market: true });
+    expect(stale.h.ready().reasons).toEqual(["supervisor_stale"]);
+    expect(stale.h.heartbeat()).toMatchObject({ healthy: false, reasons: ["supervisor_stale"] });
+    expect(model({ supervisorLastOkAt: () => NOW.getTime() - 30_000 }, { market: true }).h.ready().ready).toBe(true);
+    expect(model({ supervisorLastOkAt: () => NOW.getTime() - 900_000 }, { market: false }).h.ready().ready).toBe(true); // outside market hours
+    expect(model({ supervisorLastOkAt: () => NOW.getTime() - 900_000 }, { market: true, session: false }).h.ready().reasons).toEqual(["no_session"]); // no_session explains it
+  });
+
+  it("no good pass since boot counts from the boot (a pass that hangs forever is caught)", () => {
+    const db = openDb(":memory:");
+    open.push(db);
+    let t = NOW.getTime();
+    const h = new HealthModel({
+      db,
+      now: () => new Date(t),
+      worker: { isStarted: () => true, inFlight: () => 0 },
+      inMarketHours: () => true,
+      session: () => ({ validToday: true, state: "valid" }),
+      supervisorLastOkAt: () => null,
+      thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000, supervisorStaleMs: 60_000 },
+    });
+    expect(h.ready().ready).toBe(true);
+    t += 61_000;
+    expect(h.ready().reasons).toEqual(["supervisor_stale"]);
+    expect(h.supervisorStale()).toMatchObject({ stale: true, ageS: 61 });
+  });
+
+  it("market hours + a session + symbols to watch: a feed that is not open and has no fresh tick → feed_down", () => {
+    const down = (feeds: { ltpState: string; newestTickAgeMs: number | null; expected: number }, over: Partial<HealthDeps> = {}) =>
+      model({ feeds: () => ({ subscriptions: 0, orderUpdates: "open", ...feeds }), ...over }, { market: true }).h.ready().reasons;
+    expect(down({ ltpState: "none", newestTickAgeMs: null, expected: 3 })).toEqual(["feed_down"]); // never connected
+    expect(down({ ltpState: "closed", newestTickAgeMs: 120_000, expected: 3 })).toEqual(["feed_down"]);
+    expect(down({ ltpState: "connecting", newestTickAgeMs: 5_000, expected: 3 })).toEqual([]); // a brief reconnect with fresh ticks
+    expect(down({ ltpState: "none", newestTickAgeMs: null, expected: 0 })).toEqual([]); // nothing to watch
+    expect(down({ ltpState: "none", newestTickAgeMs: null, expected: 3 }, { marketOpenAt: () => NOW.getTime() - 30_000 })).toEqual([]); // inside the grace
+    expect(model({ feeds: () => ({ ltpState: "none", newestTickAgeMs: null, subscriptions: 0, orderUpdates: "open", expected: 3 }) }, { market: true, session: false }).h.ready().reasons).toEqual(["no_session"]);
   });
 });
 

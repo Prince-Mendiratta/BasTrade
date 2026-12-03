@@ -131,6 +131,62 @@ describe("Notifier — one message per kind + symbol per window", () => {
   });
 });
 
+describe("Notifier — R4 review fixes", () => {
+  it("MED-2: an EQ square-off miss does not suppress the FUT one minutes later", async () => {
+    const tx = fakeSender();
+    const n = new Notifier({ sender: tx, ...fast });
+    n.notify({ level: "P1", kind: "squareoff_missed", payload: { lane: "live", segment: "EQ", deadline: "15:10", positions: [{ positionId: 4, symbol: "TCS" }] } });
+    await n.flush(1_000);
+    n.notify({ level: "P1", kind: "squareoff_missed", payload: { lane: "live", segment: "FUT", deadline: "15:15", positions: [{ positionId: 9, symbol: "NIFTY" }] } });
+    await n.flush(1_000);
+    expect(tx.sent).toHaveLength(2);
+    expect(tx.sent[1]!.text).toContain("NIFTY");
+    expect(tx.sent[1]!.text).toContain("deadline: 15:15");
+    n.stop();
+  });
+
+  it("LOW-2: windows compare EVENT times, so an emitter re-raising every 10 min is never half-dropped by a slow delivery", async () => {
+    let clock = 10_000_000;
+    const tx = fakeSender();
+    const n = new Notifier({ sender: tx, ...fast, now: () => clock });
+    n.notify({ level: "P1", kind: "inbox_backlog_stale", payload: {}, at: new Date(clock) });
+    clock += 20_000; // delivered 20 s after the event
+    await n.flush(1_000);
+    clock += 580_000; // the emitter re-raises exactly 10 min after its first raise
+    n.notify({ level: "P1", kind: "inbox_backlog_stale", payload: {}, at: new Date(clock) });
+    await n.flush(1_000);
+    expect(tx.sent).toHaveLength(2);
+    n.stop();
+  });
+
+  it("LOW-1: a day-level kind raised late one evening still goes out the next morning", async () => {
+    let clock = Date.parse("2026-12-03T14:30:00.000Z"); // 20:00 IST
+    const tx = fakeSender();
+    const n = new Notifier({ sender: tx, ...fast, now: () => clock });
+    n.notify({ level: "P1", kind: "calendar_coverage_low", payload: { daysLeft: 28 }, at: new Date(clock) });
+    await n.flush(1_000);
+    clock = Date.parse("2026-12-04T03:00:00.000Z"); // 08:30 IST next day: only 12.5 h later
+    n.notify({ level: "P1", kind: "calendar_coverage_low", payload: { daysLeft: 27 }, at: new Date(clock) });
+    await n.flush(1_000);
+    expect(tx.sent).toHaveLength(2);
+    n.stop();
+  });
+
+  it("no_session and capital_not_confirmed are never folded into a burst summary", async () => {
+    const tx = fakeSender();
+    const n = new Notifier({ sender: tx, ...fast });
+    for (let i = 0; i < 10; i += 1) n.notify({ level: "P1", kind: "ltp_symbol_stale", payload: { symbol: `S${i}` } });
+    n.notify({ level: "P1", kind: "no_session", payload: {} });
+    n.notify({ level: "P1", kind: "capital_not_confirmed", payload: {} });
+    await n.flush(2_000);
+    expect(tx.sent).toHaveLength(3);
+    expect(tx.sent[0]!.text).toContain("No Angel session");
+    expect(tx.sent[1]!.text).toContain("Capital not confirmed");
+    expect(tx.sent[2]!.text).toMatch(/10 alerts in a burst/);
+    n.stop();
+  });
+});
+
 describe("Notifier — quiet levels", () => {
   it("a P2 is never sent on its own (the daily digest carries it)", async () => {
     const tx = fakeSender();

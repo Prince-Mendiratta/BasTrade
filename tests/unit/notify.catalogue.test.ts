@@ -32,6 +32,8 @@ const PATTERNS = [
   /\bp1\("([a-z0-9_]+)"/g,
   /\balert\("([a-z0-9_]+)"/g,
   /\.alert\(\s*"([a-z0-9_]+)"/g,
+  /this\.alert\("P[12]",\s*"([a-z0-9_]+)"/g,
+  /\btickAlert\("([a-z0-9_]+)"/g,
   /notify(?:Direct)?\(\{\s*level: "P1", kind: "([a-z0-9_]+)"/g,
 ];
 
@@ -81,6 +83,19 @@ describe("alert catalogue", () => {
     }
     for (const k of ["no_session", "inbox_backlog_stale", "squareoff_gave_up", "stop_gap_flatten_exhausted", "exit_reprice_exhausted", "order_updates_down"]) {
       expect(ALERT_LABELS[k]!.action).not.toBeNull();
+    }
+  });
+
+  it("finds the supervisor-style this.alert(\"P1\", kind) emitters too", () => {
+    for (const k of ["excess_unknown_resolve_failed", "squareoff_error", "stop_gapped_through", "squareoff_book_unreadable"]) expect(kinds.has(k)).toBe(true);
+  });
+
+  it("label texts match the behaviour (no hard-coded 09:05; db_unwritable says what to do)", () => {
+    expect(ALERT_LABELS.capital_not_confirmed!.meaning).not.toContain("09:05");
+    expect(ALERT_LABELS.db_unwritable!.action).toMatch(/disk|Prince/);
+    expect(ALERT_LABELS.db_unwritable!.action).not.toBe("Check the position in the Angel app. Tell Prince.");
+    for (const k of ["supervisor_failing", "supervisor_stale", "webhook_inbox_unavailable", "order_poller_failing", "boot_optional_step_failed", "drain_timeout", "paper_day_lapse_error"]) {
+      expect(ALERT_LABELS[k]).toBeDefined();
     }
   });
 

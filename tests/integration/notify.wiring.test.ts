@@ -63,6 +63,21 @@ describe("startAlerting", () => {
     }
   });
 
+  it("core_started is deduped (a crash loop does not send one per restart)", async () => {
+    const { db, a } = setup({ TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: "42", TELEGRAM_API_BASE: tg.url, NOTIFY_MIN_INTERVAL_MS: "100" });
+    const before = tg.messages().length;
+    try {
+      a.coreStarted(1_000);
+      await a.flush(2_000);
+      const b = startAlerting({ cfg: alertingConfigFromEnv({ TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: "42", TELEGRAM_API_BASE: tg.url }), instance: "test", db, health: new HealthModel({ db, now: () => new Date(), worker: { isStarted: () => true, inFlight: () => 0 }, inMarketHours: () => false, session: () => ({ validToday: true, state: "valid" }), thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000 } }), now: () => new Date(), isTradingDay: () => false, calendar: new TradingCalendar(), autoMint: false, p1: () => {}, log: quiet });
+      b.coreStarted(1_000); // the next restart, seconds later
+      await b.flush(1_000);
+      expect(tg.messages().length - before).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it("ON: a P1 row is delivered; flush() sends the last rows written just before the drain", async () => {
     const { db, a } = setup({ TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: "42", TELEGRAM_API_BASE: tg.url, NOTIFY_POLL_MS: "200", NOTIFY_MIN_INTERVAL_MS: "100" });
     const before = tg.messages().length;

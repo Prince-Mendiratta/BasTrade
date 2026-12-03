@@ -104,6 +104,20 @@ describe("exchange-hour settings (NSE defaults, configurable)", () => {
     expect(alertingConfigFromEnv({ CAPITAL_ALERT_UNTIL: "nope", HEALTH_FEED_GRACE_S: "-1" })).toMatchObject({ capitalAlertUntil: "15:30", feedGraceMs: 120_000 });
   });
 
+  it("INBOX_BACKLOG_ALERT_S must exceed MAX_ALERT_AGE_S (else a held alert would page): raised + a problem (R4 review LOW-5)", () => {
+    const ok = alertingConfigFromEnv({ INBOX_BACKLOG_ALERT_S: "120", MAX_ALERT_AGE_S: "60" });
+    expect(ok.backlogAlertMs).toBe(120_000);
+    expect(ok.problems).toEqual([]);
+    const bad = alertingConfigFromEnv({ INBOX_BACKLOG_ALERT_S: "90", MAX_ALERT_AGE_S: "120" });
+    expect(bad.backlogAlertMs).toBe(240_000); // 2 × MAX_ALERT_AGE_S
+    expect(bad.problems.join(" ")).toMatch(/INBOX_BACKLOG_ALERT_S.*MAX_ALERT_AGE_S/);
+  });
+
+  it("SUPERVISOR_STALE_S (default 60)", () => {
+    expect(alertingConfigFromEnv({}).supervisorStaleMs).toBe(60_000);
+    expect(alertingConfigFromEnv({ SUPERVISOR_STALE_S: "120" }).supervisorStaleMs).toBe(120_000);
+  });
+
   it("trace prune time and its no-prune-at-boot window", () => {
     expect(maintenanceScheduleFromEnv({})).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
     expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "23:59", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" })).toEqual({ pruneAtIst: "23:59", marketWindowIst: ["09:00", "23:55"] });

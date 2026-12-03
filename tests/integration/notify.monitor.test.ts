@@ -18,7 +18,7 @@ afterEach(() => {
   while (dbs.length) dbs.pop()!.close();
 });
 
-function setup(startIso: string, opts: { tradingDay?: boolean; capitalAlertAt?: string; capitalAlertUntil?: string } = {}) {
+function setup(startIso: string, opts: { tradingDay?: boolean; capitalAlertAt?: string; capitalAlertUntil?: string; market?: boolean; supervisorLastOkAt?: () => number | null } = {}) {
   const db = openDb(":memory:");
   dbs.push(db);
   let now = new Date(startIso);
@@ -26,8 +26,9 @@ function setup(startIso: string, opts: { tradingDay?: boolean; capitalAlertAt?: 
     db,
     now: () => now,
     worker: { isStarted: () => true, inFlight: () => 0 },
-    inMarketHours: () => false,
+    inMarketHours: () => opts.market ?? false,
     session: () => ({ validToday: true, state: "valid" }),
+    ...(opts.supervisorLastOkAt ? { supervisorLastOkAt: opts.supervisorLastOkAt } : {}),
     thresholds: { backlogAlertMs: 120_000, processingAlertMs: 300_000, feedFreshMs: 60_000 },
   });
   const p1s: { kind: string; payload: Record<string, unknown> }[] = [];
@@ -136,6 +137,29 @@ describe("HealthMonitor — capital not confirmed by 09:05", () => {
     enable(late.db);
     late.mon.tick();
     expect(late.p1s).toHaveLength(0);
+  });
+});
+
+describe("HealthMonitor — supervisor stale (R4 review HIGH-1: a hung pass also stops the square-off)", () => {
+  it("market hours: no good supervisor pass for > 60 s → P1 supervisor_stale once per episode; 'resolved' when it runs again", () => {
+    let lastOk: number | null = Date.parse("2026-12-03T05:00:00.000Z");
+    const t = setup("2026-12-03T05:00:30.000Z", { market: true, supervisorLastOkAt: () => lastOk });
+    t.mon.tick();
+    expect(t.p1s).toHaveLength(0);
+    t.advance(60_000); // 90 s since the last good pass
+    t.mon.tick();
+    t.mon.tick();
+    expect(t.p1s.map((p) => p.kind)).toEqual(["supervisor_stale"]);
+    expect(t.p1s[0]!.payload).toMatchObject({ ageS: 90 });
+    lastOk = t.at().getTime();
+    t.mon.tick();
+    expect(t.direct.map((e) => e.kind)).toContain("supervisor_resolved");
+  });
+
+  it("outside market hours: silent", () => {
+    const t = setup("2026-12-03T12:00:00.000Z", { market: false, supervisorLastOkAt: () => 0 });
+    t.mon.tick();
+    expect(t.p1s).toHaveLength(0);
   });
 });
 

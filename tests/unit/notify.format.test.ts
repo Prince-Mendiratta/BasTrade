@@ -106,6 +106,31 @@ describe("subjects, dedupe keys and windows", () => {
     expect(dedupeKeyOf("squareoff_gave_up", { symbol: "TCS", positionId: 4 })).toBe("squareoff_gave_up|TCS|4");
     expect(dedupeKeyOf("no_session", {})).toBe("no_session||");
   });
+  it("kinds with no symbol / position key on lane, segment, intent or the position ids (R4 review MED-2)", () => {
+    const eq = dedupeKeyOf("squareoff_missed", { lane: "live", segment: "EQ", positions: [{ positionId: 4, symbol: "TCS" }] });
+    const fut = dedupeKeyOf("squareoff_missed", { lane: "live", segment: "FUT", positions: [{ positionId: 9, symbol: "NIFTY" }] });
+    expect(eq).not.toBe(fut);
+    expect(dedupeKeyOf("squareoff_error", { lane: "live", segment: "EQ" })).not.toBe(dedupeKeyOf("squareoff_error", { lane: "paper", segment: "EQ" }));
+    expect(dedupeKeyOf("duplicate_broker_order_id", { intentId: 1, otherIntentId: 2 })).not.toBe(dedupeKeyOf("duplicate_broker_order_id", { intentId: 5, otherIntentId: 6 }));
+    expect(dedupeKeyOf("excess_unknown_resolve_failed", { ordertag: "A1" })).not.toBe(dedupeKeyOf("excess_unknown_resolve_failed", { ordertag: "B2" }));
+  });
+
+  it("the day-level kinds key on the IST date of the event (R4 review LOW-1)", () => {
+    const d1 = dedupeKeyOf("no_session", {}, new Date("2026-12-03T14:30:00.000Z")); // 20:00 IST
+    const d2 = dedupeKeyOf("no_session", {}, new Date("2026-12-04T03:40:00.000Z")); // 09:10 IST next day
+    expect(d1).not.toBe(d2);
+    expect(d1).toContain("2026-12-03");
+  });
+
+  it("a positions list becomes the subject (symbols, lane, segment); the deadline is shown", () => {
+    const lookup = (id: number) => (id === 7 ? { symbol: "INFY", tradingsymbol: null, mode: "live" } : undefined);
+    expect(subjectOf({ lane: "live", segment: "EQ", positions: [{ positionId: 4, symbol: "TCS" }, { positionId: 5, symbol: "SBIN" }] })).toBe("TCS, SBIN · positions 4, 5 · live · EQ");
+    expect(subjectOf({ lane: "live", segment: "EQ", positions: [7, 8] }, lookup)).toBe("INFY, #8 · positions 7, 8 · live · EQ");
+    const f = formatAlert({ level: "P1", kind: "squareoff_missed", payload: { lane: "live", segment: "FUT", deadline: "15:15", positions: [{ positionId: 9, symbol: "NIFTY" }] }, at: new Date() }, { subject: subjectOf({ lane: "live", segment: "FUT", positions: [{ positionId: 9, symbol: "NIFTY" }] }), instance: "prod" });
+    expect(f.html).toContain("NIFTY · position 9 · live · FUT");
+    expect(f.html).toContain("deadline: 15:15");
+  });
+
   it("daily kinds get a long window; others the default", () => {
     expect(dedupeWindowMs("calendar_coverage_low", 600_000)).toBeGreaterThanOrEqual(18 * 3_600_000);
     expect(dedupeWindowMs("no_session", 600_000)).toBeGreaterThanOrEqual(18 * 3_600_000);
