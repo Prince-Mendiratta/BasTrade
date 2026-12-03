@@ -607,6 +607,17 @@ House rules apply: TDD, separate test and fix commits, hermetic tests, one imple
 
 ### M7 — Live wiring across the evening, sim golden days (after M2, M6; with R4/R5)
 
+**Carried from the M1 review (2026-12-03):**
+- The supervisor's `afterClose` for MCX falls back to NSE `tradingEnd`. Once MCX trades, a flat MCX row after 15:30 would be booked 'eod', and `minHHMM(w.at, tradingEnd)` clamps the MCX window to the NSE close. Make it per segment.
+- `expiringCarry` excludes MCX NRML, and `unwired()` checks only MIS rows. MCX NRML in an expiring or tender contract gets no page. Add it when NRML/MCX carry is enabled.
+- M6: `marginCache.ts:101`, the paper margin fallback `lotSize * ltp * pct`, ignores `pointValue`/`qtyUnit` (GOLDM 10× over).
+- M8/M9: `repositories.ts:1377` (`exposureRupees`), `web/app/lib/futures.ts:55-80` (hints) and the backtest `futuresReplay.ts:558,746` must use `pointValue`.
+
+**Carried from the M2 review (2026-12-03):**
+- **The retry deadline on undetected devolvement days.** M2's validator backstop protects the PLANNED square-off, but retries use the normal cut-off as their deadline. Use `latestBeforeDeadline(close − 45)` as the retry deadline whenever a day's devolvement status is "assumed".
+- **A stalled devolvement expected set** (`devolvementFromMaster` returns `missing`): raise a P1 `mcx_devolvement_expected_missing` naming the underlyings, with the remedy (pass an explicit `expected` when a series is discontinued). Never a silent stall at asOf − 1.
+- **Each scrip refresh** calls `setMcxDevolvementFromMaster(devolvementFromMaster(rows, today, prev))`. Surface `mcxCalendar().configIssues` as a P2/P1.
+
 1. Supervisor `canActFor(row)`; the union cadence; the MCX square-off segment with Angel's MCX cut-off; exit watchdog deadlines; order blocks per segment; feed watchdog per segment.
 2. Session auto-mint and the no-session alarm on the union calendar (evening-only days); the capital page and digest on the union calendar (coordinate with R4); prune, recorder maintenance and backup times moved (coordinate with R5); the deploy guard per §3.6 (R5).
 3. `mcxEnabled` and the **gates opened**: `TRADED_EXCHANGES` includes MCX when enabled; the engine accepts MCX (M4).

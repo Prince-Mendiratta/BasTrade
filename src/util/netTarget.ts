@@ -18,6 +18,11 @@ export const LOCAL_PROD_PORTS: ReadonlySet<string> = new Set(["8080", "80", "443
 /** Never contacted from tests on ANY host: the dashboard (:3000) and an unrelated VM service (:8787). */
 export const TEST_BLOCKED_PORTS: ReadonlySet<string> = new Set(["3000", "8787"]);
 const ANGEL_DOMAINS = ["angelone.in", "angelbroking.com"];
+/**
+ * R4 — the alerting integrations (Telegram Bot API, Healthchecks.io). Tests talk to local mock
+ * servers only: a real message or ping from a test would page Prince's phone.
+ */
+const ALERTING_DOMAINS = ["telegram.org", "hc-ping.com", "healthchecks.io"];
 
 /** Lower-case, drop [brackets], trailing dots and %zone, and unwrap IPv4-mapped IPv6. */
 export function normaliseHost(raw: string): string {
@@ -43,6 +48,7 @@ const isUnder = (host: string, domain: string): boolean => host === domain || ho
 
 export const isProdHost = (host: string): boolean => isUnder(normaliseHost(host), PROD_HOST);
 export const isAngelHost = (host: string): boolean => ANGEL_DOMAINS.some((d) => isUnder(normaliseHost(host), d));
+export const isAlertingHost = (host: string): boolean => ALERTING_DOMAINS.some((d) => isUnder(normaliseHost(host), d));
 
 /** Every address of this machine's network interfaces (normalised). Re-read each call: cheap. */
 export function localInterfaceAddresses(): Set<string> {
@@ -89,6 +95,7 @@ export function blockedInTests(raw: string, resolved: readonly string[] = []): s
   const port = effectivePort(u);
   if (isProdHost(host)) return "production host";
   if (isAngelHost(host)) return "Angel One host";
+  if (isAlertingHost(host)) return "alerting service (Telegram / Healthchecks.io)";
   if (TEST_BLOCKED_PORTS.has(port)) return `port ${port}`;
   const addrs = isIP(host) ? [host, ...resolved] : [...resolved];
   if (addrs.some((a) => normaliseHost(a) === PROD_IP)) return "production IP";
@@ -103,7 +110,7 @@ export function blockedInTests(raw: string, resolved: readonly string[] = []): s
 export function needsResolution(raw: string): boolean {
   try {
     const host = normaliseHost(new URL(raw).hostname);
-    return host.length > 0 && !isIP(host) && !isLocalName(host) && !isProdHost(host) && !isAngelHost(host);
+    return host.length > 0 && !isIP(host) && !isLocalName(host) && !isProdHost(host) && !isAngelHost(host) && !isAlertingHost(host);
   } catch {
     return false;
   }
