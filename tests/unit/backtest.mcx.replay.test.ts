@@ -19,6 +19,7 @@ import {
   GOLDM_JAN,
   GOLD_FEB,
   ZINC_DEC,
+  liveContract,
   SUMMER_TIMES,
   WINTER_TIMES,
   at,
@@ -247,6 +248,24 @@ describe("lockout, roll, data gaps", () => {
     });
     const r = await replayMcx(mcxInput({ from: E, to: E, signals: [sig(CRUDE, at(E, "10:00"), 8000)], getContractCandles: store.get }));
     expect(trades(r)[0]).toMatchObject({ contract: CRUDE_JAN.tradingsymbol, entryPrice: 8050, fillFrom: "contract_candle", rolled: true });
+  });
+
+  it("bullion inside Angel's tender block (M3a's resolver): GOLDM Dec (expiry 4 Dec) is refused on 3 Dec, Jan trades", async () => {
+    const D3 = "2026-12-03";
+    const GOLDM_DEC = liveContract("GOLDM", "2026-12-04", "575011");
+    const store = mcxStore({ [`GOLDM04DEC26FUT|${D3}`]: mcxFlatDay(D3, 126_950), [`GOLDM05JAN27FUT|${D3}`]: mcxFlatDay(D3, 127_400) });
+    const r = await replayMcx(
+      mcxInput({
+        from: D3,
+        to: D3,
+        contracts: [GOLDM_DEC, GOLDM_JAN],
+        symbols: { "GOLDM1!": { config: mcxCfg("GOLDM1!", "GOLDM") } },
+        marginPct: 7,
+        signals: [sig("GOLDM1!", at(D3, "10:00"), 126_950)],
+        getContractCandles: store.get,
+      }),
+    );
+    expect(trades(r)[0]).toMatchObject({ contract: "GOLDM05JAN27FUT", rolled: true, entryPrice: 127_400, fillFrom: "contract_candle" });
   });
 
   it("no candles for the traded contract → no_data (never a guessed price)", async () => {
