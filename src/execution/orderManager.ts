@@ -198,7 +198,7 @@ export type SquareOffOutcome =
   | { kind: "unresolved"; reason: string }
   | { kind: "failed"; message: string }
   | { kind: "gave_up"; rearmed: number }
-  /** v3 (review L4) — a signal close found the broker FLAT (closed by hand): nothing sent, nothing re-armed. */
+  /** v3 (review L4) — a signal close found the broker FLAT (closed by hand): nothing sent, the legs untouched (P1). */
   | { kind: "broker_flat" }
   /** v3 — the position was a still-working entry: cancelled (proven) with nothing filled, closed 'unfilled'. */
   | { kind: "entry_cancelled" }
@@ -1448,9 +1448,24 @@ export class OrderManager {
   async rearm(
     positionId: number,
     legs: { stop: boolean; target: boolean },
-    opts: { book?: readonly BrokerOrder[] } = {},
+    /**
+     * `snapshotAt` — when the caller's view (`book`) was read. v3: a leg the row got SINCE then (the
+     * order manager re-arms a failed signal close itself, under the lock) is already re-armed: the
+     * caller's stale "missing" verdict must not stack a second one (the guard would refuse it, P1).
+     */
+    opts: { book?: readonly BrokerOrder[]; snapshotAt?: Date } = {},
   ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
-    return this.withLock(positionId, async () => this.rearmUnlocked(positionsRepo.getById(this.db, positionId), legs, opts));
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      const since = (id: string | null | undefined): boolean => {
+        if (!id || !opts.snapshotAt) return false;
+        const i = ordersRepo.getByBrokerOrderId(this.db, id);
+        return !!i && (i.state === "placed" || i.state === "intent" || i.state === "unknown") && Date.parse(i.createdAt) > opts.snapshotAt.getTime();
+      };
+      const wanted = { stop: legs.stop && !since(pos?.slOrderId), target: legs.target && !since(pos?.targetOrderId) };
+      if (!wanted.stop && !wanted.target) return { rearmed: 0, flattened: false, held: null };
+      return this.rearmUnlocked(pos, wanted, opts);
+    });
   }
 
   /** `rearm` without taking the position lock (the caller holds it). */
@@ -1808,6 +1823,17 @@ export class OrderManager {
         return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
       }
 
+      // 2c. v3 (review L4) — a SIGNAL close first checks the broker still holds the position, BEFORE any
+      //     leg is touched: the trader may have closed it by hand in the Angel app, and an exit would
+      //     then open a reverse position. A readable book that shows it gone (positions, plus holdings
+      //     for a carried CNC long) → nothing sent, the legs left as they are, P1; the supervisor's
+      //     two-pass corroborated-flat rule settles the row. An unreadable read (or Angel's data:null)
+      //     is UNKNOWN, never flat: the normal close runs.
+      if (signal !== undefined && (await this.brokerHolds(pos)) === "not_held") {
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, symbol: pos.symbol, side: pos.side, product: pos.product, qty: this.heldQty(pos), signal }), "P1", "alert:P1:exit_broker_flat");
+        return { kind: "broker_flat" };
+      }
+
       // 3. Write-ahead: from here the row is being squared off (v3: and for what purpose).
       positionsRepo.setSquaring(this.db, positionId, { bumpAttempts: signal === undefined, exitSignal: signal ?? null });
 
@@ -1866,22 +1892,6 @@ export class OrderManager {
         if (!gone.proven) return { kind: "cancel_unproven", orderId: legId, leg: kind, ...(gone.ackedUnconfirmed ? { possiblyGone: true } : {}) };
         if (intent) ordersRepo.markDone(this.db, intent.id, this.now(), "cancelled for the end-of-day square-off");
         positionsRepo.clearLeg(this.db, positionId, kind);
-      }
-
-      // 5b. v3 (review L4) — a SIGNAL close first checks the broker still holds the position: the
-      //     trader may have closed it by hand in the Angel app, and an exit then would open a reverse
-      //     position. Flat → no exit, no stop re-armed (P2); unreadable → no exit, the stop re-armed.
-      if (signal !== undefined) {
-        const holds = await this.brokerHolds(positionsRepo.getById(this.db, positionId)!);
-        if (holds === "not_held") {
-          positionsRepo.endSignalClose(this.db, positionId);
-          auditRepo.append(this.db, "error", JSON.stringify({ positionId, symbol: pos.symbol, side: pos.side, signal }), "P2", "alert:P2:exit_broker_flat");
-          return { kind: "broker_flat" };
-        }
-        if (holds === "unreadable") {
-          await this.rearmAfterFailedRound(positionId);
-          return { kind: "failed", message: "the broker's positions could not be read: no exit sent" };
-        }
       }
 
       // 6. Exit exactly what is still HELD (partial exits already closed the rest).
@@ -2158,17 +2168,35 @@ export class OrderManager {
     });
   }
 
-  /** v3 (review L4) — does the broker still hold this row's quantity (its product, side, contract)? */
-  private async brokerHolds(pos: PositionRecord): Promise<"held" | "not_held" | "unreadable"> {
+  /**
+   * v3 (review L4) — does the broker still hold this row's quantity (its product, side, contract)?
+   * Positions are read with nullIsUnreadable (Angel's data:null is NOT an empty book); a CNC long also
+   * counts its HOLDINGS (a long carried from an earlier day is not in today's position book). Any read
+   * that fails → "unknown" (the caller closes as normal; it never skips on an unreadable book).
+   */
+  private async brokerHolds(pos: PositionRecord): Promise<"held" | "not_held" | "unknown"> {
+    const need = this.heldQty(pos);
+    const same = (p: { symbol: string; instrument?: { exchange: string; token: string } }) =>
+      p.instrument && pos.instrument ? p.instrument.exchange === pos.instrument.exchange && p.instrument.token === pos.instrument.token : p.symbol === pos.symbol;
+    let held: number;
     try {
-      const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000 });
-      const same = (p: { symbol: string; instrument?: { exchange: string; token: string } }) =>
-        p.instrument && pos.instrument ? p.instrument.exchange === pos.instrument.exchange && p.instrument.token === pos.instrument.token : p.symbol === pos.symbol;
-      const held = net.filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side && p.product === pos.product).reduce((n, p) => n + p.qty, 0);
-      return held >= this.heldQty(pos) ? "held" : "not_held";
+      const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000, nullIsUnreadable: true });
+      held = net.filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side && p.product === pos.product).reduce((n, p) => n + p.qty, 0);
     } catch {
-      return "unreadable";
+      return "unknown";
     }
+    if (held >= need) return "held";
+    if (pos.product === "CNC" && pos.side === "LONG") {
+      if (!this.broker.listHoldings) return "unknown";
+      try {
+        const holdings = await this.broker.listHoldings(pos.mode, { timeoutMs: 2000 });
+        held += holdings.filter((h) => same(h) && (h.side ?? "LONG") === "LONG").reduce((n, h) => n + h.qty, 0);
+      } catch {
+        return "unknown";
+      }
+      if (held >= need) return "held";
+    }
+    return "not_held";
   }
 
   /**

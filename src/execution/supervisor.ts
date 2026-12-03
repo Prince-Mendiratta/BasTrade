@@ -539,7 +539,7 @@ export class PositionSupervisor {
             continue;
           }
           if (needStop || needTarget) {
-            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book });
+            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book, snapshotAt: s.at });
             this.report.rearmed += r.rearmed;
             if (r.flattened) {
               this.report.flattened += 1;

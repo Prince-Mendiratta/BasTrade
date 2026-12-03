@@ -44,6 +44,7 @@
 //      skips every entry gate: EXIT → { EXIT }, opposite → { REVERSE } (the new side is decided
 //      again, through this whole gauntlet, once the caller has CONFIRMED the close)
 //   4d v3 exits: a points stop (slPoints, default 30) and no target unless targetMode "fixed"
+//
 // MCX M4 — MCX commodity futures (symbolConfig.exchange "MCX", kind FUT). A symbol without `exchange`
 // decides exactly as before (NSE / NFO). MCX differences (tests/unit/decide.mcx.test.ts):
 //   4s segment_disabled → an MCX symbol while mcxEnabled is not true (right after the symbol gate)
@@ -125,8 +126,8 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     const pos = positionFor(openPositions, symbolConfig);
     const opposite = signal.action !== "EXIT" && pos !== undefined && (pos.side ?? "LONG") !== sideOfAction(signal.action);
     if (signal.action === "EXIT" || opposite) {
-      // MCX: the date's MCX session up to M2's latestSquareOff (Angel refuses AT its cut-off); NSE / NFO:
-      // tradingStart..tradingEnd as before.
+      // MCX M4: the date's MCX session up to M2's latestSquareOff (Angel refuses AT its cut-off), whatever
+      // mcxEnabled or the day's coverage say (closing reduces risk). NSE / NFO: tradingStart..tradingEnd.
       const nowMinutes = istMinutesOfDay(market.now);
       const windowOpen = isMcx
         ? mcxCloseWindowOpen(market.now, market.mcxDay)

@@ -8,7 +8,8 @@
 //   exit_older_than_position   the position came from the SAME or a LATER bar than the alert (a late
 //                              EXIT must never close a newer position) — or the order cannot be proven
 //   (a PENDING entry is not refused: the caller cancels the working entry, then closes what filled)
-//   outside_hours              the exchange is closed (outside tradingStart..tradingEnd)
+//   outside_hours              the exchange is closed (outside tradingStart..tradingEnd; an MCX symbol:
+//                              outside MCX's session up to M2's latestSquareOff — src/engine/mcx.ts)
 
 import type { Action, CloseTarget, ExitSpec, OpenPosition, PositionSide, Signal, SignalMode, SkipReason, SymbolConfig } from "./types.ts";
 
@@ -96,7 +97,8 @@ export function sideOfAction(action: Action): PositionSide {
 
 /**
  * The guards of a close (an EXIT, or a reversal's close half), in order. Returns the SKIP reason,
- * or the position to close. `windowOpen` = the exchange window (tradingStart..tradingEnd) is open.
+ * or the position to close. `windowOpen` = the exchange window is open: tradingStart..tradingEnd, or for
+ * an MCX symbol MCX's session up to M2's latestSquareOff (decide() picks; mcxCloseWindowOpen).
  */
 export function closeGate(
   signal: Signal,
