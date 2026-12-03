@@ -1,6 +1,7 @@
 # MCX batch M3b report: live instruments, quantity and scrip refresh
 
-Branch `feat/v2-mcx-m3b`, from M1's final 5437c79, with `feat/v2` d9853e8 merged in. Not pushed.
+Branch `feat/v2-mcx-m3b`, from M1's final 5437c79, with `feat/v2` d9853e8 merged in, then `feat/v2` 75a9068
+(M7a, R5, test tiers) merged in for the M7a hand-off (§2.5). Not pushed.
 
 Scope: `docs/research/2026-12-03-mcx/03-mcx-code-impact.md` §2.4, §3.2, §3.8, §3.9, §4 "M3" (items 1–4)
 and the M2 carry-over "each scrip refresh calls `setMcxDevolvementFromMaster`".
@@ -12,6 +13,17 @@ loading, validation, window or calendar logic below runs in production until M7 
 The one exception is the devolvement hook, which runs on every scrip load and only feeds the MCX calendar.
 
 ## 1. Results
+
+### 1.1 Final (after merging `feat/v2` 75a9068 and the M7a hand-off)
+
+| Check | Result |
+|---|---|
+| New tests alone ×5 (`--rerun-each=5`: mcx.instruments, futuresContracts.mcx, mcx.scripRefresh, mcx.m3b.dailyChecks, worldScripMaster) | 260 pass, 0 fail |
+| `bun run test:core` | `batch (8 workers) 29.6 s 267 files, 3467 pass, 0 fail, 1 skip` · `typecheck (tsc) clean` · `latency lane (serial) 5 files, 10 pass, 0 fail` · wall 37.7 s |
+| `bun run test:sims` (both golden days, skip clock) | **PASS** equity (59.9 s) and futures (62.4 s). Unexplained P1s: none on either day. Required P1s that never fired: none. |
+| `bun run test:web` | **Not run.** `web/node_modules` is missing in this worktree, and agents do not install packages. The only `web/` change is one label string in `web/app/lib/trader-labels.ts`; the core `notify.catalogue` test imports that map and passes. |
+
+### 1.2 First hand-over (before the second merge)
 
 | Check | Result |
 |---|---|
@@ -123,7 +135,22 @@ calendar state; a test checks that `index.ts` wires it.
   next contracts on exchangeType 5. The canary's MCX mode keeps M0's own picker (`src/canary/mcx.ts`,
   which also covers MCX FUTIDX and a days-to-expiry floor). Its NFO mode is unchanged.
 
-### 2.5 The sim world (`src/sim/world.ts`, `src/sim/angelSim.ts`)
+### 2.5 The M7a hand-off (`src/bootstrap.ts`)
+
+- `new McxDailyChecks({ db, now, master: () => cfg.resolver.mcxMaster?.() ?? null })`. The daily
+  review-date check reads the MCX index of the resolver in use: the boot load, or the last refresh,
+  through `DeferredResolver`. It is null while MCX is not a traded exchange, which is when M7a's checks
+  are silent anyway. With MCX enabled, it no longer pages P2 `mcx_review_check_failed` every day.
+- Check (b), `mcx_devolvement_expected_missing`, reads `mcxDevolvementFromMaster()` by default. M3b's
+  scrip loads (boot + every refresh) feed it through `refreshMcxDevolvement`.
+- Tested in `tests/integration/mcx.m3b.dailyChecks.test.ts`, against M3b's real resolver and refresh hook:
+  - with the master: no page;
+  - without one: P2;
+  - with a partial master (the excerpt has options for CRUDEOIL and GOLDM only): P1 naming the missing
+    underlyings;
+  - plus the bootstrap wiring itself.
+
+### 2.6 The sim world (`src/sim/world.ts`, `src/sim/angelSim.ts`)
 
 - A sim day with no MCX FUTCOM row gets one inert row, exactly like the inert NFO FUTIDX row from 23a91b2.
   Its values are `SIMCOM<DD><MMM><YY>FUT`, token 99990002, expiry a year after the sim day, and a name
@@ -131,26 +158,27 @@ calendar state; a test checks that `index.ts` wires it.
   "no MCX FUTCOM rows" check can therefore never fail a golden day.
 - angel-sim maps `MCX` to exchangeType 5, so an MCX token never lands in the NSE (1) token map.
 
-## 3. Tests (TDD: failing test commit 6edbcd1, then implementation dae52f4)
+## 3. Tests (TDD: failing tests 6edbcd1 → implementation dae52f4; hand-off: failing test → wiring 32a6383)
 
 | File | Covers |
 |---|---|
 | `tests/unit/mcx.instruments.test.ts` (new) | MCX FUTCOM rows load keyed `MCX:<token>` with tick/lot/freeze/qtyUnit/pointValue. NCO tokens never load. **A name on two exchanges** (CRUDEOIL MCX vs NCO) resolves to MCX only, and never into the NFO list. Agri/GOLDTEN/options/COMDTY/FUTIDX are ignored, and test rows are dropped. **CRUDEOIL monthly** (front, roll on expiry day, nth 2). **GOLD bi-monthly** (Dec blocked on 3 Dec → Feb; next = Apr). **A tender-window date** (GOLDM on 4 Jan 2027 → Feb; naming Jan → `restricted`; the 23 Dec block). The default calendar is the process McxCalendar (an extra holiday moves the window), and a rule calendar wins. The snapshot carries GOLDM 0.1 / ZINC 1000 / GOLD 100 / CRUDEOIL 1, and freezeQty passes through. A lotsize mismatch poisons GOLDM only, never throws, and `mcxMasterIssue` gives the P1 payload. Gate: TRADED_EXCHANGES keeps no MCX. NSE/NFO are identical with or without MCX. DeferredResolver forwards. Devolvement derivation, `previous` and the no-MCX master. `enabledMcxFutures`. |
 | `tests/integration/mcx.scripRefresh.test.ts` (new) | **MCX enabled:** good download applied and devolvement hook called; no FUTCOM rows → refused; < 90% → refused; an enabled MCX underlying lost → refused, naming it; not-a-regression; a poisoned unused commodity → applied + one P1 a day; window ends 09:00; union days (24 Nov 2026 runs; Saturday does not). **MCX disabled:** no MCX rows → applied; a poisoned MCX row → no alert; the devolvement hook still runs; window 09:15; an NSE holiday is skipped. Also checks the `index.ts` wiring. |
 | `tests/unit/futuresContracts.mcx.test.ts` (new) | `parseFuturesName`; MCX picks (exchangeType 5, FUTCOM, never NCO/options/FUTIDX); the NFO default equals `pickIndexFutures`; `extractFuturesRows` with `MCX:` keys; the recorder records MCX on type 5. |
+| `tests/integration/mcx.m3b.dailyChecks.test.ts` (new) | The M7a hand-off: McxDailyChecks with M3b's resolver master (no page) or none (P2); the refresh hook's partial derivation → P1 `mcx_devolvement_expected_missing`; bootstrap's wiring. |
 | `tests/sim/worldScripMaster.test.ts` | Equity and NFO days carry one inert MCX FUTCOM row that M3a's master ignores. |
 | `tests/unit/mcx.gates.test.ts` | GATE 1 rewritten: the gate is that production builds from `TRADED_EXCHANGES`, which keeps no MCX. Asking for MCX now loads it (M3b's job), and the NFO name-only lookup still never sees it. |
 
 ## 4. Carried forward
 
+- **Before merging into `feat/v2`:** run `bun run test:web` on this branch once `web/node_modules` is
+  present (one label was added).
 - **M5/M7:** wire `resolveMcxFuture` into the alert worker, the feed plan (`feedSubscriptions` /
   `enabledSymbolLabels` / `futuresContractsToday`), `futuresView` and the margin cache, keyed by the
   symbol's exchange; then open the gates. Until then `enabledMcxFutures` reads the `MCX:` ticker prefix.
-- **M7:** P1 `mcx_devolvement_expected_missing` when `devolvementFromMaster` returns `missing`. Today that
-  case is safe (every unlisted day is "assumed", so the early cut-off applies) but silent. The hook result is
-  available as `mcxDevolvementFromMaster()`.
 - **M7:** if `SCRIP_REFRESH_AT` is set to 09:00 or later with MCX enabled, the daily window is empty and
   only the boot catch-up refreshes. Validate it together with the other MCX times.
-- **M7 (from M3a):** a P2 warning before `reviewedThroughExpiry` shuts a commodity down, and a P1 on the day.
+- **Done by M7a, now fed by M3b (§2.5):** the P1 `mcx_devolvement_expected_missing` and the
+  `reviewedThroughExpiry` P2/P1 warnings (`src/execution/mcxChecks.ts`).
 - The canary's MCX picker (`src/canary/mcx.ts`) could move onto `pickFutures` once MCX FUTIDX and its
   days-to-expiry floor are wanted there. It was left as M0 wrote it.
