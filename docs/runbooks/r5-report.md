@@ -45,11 +45,11 @@ their libs. Their tests still run in `bun test`, so they do not rot.
 
 | Check | Result |
 |---|---|
-| `bun test` from the root | **2527 pass, 1 skip, 0 fail** (2528 tests, 215 files), at a7b0dfe |
+| `bun test --parallel` from the root | **2536 pass, 1 skip, 0 fail** (2537 tests, 215 files), at 019c99d |
 | Typecheck (`tsc --noEmit`) | clean |
 | Web vitest (`web/`: `npm ci` with fnm's node 24.16.0, then `vitest run`) for the label change | 45 files, **388 passed** (final commit) |
-| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 154 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 155 tests, 16 files |
-| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at a7b0dfe, 384 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 173 s + typecheck 8 s, health 1.1 s, then a 30 s stability window. Deploy 2 `ROLLED_BACK`, and the rollback passed its own 30 s stability window. The maintenance flag was held for both restarts and gone at the end |
+| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 163 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 164 tests, 16 files |
+| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 019c99d, 406 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 205 s + typecheck 7 s, health gate, then a 30 s stability window. Deploy 2 `ROLLED_BACK`, and the rollback passed its own 30 s stability window. The maintenance flag and the in-flight marker were both gone at the end |
 
 ### 1.1 The dry run
 
@@ -86,6 +86,21 @@ the real paths or Azure.
 | MED: the health gate checked once | a 30 s stability window (`--stability-s`): health every few seconds, the SAME MainPID and NRestarts (systemd), or the same child pid (dry run) | `ops.deploy` "MED-5: … crashes within the stability window is rolled back" |
 | MED: a `DB_PATH` typo would start on an empty DB | with a previous release, a missing core DB refuses the deploy before building (a first deploy may start empty) | `ops.deploy` "MED-6" (2 tests) |
 | MED: "TradingView resends" a 502 | the runbooks now say a 502 during a restart may LOSE an alert; deploy only outside the quiet windows; check the inbox after an emergency deploy | (docs) |
+
+**Round 3 (review-r5 LOWs and the lead's decisions):**
+
+| Item | Fix | Test |
+|---|---|---|
+| An interrupted deploy (Ctrl-C / SSH drop between the switch and the gate) left `current` unverified | `logs/inflight.json` is written before the switch and removed once settled. The next deploy / rollback (or `deploy.ts --recover`) re-runs the gate + stability on `current`: it keeps a healthy release, or marks it FAILED and rolls back | `ops.deploy`: the marker during the gate; a left-behind marker for a healthy release → completed; for a broken one → FAILED + rolled back, then the new deploy proceeds |
+| `--restore-db` after an auto-rollback restored the wrong snapshot | the default after an auto-rollback is the FAILED release's pre-deploy snapshot (the DB just before that deploy); `--restore-from <release>` picks any one | `ops.deploy` "after an AUTO-rollback, --restore-db defaults to the FAILED release's…" |
+| DB files world-readable | step 5 `chmod 600` (core + auth); `swapDbFile` writes mode 600 | the same test asserts mode 600 |
+| Runbook tidy-ups | env files prepared in step 3 (shorter downtime) with a `diff` in step 5; `grep -n /home/prince/BasTrade $R/shared/*.env`; `TELEGRAM_*` / `HEALTHCHECKS` checked with `grep -c` (never printed); `${REL:?}` in step 2's `rm`; an `ls -la` inventory in step 3 | (runbook) |
+| A test gap: pruning vs `shared/` | — | `ops.deploy` "pruning never touches shared/" (content, modes, rows) |
+| Two sources for the flag path | `maintenanceFileFor(root)` reads `BASTRADE_MAINTENANCE_FILE` ONLY from `shared/.env` (what R4's watchdog loads); `ops.env` and the shell are ignored | `ops.maintenance` "ONE source for the path" |
+| An invalid `OPS_QUIET_WINDOWS` blocked even an `--emergency` rollback | `loadScheduleSafe`: falls back to the NSE default with a warning (deploy, rollback, backup); `schedule.ts` still reports the error | `ops.schedule` "loadScheduleSafe" (3 tests) |
+| The full rollback after step 7 enabled the watchdog | step 7's rollback and the full rollback disable `bastrade-watchdog.timer` FIRST | (runbook) |
+| Start limits | **the lead's decision:** keep `Restart=always` with NO start limit (a limit would leave a crash-looping core stopped). `OnFailure` therefore does not fire for crash loops, by design; R4 pages them (`process_crash`, `core_started`, the watchdog's not-ready). Documented in the units and in `deploy.md` | `ops.templates`: `Restart=always`, no hardening |
+| Parked items | noted in `deploy/parked/README.md` as "fix before reviving": Caddy 16 KB vs 16 KiB; the Azure lifecycle can delete the newest copy; a SAS of `rcl`, not `rcwl`; backoff for on-change backups; restore-drill row-count false failures; `--key-stdin` puts the key in VM memory | — |
 
 ### 1.3 Test table
 
@@ -155,7 +170,11 @@ the real paths or Azure.
 | `6f04cab` | test(ops): review-r5 — Caddy route order in the adapted JSON, flag key=value + SIGHUP, snapshot refuses stray -wal/-shm, stability window, missing core DB refused, failed --restore-db restarts services + alerts (failing) |
 | `53cfc78` | fix(ops): review-r5 — Caddy blocks in route{} (TradingView before the 403); flag as key=value with pid/started + SIGHUP release; snapshot refuses stray -wal/-shm; 30 s stability window (same pid/restarts, still healthy); refuse a deploy on a missing core DB; a failed --restore-db restarts the services and raises rollback_failed |
 | `a7b0dfe` | docs(runbooks): review-r5 — tmux; flag key=value format and R4's stale-pid / 30-min rules; a 502 during a restart may LOSE an alert; stability window; MED-6 refusal; failed --restore-db restarts; first migration moves (renames) the originals to *.pre-r5, rollbacks rename back and clear -wal/-shm; the full rollback disables the watchdog first |
-| (this commit) | docs(r5): report for review-r5 round 2 |
+| `4da70e0` | docs(r5): report for review-r5 round 2 — findings → fix → test, results at a7b0dfe |
+| `03a5ed0` | test(ops): review-r5 LOWs — an interrupted deploy is finished or rolled back next time, --restore-from and the auto-rollback default, DB mode 600, pruning never touches shared/, schedule fallback, one source for the flag path (failing) |
+| `234728f` | fix(ops): review-r5 LOWs — an interrupted deploy/rollback (logs/inflight.json) is finished or rolled back by the next run or deploy.ts --recover; --restore-from and the auto-rollback default snapshot; restored DB mode 600; ONE flag-path source (shared/.env); a broken schedule falls back to the NSE default with a warning |
+| `019c99d` | docs: review-r5 LOWs — interrupted-deploy recovery, --restore-from and the auto-rollback default, one flag-path source, the schedule fallback, Restart=always with no start limit by design; first migration: env prepared in step 3, path/secret checks (grep -c), ${REL:?}, ls -la inventory, DBs mode 600, watchdog disabled in step 7's and the full rollback; parked README: fix-before-reviving notes |
+| (this commit) | docs(r5): report for review-r5 round 3 |
 
 ## 3. Files
 
@@ -241,7 +260,8 @@ the real paths or Azure.
   12. **the flag off** (finally / exit / SIGINT / SIGTERM / SIGHUP);
   13. prune.
   Before building, a deploy is refused if a release runs and the core DB file is missing (a `DB_PATH`
-  typo would start on an empty DB).
+  typo would start on an empty DB). Before anything else, an interrupted earlier deploy / rollback
+  (`logs/inflight.json`) is finished or rolled back.
 - **The quiet windows** come from `deploy/ops-schedule.json`, overridden by `OPS_QUIET_WINDOWS` in
   `shared/ops.env`.
   - The default is NSE 08:40–15:40 on NSE trading days (the core's calendar + `NSE_HOLIDAYS`); weekend
@@ -327,10 +347,7 @@ versioning and soft delete. It also covers the container, the lifecycle policy, 
    "allow in MCX hours when MCX is flat" check. Not built; Prince decides.
 2. **After 7 Dec 2026** F&O trades until 15:45. The NSE default window still ends at 15:40, as
    decided. `OPS_QUIET_WINDOWS=nse-trading@08:40-15:50` if Prince wants margin.
-3. **The units keep today's `Restart=always` with no start limit** (paths-only scope), so systemd
-   never reaches `failed` and R4's `OnFailure` never fires on a crash loop. R4's watchdog still pages.
-   The parked hardened unit had `StartLimitBurst=10` / `StartLimitIntervalSec=300`; R4's drop-in
-   could carry those two lines if wanted.
+3. **Start limits — decided** (the lead): `Restart=always` with no start limit. `OnFailure` does not fire for crash loops by design; R4 pages them.
 4. **No retry on `/webhook` in Caddy** (that template is parked). An alert during a deploy restart
    (~1–3 s) gets a 502 and **may be lost**: TradingView's retries are not reliably documented. Deploys
    run only outside the quiet windows.
