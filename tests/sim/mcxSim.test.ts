@@ -86,7 +86,7 @@ afterEach(async () => {
   sim = null;
 });
 
-async function start(from: string, o: { speed?: number; mcxSession?: { open: string; close: string } | null; session?: { open: string; close: string } | null } = {}) {
+async function start(from: string, o: { speed?: number; mcxSession?: { open: string; close: string } | null; session?: { open: string; close: string } | null; mcxRmsAt?: string } = {}) {
   const clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: at(from), speed: o.speed ?? 20 }] });
   const paths = new ScriptedPaths(
     {
@@ -105,6 +105,7 @@ async function start(from: string, o: { speed?: number; mcxSession?: { open: str
     exchangeLatencyMs: 100,
     mcxSession: o.mcxSession === undefined ? { open: "09:00", close: "23:55" } : o.mcxSession,
     ...(o.session !== undefined ? { session: o.session } : {}),
+    ...(o.mcxRmsAt ? { mcxRmsAt: o.mcxRmsAt } : {}),
   });
   const urls = await sim.serve();
   const r = await fetch(`${urls.rest}/rest/auth/angelbroking/user/v1/loginByPassword`, { method: "POST", body: "{}" });
@@ -218,5 +219,46 @@ describe("angel-sim MCX", () => {
     expect(s.sim.get(id).status).toBe("open");
     await waitFor(() => s.sim.get(id).status === "complete", WAIT, "fills from 17:00");
     expect(s.clock.now()).toBeGreaterThanOrEqual(at("17:00:00"));
+  }, T);
+
+  it("M05: muted MCX tokens stop ticking (the socket stays alive: other tokens keep ticking); unmute resumes", async () => {
+    const s = await start("20:00:00");
+    const frames = await ltpSocket(s.urls, s, [{ exchangeType: 5, tokens: [CRUDE.token, GOLDM.token] }]);
+    s.sim.muteTokens([CRUDE.token]);
+    await Bun.sleep(30);
+    frames.length = 0;
+    await waitFor(() => frames.length >= 6, WAIT, "frames while muted");
+    const tokens = new Set(frames.map((f) => parseLtpTick(f)?.token));
+    expect(tokens.has(GOLDM.token)).toBe(true);
+    expect(tokens.has(CRUDE.token)).toBe(false);
+    s.sim.muteTokens(null);
+    frames.length = 0;
+    await waitFor(() => frames.some((f) => parseLtpTick(f)?.token === CRUDE.token), WAIT, "unmuted");
+  }, T);
+
+  it("K25: Angel's RMS squares off every MCX intraday position at the cut-off (untagged MARKET, our orders on it cancelled); NSE is untouched", async () => {
+    const s = await start("23:39:50", { mcxRmsAt: "23:40" });
+    const entry = await placeMcx(s.urls, s.jwt, { price: "6010", ordertag: "E1" });
+    await waitFor(() => s.sim.get(entry).status === "complete", WAIT, "entry fills");
+    const stop = await placeMcx(s.urls, s.jwt, { variety: "STOPLOSS", ordertype: "STOPLOSS_LIMIT", transactiontype: "SELL", price: "5930", triggerprice: "5940", ordertag: "S1" });
+    await waitFor(() => s.sim.orderMeta(stop)?.arrived === true, WAIT, "stop arrived");
+    await waitFor(() => s.clock.now() > at("23:40:05"), WAIT, "past the cut-off");
+    await waitFor(() => [...s.sim.net().values()].every((n) => n.qty === 0), WAIT, "flat");
+    expect(s.sim.get(stop).status).toBe("cancelled");
+    const rms = s.sim.orders.filter((o) => o.ordertag === undefined && o.exchange === "MCX");
+    expect(rms.map((o) => [o.transactiontype, o.ordertype, o.quantity, o.status])).toEqual([["SELL", "MARKET", 100, "complete"]]);
+    expect(s.sim.events.some((e) => e.kind === "rms_square_off")).toBe(true);
+  }, T);
+
+  it("K27: the served scrip master can be replaced mid-day (a contract row vanishes from the next download)", async () => {
+    const s = await start("10:00:00");
+    const before = (await (await fetch(s.urls.scripMaster)).json()) as ScripMasterRow[];
+    expect(before.some((r) => r.token === CRUDE.token)).toBe(true);
+    s.sim.setServedInstruments(ROWS.filter((r) => r.token !== CRUDE.token));
+    const after = (await (await fetch(s.urls.scripMaster)).json()) as ScripMasterRow[];
+    expect(after.some((r) => r.token === CRUDE.token)).toBe(false);
+    // the exchange still knows the contract (the master is Angel's file, not the exchange)
+    const id = await placeMcx(s.urls, s.jwt, { price: "6010" });
+    await waitFor(() => s.sim.get(id).status === "complete", WAIT, "still trades");
   }, T);
 });
