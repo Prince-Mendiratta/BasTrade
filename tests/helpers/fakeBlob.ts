@@ -58,12 +58,16 @@ export function startFakeBlobServer(opts: { account: string; container: string; 
         if (req.headers.get("x-ms-blob-type") !== "BlockBlob") return err(400, "MissingRequiredHeader");
         if (req.headers.get("if-none-match") === "*" && state.blobs.has(name)) return err(409, "BlobAlreadyExists");
         state.blobs.set(name, new Uint8Array(await req.arrayBuffer()));
-        state.lastPut = { name, headers: Object.fromEntries(req.headers.entries()) };
+        const headers: Record<string, string> = {};
+        req.headers.forEach((v, k) => {
+          headers[k] = v;
+        });
+        state.lastPut = { name, headers };
         return new Response(null, { status: 201 });
       }
       if (req.method === "GET") {
         const b = state.blobs.get(name);
-        return b ? new Response(b, { headers: { "content-type": "application/octet-stream" } }) : err(404, "BlobNotFound");
+        return b ? new Response(Buffer.from(b), { headers: { "content-type": "application/octet-stream" } }) : err(404, "BlobNotFound");
       }
       if (req.method === "DELETE") {
         if (!state.blobs.delete(name)) return err(404, "BlobNotFound");
