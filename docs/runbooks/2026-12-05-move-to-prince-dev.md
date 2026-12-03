@@ -9,7 +9,8 @@
   - M7's "configure production" checklist;
   - `calendar_coverage_low` as the one expected P1, with M8's dated holiday to-do;
   - the MCX M6 / M8 settings columns;
-  - step 4's dry run on the quiet copies.
+  - step 4's dry run on the quiet copies;
+  - M4 and M7 read and switch the order policy on the dashboard (open point 6 closed).
 - **Revision 2** applied the lead's review of 3 Dec (verdict NOT_READY), items 1 and 6 to 11.
 - **Revision 3** (the ops-render session, 3 Dec; the author session has ended) applies review-move's
   rev-2 findings 1 to 8, its final LOWs, and Prince's two decisions of 3 Dec (below). Review items 2 to 5 (rendered unit templates, one release root for the
@@ -651,9 +652,24 @@ $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance
 systemctl show -p Environment bastrade-watchdog     # BASTRADE_ROOT=/home/prince-dev/bastrade (the unit's env: what the timer runs with)
 ```
 
-**[prince-dev] The equity order policy in force**, set per the canary gate (M0.7). The dashboard
-does not show it (as of `feat/v2` 2b27869): read it from the core's API. The password goes through
-the environment, never the command line:
+**The equity order policy in force**, set per the canary gate (M0.7). Read it, and switch it if
+needed, **on the dashboard** (logged in through the public URL):
+- **Read:** Home → the *Readiness* card's line.
+  - "Order types: LIMIT + stop-limit" is `limit_sll`, the default.
+  - "Order types: MARKET + stop-market (fallback)", in red, is `market_slm`.
+- **Switch: ONLY if the canary gate failed** (or as Monday's first lever, M7):
+  1. Settings → **Share order types** → *Order types in use*: pick **MARKET + stop-market
+     (fallback)**.
+  2. Confirm **Switch** in the dialog "Switch to MARKET + stop-market?".
+  3. The badge **In use** moves, and Home's line turns red "(fallback)".
+
+  Switching back is the same, with **LIMIT entry + stop-limit (default)**.
+- **Leave the order prices alone:** the buffers and TTL in the same card, and its **Save order
+  prices** button. They are the trader's decision (`docs/runbooks/order-types.md`).
+
+**[prince-dev] The backup, if the dashboard is down: the core's API.** It shows the same setting
+(`effective.orderPolicy`) and makes the same switch. The password goes through the environment,
+never the command line:
 
 ```bash
 J=$(mktemp); chmod 600 $J                                              # a cookie jar, removed below
@@ -666,7 +682,8 @@ curl -s -b $J http://127.0.0.1:8080/api/order-settings; echo          # "effecti
 rm -f $J
 ```
 
-- A change writes an `ORDER_SETTINGS` audit row, and applies from the next order: no restart.
+- A change, from the dashboard or the API, writes an `ORDER_SETTINGS` audit row. It applies from
+  the next order: no restart. Positions already open keep the types they were opened with.
 - Record the policy in force, and why (the canary gate's result: **[prince]**
   `cat $MOVE/canary-gate.txt`), in `$R/logs/move-notes.txt`. `prince-dev` cannot write to `$MOVE`
   before M5.
@@ -799,7 +816,8 @@ dashboard screen. Go live (items 6 and 7) LAST, after the rest is checked:
 ### Before 09:15
 
 - The morning login (session minted, feed connected) and the capital confirm, as every day.
-- The order policy in force is what M4 recorded: `GET /api/order-settings` (M4's commands).
+- The order policy in force is what M4 recorded: Home → *Readiness* → "Order types: …" (M4; the
+  API is the backup).
 - Telegram is quiet: **no P1 since Saturday other than `calendar_coverage_low`**.
   - That one is expected. It fires at every boot and is sent once a day until the 2027 NSE holidays
     are added: the dated to-do in M8.
@@ -813,7 +831,7 @@ dashboard screen. Go live (items 6 and 7) LAST, after the rest is checked:
    pending". There must be no `protect_failed`, no rejected stop, and no P1.
 3. **The target is placed**, when the symbol has one.
 4. **The position records the policy it opened with:** `limit_sll`, or `market_slm` if M4 switched it.
-   - The dashboard does not show the policy.
+   - The dashboard shows only the current setting (Home, Settings), not each position's own policy.
    - The order book shows it in the order types: LIMIT / SL-L, or MARKET / SL-M.
 5. **Every alert gets through (M0.8).**
    - In **TradingView's alert log**, the Webhook status column must show no **400**. A 400
@@ -828,7 +846,10 @@ dashboard screen. Go live (items 6 and 7) LAST, after the rest is checked:
 - entries do not fill;
 - Angel converts or refuses the LIMIT.
 
-Switch with M4's `PUT /api/order-settings {"orderPolicy":"market_slm"}`.
+Switch on the dashboard: Settings → **Share order types** → **MARKET + stop-market (fallback)** →
+confirm **Switch** (M4).
+- Check that Home's *Readiness* line reads "Order types: MARKET + stop-market (fallback)", in red.
+- If the dashboard is down, use M4's backup: `PUT /api/order-settings {"orderPolicy":"market_slm"}`.
 - It applies from the next order, with no restart.
 - Positions already open keep their policy; close one by hand if it must change.
 - Record the switch in `$R/logs/move-notes.txt`, then tell the lead and Prince.
@@ -1021,6 +1042,10 @@ close in the DB). Then run `flatcheck` again:
 5. ~~The STOPLOSS_LIMIT probe has no script.~~ **Resolved:** the equity canary's SL-L probe
    (`feat/v2-canary-sll`) runs in M0.7. It must be in `feat/v2` before Friday 10:00: the dry-run
    line in M0.7 checks that.
-6. **The dashboard does not show the equity order policy** (as of `feat/v2` 2b27869). M4 and M7 read it from
-   `/api/order-settings`. If the freeze SHA adds it to the dashboard, check it there too.
+6. ~~The dashboard does not show the equity order policy.~~ **Resolved (rev 4):** since `feat/v2`
+   8bd966d it does:
+   - Home → the *Readiness* line "Order types: …", red on the fallback;
+   - the switch is Settings → **Share order types**, with a confirmation and no restart.
+
+   M4 and M7 use the dashboard; `/api/order-settings` is the backup.
 7. **The freeze SHA and `$TAG`:** the lead names them Friday by 15:30 IST. M0.1 waits for that.
