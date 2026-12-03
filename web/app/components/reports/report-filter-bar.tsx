@@ -1,11 +1,13 @@
 // Filter controls for the Reports screen. Presentational + controlled: it takes
 // the current filters and emits a merged update on every change. Honours the
-// core's parsed filters (from / to / mode / symbol / strategyId / side).
+// core's parsed filters (from / to / mode / symbol / strategyId / side; MCX M8: exchange).
 
 import type { ReportFilters } from "@/server/core-data";
 import { FieldGroup, Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { REPORT_EXCHANGE_OPTIONS } from "@/lib/report-exchange";
+import { symbolDisplay } from "@/lib/mcx";
 import {
   Select,
   SelectContent,
@@ -73,12 +75,35 @@ export function ReportFilterBar({
                 <SelectItem value={ALL}>All symbols</SelectItem>
                 {symbols.map((s) => (
                   <SelectItem key={s} value={s}>
-                    {s}
+                    {symbolDisplay(s).label}
                   </SelectItem>
                 ))}
               </SelectGroup>
             </SelectContent>
           </Select>
+        </Field>
+
+        <Field>
+          <FieldLabel>Market</FieldLabel>
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            value={value.exchange ?? ALL}
+            onValueChange={(v) =>
+              patch({ exchange: REPORT_EXCHANGE_OPTIONS.some((o) => o.value === v) ? (v as ReportFilters["exchange"]) : undefined })
+            }
+            aria-label="Filter by market"
+            className="flex-wrap"
+          >
+            <ToggleGroupItem value={ALL} aria-label="All markets">
+              All
+            </ToggleGroupItem>
+            {REPORT_EXCHANGE_OPTIONS.map((o) => (
+              <ToggleGroupItem key={o.value} value={o.value}>
+                {o.label}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
         </Field>
 
         <Field>

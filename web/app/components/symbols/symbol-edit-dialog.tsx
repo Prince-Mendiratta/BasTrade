@@ -13,6 +13,11 @@
 // symbol's exits are a broker stop in POINTS (default 30) and no target unless one is set in points;
 // they replace the % (or futures points) exit fields.
 //
+// MCX M8: a commodity future (MCX). The trader types the TradingView ticker (CRUDEOIL1!); it is saved as
+// "MCX:CRUDEOIL1!" (the key an MCX alert reaches). The commodity comes from the core's table (GET /api/mcx),
+// the roll is in trading days (≥ 1) before expiry or before Angel's pre-delivery block, the band reference
+// has no spot, and the ₹ hints use the contract's ₹ per point.
+//
 // The kind and the name are fixed once a symbol exists. Client-side checks mirror the core's
 // validator so an obviously bad value is caught before the round-trip; the core's own error (if
 // any) arrives via the `error` prop.
@@ -41,14 +46,21 @@ import { Badge } from "@/components/ui/badge";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { FuturesHints } from "@/components/symbols/futures-hints";
 import { BAND_REF_OPTIONS, UNDERLYINGS } from "@/lib/futures";
+import { continuousTicker, isMcxKey, MCX_GROUP_LABELS, mcxKeyOf, normaliseMcxTicker, parseMcxTicker, rollText, tickerMeaning } from "@/lib/mcx";
+import { useMcxOverview } from "@/lib/queries";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { formatInr, formatNumber } from "@/lib/format";
-import type { BandRef, CoreSymbol, SignalMode } from "@/server/core-data";
+import type { BandRef, CoreMcxSpec, CoreSymbol, SignalMode } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
+/** What a symbol trades: shares, an index future (NFO) or a commodity future (MCX M8). */
+export type SymbolKindChoice = "EQ" | "FUT" | "MCX";
+
 interface FormState {
+  /** EQ / FUT: the TradingView symbol. MCX: the TradingView ticker (saved as "MCX:" + it). */
   symbol: string;
-  kind: "EQ" | "FUT";
+  kind: SymbolKindChoice;
   product: "MIS" | "CNC";
   qty: string;
   slPct: string;
@@ -108,7 +120,7 @@ function toForm(s: CoreSymbol | null): FormState {
   if (!s) return EMPTY;
   return {
     symbol: s.symbol,
-    kind: s.kind,
+    kind: s.kind === "FUT" && isMcxKey(s.symbol) ? "MCX" : s.kind,
     product: s.product,
     qty: String(s.qty),
     slPct: String(s.slPct),
@@ -121,7 +133,8 @@ function toForm(s: CoreSymbol | null): FormState {
     exitMode: s.exitMode,
     slPoints: s.slPoints !== undefined ? String(s.slPoints) : "",
     targetPoints: s.targetPoints !== undefined ? String(s.targetPoints) : "",
-    rollDays: String(s.rollDaysBeforeExpiry ?? 0),
+    // MCX M8 — an MCX symbol rolls at least 1 trading day ahead (the core reads 0 as its default, 1).
+    rollDays: String(s.kind === "FUT" && isMcxKey(s.symbol) ? Math.max(1, s.rollDaysBeforeExpiry ?? 1) : (s.rollDaysBeforeExpiry ?? 0)),
     signalMode: s.signalMode === "v3_long_short_exit" ? "v3_long_short_exit" : "v2_entry_only",
     targetMode: s.targetMode === "fixed" ? "fixed" : "none",
     v3Stop: String(s.signalMode === "v3_long_short_exit" && s.slPoints !== undefined ? s.slPoints : V3_DEFAULT_STOP_POINTS),
@@ -144,8 +157,9 @@ type Errors = Partial<Record<keyof FormState, string>>;
 
 const SPOT_UNDERLYINGS = new Set(["NIFTY", "BANKNIFTY"]);
 
-export function validate(form: FormState, creating: boolean, existing: readonly string[] = []): Errors {
+export function validate(form: FormState, creating: boolean, existing: readonly string[] = [], mcxSpecs: readonly CoreMcxSpec[] | null = null): Errors {
   const errors: Errors = {};
+  if (form.kind === "MCX") return validateMcx(form, creating, existing, mcxSpecs);
   if (creating) {
     const name = form.symbol.trim();
     const taken = existing.find((s) => s.toUpperCase() === name.toUpperCase());
@@ -198,9 +212,49 @@ export function validate(form: FormState, creating: boolean, existing: readonly 
   return errors;
 }
 
+/** MCX M8 — a commodity future: the ticker, an in-scope commodity, lots, the band (no spot), roll days ≥ 1. */
+function validateMcx(form: FormState, creating: boolean, existing: readonly string[], specs: readonly CoreMcxSpec[] | null): Errors {
+  const errors: Errors = {};
+  const t = parseMcxTicker(form.symbol);
+  if (creating) {
+    const key = mcxKeyOf(form.symbol);
+    if (normaliseMcxTicker(form.symbol) === "") errors.symbol = "Enter the ticker from your TradingView chart, e.g. CRUDEOIL1!.";
+    else if (!t) errors.symbol = "Use the chart's ticker: CRUDEOIL1! (front month), CRUDEOIL2!, or one contract like GOLDMF2027.";
+    else if (existing.some((s) => s.toUpperCase() === key)) errors.symbol = `${normaliseMcxTicker(form.symbol)} (MCX) already exists. Use Edit.`;
+  }
+  if (specs === null) errors.underlying = "The MCX commodity list could not be loaded. Try again in a moment.";
+  else if (!specs.some((s) => s.underlying === form.underlying)) errors.underlying = "Choose the commodity this future is on.";
+  else if (t && t.root !== form.underlying) errors.underlying = `The ticker is for ${t.root}, not ${form.underlying}.`;
+  for (const key of ["bandLowerPct", "bandUpperPct"] as const) {
+    const v = Number(form[key]);
+    if (form[key].trim() === "" || !Number.isFinite(v) || v < 0) errors[key] = "Enter a number of 0 or more.";
+  }
+  const lots = Number(form.lots);
+  if (!Number.isInteger(lots) || lots < 1 || lots > 100) errors.lots = "Lots must be a whole number from 1 to 100.";
+  if (form.bandRef === "") errors.bandRef = "Choose which price your TradingView chart shows. There is no default.";
+  else if (form.bandRef === "spot") errors.bandRef = "A commodity has no spot price. Choose another option.";
+  if (form.signalMode === "v3_long_short_exit") validateV3(form, errors);
+  else if (form.exitMode === "pct") {
+    for (const key of ["slPct", "targetPct"] as const) {
+      const v = Number(form[key]);
+      if (!Number.isFinite(v) || v <= 0) errors[key] = key === "slPct" ? "Enter the stop-loss % (more than 0)." : "Enter the target % (more than 0).";
+    }
+  } else {
+    for (const key of ["slPoints", "targetPoints"] as const) {
+      const v = Number(form[key]);
+      if (form[key].trim() === "" || !Number.isFinite(v) || v <= 0) {
+        errors[key] = key === "slPoints" ? "Enter the stop-loss in price points (more than 0)." : "Enter the target in price points (more than 0).";
+      }
+    }
+  }
+  const roll = Number(form.rollDays);
+  if (!Number.isInteger(roll) || roll < 1 || roll > 20) errors.rollDays = "A whole number from 1 to 20.";
+  return errors;
+}
+
 function toConfig(form: FormState, enabled: boolean, storedMode: SignalMode): SymbolConfigInput {
   const base = {
-    symbol: form.symbol.trim(),
+    symbol: form.kind === "MCX" ? mcxKeyOf(form.symbol) : form.symbol.trim(),
     enabled,
     bandLowerPct: Number(form.bandLowerPct),
     bandUpperPct: Number(form.bandUpperPct),
@@ -223,6 +277,7 @@ function toConfig(form: FormState, enabled: boolean, storedMode: SignalMode): Sy
   if (form.kind === "EQ") {
     return { ...base, product: form.product, qty: Number(form.qty), slPct: pct(form.slPct), targetPct: pct(form.targetPct), ...signal };
   }
+  // FUT (NFO) and MCX: the same futures fields; MCX's key carries the exchange.
   return {
     ...base,
     product: "MIS",
@@ -303,6 +358,10 @@ export function SymbolEditDialog({
 }) {
   const creating = symbol === null;
   const [form, setForm] = useState<FormState>(() => toForm(symbol));
+  // MCX M8 — the commodity table: fetched (by McxOverviewProbe) only while the dialog is on a commodity
+  // future, so a dialog for shares / an index future needs no query client for it.
+  const [mcxData, setMcxData] = useState<McxOverviewData>(MCX_DATA_LOADING);
+  const mcxSpecs = mcxData.specs;
   const [errors, setErrors] = useState<Errors>({});
   const [refPrice, setRefPrice] = useState("");
 
@@ -321,14 +380,18 @@ export function SymbolEditDialog({
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const found = validate(form, creating, existingSymbols);
+    const found = validate(form, creating, existingSymbols, mcxSpecs);
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     onSubmit(toConfig(form, symbol?.enabled ?? true, symbol?.signalMode ?? "v2_entry_only"));
   }
 
-  const fut = form.kind === "FUT";
+  const mcx = form.kind === "MCX";
+  const fut = form.kind === "FUT" || mcx;
   const title = creating ? "Add a symbol" : `Edit ${symbol.symbol}`;
+  const mcxSpec = mcx ? (mcxSpecs?.find((s) => s.underlying === form.underlying) ?? null) : null;
+  const rollDaysNum = Number(form.rollDays);
+  const rollOk = Number.isInteger(rollDaysNum) && rollDaysNum >= 0 && rollDaysNum <= 20;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -338,7 +401,7 @@ export function SymbolEditDialog({
             {title}{" "}
             {!creating ? (
               <Badge variant="secondary" className="ml-1 align-middle">
-                {fut ? "Index future" : symbol.product}
+                {mcx ? "Commodity future (MCX)" : fut ? "Index future" : symbol.product}
               </Badge>
             ) : null}
           </DialogTitle>
@@ -349,6 +412,7 @@ export function SymbolEditDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {mcx ? <McxOverviewProbe onChange={setMcxData} /> : null}
         <form onSubmit={handleSubmit} noValidate className="max-h-[70vh] overflow-y-auto pr-1">
           <div className={cn("grid gap-8", fut && "md:grid-cols-[minmax(0,1fr)_minmax(0,25rem)]")}>
             <FieldGroup>
@@ -361,34 +425,83 @@ export function SymbolEditDialog({
                       variant="outline"
                       value={form.kind}
                       onValueChange={(v) => {
-                        if (v === "EQ" || v === "FUT") set("kind", v);
+                        if (v === "EQ" || v === "FUT" || v === "MCX") {
+                          set("kind", v);
+                          // MCX rolls at least one trading day before expiry / Angel's block.
+                          if (v === "MCX" && Number(form.rollDays) < 1) set("rollDays", "1");
+                          if (v === "MCX" && form.bandRef === "spot") set("bandRef", "");
+                        }
                       }}
                       aria-labelledby="kind-label"
+                      className="flex-wrap"
                     >
                       <ToggleGroupItem value="EQ">Shares</ToggleGroupItem>
                       <ToggleGroupItem value="FUT">Index future</ToggleGroupItem>
+                      <ToggleGroupItem value="MCX">Commodity future (MCX)</ToggleGroupItem>
                     </ToggleGroup>
                   </Field>
-                  <Field data-invalid={errors.symbol ? true : undefined}>
-                    <FieldLabel htmlFor="edit-symbol">TradingView symbol</FieldLabel>
-                    <Input
-                      id="edit-symbol"
-                      autoComplete="off"
-                      placeholder={fut ? "e.g. NIFTY1!" : "e.g. RELIANCE"}
-                      value={form.symbol}
-                      aria-invalid={errors.symbol ? true : undefined}
-                      aria-describedby="edit-symbol-help"
-                      onChange={(e) => set("symbol", e.target.value)}
-                    />
-                    <FieldDescription id="edit-symbol-help">Exactly as your alert sends it.</FieldDescription>
-                    {errors.symbol ? <FieldError>{errors.symbol}</FieldError> : null}
-                  </Field>
+                  {mcx ? (
+                    <Field data-invalid={errors.symbol ? true : undefined}>
+                      <FieldLabel htmlFor="edit-symbol">TradingView ticker</FieldLabel>
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-md border bg-muted px-2 py-1.5 font-mono text-sm text-muted-foreground" aria-hidden="true">
+                          MCX:
+                        </span>
+                        <Input
+                          id="edit-symbol"
+                          autoComplete="off"
+                          placeholder="e.g. CRUDEOIL1!"
+                          value={form.symbol}
+                          aria-invalid={errors.symbol ? true : undefined}
+                          aria-describedby="edit-symbol-help"
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            set("symbol", v);
+                            // The ticker names the commodity: pick it when it is one we trade.
+                            const t = parseMcxTicker(v);
+                            if (t && mcxSpecs?.some((s) => s.underlying === t.root)) set("underlying", t.root);
+                          }}
+                        />
+                      </div>
+                      <FieldDescription id="edit-symbol-help">
+                        As on your TradingView chart: CRUDEOIL1! (front month), CRUDEOIL2!, or one contract like GOLDMF2027.
+                        {parseMcxTicker(form.symbol) ? ` Saved as ${mcxKeyOf(form.symbol)}. ${tickerMeaning(parseMcxTicker(form.symbol)!)}` : ""}
+                      </FieldDescription>
+                      {errors.symbol ? <FieldError>{errors.symbol}</FieldError> : null}
+                    </Field>
+                  ) : (
+                    <Field data-invalid={errors.symbol ? true : undefined}>
+                      <FieldLabel htmlFor="edit-symbol">TradingView symbol</FieldLabel>
+                      <Input
+                        id="edit-symbol"
+                        autoComplete="off"
+                        placeholder={fut ? "e.g. NIFTY1!" : "e.g. RELIANCE"}
+                        value={form.symbol}
+                        aria-invalid={errors.symbol ? true : undefined}
+                        aria-describedby="edit-symbol-help"
+                        onChange={(e) => set("symbol", e.target.value)}
+                      />
+                      <FieldDescription id="edit-symbol-help">Exactly as your alert sends it.</FieldDescription>
+                      {errors.symbol ? <FieldError>{errors.symbol}</FieldError> : null}
+                    </Field>
+                  )}
                 </>
               ) : null}
 
               <SignalModeField form={form} set={set} />
 
-              {fut ? (
+              {mcx ? (
+                <McxFields
+                  form={form}
+                  errors={errors}
+                  set={set}
+                  specs={mcxSpecs}
+                  loading={mcxData.loading}
+                  spec={mcxSpec}
+                  creating={creating}
+                  blockDays={mcxData.blockDays}
+                />
+              ) : fut ? (
                 <FuturesFields form={form} errors={errors} set={set} />
               ) : (
                 <EquityFields form={form} errors={errors} set={set} allowShort={symbol?.allowShort === true} />
@@ -414,8 +527,11 @@ export function SymbolEditDialog({
               <aside className="flex flex-col gap-3 rounded-2xl border bg-card p-5 md:sticky md:top-0 md:self-start">
                 <h3 className="text-sm font-semibold">What this means in rupees</h3>
                 <FuturesHints
-                  underlying={/^[A-Z0-9&-]{1,32}$/.test(form.underlying) ? form.underlying : ""}
-                  rollDays={Number.isInteger(Number(form.rollDays)) && Number(form.rollDays) >= 0 && Number(form.rollDays) <= 20 ? Number(form.rollDays) : 0}
+                  underlying={/^[A-Z0-9&-]{1,32}$/.test(form.underlying) && (!mcx || mcxSpec !== null) ? form.underlying : ""}
+                  rollDays={rollOk ? rollDaysNum : mcx ? 1 : 0}
+                  {...(mcx
+                    ? { mcx: { ticker: parseMcxTicker(form.symbol) ? normaliseMcxTicker(form.symbol) : continuousTicker(form.underlying), spec: mcxSpec } }
+                    : {})}
                   lots={Number(form.lots)}
                   exitMode={form.signalMode === "v3_long_short_exit" ? "points" : form.exitMode}
                   slPct={Number(form.slPct)}
@@ -706,4 +822,204 @@ function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors;
       />
     </>
   );
+}
+
+/** MCX M8 — the fields of a commodity future (MCX): the commodity, lots, the band (no spot), exits, roll days. */
+function McxFields({
+  form,
+  errors,
+  set,
+  specs,
+  loading,
+  spec,
+  creating,
+  blockDays,
+}: {
+  form: FormState;
+  errors: Errors;
+  set: SetFn;
+  specs: readonly CoreMcxSpec[] | null;
+  loading: boolean;
+  spec: CoreMcxSpec | null;
+  creating: boolean;
+  blockDays: number;
+}) {
+  const groups = (["energy", "bullion", "base_metal"] as const).map((g) => ({ g, items: (specs ?? []).filter((s) => s.group === g) }));
+  const roll = Number(form.rollDays);
+  return (
+    <>
+      <Field data-invalid={errors.underlying ? true : undefined}>
+        <FieldLabel id="mcx-underlying-label">Commodity</FieldLabel>
+        {loading ? (
+          <Skeleton className="h-9 w-full" />
+        ) : specs === null ? (
+          <FieldDescription>The MCX commodity list could not be loaded.</FieldDescription>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {groups.map(({ g, items }) =>
+              items.length === 0 ? null : (
+                <div key={g} className="flex flex-col gap-1">
+                  <span className="text-xs text-muted-foreground">{MCX_GROUP_LABELS[g]}</span>
+                  <ToggleGroup
+                    type="single"
+                    variant="outline"
+                    value={form.underlying}
+                    disabled={!creating}
+                    onValueChange={(v) => {
+                      if (!v) return;
+                      set("underlying", v);
+                      // A new symbol follows the commodity with its front-month ticker unless one was typed for it.
+                      const t = parseMcxTicker(form.symbol);
+                      if (creating && (!t || t.root !== v)) set("symbol", continuousTicker(v));
+                    }}
+                    aria-labelledby="mcx-underlying-label"
+                    className="flex-wrap"
+                  >
+                    {items.map((s) => (
+                      <ToggleGroupItem key={s.underlying} value={s.underlying}>
+                        {s.underlying}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </div>
+              ),
+            )}
+          </div>
+        )}
+        {spec ? (
+          <FieldDescription>
+            {`1 lot = ${formatNumber(spec.lotSize)} ${spec.lotUnit}; a 1-point move is ${formatInr(spec.pointValuePerLot)} per lot (price is ₹ per ${spec.quotation}). ${spec.settlement === "cash" ? "Settled in cash." : "Delivered at expiry: never held into the delivery period."}`}
+          </FieldDescription>
+        ) : null}
+        {errors.underlying ? <FieldError>{errors.underlying}</FieldError> : null}
+      </Field>
+
+      <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+        <NumberField
+          id="fut-lots"
+          label="Lots per trade"
+          value={form.lots}
+          error={errors.lots}
+          step={1}
+          min={1}
+          inputMode="numeric"
+          help={spec ? `Every trade uses this many lots (MCX allows up to ${formatNumber(spec.maxLotsPerOrder)} per order).` : "Every trade uses this many lots."}
+          onChange={(v) => set("lots", v)}
+        />
+        <Field>
+          <FieldLabel id="fut-holding-label">Holding</FieldLabel>
+          <ToggleGroup type="single" variant="outline" value="MIS" aria-labelledby="fut-holding-label">
+            <ToggleGroupItem value="MIS">Intraday (MIS)</ToggleGroupItem>
+            <ToggleGroupItem value="NRML" disabled aria-describedby="mcx-nrml-why">
+              Carry-forward (NRML)
+            </ToggleGroupItem>
+          </ToggleGroup>
+          <FieldDescription id="mcx-nrml-why">MCX trades are intraday only: squared off the same evening.</FieldDescription>
+        </Field>
+      </div>
+
+      <fieldset className="flex flex-col gap-3" aria-describedby="mcx-bandref-help" data-invalid={errors.bandRef ? true : undefined}>
+        <legend className="text-sm font-medium">Which price does your TradingView chart show?</legend>
+        <p id="mcx-bandref-help" className="text-sm text-muted-foreground">
+          The alert&apos;s price is checked against this before trading. Required — there is no default. A commodity has no spot price.
+        </p>
+        <div className="grid gap-2">
+          {MCX_BAND_REF_OPTIONS.map((o) => (
+            <label
+              key={o.value}
+              className="flex cursor-pointer gap-3 rounded-xl border p-3 transition-colors has-[:checked]:border-primary has-[:checked]:bg-primary/10"
+            >
+              <input
+                type="radio"
+                name="mcx-band-ref"
+                value={o.value}
+                className="mt-1 accent-current"
+                checked={form.bandRef === o.value}
+                aria-invalid={errors.bandRef ? true : undefined}
+                onChange={() => set("bandRef", o.value)}
+              />
+              <span className="flex flex-col">
+                <span className="text-sm font-medium">{o.label}</span>
+                <span className="text-xs text-muted-foreground">{o.help}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+        {errors.bandRef ? <FieldError>{errors.bandRef}</FieldError> : null}
+      </fieldset>
+
+      {form.signalMode === "v3_long_short_exit" ? null : (
+        <>
+          <Field>
+            <FieldLabel id="fut-exit-label">Stop-loss and target in</FieldLabel>
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              value={form.exitMode}
+              onValueChange={(v) => {
+                if (v === "pct" || v === "points") set("exitMode", v);
+              }}
+              aria-labelledby="fut-exit-label"
+            >
+              <ToggleGroupItem value="pct">% of the price</ToggleGroupItem>
+              <ToggleGroupItem value="points">Price points</ToggleGroupItem>
+            </ToggleGroup>
+          </Field>
+          {form.exitMode === "pct" ? (
+            <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+              <NumberField id="edit-sl" label="Stop-loss %" value={form.slPct} error={errors.slPct} onChange={(v) => set("slPct", v)} />
+              <NumberField id="edit-target" label="Target %" value={form.targetPct} error={errors.targetPct} onChange={(v) => set("targetPct", v)} />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+              <NumberField id="fut-sl-points" label="Stop-loss (points)" value={form.slPoints} error={errors.slPoints} step={1} onChange={(v) => set("slPoints", v)} />
+              <NumberField id="fut-target-points" label="Target (points)" value={form.targetPoints} error={errors.targetPoints} step={1} onChange={(v) => set("targetPoints", v)} />
+            </div>
+          )}
+        </>
+      )}
+
+      <NumberField
+        id="fut-roll-days"
+        label="Move to next month's contract (trading days)"
+        value={form.rollDays}
+        error={errors.rollDays}
+        step={1}
+        min={1}
+        inputMode="numeric"
+        help={
+          spec && Number.isInteger(roll) && roll >= 1
+            ? rollText(spec, roll, blockDays)
+            : "Trading days before expiry (crude, natural gas) or before Angel's pre-delivery block (gold, silver, metals). At least 1."
+        }
+        onChange={(v) => set("rollDays", v)}
+      />
+    </>
+  );
+}
+
+/** MCX M8 — the band references a commodity can use (no spot). */
+const MCX_BAND_REF_OPTIONS: ReadonlyArray<{ value: "chart_contract" | "traded"; label: string; help: string }> = [
+  { value: "chart_contract", label: "The chart's contract", help: "Your chart is the continuous future (e.g. CRUDEOIL1!): checked against the month the chart shows." },
+  { value: "traded", label: "The traded contract", help: "Check the alert price against the exact contract we trade." },
+];
+
+interface McxOverviewData {
+  specs: readonly CoreMcxSpec[] | null;
+  loading: boolean;
+  blockDays: number;
+}
+
+const MCX_DATA_LOADING: McxOverviewData = { specs: null, loading: true, blockDays: 5 };
+
+/** MCX M8 — reads GET /api/mcx (the commodity table) and hands it to the dialog; mounted only for MCX. */
+function McxOverviewProbe({ onChange }: { onChange: (d: McxOverviewData) => void }) {
+  const q = useMcxOverview();
+  const specs = q.data?.specs ?? null;
+  const loading = q.isPending;
+  const blockDays = q.data?.defaults.blockDaysBeforeTender ?? 5;
+  useEffect(() => {
+    onChange({ specs, loading, blockDays });
+  }, [specs, loading, blockDays, onChange]);
+  return null;
 }

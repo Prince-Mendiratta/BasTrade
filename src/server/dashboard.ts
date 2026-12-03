@@ -43,6 +43,9 @@ import type { TraceRecorder } from "../observability/trace.ts";
 import { getLastClockHealth } from "../observability/clock.ts";
 import { parseInclude, parseWindowSec, traceMetrics } from "./traces.ts";
 import { dashboardPositions, futMarginUsed, futuresQuote } from "./futuresView.ts";
+import { mcxOverview, mcxStatus } from "./mcxView.ts";
+import { isMcxUnderlying, parseMcxTvTicker } from "../market/mcx/index.ts";
+import { isMcxConfigKey } from "../market/alertExchange.ts";
 import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 
@@ -69,6 +72,20 @@ function isNonNegNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+
+/**
+ * MCX M8 — one ENABLED MCX symbol per commodity: `MCX:CRUDEOIL1!` and `MCX:CRUDEOIL2!` both enabled would
+ * trade the same underlying twice (one-position and lockout keys are per underlying). The error names the
+ * other symbol; null = no clash.
+ */
+function mcxUnderlyingTaken(db: Database, cfg: Pick<SymbolConfig, "symbol" | "kind" | "underlying" | "enabled">): string | null {
+  if (!cfg.enabled || cfg.kind !== "FUT" || !isMcxConfigKey(cfg.symbol) || !cfg.underlying) return null;
+  const other = symbolsRepo
+    .list(db)
+    .find((s) => s.symbol !== cfg.symbol && s.enabled && s.kind === "FUT" && isMcxConfigKey(s.symbol) && s.underlying === cfg.underlying);
+  return other ? `mcx_underlying_taken: ${other.symbol} already trades ${cfg.underlying} (one enabled MCX symbol per commodity: switch ${other.symbol} off first)` : null;
+}
+
 /** F3 review HIGH-1 — carry-forward futures stay off until F7's overnight protection. */
 const FUT_CARRY_DISABLED_ERROR = "carry-forward (NRML) futures are disabled until overnight protection is built (F7); use MIS";
 
@@ -84,9 +101,10 @@ const SHORT_REQUIRES_MIS_ERROR = "allowShort requires product MIS (shorts are in
  * also rejects flipping a short-enabled symbol to CNC without turning short off).
  */
 function parseSymbolConfig(
-  raw: Record<string, unknown>,
+  body: Record<string, unknown>,
   existingFor: (symbol: string) => SymbolConfig | undefined,
 ): { cfg: SymbolConfig } | { error: string } {
+  let raw = body;
   const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
   if (symbol.length === 0) return { error: "symbol required" };
   // Wave 2 F4 — an index future: lots (qty is ignored), MIS only, its own fields (parseFutFields).
@@ -108,6 +126,23 @@ function parseSymbolConfig(
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }
+  // MCX M8 — an "MCX:<TradingView ticker>" key IS an MCX commodity future (03 §3.7: the key decides; the
+  // symbols table has no exchange column). Its underlying is the ticker's root, an in-scope commodity.
+  let mcxUnderlying: string | null = null;
+  if (isMcxConfigKey(symbol)) {
+    if (!isFut) return { error: `${symbol} is an MCX commodity future: it needs kind FUT` };
+    try {
+      mcxUnderlying = parseMcxTvTicker(symbol).underlying;
+    } catch (e) {
+      return { error: `${symbol} is not an MCX TradingView ticker we trade (e.g. MCX:CRUDEOIL1!, MCX:GOLDM1!): ${e instanceof Error ? e.message : String(e)}` };
+    }
+    const given = typeof raw.underlying === "string" ? raw.underlying.trim().toUpperCase() : undefined;
+    if (given !== undefined && given !== "" && given !== mcxUnderlying) return { error: `${symbol} trades ${mcxUnderlying}: its underlying cannot be ${given}` };
+    raw = { ...raw, underlying: mcxUnderlying };
+  } else if (isFut) {
+    const u = typeof raw.underlying === "string" ? raw.underlying.trim().toUpperCase() : existing?.underlying;
+    if (u !== undefined && isMcxUnderlying(u)) return { error: `${u} is an MCX commodity: key the symbol MCX:<TradingView ticker> (e.g. MCX:${u}1!)` };
+  }
   // Trading rules v3 — an OMITTED signalMode keeps the stored one (a new symbol: v2), as for `kind`.
   if (raw.signalMode !== undefined && raw.signalMode !== "v2_entry_only" && raw.signalMode !== "v3_long_short_exit") {
     return { error: "signalMode must be v2_entry_only or v3_long_short_exit" };
@@ -117,6 +152,9 @@ function parseSymbolConfig(
   const futSource = isFut && existing?.kind === "FUT" ? { ...storedFutFields(existing), ...definedOnly(raw) } : raw;
   const fut = parseFutFields(futSource, isFut, isV3);
   if ("error" in fut) return fut;
+  if (mcxUnderlying !== null && fut.fields.bandRef === "spot") {
+    return { error: "bandRef spot is not available on MCX (a commodity has no spot price): use chart_contract or traded" };
+  }
   const v3 = parseV3Fields(raw, existing, isFut, isV3, fut.fields);
   if ("error" in v3) return v3;
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
@@ -424,6 +462,8 @@ export async function handleDashboardApi(
       if (raw.create === true && existed) {
         return Response.json({ ok: false, error: "symbol_exists", symbol: parsed.cfg.symbol }, { status: 409 });
       }
+      const taken = mcxUnderlyingTaken(db, parsed.cfg);
+      if (taken) return Response.json({ ok: false, error: taken }, { status: 400 });
       symbolsRepo.upsert(db, parsed.cfg);
       // The response says what happened, so the dashboard words it from the core.
       return Response.json({ ok: true, symbol: parsed.cfg.symbol, created: !existed, mode: parsed.cfg.paperMode === true ? "paper" : "live" });
@@ -438,9 +478,12 @@ export async function handleDashboardApi(
     if (!raw || typeof raw.enabled !== "boolean") {
       return Response.json({ ok: false, error: "enabled (boolean) required" }, { status: 400 });
     }
-    if (!symbolsRepo.get(db, symbol)) {
+    const current = symbolsRepo.get(db, symbol);
+    if (!current) {
       return Response.json({ ok: false, error: "unknown_symbol" }, { status: 404 });
     }
+    const taken = raw.enabled ? mcxUnderlyingTaken(db, { ...current, enabled: true }) : null;
+    if (taken) return Response.json({ ok: false, error: taken }, { status: 400 });
     symbolsRepo.setEnabled(db, symbol, raw.enabled);
     return Response.json({ ok: true, symbol, enabled: raw.enabled });
   }
@@ -720,7 +763,14 @@ export async function handleDashboardApi(
       // margin the active FUT positions hold, per lane.
       futMarginBudget: dayStateRepo.futMarginBudget(db, today),
       futMarginUsed: futMarginUsed(db),
+      // MCX M8 — the MCX segment today: the switch, M2's times with the trader's entry window, the phase.
+      mcx: mcxStatus(nowDate, futuresSettingsRepo.get(db)),
     });
+  }
+
+  // ── MCX M8 — the MCX commodity table, defaults / bounds, today's and the next US-DST date's times ──
+  if (pathname === "/api/mcx" && method === "GET") {
+    return Response.json(mcxOverview(now(), futuresSettingsRepo.get(db)));
   }
 
   // ── positions ────────────────────────────────────────────────────────────
