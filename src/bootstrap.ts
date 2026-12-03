@@ -923,6 +923,8 @@ export function feedSubscriptions(
   });
   reportFeedProblems(db, plan.problems);
   reportFeedProblems(db, plan.alarms, "P1", "feed_held_unsubscribed");
+  // MCX M6 — an enabled symbol's contract on an exchange the feed cannot subscribe: P1, never silent.
+  reportFeedProblems(db, plan.unsupported, "P1", "feed_exchange_unsupported");
   return plan.subscriptions;
 }
 

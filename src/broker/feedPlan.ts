@@ -24,8 +24,8 @@
 // name lookup: its ACTIVE contract, the NEXT listed one (the roll target, kept warm) and, for bandRef
 // chart_contract, TradingView's front contract (nth 1). bandRef "spot" is refused for MCX (no spot
 // index: 02 §1.8). Every contract is labelled "MCX:<token>" on exchangeType 5. Any contract on an
-// exchange the feed cannot subscribe (no exchangeType, or no LTP divisor) is a problem, never skipped
-// silently. With the gate shut (production's resolver has no MCX) every MCX symbol is a P2 problem.
+// exchange the feed cannot subscribe (no exchangeType, or no LTP divisor) is a P1 (`unsupported`), never
+// skipped silently. With the gate shut (production's resolver has no MCX) every MCX symbol is a P2 problem.
 
 import type { FeedSubscription } from "./feed.ts";
 import type { InstrumentResolver, McxFutureRule, ResolveFutureOptions } from "./instruments.ts";
@@ -89,6 +89,11 @@ export interface FeedPlan {
   problems: string[];
   /** P1 (MCX M1): a HELD position whose contract cannot be subscribed (an exchange the feed does not know). */
   alarms: string[];
+  /**
+   * P1 (MCX M6): a contract an enabled symbol resolved to on an exchange the feed cannot subscribe (no
+   * exchangeType, or no LTP divisor) — a wiring bug that would leave the symbol with no price.
+   */
+  unsupported: string[];
 }
 
 /** The day after an ISO date (UTC-calendar arithmetic, like the resolver). */
@@ -100,6 +105,7 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
   const subscriptions: FeedSubscription[] = [];
   const problems: string[] = [];
   const alarms: string[] = [];
+  const unsupported: string[] = [];
   const seen = new Set<string>();
   const add = (s: FeedSubscription): void => {
     const k = `${s.exchangeType ?? 1}:${s.token}`;
@@ -107,11 +113,11 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
     seen.add(k);
     subscriptions.push(s);
   };
-  /** MCX M6 — a contract the feed cannot subscribe is reported against `symbol`, never skipped silently. */
+  /** MCX M6 — a contract the feed cannot subscribe is a P1 against `symbol`, never skipped silently. */
   const addKey = (key: InstrumentKey, symbol: string): void => {
     const exchangeType = EXCHANGE_TYPE[key.exchange];
     if (exchangeType === undefined || ltpDivisor(exchangeType) === undefined) {
-      problems.push(`${symbol}: ${key.exchange}:${key.token} is on an exchange the feed cannot subscribe — no price for it`);
+      unsupported.push(`${symbol}: ${key.exchange}:${key.token} is on an exchange the feed cannot subscribe — no price for it`);
       return;
     }
     add({ symbol: feedLabel(key), token: key.token, exchangeType });
@@ -171,16 +177,11 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
     if (isDerivativeExchange(h.exchange)) addKey({ exchange: h.exchange as InstrumentKey["exchange"], token: h.token }, h.symbol);
     else add({ symbol: h.symbol, token: h.token, exchangeType: EXCHANGE_TYPE[h.exchange]! });
   }
-  return { subscriptions, problems, alarms };
+  return { subscriptions, problems, alarms, unsupported };
 }
 
 /** MCX M6 — the active, next and reference contracts of one MCX FUT symbol (see the header). Never throws. */
-function planMcx(
-  f: FutFeedConfig,
-  input: FeedPlanInput,
-  addKey: (key: InstrumentKey, symbol: string) => void,
-  problems: string[],
-): void {
+function planMcx(f: FutFeedConfig, input: FeedPlanInput, addKey: (key: InstrumentKey, symbol: string) => void, problems: string[]): void {
   const r = input.resolver;
   if (!r.resolveMcxFuture) {
     problems.push(`${f.symbol}: the instrument master has no MCX futures lookup`);
