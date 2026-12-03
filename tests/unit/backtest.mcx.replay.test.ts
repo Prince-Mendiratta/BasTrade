@@ -16,6 +16,7 @@ import { describe, it, expect } from "bun:test";
 import { replayMcx, type McxTrade } from "../../src/backtest/mcxReplay.ts";
 import { brokerQtyOf, rupeesPerPointPerLot, type McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
 import { mcxSpec } from "../../src/market/mcx/index.ts";
+import { McxCalendar } from "../../src/util/mcxCalendar.ts";
 import {
   CRUDE_DEC,
   CRUDE_JAN,
@@ -276,6 +277,18 @@ describe("review fixes", () => {
       }),
     );
     expect(trades(r)[0]).toMatchObject({ contract: ZINC_DEC.tradingsymbol, rolled: false });
+  });
+
+  it("M3a gets M2's real calendar object: an expiry past its completeUntil adds M3a's buffer day (ZINC Dec rolls on 17 Dec, not 18)", async () => {
+    const D = "2026-12-17";
+    const zinc = { "ZINC1!": { config: mcxCfg("ZINC1!", "ZINC", { exitMode: "points", slPoints: 2, targetPoints: 1 }) } };
+    const store = mcxStore({ [`ZINC31DEC26FUT|${D}`]: mcxFlatDay(D, 361, "23:55", 0.1), [`ZINC29JAN27FUT|${D}`]: mcxFlatDay(D, 361.5, "23:55", 0.1) });
+    const run = (calendar: McxCalendar) =>
+      replayMcx(mcxInput({ from: D, to: D, calendar, symbols: zinc, signals: [sig("ZINC1!", at(D, "10:00"), 361.2)], getContractCandles: store.get }));
+    expect(trades(await run(new McxCalendar()))[0]!.contract).toBe(ZINC_DEC.tradingsymbol); // complete until 31 Dec: no buffer
+    const short = new McxCalendar({ completeUntil: "2026-12-30" }); // holidays known only to 30 Dec → ZINC Dec's 31 Dec expiry is past it
+    expect(short.completeUntil).toBe("2026-12-30");
+    expect(trades(await run(short))[0]).toMatchObject({ contract: ZINC_JAN.tradingsymbol, rolled: true });
   });
 
   it("LOW-4: thin candles — an entry after the day's last candle never exits before it was entered", async () => {

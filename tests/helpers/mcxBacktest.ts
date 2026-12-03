@@ -13,6 +13,7 @@ import type { McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
 import type { McxContractDayFetch, McxDayTimes, McxReplayInput, McxSource } from "../../src/backtest/mcxReplay.ts";
 import type { SymbolConfig } from "../../src/engine/types.ts";
 import { parseMcxMaster } from "../../src/market/mcx/index.ts";
+import { McxCalendar } from "../../src/util/mcxCalendar.ts";
 import { synthMasterRow } from "../../src/backtest/mcxContracts.ts";
 import { futSettings, SECRET } from "./futures.ts";
 
@@ -139,6 +140,7 @@ export function mcxInput(over: Partial<McxReplayInput>): McxReplayInput {
     symbols: { "CRUDEOIL1!": { config: mcxCfg("CRUDEOIL1!", "CRUDEOIL") } },
     settings: futSettings,
     dayTimes: weekdayTimes,
+    calendar: new McxCalendar(), // M2's built-in MCX calendar (25 Dec closed, like weekdayTimes)
     contracts: [CRUDE_DEC, CRUDE_JAN, GOLDM_JAN, GOLD_FEB, ZINC_DEC, ZINC_JAN],
     rollDays: 1,
     marginPct: 11,
