@@ -1,19 +1,26 @@
 // R5 — the ACTIVE deploy templates (deploy/systemd) stay in step with the code. Scope (Prince, 3 Dec
 // 2026): the units change ONLY their paths to the release layout (WorkingDirectory, EnvironmentFile,
 // ExecStart), no hardening; backups, hardening, Caddy and host templates are PARKED under
-// deploy/parked/ and never referenced by the runbooks or the deployer. Templates are only read here.
+// deploy/parked/ and never referenced by the runbooks or the deployer. The units are templates
+// (*.service.in, @USER@ / @ROOT@): they are RENDERED here for a fixture user and root, never installed.
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ENV_FILES, START } from "../../scripts/ops/lib/services.ts";
+import { renderUnits } from "../../scripts/ops/lib/units.ts";
 import { OPS_ALERT_KINDS, PARKED_ALERT_KINDS } from "../../scripts/ops/lib/alert.ts";
 import { ALERT_LABELS } from "../../web/app/lib/trader-labels.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
-const ROOT = "/home/prince/bastrade";
+const USER = "btfix";
+const ROOT = "/srv/btfix/bastrade";
+const RENDERED = renderUnits(join(REPO, "deploy", "systemd"), { user: USER, root: ROOT });
 const unit = (rel: string): Map<string, string[]> => {
   const out = new Map<string, string[]>();
-  for (const raw of readFileSync(join(REPO, "deploy", rel), "utf8").split("\n")) {
+  const name = rel.replace(/^systemd\//, "");
+  const text = RENDERED.get(name);
+  if (text === undefined) throw new Error(`not rendered: ${name}`);
+  for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("#") || line.startsWith("[")) continue;
     const i = line.indexOf("=");
@@ -35,7 +42,8 @@ describe("systemd units: the release layout's paths, nothing else", () => {
       expect(one(u, "WorkingDirectory")).toBe(cwd);
       expect(one(u, "ExecStart")).toBe(`${ROOT}/current/${spec.exec} ${spec.args.join(" ")}`);
       expect(one(u, "EnvironmentFile")).toBe(`${ROOT}/shared/${ENV_FILES[svc]}`);
-      expect(one(u, "User")).toBe("prince");
+      expect(one(u, "User")).toBe(USER);
+      expect(u.get("Environment")).toContain(`BASTRADE_ROOT=${ROOT}`);
     });
 
     test(`${file}: no hardening directives (parked), restarts as today`, () => {
@@ -45,19 +53,19 @@ describe("systemd units: the release layout's paths, nothing else", () => {
     });
   }
 
-  test("the disk check runs from the release as prince, every 10 min, without hardening", () => {
+  test("the disk check runs from the release as the given user, on the given root, every 10 min, without hardening", () => {
     const u = unit("systemd/bastrade-disk-check.service");
-    expect(one(u, "ExecStart")).toBe(`${ROOT}/current/runtime/bun scripts/ops/disk-check.ts`);
+    expect(one(u, "ExecStart")).toBe(`${ROOT}/current/runtime/bun scripts/ops/disk-check.ts --root ${ROOT}`);
     expect(existsSync(join(REPO, "scripts", "ops", "disk-check.ts"))).toBe(true);
     expect(one(u, "Type")).toBe("oneshot");
-    expect(one(u, "User")).toBe("prince");
+    expect(one(u, "User")).toBe(USER);
     for (const k of HARDENING) expect(u.has(k)).toBe(false);
     expect(one(unit("systemd/bastrade-disk-check.timer"), "OnUnitActiveSec")).toBe("10min");
   });
 
   test("deploy/systemd holds only the active units (R4's may join); backup / drill timers are parked", () => {
     const active = readdirSync(join(REPO, "deploy", "systemd"));
-    for (const f of ["bastrade.service", "bastrade-web.service", "bastrade-disk-check.service", "bastrade-disk-check.timer"]) expect(active).toContain(f);
+    for (const f of ["bastrade.service.in", "bastrade-web.service.in", "bastrade-disk-check.service.in", "bastrade-disk-check.timer"]) expect(active).toContain(f);
     for (const f of active) expect(f).not.toMatch(/backup|restore-drill/);
   });
 });
@@ -82,7 +90,7 @@ describe("parked material is marked and never referenced", () => {
     const active = ["docs/runbooks/deploy.md", "docs/runbooks/first-migration.md", "scripts/ops/deploy.ts", "scripts/ops/rollback.ts", "scripts/ops/lib/deployer.ts"];
     for (const f of active) {
       const text = readFileSync(join(REPO, f), "utf8");
-      // (the manual copies dir /home/prince/bastrade-backups/ may be named; the parked backup UNITS may not)
+      // (the manual copies dir ~/bastrade-backups/ may be named; the parked backup UNITS may not)
       for (const bad of ["deploy/parked", "backups.md", "bastrade-backup.", "bastrade-backup-onchange", "restore-drill", "bastrade.caddy", "50-bastrade.conf", "needrestart"]) {
         expect(text.includes(bad), `${f} mentions ${bad}`).toBe(false);
       }

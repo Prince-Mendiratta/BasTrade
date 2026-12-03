@@ -437,6 +437,11 @@ export interface FuturesStoredSettings {
   exitRepriceAfterS?: number;
   exitRepriceAttempts?: number;
   futEntryTtlS?: number;
+  /** MCX M6 — the MCX order-policy buffers / SL-L gap and the MCX LIMIT-entry TTL (NULL = the code defaults). */
+  mcxEntryLimitBufferPct?: number;
+  mcxExitLimitBufferPct?: number;
+  mcxStopLimitGapPct?: number;
+  mcxEntryTtlS?: number;
 }
 
 /** A partial update: a value sets it, null clears it (back to "not configured" / the default). */
@@ -461,6 +466,10 @@ export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: s
   exitRepriceAfterS: "xw_exit_reprice_after_s",
   exitRepriceAttempts: "xw_exit_reprice_attempts",
   futEntryTtlS: "xw_fut_entry_ttl_s",
+  mcxEntryLimitBufferPct: "mcx_entry_limit_buffer_pct",
+  mcxExitLimitBufferPct: "mcx_exit_limit_buffer_pct",
+  mcxStopLimitGapPct: "mcx_stop_limit_gap_pct",
+  mcxEntryTtlS: "xw_mcx_entry_ttl_s",
 };
 
 export const futuresSettingsRepo = {
@@ -803,6 +812,9 @@ function f2Fields(row: PositionRow): Partial<OpenPosition> {
   const pv = storedPointValue({ kind: row.inst_kind ?? null, exchange: row.inst_exchange ?? null, pointValue: row.inst_point_value ?? null, qtyUnit: row.inst_qty_unit ?? null });
   if (pv === null) out.pointValue = null;
   else if (row.inst_point_value !== null && row.inst_point_value !== undefined) out.pointValue = pv;
+  // MCX M6 (the M4 carry-over) — the snapshot's exchange, so the engine's per-segment margin budgets
+  // apply (MCX → mcxMarginBudget). Absent on a row without a stored contract (counts against both).
+  if (isInstrumentExchange(row.inst_exchange)) out.exchange = row.inst_exchange;
   return out;
 }
 
@@ -2718,10 +2730,10 @@ export const paperOrdersRepo = {
         .all()
         .map(toPaperOrderRecord);
     }
-    // F3 — an NFO order is filled by its CONTRACT's ticks (listOpenByKey), never by a symbol label.
+    // F3 — an NFO (MCX M6 — or MCX) order is filled by its CONTRACT's ticks (listOpenByKey), never by a symbol label.
     return db
       .query<PaperOrderRow, [string]>(
-        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? AND exchange IS NOT 'NFO' ORDER BY placed_at, id",
+        "SELECT * FROM paper_orders WHERE status = 'open' AND symbol = ? AND exchange IS NOT 'NFO' AND exchange IS NOT 'MCX' ORDER BY placed_at, id",
       )
       .all(symbol)
       .map(toPaperOrderRecord);

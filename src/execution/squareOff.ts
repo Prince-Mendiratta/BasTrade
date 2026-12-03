@@ -34,6 +34,9 @@
 // profile (byte-identical for NSE). An open MCX MIS row is in no segment our square-off runs until
 // MCX M7 (its calendar and Angel's MCX cut-off): it is NEVER swept at an NSE time — it pages P1
 // squareoff_segment_unwired once per row per day instead.
+// MCX M6 — the PAPER lane sweeps MCX_FUT too (PAPER_SQUARE_OFF_SEGMENTS), at the MCX square-off time of
+// that date (M2's window; a day MCX does not trade has none: only an earlier day's row is swept). The
+// live lane stays NSE-only until M7. A paper MCX sweep with nothing open writes no eod_run row.
 
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
@@ -41,7 +44,7 @@ import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
 import type { SquareOffWindow } from "./eodTimes.ts";
 import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueSql, segmentOf, segmentSql, type Segment } from "../market/segment.ts";
-import { SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
+import { PAPER_SQUARE_OFF_SEGMENTS, SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import { isSegmentTradingDay } from "../util/segmentTimes.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
@@ -71,8 +74,9 @@ export interface SquareOffDeps {
   /** Rounds per position per day before giving up (re-arming the stop). Default 3. */
   maxAttempts?: number;
   /**
-   * MCX M7a — the segments this watchdog sweeps. Default SQUARE_OFF_SEGMENTS (production: NSE only
-   * until MCX M7 opens the gates). Tests inject MCX_FUT to pin its deadlines.
+   * MCX M7a — the segments this watchdog sweeps, in BOTH lanes. Default (MCX M6): live
+   * SQUARE_OFF_SEGMENTS (NSE only until MCX M7), paper PAPER_SQUARE_OFF_SEGMENTS (+ MCX_FUT). Tests
+   * inject MCX_FUT to pin its deadlines.
    */
   segments?: readonly Segment[];
 }
@@ -105,7 +109,10 @@ export class SquareOffWatchdog {
   private readonly marginMs: number;
   private readonly alertSink: (a: SupervisorAlert) => void;
   private readonly maxAttempts: number;
-  private readonly segments: readonly Segment[];
+  /** MCX M6 — the segments swept per lane (deps.segments for both when injected). */
+  private readonly segmentsByLane: Readonly<Record<PositionMode, readonly Segment[]>>;
+  /** MCX M6 — segments swept by default in the paper lane only: no "nothing open" eod_run row for them. */
+  private readonly paperOnly: ReadonlySet<Segment>;
 
   constructor(deps: SquareOffDeps) {
     this.db = deps.db;
@@ -117,7 +124,10 @@ export class SquareOffWatchdog {
     this.marginMs = Math.max(0, deps.deadlineMarginMs ?? DEFAULT_DEADLINE_MARGIN_MS);
     this.alertSink = deps.alert ?? defaultAlert(deps.db);
     this.maxAttempts = deps.maxAttempts ?? DEFAULT_SQUAREOFF_ATTEMPTS;
-    this.segments = deps.segments ?? SQUARE_OFF_SEGMENTS;
+    this.segmentsByLane = deps.segments
+      ? { live: deps.segments, paper: deps.segments }
+      : { live: SQUARE_OFF_SEGMENTS, paper: PAPER_SQUARE_OFF_SEGMENTS };
+    this.paperOnly = new Set(deps.segments ? [] : PAPER_SQUARE_OFF_SEGMENTS.filter((s) => !SQUARE_OFF_SEGMENTS.includes(s)));
   }
 
   /** One pass. Never throws for a row (P1 instead) — except a drill's SimulatedCrash. */
@@ -127,7 +137,7 @@ export class SquareOffWatchdog {
     const date = istDate(at);
     this.coverage(date);
     for (const lane of this.lanes) {
-      for (const seg of this.segments) {
+      for (const seg of this.segmentsByLane[lane]) {
         const profile = segmentProfile(seg);
         try {
           await this.runSegment(lane, profile, at, report);
@@ -153,10 +163,14 @@ export class SquareOffWatchdog {
     // MCX M7a — a segment's trading day comes from ITS calendar (MCX trades evenings on NSE holidays).
     const tradingDay = profile.calendar === "MCX" ? isSegmentTradingDay(profile.segment, date) : this.cal.isTradingDay(date);
     const segment = profile.eodLabel;
-    /** The segment's window today (`expiryToday`: that contract expires today). Wired segments always have one. */
-    const windowOf = (expiryToday: boolean): SquareOffWindow => {
+    /**
+     * The segment's window today (`expiryToday`: that contract expires today). NSE segments always have
+     * one. MCX M6 — MCX has none on a day it does not trade (an MCX holiday): null = "no window today"
+     * (only an earlier day's paper row is swept then), never a throw that would stop the other segments.
+     */
+    const windowOf = (expiryToday: boolean): SquareOffWindow | null => {
       const w = profile.squareOffWindow(date, { settings, expiryToday });
-      if (!w) throw new Error(`square-off: segment ${profile.segment} has no square-off window on ${date}`);
+      if (!w && profile.calendar !== "MCX") throw new Error(`square-off: segment ${profile.segment} has no square-off window on ${date}`);
       return w;
     };
     // NRML in a contract expiring today: never flattened here (F8), but paged at the time.
@@ -168,13 +182,17 @@ export class SquareOffWatchdog {
     for (const pos of all) {
       const w = windowOf(profile.futures && pos.instrument?.expiry === date);
       const late = lane === "paper" && !!pos.openedAt && istDate(new Date(pos.openedAt)) < date;
-      if (late || (tradingDay && hhmm >= w.at)) cands.push({ pos, segment, at: w.at, deadline: w.deadline, late });
+      // No window today (MCX closed): a late paper row is still swept at once (paper has no deadline).
+      if (late || (w && tradingDay && hhmm >= w.at)) cands.push({ pos, segment, at: w?.at ?? "00:00", deadline: w?.deadline ?? "23:59", late });
     }
     const run = eodRunRepo.get(this.db, date, lane, segment);
     if (cands.length === 0) {
       // Everything squared off (or nothing to do): close the day's record once it has started.
       if (run && run.state === "running") eodRunRepo.set(this.db, date, lane, segment, "done", at);
-      else if (!run && tradingDay && hhmm >= windowOf(false).at) eodRunRepo.set(this.db, date, lane, segment, "done", at, { detail: "nothing open" });
+      else if (!run && tradingDay && !this.paperOnly.has(profile.segment)) {
+        const w = windowOf(false);
+        if (w && hhmm >= w.at) eodRunRepo.set(this.db, date, lane, segment, "done", at, { detail: "nothing open" });
+      }
       return;
     }
     if (run && (run.state === "missed" || run.state === "failed") && !cands.some((c) => c.late)) return; // decided for today
@@ -350,7 +368,7 @@ export class SquareOffWatchdog {
       .all(lane);
     for (const r of rows) {
       const seg = segmentOf({ kind: r.inst_kind, exchange: r.inst_exchange });
-      if (this.segments.includes(seg)) continue;
+      if (this.segmentsByLane[lane].includes(seg)) continue;
       this.alertOnce(`squareoff_unwired:${r.id}:${date}`, "P1", "squareoff_segment_unwired", {
         positionId: r.id, symbol: r.symbol, status: r.status, lane, segment: seg, date,
         message: `no ${seg} square-off in this build: square this ${r.status} MIS position off by hand before the broker's cut-off`,

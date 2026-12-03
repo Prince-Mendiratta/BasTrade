@@ -15,10 +15,18 @@
 // Fallback (THE TRADER'S DECISION, flagged): with no Angel quote, a PAPER entry may size its margin at
 // a conservative DEFAULT_FUT_MARGIN_FALLBACK_PCT of the notional (NIFTY's real SPAN + exposure is
 // ≈ 11.4%). LIVE never uses it: no quote → no live futures entry.
+//
+// MCX M6 — MCX contracts too (02 §5: margin/v1/batch lists MCX; LIMIT works). ONE lot is asked for in
+// BROKER quantity (qtyPerLot: lots × the master's lotsize in its own unit — GOLDM 100, CRUDEOIL 100;
+// the docs' "units in a lot" note is NFO's, MCX's is pending the canary). A contract whose quantity
+// unit is unknown is never asked for. One lot's NOTIONAL (the fallback's base) is LTP × qtyPerLot ×
+// pointValue — `lotSize × LTP` alone was 10× over for GOLDM (0.1 per gram) and 1000× under for ZINC;
+// an unknown point value gives NO fallback (the engine then fails closed: margin_unavailable).
 
 import type { ContractSnapshot, Product } from "../engine/types.ts";
 import type { SmartApiRest } from "./smartApiRest.ts";
 import { productType } from "./angel.ts";
+import { pointValueOf, qtyPerLot } from "../market/segment.ts";
 
 const MARGIN_BATCH = "/rest/secure/angelbroking/margin/v1/batch";
 
@@ -44,13 +52,17 @@ export class AngelMarginSource implements MarginSource {
   constructor(private readonly rest: SmartApiRest) {}
 
   async marginForOneLot(contract: ContractSnapshot, product: Product): Promise<number> {
+    const key = `${contract.exchange}:${contract.token}`;
+    // MCX M6 — one lot in BROKER quantity (NFO: lotSize units, unchanged); an unknown unit asks nothing.
+    const qty = qtyPerLot(contract);
+    if (qty === null) throw new Error(`margin/v1/batch: the quantity unit of ${key} is unknown; one lot cannot be priced`);
     const data = await this.rest.post<{ totalMarginRequired?: unknown } | null>(MARGIN_BATCH, {
       positions: [
-        { exchange: contract.exchange, qty: contract.lotSize, price: 0, productType: productType(product), token: contract.token, tradeType: "BUY", orderType: "LIMIT" },
+        { exchange: contract.exchange, qty, price: 0, productType: productType(product), token: contract.token, tradeType: "BUY", orderType: "LIMIT" },
       ],
     });
     const total = Number(data?.totalMarginRequired);
-    if (!Number.isFinite(total) || total <= 0) throw new Error(`margin/v1/batch: no usable totalMarginRequired for NFO:${contract.token} (got ${String(data?.totalMarginRequired)})`);
+    if (!Number.isFinite(total) || total <= 0) throw new Error(`margin/v1/batch: no usable totalMarginRequired for ${key} (got ${String(data?.totalMarginRequired)})`);
     return total;
   }
 }
@@ -98,7 +110,12 @@ export class MarginCache {
     if (q) return q;
     const pct = this.deps.fallbackPct === undefined ? DEFAULT_FUT_MARGIN_FALLBACK_PCT : this.deps.fallbackPct;
     if (lane !== "paper" || pct === null || !Number.isFinite(ltp) || ltp <= 0) return undefined;
-    return { perLot: c.lotSize * ltp * (pct / 100), asOf: this.deps.now(), source: "fallback" };
+    // MCX M6 — one lot's notional = qtyPerLot × LTP × pointValue (NFO: lotSize × LTP × 1, the same
+    // float operations); an unknown unit or point value → no fallback (fail closed).
+    const qty = qtyPerLot(c);
+    const pv = pointValueOf(c);
+    if (qty === null || pv === null) return undefined;
+    return { perLot: qty * ltp * pv * (pct / 100), asOf: this.deps.now(), source: "fallback" };
   }
 
   /** Fetch every configured contract (MIS). Never throws; coalesced. A failure keeps the old quote. */

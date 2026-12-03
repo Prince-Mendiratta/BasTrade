@@ -6,8 +6,10 @@ import { createInterface } from "node:readline/promises";
 import type { Log } from "./deployer.ts";
 import { auditAlertSink, composeSinks, stderrAlertSink, type AlertSink } from "./alert.ts";
 import { readEnvFile } from "./services.ts";
+import { defaultRoot } from "./root.ts";
 
-export const DEFAULT_ROOT = "/home/prince/bastrade";
+/** The release root without --root: $BASTRADE_ROOT, else ~/bastrade (ONE definition: root.ts). */
+export { DEFAULT_ROOT } from "./root.ts";
 
 export class UsageError extends Error {}
 
@@ -62,8 +64,9 @@ export function rejectUnknown(a: ParsedArgs, known: readonly string[]): void {
   for (const k of a.flags.keys()) if (!known.includes(k)) throw new UsageError(`unknown flag --${k}`);
 }
 
+/** --root, else $BASTRADE_ROOT, else ~/bastrade (root.ts); resolved through symlinks when it exists. */
 export function rootFrom(a: ParsedArgs): string {
-  const r = str(a, "root") ?? process.env.BASTRADE_ROOT ?? DEFAULT_ROOT;
+  const r = str(a, "root") ?? defaultRoot();
   return existsSync(r) ? realpathSync(r) : r;
 }
 

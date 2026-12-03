@@ -1,6 +1,15 @@
 # Runbook: deploying BasTrade (release folders)
 
-Wave 2 R5 (audit 05: R15). The code is `scripts/ops/`; the templates are `deploy/systemd/`.
+Wave 2 R5 (audit 05: R15). The code is `scripts/ops/`. The systemd units are templates,
+`deploy/systemd/*.service.in`, rendered for one root and one user (§9); never hand-edit a unit.
+
+**`$R` below is the release root:** `$BASTRADE_ROOT`, else `~/bastrade` of the user production runs as,
+for example `/home/prince-dev/bastrade`. Every tool resolves it the same way: `--root`, else
+`$BASTRADE_ROOT`, else `~/bastrade` (`scripts/ops/lib/root.ts`). Every unit sets `BASTRADE_ROOT`.
+
+```bash
+R=${BASTRADE_ROOT:-$HOME/bastrade}       # as the production user
+```
 
 **Scope (Prince, 3 Dec 2026).** Release-folder deploys, the quiet-window guard, a DB snapshot before
 the switch, the health gate, automatic rollback, `rollback.ts`, the maintenance flag and the
@@ -13,11 +22,12 @@ disk-free alert. There are no backups (Azure backs up the VM disk) and no unit h
 ## 1. The layout
 
 ```
-/home/prince/bastrade/
+$R/                                  BASTRADE_ROOT (default ~/bastrade of the production user)
   releases/
     20261203T104507Z-86da032ab1c2/   one immutable release: the commit's tree, its own node_modules
                                      (core + web), web/dist, runtime/bun + runtime/node (copies of
-                                     the pinned binaries), RELEASE.json. Read-only (chmod a-w).
+                                     the pinned binaries), units/ (its systemd units rendered for
+                                     $R and the user, §9), RELEASE.json. Read-only (chmod a-w).
       .env      -> ../../shared/.env
       data      -> ../../shared/data
       web/.env  -> ../../../shared/web.env
@@ -36,7 +46,7 @@ disk-free alert. There are no backups (Azure backs up the VM disk) and no unit h
 **Why read-only releases.** This week something deleted every `node_modules` on the VM, and the
 dashboard crash-looped for 33 h after an unknown restart. A release folder needs nothing outside
 itself (not `~/.bun`, not `fnm`'s Node, not a worktree), and its files cannot be deleted by a stray
-`rm -rf` running as `prince`. The disk-check timer also raises **P1 `release_damaged`** within 10 min
+`rm -rf` running as the production user. The disk-check timer also raises **P1 `release_damaged`** within 10 min
 if `current` ever loses `node_modules`, its runtime, its build or a shared link.
 
 ## 2. The quiet windows (Prince's decision; configurable for MCX)
@@ -81,15 +91,15 @@ The deploy checks the window twice: before building and again just before the sw
 
 ## 3. A normal deploy
 
-The deploy **tool** runs from the current release (known good, always present). The **source** is
-the clean worktree `/home/prince/bastrade/src`, created by the first migration; its `origin` is the
-real remote. The commit must be pushed first:
+The deploy **tool** runs from the current release (known good, always present), as the production
+user. The **source** is the clean worktree `$R/src`, created by the first migration; its `origin` is
+the real remote. The commit must be pushed first:
 
 ```bash
-cd /home/prince/BasTrade && git tag -a v2.0.1 -m "…" && git push origin v2.0.1   # from wherever you develop
+git tag -a v2.0.1 -m "…" && git push origin v2.0.1   # from wherever you develop
 tmux new -s deploy                            # ALWAYS in tmux: an SSH drop must not kill a deploy midway
 sudo -v                                       # the deploy runs `sudo -n systemctl …`
-R=/home/prince/bastrade
+R=${BASTRADE_ROOT:-$HOME/bastrade}
 $R/current/runtime/bun $R/current/scripts/ops/deploy.ts --repo $R/src --ref v2.0.1
 ```
 
@@ -102,12 +112,15 @@ not matter, only that it has no tracked changes. Never edit files in `$R/src`.
 
 What happens (each line is a `deploy.log` event):
 
-1. `deploy_start`. Takes `/home/prince/bastrade/.deploy.lock` (one deploy or rollback at a time).
+1. `deploy_start`. Takes `$R/.deploy.lock` (one deploy or rollback at a time).
 2. Window check (the ops schedule: 08:40–15:40 on NSE trading days by default).
 3. **Source.** `--ref` must be a tag on origin (pointing at the same commit there), or a commit
    contained in an `origin/*` branch. Tracked changes in the checkout are refused; untracked files only
    warn. The release is the commit's tree (`git archive`), never a copy of the working directory.
 4. **Build** into `releases/.build-<name>/`:
+   - `units/`: the release's own systemd templates rendered for `$R` and the user (`--unit-user`,
+     else `$BASTRADE_USER`, else whoever runs the deploy); first, so a bad user or root fails at
+     once. RELEASE.json records both (`build.units`). Never installed by the deploy (§9);
    - `runtime/bun`, `runtime/node`: copies of this bun and `which node` (or `--bun` / `--node`);
    - `bun install --frozen-lockfile --backend copyfile`;
    - `npm ci` run by the pinned node;
@@ -193,7 +206,7 @@ Before you run it:
 ## 5. Rollback
 
 ```bash
-R=/home/prince/bastrade
+R=${BASTRADE_ROOT:-$HOME/bastrade}
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --list     # releases; CURRENT / FAILED / ROLLED_BACK
 tmux new -s rollback                                                  # in tmux, like a deploy
 sudo -v
@@ -229,22 +242,33 @@ $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-
 
 | What | Where |
 |---|---|
-| Deploy / rollback events | `/home/prince/bastrade/logs/deploy.log` (JSON lines) |
-| Every switch | `/home/prince/bastrade/logs/history.jsonl` |
-| What a release is | `/home/prince/bastrade/current/RELEASE.json` (sha, ref, runtimes, ABI, lockfile hashes, pre-flight) |
+| Deploy / rollback events | `$R/logs/deploy.log` (JSON lines) |
+| Every switch | `$R/logs/history.jsonl` |
+| What a release is | `$R/current/RELEASE.json` (sha, ref, runtimes, ABI, lockfile hashes, pre-flight, the user and root its units were rendered for) |
+| The units a release would install | `$R/current/units/` (§9) |
 | Service logs | `journalctl -u bastrade -u bastrade-web` |
 | Health | `curl -s http://127.0.0.1:8080/health` · `curl -sI http://127.0.0.1:3000/login` |
 | The quiet windows in effect | `bun scripts/ops/schedule.ts` |
-| Is the watchdog standing down? | `cat /home/prince/bastrade/shared/MAINTENANCE` (present = yes) |
+| Is the watchdog standing down? | `cat $R/shared/MAINTENANCE` (present = yes) |
 
 ## 7. The maintenance flag (agreed with R4)
 
-While `/home/prince/bastrade/shared/MAINTENANCE` exists, R4's watchdog (`scripts/health-watchdog.ts`)
-does nothing: it does not restart the core and does not page.
+While `$R/shared/MAINTENANCE` exists, R4's watchdog (`scripts/health-watchdog.ts`) does nothing: it
+does not restart the core and does not page.
 
-The path has **one source**. To move it, set `BASTRADE_MAINTENANCE_FILE` in `shared/.env`, the file
-R4's watchdog loads. The ops tools read it from there only, and ignore `ops.env` and the shell, so the
-flag can never split in two.
+The path has **one source**. The watchdog and the deploy tools resolve it with the same function
+(`scripts/ops/lib/root.ts`) from the same root: the watchdog's unit sets `BASTRADE_ROOT=$R`, and
+deploy / rollback use `--root` or `$BASTRADE_ROOT`. To move the flag, set `BASTRADE_MAINTENANCE_FILE`
+in `shared/.env`, the file R4's watchdog loads. The ops tools read it from there only, and ignore
+`ops.env` and the shell, so the flag can never split in two. **Never set `BASTRADE_ROOT` in
+`shared/.env`:** systemd lets it override the unit's value; deploy and rollback refuse to run when it
+names another root.
+
+Check which file the watchdog obeys (it exits at once; it probes and restarts nothing):
+
+```bash
+BASTRADE_ROOT=$R $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file
+```
 
 - `deploy.ts` and `rollback.ts` create the flag just before they stop or restart a service. Its
   `key=value` lines are `reason=`, `pid=`, `started=` (ISO), `host=`, `user=` and `token=`.
@@ -264,11 +288,11 @@ flag can never split in two.
   tools leave it exactly as it is: they never take it over and never delete it.
 - **A planned stop by hand** (it has no `pid=`, so only the 30-min page applies to it):
   ```bash
-  printf 'reason=planned stop: %s\nstarted=%s\nuser=%s\n' "<why>" "$(date -u +%FT%TZ)" "$USER" > /home/prince/bastrade/shared/MAINTENANCE
+  printf 'reason=planned stop: %s\nstarted=%s\nuser=%s\n' "<why>" "$(date -u +%FT%TZ)" "$USER" > $R/shared/MAINTENANCE
   ```
   Then stop, work, start, and check `/health`. Then:
   ```bash
-  rm /home/prince/bastrade/shared/MAINTENANCE
+  rm $R/shared/MAINTENANCE
   ```
   Never leave it behind: while it exists, a crashed core is not restarted.
 - R4's watchdog also never restarts a unit that is `inactive` (stopped on purpose); a `failed` one is
@@ -294,3 +318,69 @@ crash loops instead: `process_crash`, the deduped `core_started` and the watchdo
 - **Restart window.** Today's Caddy config has no retry on `/webhook`. An alert that arrives during the
   ~1–3 s core restart gets a 502 and may be lost. So deploy only outside the quiet windows, never in
   alert-heavy times.
+
+## 9. The systemd units: rendered, never hand-edited
+
+The units are **templates** in `deploy/systemd/`, with two placeholders: `@USER@` (`User=`) and
+`@ROOT@` (the release root). They are the only source: no rendered unit is committed, and an
+installed unit is never edited by hand (re-render instead). Every unit sets
+`Environment=BASTRADE_ROOT=<root>`, so the core, the dashboard, the watchdog, the alert handler and
+the disk check all agree on the root, and so on the maintenance flag (§7).
+
+| Template | What it runs |
+|---|---|
+| `bastrade.service.in` | the core |
+| `bastrade-web.service.in` | the dashboard |
+| `bastrade-watchdog.service.in` + `bastrade-watchdog.timer` | R4's watchdog (every 15 s) |
+| `bastrade-alert@.service.in` | R4's `OnFailure` handler (one Telegram P1) |
+| `bastrade-disk-check.service.in` + `bastrade-disk-check.timer` | the disk-free / release check (it also gets `--root <root>`; a root with no `shared/` fails the unit) |
+| `bastrade.service.d/r4-alerting.conf`, `bastrade-web.service.d/r4-alerting.conf` | the `OnFailure=` drop-ins (copied as they are) |
+
+**Every release carries its own rendered units** in `releases/<name>/units/`, rendered at build time
+from that release's own templates for `$R` and the user: `deploy.ts --unit-user <login>`, else
+`$BASTRADE_USER`, else the user running the deploy. `RELEASE.json` records both under `build.units`.
+A deploy never installs them: it restarts the units already installed, which run `current`, so the
+installed units only change when the templates, the user or the root change. (A release built from a
+commit older than the templates has no `units/`; the build log says `units_not_rendered`.)
+
+**Render by hand** (for another user or root, or before any release exists):
+
+```bash
+bun scripts/ops/render-units.ts --user <login> --root <absolute root> --out "$(mktemp -d)"
+```
+
+It refuses (exit 2):
+
+- a user that is not a safe login name, or `root`;
+- a root that is not a clean absolute path (spaces, quotes, `%`, `$`, `\`, `@`, `..`, a trailing `/`);
+- a root that is not under that user's home (`getent passwd <user>`), or a user unknown to this host,
+  unless `--allow-foreign-root` is given. `deploy.ts --unit-user` applies the same check, with the same
+  flag;
+- a non-empty `--out`. It
+refuses (exit 1) a template with an unreplaced `@PLACEHOLDER@`, a `/home/prince/` left over when the
+root is elsewhere, a service whose `User=` is not the given user or that lacks `BASTRADE_ROOT`.
+
+**Install or update** (an operator step, with Prince; nothing in `scripts/ops/` runs it). Use the
+units of the release that is (or is about to be) `current`, rendered for the right user:
+
+```bash
+UNITS=$R/current/units                # or a render-units.ts --out directory
+cd $UNITS
+grep -h '^User=' *.service | sort -u                       # exactly one line: User=<the production user>
+systemd-analyze verify --man=no *.service *.timer && echo VERIFIED
+#   silent + VERIFIED = fine. It checks that runtime/bun and runtime/node exist under the root, so
+#   run it once the release is in place. Any line it prints is a problem: stop.
+for f in *.service *.timer; do diff -u /etc/systemd/system/$f $f; done     # what changes (expect paths, User=, comments)
+sudo install -m 0644 -t /etc/systemd/system bastrade.service bastrade-web.service \
+  bastrade-watchdog.service bastrade-watchdog.timer bastrade-alert@.service \
+  bastrade-disk-check.service bastrade-disk-check.timer
+sudo install -D -m 0644 bastrade.service.d/r4-alerting.conf     /etc/systemd/system/bastrade.service.d/r4-alerting.conf
+sudo install -D -m 0644 bastrade-web.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
+sudo systemctl daemon-reload
+systemctl show -p User -p WorkingDirectory -p Environment bastrade bastrade-web   # the new user, $R/current…, BASTRADE_ROOT=$R
+```
+
+Install only the units you run (the first migration adds them step by step). A changed unit takes
+effect when that service next starts: for the core and the dashboard, restart them like a planned
+stop (§7: the flag, outside the quiet windows). The sudoers rule (first-migration step 10) names the
+production user; update it when the user changes.

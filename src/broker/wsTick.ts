@@ -62,19 +62,36 @@ const ltpParser = new Parser()
   .int32("last_traded_price");
 
 /**
+ * MCX M6 — the LTP divisor per exchangeType: SmartAPI sends prices "in paise … for everything else [than
+ * currencies] … divided by 100" (02 §3): nse_cm 1, nse_fo 2, bse_cm 3, bse_fo 4, mcx_fo 5 (GOLD at
+ * ₹1.3 lakh = 13 million paise fits the int32 LTP). Currencies (cde_fo 13) use 10^7 and are not traded:
+ * an exchangeType not listed here has NO divisor — its frames give no price, never a wrong one (the feed
+ * plan never subscribes such an exchange; it reports it instead).
+ */
+const LTP_DIVISOR: Readonly<Record<number, number>> = Object.freeze({ 1: 100, 2: 100, 3: 100, 4: 100, 5: 100 });
+
+/** The LTP divisor of an exchangeType (paise → rupees), or undefined for one we do not trade. */
+export function ltpDivisor(exchangeType: number): number | undefined {
+  return LTP_DIVISOR[exchangeType];
+}
+
+/**
  * Parse a binary frame into an LtpTick, or null if it is not a parseable LTP frame
- * (wrong mode, too short). The price is converted paise → rupees here.
+ * (wrong mode, too short, or MCX M6 — an exchangeType with no known divisor). The price is
+ * converted to rupees here (÷ the exchange's divisor: 100 for every exchange we trade).
  */
 export function parseLtpTick(buf: Buffer): LtpTick | null {
   if (buf.length < LTP_FRAME_BYTES) return null;
   // Cheap mode peek before the full parse.
   if (buf.readInt8(0) !== MODE_LTP) return null;
+  const divisor = ltpDivisor(buf.readInt8(1));
+  if (divisor === undefined) return null;
 
   const raw = ltpParser.parse(buf) as unknown as RawLtp;
   return {
     token: raw.token,
     exchangeType: raw.exchange_type,
-    ltp: raw.last_traded_price / 100,
+    ltp: raw.last_traded_price / divisor,
     exchangeTimestamp: raw.exchange_timestamp,
     sequenceNumber: raw.sequence_number,
   };

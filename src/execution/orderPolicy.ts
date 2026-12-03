@@ -24,7 +24,9 @@
 //   target   │ LIMIT at the level (unchanged)              │ LIMIT at the level
 //   flatten  │ LIMIT, LIVE LTP ∓ eqExitBufferPct           │ MARKET
 //
-// FUTURES (F3): always LIMIT / SL-L (futuresOrderPolicy). kindAwarePolicy routes on the instrument.
+// FUTURES (F3): always LIMIT / SL-L (futuresOrderPolicy). MCX M6: MCX commodity futures too
+// (mcxOrderPolicy — the same shapes with MCX's own settings and bounds). kindAwarePolicy routes on the
+// instrument's SEGMENT.
 //
 // The legacy policy reproduces v1 exactly for LONG positions and mirrors it for SHORTS:
 //
@@ -47,6 +49,7 @@ import type { OrderSpec, TickRounding } from "../broker/types.ts";
 import type { ContractKind, InstrumentExchange, PositionSide, Product } from "../engine/types.ts";
 import { entryOrderSide, exitOrderSide } from "../engine/side.ts";
 import { segmentOf, type Segment } from "../market/segment.ts";
+import { roundToTickDirected } from "../broker/tick.ts";
 
 interface OrderRequestBase {
   symbol: string;
@@ -358,17 +361,30 @@ function exitLimitSpec(req: OrderRequestBase, purpose: "flatten" | "roll_exit", 
  * An SL-L stop at `level`: the limit `gapPct` beyond the trigger, rounded AWAY from the trigger (the
  * widest fillable limit inside the gap); the trigger rounds per `triggerRounding`.
  */
-function stopLimitSpec(req: ProtectiveOrderRequest, gapPct: number, triggerRounding: TickRounding): OrderSpec {
+function stopLimitSpec(req: ProtectiveOrderRequest, gapPct: number, triggerRounding: TickRounding, capPct?: number): OrderSpec {
   const gap = gapPct / 100;
   const short = req.positionSide === "SHORT";
+  const limitRounding: TickRounding = short ? "up" : "down";
+  let limitPrice = short ? req.level * (1 + gap) : req.level * (1 - gap);
+  // MCX M6 review — with an exchange gap cap and a known tick: the adapter rounds the trigger toward the
+  // fill and the limit AWAY from it, which can widen the gap by up to two ticks past the setting (CRUDEOIL
+  // 1.99% → 2.0017%, refused). Then the limit is pulled in to the widest ON-TICK price within the cap of
+  // the rounded trigger (an on-tick limit rounds to itself). Only a policy that passes `capPct` (MCX).
+  const tick = req.tickSize;
+  if (capPct !== undefined && tick !== undefined && tick > 0) {
+    const t = roundToTickDirected(req.level, tick, triggerRounding);
+    const l = roundToTickDirected(limitPrice, tick, limitRounding);
+    const maxTicks = Math.floor((t * capPct) / 100 / tick + 1e-9);
+    if (Math.abs(l - t) / tick > maxTicks + 1e-9) limitPrice = short ? t + maxTicks * tick : t - maxTicks * tick;
+  }
   return withMode(
     {
       ...specBase(req, "stop", exitOrderSide(req.positionSide)),
       kind: "STOPLOSS_LIMIT",
       triggerPrice: req.level,
       triggerRounding,
-      limitPrice: short ? req.level * (1 + gap) : req.level * (1 - gap),
-      limitRounding: short ? "up" : "down",
+      limitPrice,
+      limitRounding,
     },
     req,
   );
@@ -404,16 +420,31 @@ export function futuresOrderPolicy(
   const read = typeof settings === "function" ? settings : () => settings;
   const { forEntry, forExit } = settingsReader(read, validateFuturesOrderSettings, DEFAULT_FUTURES_ORDER_SETTINGS, "futures");
 
+  return limitSllFuturesPolicy("fut-limit-sll-limit", "futures", forEntry, forExit);
+}
+
+/**
+ * The LIMIT / SL-L / LIMIT / LIMIT futures shapes (the table above), over a settings reader. NFO
+ * (futuresOrderPolicy) and MCX (mcxOrderPolicy) differ only in their settings and bounds.
+ */
+function limitSllFuturesPolicy(
+  name: string,
+  what: string,
+  forEntry: () => FuturesOrderSettings,
+  forExit: () => FuturesOrderSettings,
+  /** MCX M6 review — the exchange's SL-L gap cap to clamp the tick-rounded stop to (MCX only; NFO: none, unchanged). */
+  stopGapCapPct?: number,
+): OrderTypePolicy {
   return {
-    name: "fut-limit-sll-limit",
+    name,
 
     entry(req) {
       const s = forEntry();
-      return entryLimitSpec(req, "entry", liveQuote(req.quote, "futures entry"), s.entryLimitBufferPct);
+      return entryLimitSpec(req, "entry", liveQuote(req.quote, `${what} entry`), s.entryLimitBufferPct);
     },
 
     // Toward the fill: a LONG's stop trigger (below) rounds up, a SHORT's (above) rounds down.
-    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "up"),
+    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "up", stopGapCapPct),
 
     target(req) {
       return withMode(
@@ -428,17 +459,79 @@ export function futuresOrderPolicy(
     },
 
     // Review MEDIUM-4 — the quote of the position's own contract, never refPrice.
-    flatten: (req) => flattenLimitSpec(req, "futures flatten", forExit().exitLimitBufferPct),
+    flatten: (req) => flattenLimitSpec(req, `${what} flatten`, forExit().exitLimitBufferPct),
 
     rollExit(req) {
-      return exitLimitSpec(req, "roll_exit", liveQuote(req.quote, "futures roll exit"), forExit().exitLimitBufferPct);
+      return exitLimitSpec(req, "roll_exit", liveQuote(req.quote, `${what} roll exit`), forExit().exitLimitBufferPct);
     },
 
     rollEntry(req) {
       const s = forEntry();
-      return entryLimitSpec(req, "roll_entry", liveQuote(req.quote, "futures roll entry"), s.entryLimitBufferPct);
+      return entryLimitSpec(req, "roll_entry", liveQuote(req.quote, `${what} roll entry`), s.entryLimitBufferPct);
     },
   };
+}
+
+// ── MCX M6 — MCX commodity futures order types ─────────────────────────────────────────
+//
+// The futures table above, unchanged (09-mcx.md §6, §12 item 6: "The NFO design carries over
+// unchanged"): MCX refuses algo MARKET and IOC orders (CTCL master §11.4.6), SL-M is a market order at
+// its trigger, so nothing here is MARKET. DAY validity, INTRADAY product (the adapters refuse the rest).
+// Its OWN settings and bounds (never NFO's: a trader's NFO buffer must not move an MCX order):
+//   • a marketable-LIMIT buffer ≤ 0.5% — inside Angel's MPP for commodity futures on both readings
+//     (gold 0.5%, crude 1% in the risk policy; "~1%" in the MPP article: 02 §2.1) and well inside MCX's
+//     3–4% DPL. No MCX limit-price-protection band was found (09 §6, UNVERIFIED);
+//   • an SL-L gap < MCX_SL_LIMIT_GAP_MAX_PCT (2%: MCX's own cap is UNVERIFIED, canary C5 / 09 U14).
+// THE SETTINGS ARE THE TRADER'S DECISION (defaults: 09 §12's proposal). Pending the MCX canary (M0).
+
+/** The MCX order-type settings (all in % of a price) — the futures shape, MCX's own values. */
+export type McxOrderSettings = FuturesOrderSettings;
+
+/** Proposed defaults (09 §12 item 6: buffer 0.1–0.2%, SL-L gap ≈ 0.5%). THE TRADER DECIDES. */
+export const DEFAULT_MCX_ORDER_SETTINGS: Readonly<McxOrderSettings> = Object.freeze({
+  entryLimitBufferPct: 0.2,
+  exitLimitBufferPct: 0.2,
+  stopLimitGapPct: 0.5,
+});
+
+/** An MCX marketable-LIMIT buffer above this is refused: Angel's tighter commodity MPP reading (gold 0.5%). */
+export const MCX_LIMIT_BUFFER_MAX_PCT = 0.5;
+/**
+ * The MCX SL-L gap setting stays below the cap the adapters check (src/broker/orderSpec.ts
+ * MCX_SL_LIMIT_GAP_MAX_PCT, 2%, UNVERIFIED; equal by test — not imported: orderSpec → repositories →
+ * this module would be a runtime import cycle).
+ */
+export const MCX_STOP_LIMIT_GAP_MAX_PCT = 2;
+
+/** An error message for out-of-range MCX order settings, or null when they are fine. */
+export function validateMcxOrderSettings(s: McxOrderSettings): string | null {
+  const ok = (v: number, max: number, inclusive: boolean) => Number.isFinite(v) && v > 0 && (inclusive ? v <= max : v < max);
+  if (!ok(s.entryLimitBufferPct, MCX_LIMIT_BUFFER_MAX_PCT, true)) {
+    return `MCX entryLimitBufferPct must be > 0 and ≤ ${MCX_LIMIT_BUFFER_MAX_PCT}% (got ${s.entryLimitBufferPct})`;
+  }
+  if (!ok(s.exitLimitBufferPct, MCX_LIMIT_BUFFER_MAX_PCT, true)) {
+    return `MCX exitLimitBufferPct must be > 0 and ≤ ${MCX_LIMIT_BUFFER_MAX_PCT}% (got ${s.exitLimitBufferPct})`;
+  }
+  if (!ok(s.stopLimitGapPct, MCX_STOP_LIMIT_GAP_MAX_PCT, false)) {
+    return `MCX stopLimitGapPct must be > 0 and < ${MCX_STOP_LIMIT_GAP_MAX_PCT}% (got ${s.stopLimitGapPct})`;
+  }
+  return null;
+}
+
+/**
+ * The MCX order-type policy (LIMIT / SL-L / LIMIT / LIMIT). `settings` may be a getter (re-read on every
+ * order); invalid settings refuse an ENTRY but never a stop / target / flatten (defaults instead). A
+ * static invalid object throws at construction. (Rollover legs exist on the shape, but kindAwarePolicy
+ * refuses MCX rolls: carry-forward MCX is out of scope.)
+ */
+export function mcxOrderPolicy(settings: McxOrderSettings | (() => McxOrderSettings) = DEFAULT_MCX_ORDER_SETTINGS): OrderTypePolicy {
+  if (typeof settings !== "function") {
+    const bad = validateMcxOrderSettings(settings);
+    if (bad) throw new Error(`mcxOrderPolicy: ${bad}`);
+  }
+  const read = typeof settings === "function" ? settings : () => settings;
+  const { forEntry, forExit } = settingsReader(read, validateMcxOrderSettings, DEFAULT_MCX_ORDER_SETTINGS, "MCX");
+  return limitSllFuturesPolicy("mcx-limit-sll-limit", "MCX", forEntry, forExit, MCX_STOP_LIMIT_GAP_MAX_PCT);
 }
 
 // ── EQUITY — marketable LIMIT entry + SL-L stop (Prince's decision, Dec 2026) ──────────────────
@@ -568,29 +661,33 @@ export function switchableEquityPolicy(
 /**
  * Wave 2 F3 — route each request by its instrument; MCX M1 — by its SEGMENT (src/market/segment.ts):
  * NSE_FUT (kind FUT, or an NFO contract) → `fut`, NSE_EQ (absent = EQ) → `eq`, each called with the
- * request unchanged so equity and NFO specs stay byte-identical. MCX_FUT is REFUSED (throws): MCX's
- * order rules (price protection, SL-L gap, accepted types) are unconfirmed, and its policy is MCX M6's.
- * Roll legs are futures only.
+ * request unchanged so equity and NFO specs stay byte-identical. MCX M6 — MCX_FUT → `mcx`; with no
+ * `mcx` policy given it is REFUSED (throws), never routed to the NFO or equity policy. Roll legs are
+ * NFO futures only (an MCX roll is carry-forward: out of scope).
  */
-export function kindAwarePolicy(eq: OrderTypePolicy, fut: OrderTypePolicy): OrderTypePolicy {
-  const segOf = (r: OrderRequestBase): Segment => {
-    const seg = segmentOf({ kind: r.kind ?? null, exchange: r.exchange ?? null });
-    if (seg === "MCX_FUT") throw new Error(`order policy: no MCX order policy yet (MCX M6) — refused ${r.symbol}`);
-    return seg;
+export function kindAwarePolicy(eq: OrderTypePolicy, fut: OrderTypePolicy, mcx?: OrderTypePolicy): OrderTypePolicy {
+  const pick = (r: OrderRequestBase): OrderTypePolicy => {
+    const seg: Segment = segmentOf({ kind: r.kind ?? null, exchange: r.exchange ?? null });
+    if (seg === "MCX_FUT") {
+      if (!mcx) throw new Error(`order policy: no MCX order policy in ${eq.name}|${fut.name} — refused ${r.symbol}`);
+      return mcx;
+    }
+    return seg === "NSE_FUT" ? fut : eq;
   };
-  const isFut = (r: OrderRequestBase) => segOf(r) === "NSE_FUT";
   const roll = (leg: "rollExit" | "rollEntry") => (req: RollOrderRequest): OrderSpec => {
-    if (!isFut(req)) throw new Error(`${leg}: a rollover leg is for futures only (got ${req.kind ?? "EQ"} ${req.symbol})`);
+    const seg: Segment = segmentOf({ kind: req.kind ?? null, exchange: req.exchange ?? null });
+    if (seg === "MCX_FUT") throw new Error(`${leg}: no MCX rollover (carry-forward MCX is out of scope) — refused ${req.symbol}`);
+    if (seg !== "NSE_FUT") throw new Error(`${leg}: a rollover leg is for futures only (got ${req.kind ?? "EQ"} ${req.symbol})`);
     const f = fut[leg];
     if (!f) throw new Error(`${leg}: the futures policy ${fut.name} has no rollover legs`);
     return f(req);
   };
   return {
-    name: `${eq.name}|${fut.name}`,
-    entry: (req) => (isFut(req) ? fut.entry(req) : eq.entry(req)),
-    stop: (req) => (isFut(req) ? fut.stop(req) : eq.stop(req)),
-    target: (req) => (isFut(req) ? fut.target(req) : eq.target(req)),
-    flatten: (req) => (isFut(req) ? fut.flatten(req) : eq.flatten(req)),
+    name: mcx ? `${eq.name}|${fut.name}|${mcx.name}` : `${eq.name}|${fut.name}`,
+    entry: (req) => pick(req).entry(req),
+    stop: (req) => pick(req).stop(req),
+    target: (req) => pick(req).target(req),
+    flatten: (req) => pick(req).flatten(req),
     rollExit: roll("rollExit"),
     rollEntry: roll("rollEntry"),
     ...(eq.equityVariant ? { equityVariant: () => eq.equityVariant!() } : {}),
@@ -605,18 +702,25 @@ export interface OrderPolicySources {
   equitySettings?: () => EquityOrderSettings;
   /** The futures buffers and gap (F4; NULL keys → DEFAULT_FUTURES_ORDER_SETTINGS). */
   futuresSettings?: () => FuturesOrderSettings;
+  /** MCX M6 — the MCX buffers and gap (NULL keys → DEFAULT_MCX_ORDER_SETTINGS). Never the NFO ones. */
+  mcxSettings?: () => McxOrderSettings;
 }
 
 /**
- * The production policy: equity through the ONE switch (limit_sll | market_slm), futures through the
- * futures policy. The webhook wires it to the stored settings; absent sources → the code defaults.
+ * The production policy: equity through the ONE switch (limit_sll | market_slm), NFO futures through the
+ * futures policy, MCX (M6) through the MCX policy. The webhook wires it to the stored settings; absent
+ * sources → the code defaults.
  */
 export function buildOrderPolicy(src: OrderPolicySources = {}): OrderTypePolicy {
   const eq = switchableEquityPolicy(
     { limit_sll: equityLimitSllPolicy(src.equitySettings ?? DEFAULT_EQUITY_ORDER_SETTINGS), market_slm: MARKET_SLM_LIMIT_POLICY },
     src.equityPolicy ?? (() => DEFAULT_EQUITY_ORDER_POLICY),
   );
-  return kindAwarePolicy(eq, futuresOrderPolicy(src.futuresSettings ?? DEFAULT_FUTURES_ORDER_SETTINGS));
+  return kindAwarePolicy(
+    eq,
+    futuresOrderPolicy(src.futuresSettings ?? DEFAULT_FUTURES_ORDER_SETTINGS),
+    mcxOrderPolicy(src.mcxSettings ?? DEFAULT_MCX_ORDER_SETTINGS),
+  );
 }
 
 /**
