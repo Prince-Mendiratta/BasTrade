@@ -25,11 +25,26 @@
 // ordertag (boot supervisor pass). See resolveProcessing().
 //
 // The engine stays pure: this module assembles decide()'s inputs (as the webhook used to).
+//
+// TRADING RULES v3 (docs/specs/trading-decisions-v3-signals.md) — two more decisions:
+//   EXIT     → close the position: OrderManager.closeOnSignal (the square-off's cancel-proven →
+//              flatten round) runs as a tracked task OFF the serial step; the row is then done
+//              (decision EXIT). An EXIT is honoured even past MAX_ALERT_AGE_S (closing reduces risk).
+//   REVERSE  → TWO PHASES. Phase 1 closes the position exactly like an EXIT; the row stays 'received',
+//              held 'reverse_closing'. Phase 2 starts only once the close is CONFIRMED — the row is
+//              booked closed (OrderManager.onExitSettled wakes the row at once) — by deciding the SAME
+//              alert again: now flat, the full entry gauntlet runs (lockout after a stop that won the
+//              race, staleness, caps, …) and a PLACE goes through the normal reserve + send. A close
+//              that fails or stays unresolved: no new side, the stop kept / re-armed, P1
+//              reverse_close_failed, the row SKIPs reverse_close_failed. Never doubled: the new entry is
+//              reserved only from a decision that saw the symbol FLAT.
+// A crash mid-close leaves the row 'received': re-decided on boot, the close round first settles the
+// earlier close by its tag (never a second exit).
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
-import type { DayState, EngineSettings, InstrumentContext, MarketContext, OrderIntent, Signal, SymbolConfig } from "../engine/types.ts";
+import type { CloseTarget, DayState, EngineSettings, InstrumentContext, MarketContext, OrderIntent, PositionSide, Signal, SymbolConfig } from "../engine/types.ts";
 import { snapshotOf, type InstrumentResolver } from "../broker/instruments.ts";
 import { feedLabel, SPOT_INDEX_TOKENS } from "../broker/feedPlan.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
@@ -38,6 +53,7 @@ import {
   OrderOutcomeUnknownError,
   SimulatedCrash,
   type EntryReservation,
+  type SquareOffOutcome,
 } from "./orderManager.ts";
 import {
   angelSessionRepo,
@@ -141,7 +157,10 @@ const FUT_RISK_KEYS = [
 ] as const;
 
 /** What processing one row ended in (for the pass loop). */
-type RowOutcome = "finished" | "held" | "reserved";
+type RowOutcome = "finished" | "held" | "reserved" | "closing";
+
+/** v3 — a close decision (EXIT, or the close half of a REVERSE). */
+type CloseDecision = { type: "EXIT"; close: CloseTarget } | { type: "REVERSE"; close: CloseTarget; to: PositionSide };
 
 /** The P1 audit rows (once per IST day per kind), as the webhook wrote them before R2. */
 function p1Once(db: Database, now: Date, kind: string, payload: Record<string, unknown>): void {
@@ -204,6 +223,12 @@ export class AlertWorker {
   private passNotReady: string | null = null;
   /** Review N2 — consecutive rows stale on firedAt alone (receipt fresh). */
   private firedOnlyStale = 0;
+  /** v3 — inbox ids whose signal close is running in THIS process (skipped by the pass, symbol blocked). */
+  private readonly closingIds = new Set<number>();
+  /** v3 — reversal rows that already sent their close: inbox id → the position it closes. */
+  private readonly reverseTried = new Map<number, number>();
+  /** v3 — position id → the reversal row waiting for its close to settle. */
+  private readonly reverseWaits = new Map<number, number>();
 
   constructor(private readonly deps: AlertWorkerDeps) {
     this.db = deps.db;
@@ -234,6 +259,16 @@ export class AlertWorker {
       this.scheduled = false;
       this.kick();
     });
+  }
+
+  /**
+   * v3 — an exit of `positionId` settled (closed, or its close ended): a reversal waiting on it is
+   * re-decided at once (OrderManager.onExitSettled). Cheap and never throws.
+   */
+  exitSettled(positionId: number): void {
+    const rowId = this.reverseWaits.get(positionId);
+    if (rowId !== undefined) this.heldUntil.delete(rowId);
+    this.notify();
   }
 
   /** Resolves once nothing is scheduled, running or in flight (held rows waiting do not count). */
@@ -412,7 +447,7 @@ export class AlertWorker {
     for (const row of rows) {
       if (this.stopping) return;
       const until = this.heldUntil.get(row.id);
-      if (blocked.has(row.symbol) || (until !== undefined && performance.now() < until)) {
+      if (blocked.has(row.symbol) || this.closingIds.has(row.id) || (until !== undefined && performance.now() < until)) {
         blocked.add(row.symbol);
         held += 1;
         continue;
@@ -439,11 +474,22 @@ export class AlertWorker {
         this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
         blocked.add(row.symbol);
         held += 1;
+      } else if (outcome === "closing") {
+        // v3 — its close runs as a tracked task; later rows of the symbol wait for it.
+        blocked.add(row.symbol);
       } else {
         this.heldUntil.delete(row.id);
+        this.forgetReverse(row.id);
       }
     }
     if (held > 0 || unresolved > 0) this.scheduleRetry();
+  }
+
+  /** v3 — drop a finished row's reversal bookkeeping. */
+  private forgetReverse(rowId: number): void {
+    const pos = this.reverseTried.get(rowId);
+    this.reverseTried.delete(rowId);
+    if (pos !== undefined && this.reverseWaits.get(pos) === rowId) this.reverseWaits.delete(pos);
   }
 
   private scheduleRetry(): void {
@@ -541,7 +587,10 @@ export class AlertWorker {
       log.warn("inbox_stale", { id: row.id, symbol: row.symbol, firedOnly: !receiptStale });
       return true;
     };
-    if (staleNow(nowDate)) return "finished";
+    // v3 — a late EXIT is still honoured (closing reduces risk): no staleness bound on an EXIT row
+    // itself. (Its HOLD on a pending entry is bounded below; a reversal's new side stays bounded.)
+    const isExit = row.action === "EXIT";
+    if (!isExit && staleNow(nowDate)) return "finished";
 
     const skip = (reason: string, mode: PositionMode | null = null): RowOutcome => {
       db.transaction(() => {
@@ -634,6 +683,7 @@ export class AlertWorker {
         action: row.action as Signal["action"],
         strategyId: row.strategyId,
         firedAt: row.firedAt,
+        exchange: row.exchange,
       };
       // Active positions (open AND pending, incl. entries reserved by earlier rows of this worker).
       const openPositions = positionsRepo.getActive(db);
@@ -671,7 +721,8 @@ export class AlertWorker {
     type Step =
       | { kind: "outcome"; outcome: RowOutcome }
       | { kind: "needReady"; label: string | null }
-      | { kind: "reserved"; reservation: EntryReservation };
+      | { kind: "reserved"; reservation: EntryReservation }
+      | { kind: "close"; decision: CloseDecision; mode: PositionMode };
     /**
      * Decide and (on PLACE) reserve as ONE IMMEDIATE transaction (review N1): the write lock is taken
      * BEFORE the inputs are read, so no other connection / process can commit an entry between the
@@ -681,7 +732,30 @@ export class AlertWorker {
     const decideAndReserve = (checkReady: boolean): Step =>
       db.transaction((): Step => {
         const ev = evaluate();
+        // v3 — a close (EXIT / a reversal's close half): nothing is reserved here; the close runs
+        // after this commit, off the serial step.
+        if (ev.decision.type === "EXIT" || ev.decision.type === "REVERSE") return { kind: "close", decision: ev.decision, mode: ev.mode };
         if (ev.decision.type === "SKIP") {
+          // v3 — a delayed chart: refused, and the trader is paged (once a day).
+          if (ev.decision.reason === "delayed_data_alert") {
+            try {
+              p1Once(db, nowDate, "delayed_data_alert", { symbol: row.symbol, exchange: row.exchange, inboxId: row.id });
+            } catch {
+              /* an alert write must not change the outcome */
+            }
+          }
+          // v3 — an EXIT / reversal while the entry has not filled: wait for it (bounded).
+          if (ev.decision.reason === "position_pending") {
+            const ageMs = nowDate.getTime() - Date.parse(row.receivedAt);
+            if (Number.isFinite(ageMs) && ageMs <= this.maxAgeMs) return { kind: "outcome", outcome: hold("position_pending") };
+            if (isExit) {
+              try {
+                p1Once(db, nowDate, "exit_position_pending", { symbol: row.symbol, inboxId: row.id });
+              } catch {
+                /* an alert write must not change the outcome */
+              }
+            }
+          }
           // Right after a restart the LTP feed may still be connecting: an alert that fails ONLY on
           // the cold price waits (bounded by the warm-up window and the staleness rule).
           if (
@@ -749,6 +823,7 @@ export class AlertWorker {
       }).immediate();
 
     let step = decideAndReserve(true);
+    if (step.kind === "close") return this.startClose(row, step.decision, step.mode, trace, sinceReceiptMs);
     if (step.kind === "needReady") {
       // R1 — live readiness (today's session + the tag sequence past every tag the broker saw today).
       // Not ready → HELD (retried) rather than refused: R2's answer to R1's boot 503. NOTE: this await
@@ -785,6 +860,7 @@ export class AlertWorker {
     }
     if (step.kind === "outcome") return step.outcome;
     if (step.kind === "needReady") return "held"; // unreachable (checkReady=false)
+    if (step.kind === "close") return this.startClose(row, step.decision, step.mode, trace, sinceReceiptMs);
     const reservation = step.reservation;
     this.deps.fault?.("inbox.after_reserve");
 
@@ -795,6 +871,157 @@ export class AlertWorker {
     });
     this.sends.add(send);
     return "reserved";
+  }
+
+  // ── Trading rules v3 — the signal close (EXIT / a reversal's close half) ────────────────────
+
+  /**
+   * Start the close of a decided EXIT / REVERSE (synchronous part, on the serial step). A reversal
+   * that already sent its close and is decided REVERSE again either waits (the close is still in
+   * flight) or has FAILED (its close ended without closing the row): never a second close for it.
+   */
+  private startClose(row: InboxRecord, d: CloseDecision, mode: PositionMode, trace: Trace, sinceReceiptMs: () => number | null): RowOutcome {
+    const { db } = this.deps;
+    const om = this.deps.orderManager;
+    const posId = d.close.positionId;
+    if (d.type === "REVERSE" && this.reverseTried.get(row.id) === posId) {
+      if (om.closeInFlight(posId)) return this.holdReverse(row, posId, trace);
+      // The close ended without closing (rejected / cancelled after the ack): phase 2 never runs.
+      this.closingIds.add(row.id);
+      const task = this.closeFailed(row, d, mode, "the close ended without closing the position", trace, sinceReceiptMs).finally(() => {
+        this.closingIds.delete(row.id);
+        this.sends.delete(task);
+        this.notify();
+      });
+      this.sends.add(task);
+      return "closing";
+    }
+    auditRepo.append(db, "decision", JSON.stringify({ inboxId: row.id, symbol: row.symbol, action: row.action, positionId: posId, side: d.close.side, ...(d.type === "REVERSE" ? { to: d.to } : {}) }), d.type, d.type === "EXIT" ? "exit_close_start" : "reverse_close_start");
+    trace.mark("signal.close.start", { id: row.id, decision: d.type, positionId: posId, side: d.close.side });
+    this.closingIds.add(row.id);
+    const task = this.runClose(row, d, mode, trace, sinceReceiptMs).finally(() => {
+      this.closingIds.delete(row.id);
+      this.sends.delete(task);
+      this.notify();
+    });
+    this.sends.add(task);
+    return "closing";
+  }
+
+  /** The broker half of a signal close (a tracked task: the SIGTERM drain waits for it). */
+  private async runClose(row: InboxRecord, d: CloseDecision, mode: PositionMode, trace: Trace, sinceReceiptMs: () => number | null): Promise<void> {
+    const { db, now } = this.deps;
+    const om = this.deps.orderManager;
+    const posId = d.close.positionId;
+    // Registered BEFORE the round: a fill that settles the close while the round is returning wakes
+    // this row (see the check after the hold below).
+    if (d.type === "REVERSE") this.reverseWaits.set(posId, row.id);
+    let out: SquareOffOutcome;
+    try {
+      out = await om.closeOnSignal(posId, d.type === "EXIT" ? "signal_exit" : "reversal");
+    } catch (e) {
+      if (e instanceof SimulatedCrash || this.crashed) {
+        this.crash();
+        return;
+      }
+      out = { kind: "failed", message: errMsg(e) };
+    }
+    if (this.crashed) return;
+    trace.mark("signal.close.round", { id: row.id, positionId: posId, outcome: out.kind });
+    if (d.type === "REVERSE") {
+      this.reverseTried.set(row.id, posId);
+      this.reverseWaits.set(posId, row.id);
+    }
+    const sent = out.kind === "placed" || out.kind === "working";
+    const settled = out.kind === "closed" || out.kind === "leg_filled";
+    if (!sent && !settled) {
+      await this.closeFailed(row, d, mode, out.kind === "failed" ? out.message : out.kind, trace, sinceReceiptMs);
+      return;
+    }
+    try {
+      if (d.type === "EXIT") {
+        // Already closed (a stop / target that executed while its cancel was in flight, or an
+        // earlier close that just settled): the EXIT found nothing to close (rule 4: no double exit).
+        const reason = settled ? "exit_no_position" : null;
+        const decision = settled ? "SKIP" : "EXIT";
+        db.transaction(() => {
+          inboxRepo.finish(db, row.id, { state: "done", decision, reason, at: now(), mode });
+          auditRepo.append(db, "decision", row.body, decision, reason ?? "exit_close_sent", sinceReceiptMs());
+        })();
+        trace.setOutcome(decision, reason);
+        trace.mark("inbox.done", { id: row.id, state: "done", decision, reason, positionId: posId });
+        getMetrics().incWebhook(reason ?? "exit");
+        getLogger().info("webhook_decision", { symbol: row.symbol, reason: reason ?? "exit", positionId: posId });
+        return;
+      }
+      // REVERSE — phase 2 waits for the CONFIRMED close (the row booked closed). Already settled:
+      // decide again at once; otherwise hold until onExitSettled wakes the row.
+      if (settled) {
+        this.heldUntil.delete(row.id);
+        trace.mark("signal.close.confirmed", { id: row.id, positionId: posId, outcome: out.kind });
+      } else {
+        this.holdReverse(row, posId, trace);
+        // The close may have been booked while this round returned: then decide again at once.
+        if (positionsRepo.getById(db, posId)?.status === "open") {
+          this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+          this.scheduleRetry();
+        } else {
+          this.heldUntil.delete(row.id);
+        }
+      }
+    } catch (e) {
+      getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
+    }
+  }
+
+  /** A reversal row waiting for its close to settle: held 'reverse_closing' (audited once). */
+  private holdReverse(row: InboxRecord, positionId: number, trace: Trace): RowOutcome {
+    const { db, now } = this.deps;
+    const current = inboxRepo.get(db, row.id);
+    if (current?.heldReason !== "reverse_closing") auditRepo.append(db, "decision", row.body, "HOLD", "reverse_closing");
+    inboxRepo.hold(db, row.id, "reverse_closing", now());
+    this.reverseWaits.set(positionId, row.id);
+    trace.mark("inbox.held", { id: row.id, reason: "reverse_closing", positionId });
+    return "held";
+  }
+
+  /**
+   * A signal close that did not close the position: never leave it naked (the stop kept or
+   * re-armed — OrderManager.endFailedSignalClose), P1, and the row ends WITHOUT the new side.
+   */
+  private async closeFailed(row: InboxRecord, d: CloseDecision, mode: PositionMode, why: string, trace: Trace, sinceReceiptMs: () => number | null): Promise<void> {
+    const { db, now } = this.deps;
+    const posId = d.close.positionId;
+    let after: Awaited<ReturnType<OrderManager["endFailedSignalClose"]>> | null = null;
+    try {
+      after = await this.deps.orderManager.endFailedSignalClose(posId);
+    } catch (e) {
+      if (e instanceof SimulatedCrash) {
+        this.crash();
+        return;
+      }
+      getLogger().error("signal_close_protect_error", { positionId: posId, message: errMsg(e) });
+    }
+    if (this.crashed) return;
+    const kind = d.type === "EXIT" ? "exit_close_failed" : "reverse_close_failed";
+    const payload = JSON.stringify({ inboxId: row.id, symbol: row.symbol, positionId: posId, side: d.close.side, why, open: after?.open ?? null, stop: after?.stop ?? null, rearmed: after?.rearmed ?? null, closeInFlight: after?.inFlight ?? null });
+    try {
+      db.transaction(() => {
+        // EXIT: the alert was acted on and failed; REVERSE: nothing of it happened (no new side).
+        if (d.type === "EXIT") inboxRepo.finish(db, row.id, { state: "failed", decision: "EXIT", reason: kind, at: now(), mode });
+        else inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason: kind, at: now(), mode });
+        auditRepo.append(db, "decision", row.body, d.type === "EXIT" ? "EXIT" : "SKIP", kind, sinceReceiptMs());
+        auditRepo.append(db, "error", payload, "P1", `alert:P1:${kind}`);
+      })();
+    } catch (e) {
+      getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
+    }
+    this.forgetReverse(row.id);
+    trace.setOutcome(d.type === "EXIT" ? "EXIT" : "SKIP", kind);
+    trace.mark("inbox.done", { id: row.id, state: d.type === "EXIT" ? "failed" : "done", decision: d.type === "EXIT" ? "EXIT" : "SKIP", reason: kind, positionId: posId });
+    getMetrics().incWebhook(kind);
+    getMetrics().incError();
+    getLogger().error("webhook_signal_close_failed", { symbol: row.symbol, positionId: posId, kind, why });
   }
 
   /** The broker half of a reserved entry (outside the serial decide + reserve step). */

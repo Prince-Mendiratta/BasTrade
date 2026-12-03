@@ -157,6 +157,13 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "sl_points", def: "REAL" },
   { table: "positions", column: "target_points", def: "REAL" },
   { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
+  // Trading rules v3 — per-symbol signal mode + target mode, the no-target / close-purpose markers of a
+  // position, and the alert's {{exchange}}. All nullable: NULL = v2 behaviour.
+  { table: "symbols", column: "signal_mode", def: "TEXT" },
+  { table: "symbols", column: "target_mode", def: "TEXT" },
+  { table: "positions", column: "target_mode", def: "TEXT" },
+  { table: "positions", column: "exit_signal", def: "TEXT" },
+  { table: "alert_inbox", column: "exchange", def: "TEXT" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
 ];
 

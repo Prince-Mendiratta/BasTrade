@@ -219,15 +219,27 @@ function parseStrategyId(raw: unknown): StrategyIdParse {
 }
 
 /**
- * Batch B — `action` is case-insensitive on the wire: "buy" / " Sell " normalise to BUY / SELL
- * BEFORE the idempotency key is built and before decide() sees it. Anything else is passed
- * through verbatim so decide() rejects it as bad_action (and the audit shows what arrived).
+ * Batch B — `action` is case-insensitive on the wire: "buy" / " Sell " / "exit" normalise to BUY /
+ * SELL / EXIT BEFORE the idempotency key is built and before decide() sees it (v3: EXIT gets its own
+ * key, symbol:EXIT:barTime). Anything else is passed through verbatim so decide() rejects it as
+ * bad_action (and the audit shows what arrived).
  */
 function normaliseAction(raw: unknown): unknown {
   return typeof raw === "string" ? raw.trim().toUpperCase() : raw;
 }
 
-/** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
+/** v3 — TradingView `{{exchange}}` is metadata: a trimmed string up to 32 chars, else null. */
+const EXCHANGE_MAX_LEN = 32;
+export function parseExchange(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim();
+  return v.length > 0 && v.length <= EXCHANGE_MAX_LEN ? v : null;
+}
+
+/**
+ * Best-effort parse of the alert body into a Signal. Fields default to safe blanks. Unknown extra
+ * fields (TradingView's `sl`, `reason`, `interval`, …) are accepted and ignored (kept in the audit).
+ */
 export function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
   return {
@@ -241,6 +253,8 @@ export function parseSignal(body: unknown, strategyId: string | null): Signal {
     // v2 Batch A — optional TradingView {{timenow}}; metadata only (engine ignores it).
     // Only a VALID value is kept (see parseFiredAt); junk becomes null.
     firedAt: parseFiredAt(b.firedAt).value,
+    // v3 — {{exchange}}: a delayed feed ("NSE_DLY") is refused by decide() (delayed_data_alert).
+    exchange: parseExchange(b.exchange),
   };
 }
 
@@ -311,10 +325,13 @@ export function createApp(deps: AppDeps): App {
   // Wave 2 F4 — equity: the v1 policy, unchanged; futures: the trader's STORED buffers / SL-L gap
   // (re-read on every futures order; unset → the code defaults).
   const policy = kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, futuresOrderPolicy(() => orderSettingsOf(futuresSettingsRepo.get(db))));
+  // v3 — an exit that settled wakes a reversal waiting on it (the worker is built just below).
+  let workerRef: AlertWorker | null = null;
   const orderManager = new OrderManager(broker, db, now, policy, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
     ...(deps.awaitSessionUsable ? { awaitSessionUsable: deps.awaitSessionUsable } : {}),
+    onExitSettled: (positionId) => workerRef?.exitSettled(positionId),
   });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
@@ -340,6 +357,7 @@ export function createApp(deps: AppDeps): App {
       ? { futures: { ...(deps.instruments ? { resolver: deps.instruments } : {}), ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}) } }
       : {}),
   });
+  workerRef = worker;
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);
 
@@ -439,12 +457,13 @@ export function createApp(deps: AppDeps): App {
     trace.mark("webhook.parsed", {
       symbol: clip(signal.symbol),
       action: clip(signal.action),
-      // Batch B: BUY opens a LONG, SELL opens a SHORT (anything else is rejected by decide()).
-      side: signal.action === "BUY" ? "LONG" : signal.action === "SELL" ? "SHORT" : null,
+      // Batch B: BUY opens a LONG, SELL opens a SHORT; v3: EXIT closes (anything else → bad_action).
+      side: signal.action === "BUY" ? "LONG" : signal.action === "SELL" ? "SHORT" : signal.action === "EXIT" ? "EXIT" : null,
       barTime: clip(signal.barTime),
       strategyId,
       firedAt: fired.value,
       ...(fired.invalid ? { firedAtInvalid: true } : {}),
+      ...(signal.exchange ? { exchange: clip(signal.exchange) } : {}),
     });
     if (fired.ms !== undefined) {
       const lagUs = trace.startUs - fired.ms * 1000;
@@ -495,6 +514,7 @@ export function createApp(deps: AppDeps): App {
           price: signal.price,
           strategyId,
           firedAt: fired.value,
+          exchange: signal.exchange ?? null,
         });
         if (r.duplicate) auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate", elapsed());
         else idempotencyRepo.tryInsert(db, idemKey); // kept for a rollback to pre-R2 code
