@@ -9,6 +9,8 @@
 //                                               # (100× keeps the core's 5 s REST read timeout ≥ 50 wall ms)
 //   bun scripts/sim-run.ts --clock warp         # the old mode: fast-forward only, no skipping
 //   bun scripts/sim-run.ts --days equity,futures   # both days CONCURRENTLY (one process tree each)
+//   bun scripts/sim-run.ts --day mcx-winter        # an MCX golden day (src/sim/goldenMcx.ts; --list shows
+//                                                  # which scenarios are PENDING M7 Part A)
 //   bun scripts/sim-run.ts --speed 20 --warp 400 --seed 7
 //   bun scripts/sim-run.ts --only S01,S02 --keep           # a subset; keep the temp dir (DB, core.log)
 //   bun scripts/sim-run.ts --flat                           # flat order-update messages, not nested
@@ -24,10 +26,18 @@ import { basename, dirname, extname, join } from "node:path";
 import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type RunReport, type SimDay } from "../src/sim/runner.ts";
 import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
 import { V3_DAY } from "../src/sim/goldenV3.ts";
+import { MCX_DAYS } from "../src/sim/goldenMcx.ts";
 import { shutdownAllWorlds } from "../src/sim/world.ts";
 
 /** Wave 2 F4 — the simulated days (`--day`): the T1 equity golden day (default), the futures day and (v3) the GO LONG / GO SHORT / EXIT day. */
-const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTURES_DAY, v3: V3_DAY };
+const DAYS: Record<string, SimDay> = {
+  equity: EQUITY_GOLDEN_DAY,
+  futures: FUTURES_DAY,
+  v3: V3_DAY,
+  // MCX M7 Part B — the MCX golden days (src/sim/goldenMcx.ts): mcx-winter, mcx-summer, mcx-nse-holiday,
+  // mcx-holiday, mcx-roll, mcx-tender, mcx-restart.
+  ...Object.fromEntries(MCX_DAYS.map((d) => [d.name, d])),
+};
 
 class UsageError extends Error {}
 
@@ -162,7 +172,7 @@ async function runDays(argv: readonly string[], days: readonly string[], report:
   console.log(`\n══ sim-run --days ${days.join(",")} ══`);
   for (const r of results) {
     const mismatch = (r.code === 0) !== (r.verdict === "PASS") ? "  ✗ the exit code and the report verdict DISAGREE" : "";
-    console.log(`  ${passed(r) ? "PASS" : "FAIL"}  ${r.day.padEnd(8)} ${r.wall.padStart(8)}  (exit ${r.code}, report ${r.verdict})${mismatch}`);
+    console.log(`  ${passed(r) ? "PASS" : "FAIL"}  ${r.day.padEnd(15)} ${r.wall.padStart(8)}  (exit ${r.code}, report ${r.verdict})${mismatch}`);
   }
   console.log(`  wall ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   return results.every(passed) ? 0 : 1;
@@ -194,7 +204,7 @@ export async function simRunMain(argv: readonly string[], deps: SimRunDeps): Pro
   if (o.days) return runDays(argv, o.days, o.report);
   const day = o.day ?? EQUITY_GOLDEN_DAY;
   if (o.list) {
-    for (const sc of day.scenarios()) deps.out(`${sc.id}  [golden ${sc.golden}]  ${sc.title}`);
+    for (const sc of day.scenarios()) deps.out(`${sc.id}  [golden ${sc.golden}]  ${sc.title}${sc.pending ? `  (PENDING: ${sc.pending})` : ""}`);
     return 0;
   }
   let r: RunReport;
