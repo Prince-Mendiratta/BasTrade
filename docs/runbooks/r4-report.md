@@ -304,8 +304,9 @@ Do these outside market hours; a core restart is needed. The detail is in `alert
 - **The systemd templates are not installed** (R5's job). R5 needs:
   - a core unit whose start limit can trip (`StartLimitIntervalSec=300`, `StartLimitBurst=10`,
     `Restart=always`, `RestartSec=2`), or OnFailure never fires;
-  - the template paths (`/opt/bastrade/current`, `/opt/bastrade/shared/.env`, `runtime/bun`)
-    adjusted to the final layout;
+  - the template paths, now set to R5's final layout: `/home/prince/bastrade/{current,shared}`, the
+    release's `runtime/bun`, `User=prince`, with R5's sandbox basics (agreed with R5; R5's runbook
+    installs the drop-in and the sudoers line);
   - the sudoers rule for `systemctl restart bastrade.service` (the watchdog uses `sudo -n`).
   These answers were sent to R5.
 - **R5's ops alert kinds need labels** in `web/app/lib/trader-labels.ts`. The audit tail already

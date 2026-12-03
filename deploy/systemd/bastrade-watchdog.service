@@ -1,11 +1,12 @@
 # Wave 2 R4 — the on-VM watchdog, one pass (audit 05 §4.6): probes /health/live and /health/ready on
 # loopback; restarts the core after 3 liveness failures in a row (5 min cooldown, never a loop); pages
-# on readiness failures in market hours; says when it recovers. It works when the core is dead.
+# on readiness failures in market hours (the core's own `marketHours`); says when it recovers. It
+# works when the core is dead.
 #
-# TEMPLATE ONLY — R4 never installs it. R5 installs it with bastrade-watchdog.timer.
-# It runs as prince; the restart uses `sudo -n systemctl restart bastrade.service`, so it needs the
-# same sudoers rule as R5's deployer, e.g. /etc/sudoers.d/bastrade:
-#   prince ALL=(root) NOPASSWD: /usr/bin/systemctl restart bastrade.service, /usr/bin/systemctl restart bastrade-web.service
+# TEMPLATE ONLY — R4 never installs it. R5's runbook installs it with bastrade-watchdog.timer.
+# It runs as prince; the restart uses `sudo -n systemctl restart bastrade.service`, covered by the
+# sudoers line in R5's runbook. Because of sudo it gets NO NoNewPrivileges and no ProtectSystem=strict
+# (sudo is setuid and writes its timestamps under /run); the rest of the sandbox matches R5's units.
 # Docs: docs/runbooks/alerts.md
 
 [Unit]
@@ -16,10 +17,13 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=prince
-WorkingDirectory=/opt/bastrade/current
+WorkingDirectory=/home/prince/bastrade/current
 # PORT (the core's port), TELEGRAM_*, BASTRADE_INSTANCE, NSE_HOLIDAYS from the core's env file.
-EnvironmentFile=/opt/bastrade/shared/.env
-# The failure counters live here (state.json).
+EnvironmentFile=/home/prince/bastrade/shared/.env
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+# The failure counters live here (state.json); systemd keeps it writable.
 StateDirectory=bastrade-watchdog
-ExecStart=/opt/bastrade/current/runtime/bun scripts/health-watchdog.ts --unit bastrade.service
+ExecStart=/home/prince/bastrade/current/runtime/bun scripts/health-watchdog.ts --unit bastrade.service
 TimeoutStartSec=20
+ProtectHome=read-only
+PrivateTmp=true

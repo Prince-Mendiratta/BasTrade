@@ -243,8 +243,13 @@ journal. The metrics counters and the coalesced reject audit rows still count ev
 | `deploy/systemd/bastrade-watchdog.service` + `.timer` | `/etc/systemd/system/`; `systemctl enable --now bastrade-watchdog.timer` | The 15 s on-VM watchdog (`scripts/health-watchdog.ts`) |
 
 Notes for R5:
-- The templates assume the release layout `<root>/current` and `<root>/shared/.env` with
-  `<root>` = `/opt/bastrade` and the bundled `runtime/bun`. Adjust them to the final root.
+- The templates use R5's final layout: `/home/prince/bastrade/current` (the pinned
+  `runtime/bun` inside each release), `/home/prince/bastrade/shared/.env`, `User=prince` and
+  `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`. The alert unit is sandboxed like R5's units
+  (`ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges`). The watchdog keeps sudo
+  working, so it has no `NoNewPrivileges` and no `ProtectSystem=strict`.
+- R5's runbook installs `bastrade.service.d/r4-alerting.conf` for `OnFailure=`; R5's unit keeps its
+  own OnFailure commented out, so there is one source.
 - **OnFailure only fires when the start limit can trip.** The core unit needs
   `StartLimitIntervalSec=300`, `StartLimitBurst=10`, `Restart=always` and `RestartSec=2`
   (audit 05 §4.8). Today's `RestartSec=3s` with 5 starts per 10 s never trips.
