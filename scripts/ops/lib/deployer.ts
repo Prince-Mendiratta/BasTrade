@@ -4,7 +4,8 @@
 //   1. lock            <root>/.deploy.lock (one deploy/rollback at a time; a dead holder is stale)
 //   2. guard           refused 08:40–15:40 IST on trading days unless --emergency --reason (logged)
 //   3. source          a commit/tag that exists on origin (git.ts) → releases/.build-<name>/
-//   4. build           its own node_modules (core + web), web build, runtime binaries (builder.ts)
+//   4. build           its own node_modules (core + web), web build, runtime binaries, its systemd
+//                      units rendered for this root and user into units/ (build.ts, units.ts)
 //   5. pre-flight      the release's tests (+ sims) with NO shared state linked in yet
 //   6. finalize        shared links (.env, data/, web/.env, web/data/), RELEASE.json, read-only,
 //                      rename to releases/<name>            ── any failure so far: build dir removed,
@@ -48,6 +49,7 @@ import {
   selectRollbackTarget,
 } from "./releases.ts";
 import { START, type ServiceController, type ServiceIdentity, type Unit } from "./services.ts";
+import type { ReleaseUnits } from "./units.ts";
 import { snapshotSqlite } from "./snapshot.ts";
 
 export type Log = (event: string, data?: Record<string, unknown>) => void;
@@ -60,6 +62,8 @@ export interface Source {
 export interface BuildInfo {
   runtimes: Record<string, unknown>;
   lockfiles?: Record<string, string>;
+  /** The systemd units rendered into the release (units.ts); null when the tree has no templates. */
+  units?: ReleaseUnits | null;
   steps: { name: string; ms: number }[];
 }
 

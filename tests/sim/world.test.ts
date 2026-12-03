@@ -25,7 +25,7 @@ describe("SimWorld temp dir hygiene", () => {
     const owner = JSON.parse(readFileSync(join(w.dir, OWNER_FILE), "utf8")) as Record<string, unknown>;
     expect(owner.pid).toBe(process.pid);
     // The checkout it ran from — NOT a path containing "BasTrade": release folders live under
-    // /home/prince/bastrade/releases/<name> (lower case), and the deploy pre-flight runs this suite there.
+    // <root>/releases/<name> (lower case), and the deploy pre-flight runs this suite there.
     expect(owner.repoRoot).toBe(resolve(import.meta.dir, "..", ".."));
     expect(Array.isArray(owner.argv)).toBe(true);
     await w.shutdown();
