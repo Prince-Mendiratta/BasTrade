@@ -371,6 +371,32 @@ describe("MCX canary — the units/lots interlocks (the 10× order can never be 
     }
   });
 
+  // Re-review — rejections that merely say "multiple" or "lots" prove nothing: STOP.
+  for (const text of ["Price should be multiple of tick size", "Multiple sessions not allowed", "Order exceeds max lots"]) {
+    it(`qty 1 rejected with "${text}": STOP before the 1-lot order`, async () => {
+      const { r, mock, places } = await mcxRun({
+        mock: { mcx: { orderQtyUnit: "lots", marginQtyUnit: "units" }, orderRule: (b) => (b.quantity === "1" ? { rejectText: text } : null) },
+      });
+      try {
+        expect(places).toHaveLength(1);
+        expect(r.outcome.status).toBe("error");
+        expect(canaryExitCode(r.outcome.status)).not.toBe(0);
+      } finally {
+        mock.close();
+      }
+    });
+  }
+
+  it('qty 1 rejected with "Quantity should be in multiples of lot size 10": the run continues', async () => {
+    const { r, mock, places } = await mcxRun({ mock: { orderRule: (b) => (b.quantity === "1" ? { rejectText: "Quantity should be in multiples of lot size 10" } : null) } });
+    try {
+      expect(r.outcome.status).toBe("ok");
+      expect(places.some((p) => String(p.ordertag).startsWith("BTCANARYM"))).toBe(true);
+    } finally {
+      mock.close();
+    }
+  });
+
   it("qty 1 with an ambiguous place error and nothing in the book: UNKNOWN (exit 3), the 1-lot order is not placed", async () => {
     const { r, mock, places } = await mcxRun({
       mock: { orderRule: (b) => (b.quantity === "1" ? { restFail: { message: "Something went wrong, please try after sometime", errorcode: "AB1004" } } : null) },

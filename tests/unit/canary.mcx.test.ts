@@ -218,6 +218,18 @@ describe("isLotMultipleRejection", () => {
     expect(isLotMultipleRejection({ message: "Quantity is not a multiple of the Lot size", text: "" })).toBe(true);
     expect(isLotMultipleRejection({ message: "Invalid lotsize", text: "" })).toBe(true);
   });
+  it("matches the texts users report from Angel (research 02 §2, 09 §1)", () => {
+    expect(isLotMultipleRejection({ message: "Quantity is not a multiple of lot size" })).toBe(true);
+    expect(isLotMultipleRejection({ text: "Quantity should be in multiples of lot size 10" })).toBe(true);
+    expect(isLotMultipleRejection({ text: "RMS:Rule: Qty should be multiple of lots" })).toBe(true);
+  });
+  // Re-review — "multiple" or "lots" alone is not the lot-size rejection.
+  it("does not match a tick, a session or a max-lots rejection", () => {
+    expect(isLotMultipleRejection({ text: "Price should be multiple of tick size" })).toBe(false);
+    expect(isLotMultipleRejection({ message: "Multiple sessions not allowed" })).toBe(false);
+    expect(isLotMultipleRejection({ text: "Order exceeds max lots" })).toBe(false);
+    expect(isLotMultipleRejection({ text: "Price should be multiple of tick size for lot size 10" })).toBe(false);
+  });
   it("does not match any other rejection", () => {
     expect(isLotMultipleRejection({ message: "RMS: order rate exceeded, try again", text: "" })).toBe(false);
     expect(isLotMultipleRejection({ message: "", text: "RMS:Margin Exceeds" })).toBe(false);
