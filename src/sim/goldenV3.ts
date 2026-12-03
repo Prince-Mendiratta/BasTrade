@@ -14,6 +14,8 @@
 //              position untouched); 10:20 its own EXIT closes it
 //   V06 10:25  ITC GO LONG from a DELAYED chart ({{exchange}} NSE_DLY) → SKIP delayed_data_alert + P1,
 //              no order
+//   V07 10:30  LT GO LONG; 10:35 EXIT whose close the exchange ACKS then REJECTS (on arrival): the stop is
+//              re-armed at once (never naked), P1 exit_close_failed; 10:40 the next EXIT closes it
 // By 15:05 the broker is flat with no working order; the §6 invariants and the inbox I3 must hold.
 //
 // THE SETTINGS BELOW ARE A SIMULATION'S, NOT THE TRADER'S.
@@ -217,6 +219,44 @@ export function v3Scenarios(): Scenario[] {
   ];
 }
 
+/** Review HIGH-1 — appended as its own list so V01–V06 stay as they are. */
+function v3PostAckScenarios(): Scenario[] {
+  return [
+    {
+      id: "V07",
+      golden: "v3: EXIT close rejected after the ack",
+      title: "the exchange ACKS the EXIT's close, then REJECTS it: the stop is re-armed at once (never naked), P1 exit_close_failed; a later EXIT closes",
+      symbols: [{ symbol: "LT", token: "11483", price: 3500, path: flat(3500), config: { ...V3, qty: 5 } }],
+      focus: [["10:29", "10:42"]],
+      requiresP1: [{ kind: "alert:P1:exit_close_failed", from: "10:35:00", to: "10:36:00" }],
+      async run(ctx) {
+        const { w } = ctx;
+        await w.sleepUntil("10:30:00");
+        const a = await w.alert("V07 GO LONG LT", { symbol: "LT", action: "BUY" });
+        await decided(ctx, a, "PLACE");
+        const p0 = await openProtected(ctx, a);
+        await w.sleepUntil("10:34:00");
+        w.sim.rejectOnArrival((o) => o.symbolname === "LT" && roleOf(o.ordertag) === "Q", "RMS: close rejected (sim)");
+        await w.sleepUntil("10:35:00");
+        const x = await w.alert("V07 EXIT LT (close acked, then rejected)", { symbol: "LT", action: "EXIT" });
+        await decided(ctx, x, "EXIT");
+        const q = orders(ctx, "LT").find((o) => roleOf(o.ordertag) === "Q");
+        ctx.expect("V07: the close was acked, then rejected by the exchange", q?.status === "rejected", q?.status);
+        const p = await openProtected(ctx, a, 10_000);
+        ctx.expect("V07: a NEW stop protects it (the old one was cancelled for the close)", !!p?.sl_order_id && p.sl_order_id !== p0?.sl_order_id, { before: p0?.sl_order_id, after: p?.sl_order_id });
+        const net = [...w.sim.net().values()].find((n) => n.symbol === "LT")?.qty ?? 0;
+        ctx.expect("V07: the broker still holds the long (+5)", net === 5, net);
+        w.sim.rejectOnArrival(null);
+        await w.sleepUntil("10:40:00");
+        const y = await w.alert("V07 EXIT LT (again)", { symbol: "LT", action: "EXIT" });
+        await decided(ctx, y, "EXIT");
+        await w.sleepUntil("10:41:00");
+        await closedWith(ctx, a, "signal_exit");
+      },
+    },
+  ];
+}
+
 export const V3_DAY: SimDay = {
   name: "v3",
   date: GOLDEN_DATE,
@@ -230,5 +270,5 @@ export const V3_DAY: SimDay = {
     tradingEnd: "15:15",
   },
   capital: GOLDEN_CAPITAL,
-  scenarios: v3Scenarios,
+  scenarios: () => [...v3Scenarios(), ...v3PostAckScenarios()],
 };

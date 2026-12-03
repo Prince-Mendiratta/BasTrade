@@ -20,8 +20,13 @@
 // after the close is confirmed — the engine never returns both at once.
 //
 // Exits of a v3 symbol: a stop in POINTS (slPoints, default 30), no target unless targetMode "fixed"
-// (then targetPoints, required). A `{{exchange}}` ending in _DLY (delayed chart data) is refused for
-// every symbol: delayed_data_alert.
+// (then targetPoints, required). A `{{exchange}}` ending in _DLY (delayed chart data): an ENTRY (and a
+// reversal's new side) is refused for every symbol (delayed_data_alert); an EXIT — or a reversal's close
+// half — still closes (it reduces risk; the worker pages P2 delayed_data_exit).
+//
+// Review MED-2 / L6: an EQUITY v3 stop wider than 10% of the price (e.g. 30 points on a ₹25 stock) is
+// invalid_exit_config; a v3 ENTRY whose `{{time}}` cannot be read is refused (bar_time_invalid: no
+// EXIT could ever prove it newer than the position).
 
 import { describe, it, expect } from "bun:test";
 import { decide } from "../../src/engine/decide.ts";
@@ -141,12 +146,17 @@ describe("v3 — the action gate and delayed data", () => {
     expect(reason(run({ config: { signalMode: undefined }, signal: { action: "SELL" }, open: [open("LONG")] }))).toBe("position_exists");
   });
 
-  it("an {{exchange}} ending _DLY (delayed chart) is refused for every action and every symbol", () => {
+  it("an {{exchange}} ending _DLY (delayed chart): every ENTRY is refused, v2 or v3", () => {
     for (const exchange of ["NSE_DLY", "nse_dly", "MCX_DLY", "NSE_DLY "]) {
       expect(reason(run({ signal: { exchange } }))).toBe("delayed_data_alert");
-      expect(reason(run({ signal: { exchange, action: "EXIT" }, open: [open("LONG")] }))).toBe("delayed_data_alert");
+      expect(reason(run({ signal: { exchange, action: "SELL" } }))).toBe("delayed_data_alert");
       expect(reason(run({ signal: { exchange }, config: { signalMode: undefined } }))).toBe("delayed_data_alert");
     }
+  });
+
+  it("…but a _DLY EXIT still closes, and a _DLY reversal still runs its close half (closing reduces risk)", () => {
+    expect(reason(run({ signal: { exchange: "NSE_DLY", action: "EXIT" }, open: [open("LONG")] }))).toBe("EXIT");
+    expect(reason(run({ signal: { exchange: "NSE_DLY", action: "SELL" }, open: [open("LONG")] }))).toBe("REVERSE");
   });
 
   it("a real-time exchange (or none) passes", () => {
@@ -213,6 +223,22 @@ describe("v3 — flat: GO LONG / GO SHORT open a position with a 30-point stop a
     expect(reason(run({ day: { stoppedOutToday: ["RELIANCE"] } }))).toBe("stopped_out_today");
     expect(reason(run({ market: { now: ist("14:58") } }))).toBe("outside_hours");
     expect(reason(run({ config: { enabled: false } }))).toBe("symbol_not_allowed");
+  });
+
+  it("review MED-2: an equity stop wider than 10% of the price is invalid_exit_config (30 points on a ₹25 stock)", () => {
+    const at = (ltp: number, slPoints?: number) => reason(run({ signal: { price: ltp }, market: { ltp }, config: slPoints === undefined ? {} : { slPoints } }));
+    expect(at(25)).toBe("invalid_exit_config");
+    expect(at(299)).toBe("invalid_exit_config"); // 30 > 29.9
+    expect(at(300)).toBe("PLACE"); // exactly 10%
+    expect(at(25, 2)).toBe("PLACE");
+    expect(at(25, 2.6)).toBe("invalid_exit_config");
+  });
+
+  it("review L6: a v3 entry whose bar time cannot be read is refused (bar_time_invalid); v2 is unchanged", () => {
+    expect(reason(run({ signal: { barTime: "t1" } }))).toBe("bar_time_invalid");
+    expect(reason(run({ signal: { barTime: "" } }))).toBe("bar_time_invalid");
+    expect(reason(run({ signal: { barTime: "t1" }, config: { signalMode: undefined } }))).toBe("PLACE");
+    expect(reason(run({ signal: { barTime: "1748000000" } }))).toBe("PLACE"); // epoch seconds read fine
   });
 
   it("an unknown signalMode is refused (never read as v2 or v3)", () => {

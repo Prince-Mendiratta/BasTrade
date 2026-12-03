@@ -58,6 +58,18 @@ describe("symbol dialog — v3 signals", () => {
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ signalMode: "v3_long_short_exit", slPoints: 25, targetMode: "fixed", targetPoints: 60 }));
   });
 
+  it("review MED-2: an equity v3 stop shows its ₹ (points × shares) and, with a price, its %; above 3% it warns", async () => {
+    renderDialog({ ...RELIANCE, signalMode: "v3_long_short_exit", slPoints: 30 }); // 10 shares
+    expect(screen.getByText("Loss at the stop: ₹300.00 (30 points × 10 shares)")).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Reference price (₹)"), "2500");
+    expect(screen.getByText("= 1.2% of ₹2,500.00")).toBeInTheDocument();
+    expect(screen.queryByText(/Wide stop/)).toBeNull();
+    await userEvent.clear(screen.getByLabelText("Reference price (₹)"));
+    await userEvent.type(screen.getByLabelText("Reference price (₹)"), "500");
+    expect(screen.getByText("= 6.0% of ₹500.00")).toBeInTheDocument();
+    expect(screen.getByText(/Wide stop/)).toBeInTheDocument();
+  });
+
   it("a v2 symbol saves exactly as before (no v3 fields)", async () => {
     const { onSubmit } = renderDialog(RELIANCE);
     await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
@@ -79,12 +91,12 @@ describe("trader labels — v3", () => {
   it("every new SKIP / HOLD reason has a label", () => {
     for (const r of [
       "delayed_data_alert", "exit_not_enabled", "exit_no_position", "exit_strategy_mismatch", "exit_older_than_position",
-      "position_pending", "reverse_close_failed", "exit_close_failed", "reverse_closing",
+      "position_pending", "reverse_close_failed", "exit_close_failed", "reverse_closing", "exit_broker_flat", "bar_time_invalid",
     ]) expect(REASON_LABELS[r], r).toBeDefined();
   });
 
   it("every new P1 kind has a label; a failed reversal close is urgent", () => {
-    for (const k of ["reverse_close_failed", "exit_close_failed", "delayed_data_alert", "exit_position_pending"]) expect(ALERT_LABELS[k], k).toBeDefined();
+    for (const k of ["reverse_close_failed", "exit_close_failed", "delayed_data_alert", "exit_position_pending", "exit_broker_flat", "delayed_data_exit"]) expect(ALERT_LABELS[k], k).toBeDefined();
     expect(describeReason("alert:P1:reverse_close_failed")).toMatchObject({ level: "P1", tone: "urgent" });
   });
 });

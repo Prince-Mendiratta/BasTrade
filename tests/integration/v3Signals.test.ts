@@ -31,6 +31,7 @@ import {
   dayStateRepo,
   inboxRepo,
   lockoutRepo,
+  ordersRepo,
   positionsRepo,
   settingsRepo,
   symbolsRepo,
@@ -109,6 +110,13 @@ describe("v3 signals — MockBroker", () => {
   let app: App;
   let fetch: (req: Request) => Promise<Response>;
   let clock: Date;
+  /** Review L4 — the broker's net positions: what the DB holds open, unless the trader went flat by hand. */
+  let brokerFlat = false;
+
+  function makeApp(inbox: { holdRetryMs: number; reverseSettleMs?: number } = { holdRetryMs: 10 }): void {
+    app = createApp({ broker, db, now: () => clock, instruments: RESOLVER, auth: { password: "pw", sessionSecret: "s".repeat(32) }, inbox });
+    fetch = settledFetch(app, db);
+  }
 
   beforeEach(() => {
     db = openDb(":memory:");
@@ -116,9 +124,16 @@ describe("v3 signals — MockBroker", () => {
     broker = new MockBroker();
     broker.setLtp("RELIANCE", 2500);
     broker.setLtp("TCS", 3000);
+    brokerFlat = false;
+    broker.listOpenPositions = async () =>
+      brokerFlat
+        ? []
+        : positionsRepo
+            .getActive(db)
+            .filter((p) => p.pending !== true)
+            .map((p) => ({ symbol: p.symbol, qty: p.qty, product: p.product, ...(p.side === "SHORT" ? { side: "SHORT" as const } : {}) }));
     clock = ist("10:00:00");
-    app = createApp({ broker, db, now: () => clock, instruments: RESOLVER, auth: { password: "pw", sessionSecret: "s".repeat(32) }, inbox: { holdRetryMs: 10 } });
-    fetch = settledFetch(app, db);
+    makeApp();
   });
   afterEach(async () => {
     await app.worker.stop(1000);
@@ -423,6 +438,118 @@ describe("v3 signals — MockBroker", () => {
     await broker.markFilled(r.entryOrderId!, 2500);
     clock = ist("10:05:00");
     expect((await alert({ action: " exit ", barTime: bar("10:00") })).decision).toBe("EXIT");
+  });
+
+  // ── Review HIGH-1 — a close the exchange ends WITHOUT filling, after acking it ──────────────────
+
+  /** The close order as the exchange still WORKING it (MockBroker books a flatten filled at once). */
+  function working(q: { id: string }): void {
+    broker.setOrderStatus(q.id, "OPEN");
+  }
+  async function rejectAtExchange(q: { id: string; ordertag?: string }): Promise<void> {
+    broker.setOrderStatus(q.id, "REJECTED");
+    await broker.emitOrderUpdate({ orderId: q.id, status: "REJECTED", ...(q.ordertag ? { ordertag: q.ordertag } : {}) });
+  }
+
+  it("HIGH-1: an EXIT whose close is acked then REJECTED: the stop is re-armed AT ONCE, P1 exit_close_failed, never naked", async () => {
+    await openLong();
+    clock = ist("10:05:00");
+    expect((await alert({ action: "EXIT", barTime: bar("10:00") })).decision).toBe("EXIT");
+    const q = flattens()[0]!;
+    working(q);
+    expect(rows(db)[0]).toMatchObject({ status: "open", sl_order_id: null, eod_state: "squaring" });
+    await rejectAtExchange(q);
+    const open = rows(db)[0]!;
+    expect(open).toMatchObject({ status: "open", eod_state: null });
+    expect(broker.getOrders().find((o) => o.id === open.sl_order_id)).toMatchObject({ purpose: "stop", status: "OPEN" });
+    expect(p1s(db).filter((r) => r === "alert:P1:exit_close_failed")).toHaveLength(1);
+    expect(checkMockExitQty(db, broker)).toEqual([]);
+  });
+
+  it("HIGH-1: the same when the supervisor (not a push) finds the close terminal unfilled", async () => {
+    const pos = await openLong();
+    clock = ist("10:05:00");
+    await alert({ action: "EXIT", barTime: bar("10:00") });
+    const q = flattens()[0]!;
+    broker.setOrderStatus(q.id, "CANCELLED");
+    const intent = ordersRepo.getByOrdertag(db, q.ordertag!)!;
+    await app.orderManager.recordSquareOffFill(pos.id, intent.id, 0, null, true);
+    const open = rows(db)[0]!;
+    expect(broker.getOrders().find((o) => o.id === open.sl_order_id)).toMatchObject({ purpose: "stop", status: "OPEN" });
+    expect(p1s(db)).toContain("alert:P1:exit_close_failed");
+  });
+
+  it("HIGH-1: a reversal is never stale-finished while its close works; acked then rejected → stop re-armed, ONE P1, no new side", async () => {
+    await openLong();
+    clock = ist("10:05:00");
+    const r = (await alert({ action: "SELL", barTime: bar("10:00") })) as Alert & { id: number };
+    expect(r.held).toBe("reverse_closing");
+    const q = flattens()[0]!;
+    working(q);
+    clock = ist("10:07:00"); // past MAX_ALERT_AGE_S while the close still works
+    await retry();
+    expect(inboxRepo.get(db, r.id)).toMatchObject({ state: "received" });
+    await rejectAtExchange(q);
+    await retry();
+    expect(inboxRepo.get(db, r.id)).toMatchObject({ state: "done", decision: "SKIP", reason: "reverse_close_failed" });
+    const open = rows(db).find((x) => x.status === "open")!;
+    expect(broker.getOrders().find((o) => o.id === open.sl_order_id)).toMatchObject({ status: "OPEN" });
+    expect(p1s(db).filter((x) => x === "alert:P1:reverse_close_failed")).toHaveLength(1);
+    expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(0);
+  });
+
+  it("MED-3: a reversal whose close FILL push was missed is booked from the order book by the hold loop; the new side opens", async () => {
+    makeApp({ holdRetryMs: 10, reverseSettleMs: 20 });
+    await openLong();
+    clock = ist("10:05:00");
+    // MockBroker books the flatten as executed in the book; no push is ever sent for it.
+    expect((await alert({ action: "SELL", barTime: bar("10:00") })).held).toBe("reverse_closing");
+    for (let i = 0; i < 10 && broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL").length === 0; i++) await retry();
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "reversal" });
+    expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(1);
+  });
+
+  it("L4: an EXIT when the broker is already flat (closed by hand in the app) sends no close: SKIP exit_broker_flat + P2", async () => {
+    await openLong();
+    brokerFlat = true;
+    clock = ist("10:05:00");
+    expect(await alert({ action: "EXIT", barTime: bar("10:00") })).toMatchObject({ decision: "SKIP", reason: "exit_broker_flat" });
+    expect(flattens()).toHaveLength(0);
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P2:exit_broker_flat")).toBe(true);
+    // Never a stop re-armed against a flat account (it could open a reverse position).
+    expect(broker.getOrders().filter((o) => o.purpose === "stop" && o.status === "OPEN")).toHaveLength(0);
+  });
+
+  it("_DLY: a delayed-chart EXIT still closes (P2 delayed_data_exit); a delayed reversal closes, then refuses the new side", async () => {
+    await openLong();
+    clock = ist("10:05:00");
+    expect((await alert({ action: "EXIT", barTime: bar("10:00"), exchange: "NSE_DLY" })).decision).toBe("EXIT");
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P2:delayed_data_exit")).toBe(true);
+    await broker.markFilled(flattens()[0]!.id, 2500);
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "signal_exit" });
+    clock = ist("10:10:00");
+    const r0 = await alert({ action: "BUY", barTime: bar("10:05") });
+    await broker.markFilled(r0.entryOrderId!, 2500);
+    clock = ist("10:15:00");
+    const r = (await alert({ action: "SELL", barTime: bar("10:10"), exchange: "NSE_DLY" })) as Alert & { id: number };
+    await broker.markFilled(flattens()[1]!.id, 2500);
+    await app.worker.idle();
+    expect(inboxRepo.get(db, r.id)).toMatchObject({ state: "done", decision: "SKIP", reason: "delayed_data_alert" });
+    expect(rows(db)[1]).toMatchObject({ status: "closed", exit_reason: "reversal" });
+    expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(0);
+  });
+
+  it("L5: a malformed {{exchange}} is a 400 invalid_exchange (fail closed), nothing stored", async () => {
+    for (const exchange of [123, "X".repeat(40), { a: 1 }]) {
+      const res = await fetch(new Request("http://localhost/webhook", { method: "POST", body: JSON.stringify({ secret: SECRET, symbol: "RELIANCE", price: 2500, barTime: bar("09:55"), action: "BUY", exchange }) }));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_exchange" });
+    }
+    expect(inboxRepo.recent(db, 5)).toHaveLength(0);
+  });
+
+  it("L6: a v3 entry whose bar time cannot be read is refused (bar_time_invalid)", async () => {
+    expect(await alert({ action: "BUY", barTime: "t1" })).toMatchObject({ decision: "SKIP", reason: "bar_time_invalid" });
   });
 
   it("the EOD square-off of a v3 position (no target) books 'eod' as before", async () => {
