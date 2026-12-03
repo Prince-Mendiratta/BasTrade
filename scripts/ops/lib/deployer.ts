@@ -30,6 +30,7 @@ import { migrateOnCopy, predeployBackup, predeployDir, prunePredeploy, swapDbFil
 import type { HealthResult } from "./health.ts";
 import { deployWindow, guardDecision } from "./marketGuard.ts";
 import type { OpsSchedule } from "./schedule.ts";
+import { holdMaintenance, maintenancePath } from "./maintenance.ts";
 import {
   MANIFEST,
   FAILED_MARKER,
@@ -82,6 +83,8 @@ export interface DeployDeps {
   keepPredeploy?: number;
   /** The quiet windows (deploy/ops-schedule.json + OPS_* env); default: the NSE rule. */
   schedule?: OpsSchedule;
+  /** The maintenance flag R4's watchdog honours (default <root>/shared/MAINTENANCE). */
+  maintenanceFile?: string;
 }
 
 export interface DeployOptions {
@@ -313,49 +316,56 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
       deps.log("migrate_copy_skipped", { reason: "no core DB yet" });
     }
 
-    const emergencyFields = opts.emergency && opts.reason?.trim() ? { emergency: true, reason: opts.reason.trim() } : {};
-    const h = await switchAndCheck(deps, name);
-    appendHistory(deps.root, { at: deps.now().toISOString(), action: "deploy", from: previous, to: name, sha: src.sha, ok: h.ok, user, ...emergencyFields });
-    if (h.ok) {
-      prune(deps, name, previous);
-      return { status: "deployed", release: name, previous, message: `deployed ${name} (health ${h.ms} ms)`, health: h };
-    }
+    // R4 watchdog: hands off while we stop / restart (removed in finally, by the exit hook and by the CLI's signal handlers).
+    const maint = holdMaintenance(deps.maintenanceFile ?? maintenancePath(deps.root, {}), `deploy ${name} (${src.ref})`);
+    deps.log("maintenance_flag", { path: maint.path, created: maint.created });
+    try {
+      const emergencyFields = opts.emergency && opts.reason?.trim() ? { emergency: true, reason: opts.reason.trim() } : {};
+      const h = await switchAndCheck(deps, name);
+      appendHistory(deps.root, { at: deps.now().toISOString(), action: "deploy", from: previous, to: name, sha: src.sha, ok: h.ok, user, ...emergencyFields });
+      if (h.ok) {
+        prune(deps, name, previous);
+        return { status: "deployed", release: name, previous, message: `deployed ${name} (health ${h.ms} ms)`, health: h };
+      }
 
-    // ── auto-rollback ──
-    markRelease(deps.root, name, FAILED_MARKER, { reason: "health gate", core: h.core, web: h.web });
-    await deps.alert?.("deploy_failed", {
-      why: `deploy of ${name} failed the health gate (${healthProblem(h)})${previous ? `; rolling back to ${previous}` : "; no previous release"}`,
-      fix: previous ? "Watch for a rollback_failed alert; if none comes, the old version is back. See docs/runbooks/deploy.md." : "First deploy: follow docs/runbooks/first-migration.md (rollback).",
-      release: name,
-      stage: "health gate",
-      core: h.core.detail,
-      web: h.web?.detail ?? null,
-      rollbackTo: previous,
-    });
-    if (!previous) {
-      return {
-        status: "failed",
+      // ── auto-rollback ──
+      markRelease(deps.root, name, FAILED_MARKER, { reason: "health gate", core: h.core, web: h.web });
+      await deps.alert?.("deploy_failed", {
+        why: `deploy of ${name} failed the health gate (${healthProblem(h)})${previous ? `; rolling back to ${previous}` : "; no previous release"}`,
+        fix: previous ? "Watch for a rollback_failed alert; if none comes, the old version is back. See docs/runbooks/deploy.md." : "First deploy: follow docs/runbooks/first-migration.md (rollback).",
         release: name,
-        previous,
-        message: `the health gate failed (${healthProblem(h)}) and there is no previous release to roll back to (first deploy): follow the first-migration runbook's rollback`,
-        health: h,
-      };
-    }
-    deps.log("auto_rollback", { from: name, to: previous });
-    const back = await switchAndCheck(deps, previous);
-    appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: healthProblem(h) });
-    if (!back.ok) {
-      await deps.alert?.("rollback_failed", {
-        why: `automatic rollback from ${name} to ${previous} ALSO failed its health check (${healthProblem(back)})`,
-        fix: "ACT NOW: check the positions in the Angel app; then `rollback.ts --list` / `--to` (docs/runbooks/deploy.md §5).",
-        from: name,
-        to: previous,
-        core: back.core.detail,
-        web: back.web?.detail ?? null,
+        stage: "health gate",
+        core: h.core.detail,
+        web: h.web?.detail ?? null,
+        rollbackTo: previous,
       });
-      return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous} (${healthProblem(back)}). ACT NOW.`, health: back };
+      if (!previous) {
+        return {
+          status: "failed",
+          release: name,
+          previous,
+          message: `the health gate failed (${healthProblem(h)}) and there is no previous release to roll back to (first deploy): follow the first-migration runbook's rollback`,
+          health: h,
+        };
+      }
+      deps.log("auto_rollback", { from: name, to: previous });
+      const back = await switchAndCheck(deps, previous);
+      appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: healthProblem(h) });
+      if (!back.ok) {
+        await deps.alert?.("rollback_failed", {
+          why: `automatic rollback from ${name} to ${previous} ALSO failed its health check (${healthProblem(back)})`,
+          fix: "ACT NOW: check the positions in the Angel app; then `rollback.ts --list` / `--to` (docs/runbooks/deploy.md §5).",
+          from: name,
+          to: previous,
+          core: back.core.detail,
+          web: back.web?.detail ?? null,
+        });
+        return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous} (${healthProblem(back)}). ACT NOW.`, health: back };
+      }
+      return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${healthProblem(h)}); rolled back to ${previous}`, health: h };
+    } finally {
+      maint.release();
     }
-    return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${healthProblem(h)}); rolled back to ${previous}`, health: h };
   } catch (e) {
     deps.log("deploy_failed", { error: errText(e) });
     await deps.alert?.("deploy_failed", {
@@ -441,33 +451,39 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
     const summary = lines.join("\n");
     if (!(await opts.confirm(summary))) return { status: "aborted", from: current, to: sel.name, message: "not confirmed" };
 
-    let restoredFrom: string | undefined;
-    if (opts.restoreDb && snap) {
-      await deps.services.stop("web");
-      await deps.services.stop("core");
-      const stamp = deps.now().toISOString().replace(/[-:.]/g, "");
-      const safetyDir = join(shared, "backups", "prerestore", stamp);
-      mkdirSync(safetyDir, { recursive: true, mode: 0o700 });
-      if (existsSync(deps.db.coreDb)) snapshotSqlite(deps.db.coreDb, join(safetyDir, "core.db"));
-      swapDbFile(deps.db.coreDb, snap);
-      restoredFrom = snap;
-      deps.log("db_restored", { from: snap, safety: safetyDir });
+    const maint = holdMaintenance(deps.maintenanceFile ?? maintenancePath(deps.root, {}), `rollback ${current ?? "(none)"} -> ${sel.name}`);
+    deps.log("maintenance_flag", { path: maint.path, created: maint.created });
+    try {
+      let restoredFrom: string | undefined;
+      if (opts.restoreDb && snap) {
+        await deps.services.stop("web");
+        await deps.services.stop("core");
+        const stamp = deps.now().toISOString().replace(/[-:.]/g, "");
+        const safetyDir = join(shared, "backups", "prerestore", stamp);
+        mkdirSync(safetyDir, { recursive: true, mode: 0o700 });
+        if (existsSync(deps.db.coreDb)) snapshotSqlite(deps.db.coreDb, join(safetyDir, "core.db"));
+        swapDbFile(deps.db.coreDb, snap);
+        restoredFrom = snap;
+        deps.log("db_restored", { from: snap, safety: safetyDir });
+      }
+      if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
+      const h = await switchAndCheck(deps, sel.name);
+      appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
+      if (!h.ok) {
+        await deps.alert?.("rollback_failed", {
+          why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,
+          fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` and try another release (docs/runbooks/deploy.md §5).",
+          from: current,
+          to: sel.name,
+          core: h.core.detail,
+          web: h.web?.detail ?? null,
+        });
+        return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
+      }
+      return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
+    } finally {
+      maint.release();
     }
-    if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
-    const h = await switchAndCheck(deps, sel.name);
-    appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
-    if (!h.ok) {
-      await deps.alert?.("rollback_failed", {
-        why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,
-        fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` and try another release (docs/runbooks/deploy.md §5).",
-        from: current,
-        to: sel.name,
-        core: h.core.detail,
-        web: h.web?.detail ?? null,
-      });
-      return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed (${healthProblem(h)})` };
-    }
-    return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
   } catch (e) {
     return { status: "failed", message: errText(e) };
   } finally {

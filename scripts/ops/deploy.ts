@@ -27,6 +27,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
 import { loadSchedule } from "./lib/schedule.ts";
+import { maintenancePath, releaseAllMaintenance } from "./lib/maintenance.ts";
 import { deploy } from "./lib/deployer.ts";
 import { exportTree, resolveDeploySource } from "./lib/git.ts";
 import { realBuilder, realPreflight, defaultNpmCli } from "./lib/build.ts";
@@ -41,6 +42,14 @@ async function gitTop(cwd: string): Promise<string> {
   const p = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "pipe" });
   if (p.exitCode !== 0) throw new UsageError(`not inside a git checkout (${cwd}); pass --repo`);
   return p.stdout.toString().trim();
+}
+
+// A ^C / SIGTERM mid-run must not leave R4's watchdog muted: drop our maintenance flag first.
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    releaseAllMaintenance();
+    process.exit(130);
+  });
 }
 
 async function main(): Promise<number> {
@@ -76,6 +85,7 @@ async function main(): Promise<number> {
       now: () => new Date(),
       calendar: calendarFromEnv(env.core),
       schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
+      maintenanceFile: maintenancePath(root, { ...env.ops, ...process.env }),
       log,
       source: {
         resolve: () => resolveDeploySource({ repo, ref, fetch: !bool(a, "no-fetch") }),

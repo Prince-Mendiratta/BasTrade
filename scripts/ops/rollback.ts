@@ -14,6 +14,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
 import { loadSchedule } from "./lib/schedule.ts";
+import { maintenancePath, releaseAllMaintenance } from "./lib/maintenance.ts";
 import { rollback } from "./lib/deployer.ts";
 import { listReleases, readCurrent } from "./lib/releases.ts";
 import { SystemdServices } from "./lib/services.ts";
@@ -22,6 +23,14 @@ import { UsageError, bool, confirmTyped, fileLog, opsAlert, parseArgs, rejectUnk
 
 const BOOLEANS = ["list", "allow-failed", "restore-db", "emergency", "yes", "help"];
 const VALUES = ["root", "to", "reason"];
+
+// A ^C / SIGTERM mid-run must not leave R4's watchdog muted: drop our maintenance flag first.
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    releaseAllMaintenance();
+    process.exit(130);
+  });
+}
 
 async function main(): Promise<number> {
   const a = parseArgs(process.argv.slice(2), BOOLEANS);
@@ -51,6 +60,7 @@ async function main(): Promise<number> {
       now: () => new Date(),
       calendar: calendarFromEnv(env.core),
       schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
+      maintenanceFile: maintenancePath(root, { ...env.ops, ...process.env }),
       log: fileLog(root, "deploy.log"),
       source: { resolve: () => Promise.reject(new Error("unused")), export: () => Promise.reject(new Error("unused")) },
       builder: { build: () => Promise.reject(new Error("unused")) },
