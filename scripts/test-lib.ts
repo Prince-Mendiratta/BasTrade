@@ -82,6 +82,8 @@ export const SPAWN_NOT_CALLED: Readonly<Record<string, string>> = {
   "tests/sim/worldScripMaster.test.ts": "constructs SimWorld to read its scrip master rows; never boots the core",
   "tests/sim/cli.test.ts": "parses the sim-run / angel-sim arguments only",
   "tests/sim/skipClock.test.ts": "constructs a skip-clock SimWorld to test its stall `fatal`; never boots the core",
+  "tests/sim/mcxSim.test.ts": "MCX M7 Part B: constructs SimWorld to read its MCX rows and runs angel-sim in-process; never boots the core",
+  "tests/sim/mcxDays.test.ts": "MCX M7 Part B: reads the MCX days' rows (SimWorld) and runs an all-pending day, which boots nothing",
 };
 
 /** Changes here can alter EVERY test (preloads, runner config, deps): run the whole core suite. */
