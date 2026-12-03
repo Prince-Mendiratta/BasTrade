@@ -51,6 +51,7 @@ import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
 import { snapshotOf } from "./broker/instruments.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
 import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
+import { HealthModel, withHealthRoutes, type HealthThresholds } from "./notify/health.ts";
 
 export interface WireConfig {
   /**
@@ -148,6 +149,8 @@ export interface WireConfig {
    * worker (R3b) and the R3a managers (SessionManager auto-mint / no-session alarm, scrip refresh).
    */
   isTradingDay?: (istDate: string) => boolean;
+  /** Wave 2 R4 — health thresholds (default: config.alerting — INBOX_BACKLOG_ALERT_S etc.). */
+  health?: Partial<HealthThresholds>;
 }
 
 export interface WiredApp {
@@ -224,6 +227,11 @@ export interface WiredApp {
    * logged + paged by the watchdog itself and never masks the pass's outcome.
    */
   supervisorTick: () => Promise<ReconcileOutcome>;
+  /**
+   * Wave 2 R4 — the health model behind /health/live, /health/ready, the Healthchecks.io pinger and
+   * the health monitor. index.ts hands it the drain flag and the scrip master's freshness.
+   */
+  health: HealthModel;
 }
 
 /** An LtpSource that always throws — used until a real LtpFeed is connected post-login. */
@@ -520,15 +528,15 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
   }));
   // Wave 2 F6 — the margin cache's freshness per active FUT contract (the dashboard's health panel).
-  getMetrics().registerHealth("margins", () =>
+  const marginsHealth = () =>
     marginHealth({
       contracts: futuresContractsToday(db, cfg.resolver, now(), isTradingDay),
       quote: (c) => margins.get(c),
       nowMs: now().getTime(),
       maxAgeS: futuresSettingsRepo.get(db).futMarginMaxAgeS ?? 600,
       fallbackPct: margins.fallbackPct,
-    }),
-  );
+    });
+  getMetrics().registerHealth("margins", marginsHealth);
 
   // Whether to offer the auto-start to the session route. Tied to the env-toggle: when the
   // poller fallback is active, the route MUST NOT start the push client (a single source of
@@ -593,7 +601,41 @@ export function wireApp(cfg: WireConfig): WiredApp {
     // R3b — no entries on a non-trading IST day (the NSE calendar).
     isTradingDay,
   });
-  const app = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
+  const recordedApp = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
+
+  // ── Wave 2 R4 — health: /health/live (public), /health/ready (loopback / dashboard session) ──
+  // `/health` itself is unchanged (createApp). Read from memory + one indexed inbox query.
+  const health = new HealthModel({
+    db,
+    now,
+    worker: coreApp.worker,
+    inMarketHours: (at) => inTradingWindow(at),
+    marketOpenAt: (nowMs) => {
+      const hours = calendar.sessionHours(istDate(nowMs));
+      const open = hours ? hhmmMinutes(hours.open) : null;
+      return open === null ? null : istMidnight(istDate(nowMs)).getTime() + open * 60_000;
+    },
+    session: () => ({ validToday: sessionManager.isValidToday(), state: sessionManager.status().state }),
+    feeds: () => {
+      const h = feedManager.ltpFeed()?.health();
+      return {
+        ltpState: h?.state ?? "none",
+        newestTickAgeMs: h?.lastTickAt ? Math.max(0, Date.now() - h.lastTickAt) : null,
+        subscriptions: h?.subscriptions ?? 0,
+        orderUpdates: feedManager.orderStreamReady() ? "open" : "down",
+      };
+    },
+    calendarCoverage: (today) => calendar.coverageWarning(today),
+    margins: marginsHealth,
+    thresholds: {
+      backlogAlertMs: cfg.health?.backlogAlertMs ?? config.alerting.backlogAlertMs,
+      processingAlertMs: cfg.health?.processingAlertMs ?? config.alerting.processingAlertMs,
+      feedFreshMs: cfg.health?.feedFreshMs ?? config.alerting.feedFreshMs,
+      ...(cfg.health?.feedGraceMs !== undefined ? { feedGraceMs: cfg.health.feedGraceMs } : {}),
+    },
+  });
+  const app = withHealthRoutes(recordedApp, health, cfg.auth);
+  // ── end R4 ──
 
   // ── Wave 2 R3b — the end-of-day square-off watchdog (both lanes, the app's order manager so
   //    it shares the per-position locks). Live orders need TODAY's Angel session.
@@ -717,6 +759,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
     sessionManager,
     feedManager,
     isTradingDay,
+    health,
   };
 }
 

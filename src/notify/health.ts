@@ -97,6 +97,10 @@ export class HealthModel {
     this.scripMaster = fn;
   }
 
+  thresholds(): HealthThresholds {
+    return this.deps.thresholds;
+  }
+
   isDraining(): boolean {
     try {
       return this.draining();

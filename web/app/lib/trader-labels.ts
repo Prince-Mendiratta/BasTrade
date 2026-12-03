@@ -3,7 +3,7 @@
 // (`alert:P1:<kind>` / `alert:P2:<kind>`) — in plain English, with what to do about it.
 //
 // Sources of truth: src/engine/types.ts (SkipReason), src/execution/alertWorker.ts (extra SKIP /
-// HOLD reasons), and the P1/P2 emitters in src/execution, src/broker, src/index.ts, with the
+// HOLD reasons), and the P1/P2 emitters in src/execution, src/broker, src/notify, src/index.ts, with the
 // runbooks docs/runbooks/exit-watchdog.md and docs/runbooks/square-off.md. A kind that is not here
 // still shows (its raw code), so a new core reason is never hidden — add it here.
 
@@ -219,6 +219,13 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   exit_above_freeze: L("Exit above the freeze limit", "A futures exit was larger than the exchange's per-order limit.", CHECK_ANGEL, "urgent"),
   ordertag_mismatch: L("Order does not match", "An Angel order carries our tag but a different contract, side or size.", TELL_DEV, "urgent"),
   duplicate_broker_order_id: L("Duplicate Angel order id", "Two of our orders got the same Angel order id.", TELL_DEV, "urgent"),
+  // Health and alerting (Wave 2 R4, src/notify; docs/runbooks/alerts.md). The core's Telegram
+  // messages use these same words (src/notify/labels.ts imports this file).
+  inbox_backlog_stale: L("Alerts not being processed", "Alerts are waiting in the inbox and nothing is deciding them.", "Check Home → System health. If it does not clear in a few minutes, " + TELL_DEV.toLowerCase(), "urgent"),
+  capital_not_confirmed: L("Capital not confirmed", "It is past 09:05 and today's capital is not confirmed, so every alert will be skipped.", "Confirm today's capital on Setup.", "urgent"),
+  process_crash: L("Core crashed", "The core hit an unexpected error and is restarting.", "Wait for the 'core started' message. " + TELL_DEV, "urgent"),
+  db_unwritable: L("Database not writable", "The core cannot write to its database, so new alerts cannot be stored.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
+  alerting_misconfigured: L("Phone alerts misconfigured", "The Telegram or Healthchecks settings are incomplete, so phone alerts may be off.", TELL_DEV, "warn"),
 };
 
 /** A raw `alert:P1:<kind>` / `alert:P2:<kind>` reason → its level and kind, else null. */

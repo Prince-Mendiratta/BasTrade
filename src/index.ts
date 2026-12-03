@@ -37,11 +37,16 @@ import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContr
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
+import { statSync } from "node:fs";
+import { startAlerting } from "./notify/wiring.ts";
+import { sdNotify } from "./notify/sdNotify.ts";
+import { nseCalendar } from "./util/calendar.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
 
 const log = getLogger();
+const bootT0 = performance.now();
 const resolver = new DeferredResolver();
 /** Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX). */
 const TRADED_EXCHANGES = ["NSE", "NFO"] as const;
@@ -134,21 +139,59 @@ const reconcilerLoop = new ReconcilerLoop({
   onError: (e) => log.error("reconciler_error", { message: safeMsg(e) }),
 });
 
-/** A P1 alert row (R4 will page it), written off any request path; never throws. */
-function p1(kind: string, payload: Record<string, unknown>): void {
+/** A P1 alert row (R4's audit tail pages it), written off any request path; never throws. True when written. */
+function p1(kind: string, payload: Record<string, unknown>): boolean {
   log.error(kind, payload);
   try {
     auditRepo.append(wired.db, "error", JSON.stringify(payload), "P1", `alert:P1:${kind}`);
+    return true;
   } catch {
-    /* the log line stands */
+    return false; /* the log line stands */
   }
 }
 
 /** R2 review L2 — set the moment a drain begins; recovery checks it before starting anything new. */
 let shuttingDown = false;
+
+// ── Wave 2 R4 — tell Prince: Telegram + Healthchecks.io, the health monitor, the 15:45 digest ──
+// Started BEFORE the listener so boot_not_ready / scrip_master_stale page too. With no TELEGRAM_* /
+// HEALTHCHECKS_* configured nothing is sent (the monitor still writes its P1 rows for the dashboard).
+let scripStale = false;
+wired.health.setDraining(() => shuttingDown);
+wired.health.setScripMaster(() => {
+  try {
+    return { asOf: statSync(config.angel.instrumentMasterCachePath).mtime.toISOString(), stale: scripStale };
+  } catch {
+    return { asOf: null, stale: scripStale };
+  }
+});
+const alerting = startAlerting({
+  cfg: config.alerting,
+  instance: config.instance,
+  db: wired.db,
+  health: wired.health,
+  now: () => new Date(),
+  isTradingDay: wired.isTradingDay,
+  calendar: nseCalendar(),
+  autoMint: config.r3a.autoMintSession,
+  p1,
+});
+const systemd = sdNotify();
+// R26 — a crash is logged and paged before the process exits (through the bounded drain).
+function onCrash(kind: "uncaught_exception" | "unhandled_rejection", e: unknown): void {
+  const payload = { kind, message: safeMsg(e).slice(0, 300) };
+  log.error("process_crash", { ...payload, stack: e instanceof Error ? (e.stack ?? "").slice(0, 2_000) : undefined });
+  if (!p1("process_crash", payload)) alerting.notifyDirect({ level: "P1", kind: "process_crash", payload });
+  void shutdown(kind, { failed: true });
+}
+process.on("uncaughtException", (e) => onCrash("uncaught_exception", e));
+process.on("unhandledRejection", (e) => onCrash("unhandled_rejection", e));
+// ── end R4 ──
 const drain = makeShutdown({
   worker: wired.app.worker,
   stopBackground: () => {
+    alerting.stopBackground(); // R4 — monitor, digest, Healthchecks pings (a drain is not an outage)
+    systemd.stop();
     reconcilerLoop.stop();
     poller?.stop();
     obsMaintenance?.stop();
@@ -169,6 +212,8 @@ const drain = makeShutdown({
     if (server) await server.stop(false);
   },
   flush: async () => {
+    // R4 — the last alerts out (a final audit-tail poll + a bounded Telegram flush, ≤ 3 s).
+    await alerting.flush(3_000).catch(() => false);
     // T0b — best-effort final flush of the recorders; never more than ~1 s.
     if (recorders) await Promise.race([recorders.stop(), new Promise((r) => setTimeout(r, 1000))]);
     // R2 review M1 — the coalesced reject-audit rows still pending.
@@ -193,6 +238,8 @@ await listenFirstBoot({
     // R2 review L3 — the socket refuses huge bodies (413) before buffering them.
     server = Bun.serve({ port: config.port, hostname: config.host, fetch: wired.app.fetch, ...coreServeOptions(config.webhookMaxBodyBytes) });
     log.info("boot_listening", { host: config.host, port: server.port });
+    systemd.ready(); // R4 — optional sd_notify (only under systemd with NOTIFY_SOCKET)
+    systemd.startWatchdog();
   },
   // R2 review M2 — alerts are being accepted but nothing decides them: page once.
   notReadyAfterMs: config.bootNotReadyMs,
@@ -209,7 +256,10 @@ await listenFirstBoot({
             cachePath: config.angel.instrumentMasterCachePath,
             // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
             exchanges: TRADED_EXCHANGES,
-            onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
+            onStale: (why) => {
+              scripStale = true;
+              p1("scrip_master_stale", { why: safeMsg(why) });
+            },
             onRows: (rows) => {
               bootScripRows = rows.length;
               bootEquityRows = countEquity(rows, ["NSE"]);
@@ -250,6 +300,7 @@ await listenFirstBoot({
                   .map((s) => ({ symbol: s.symbol, underlying: s.underlying ?? s.symbol, rollDays: s.rollDaysBeforeExpiry ?? 0 })),
               alert: (kind, payload) => p1(kind, payload),
               apply: (r, rows) => {
+                scripStale = false;
                 resolver.set(r);
                 if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
               },
@@ -346,7 +397,10 @@ await listenFirstBoot({
       shuttingDown: () => shuttingDown,
     });
   },
-  startWorker: () => wired.app.worker.start(),
+  startWorker: () => {
+    wired.app.worker.start();
+    alerting.coreStarted(performance.now() - bootT0); // R4 — a silent "core started"
+  },
   onFatal: async () => {
     await shutdown("boot_fatal", { failed: true });
   },

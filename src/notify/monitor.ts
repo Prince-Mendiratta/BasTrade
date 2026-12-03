@@ -89,12 +89,10 @@ export class HealthMonitor {
   }
 
   private backlog(): void {
-    const t = this.deps.health.ready().checks.inbox as
-      | { received: number; processing: number; oldestReceivedS: number | null; oldestProcessingS: number | null; backlogAlertS: number; processingAlertS: number }
-      | null;
-    if (!t) return;
+    const t = this.deps.health.inbox();
+    const th = this.deps.health.thresholds();
     const nowMs = this.deps.now().getTime();
-    const stale = (t.oldestReceivedS !== null && t.oldestReceivedS > t.backlogAlertS) || (t.oldestProcessingS !== null && t.oldestProcessingS > t.processingAlertS);
+    const stale = (t.oldestReceivedS !== null && t.oldestReceivedS * 1000 > th.backlogAlertMs) || (t.oldestProcessingS !== null && t.oldestProcessingS * 1000 > th.processingAlertMs);
     if (stale) {
       const first = this.backlogSince === null;
       if (first) this.backlogSince = nowMs;
