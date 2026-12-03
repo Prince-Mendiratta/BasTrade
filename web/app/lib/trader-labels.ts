@@ -40,10 +40,10 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   symbol_not_allowed: L("Symbol not set up", "This symbol is not on the Symbols page, or it is switched off.", "Add or enable it on Symbols if you want it traded."),
   short_requires_mis: L("Shorts are MIS only", "A SELL on a delivery (CNC) symbol. Shorts are intraday only."),
   side_not_allowed: L("Side switched off", "This symbol's Long or Short switch is off for this side."),
-  stopped_out_today: L("Stopped out today", "This symbol (or, for futures, this index) hit its stop-loss today, so no new entry until tomorrow."),
+  stopped_out_today: L("Stopped out today", "This symbol (or, for futures, this index or MCX commodity) hit its stop-loss today, so no new entry until midnight."),
   capital_not_confirmed: L("Capital not confirmed", "Today's capital has not been confirmed yet.", "Confirm today's capital on Setup.", "warn"),
   kill_switch_off: L("Kill switch off", "The kill switch is disarmed, so every new entry is blocked.", "Arm it on Settings when you want trading back.", "warn"),
-  outside_hours: L("Outside trading hours", "The alert came outside the entry window (or on a market holiday)."),
+  outside_hours: L("Outside trading hours", "The alert came outside the entry window (or on a market holiday). MCX has its own hours: Settings → MCX."),
   position_exists: L("Already in a position", "There is already an open trade on this symbol (or this index, for futures)."),
   max_positions: L("Max positions reached", "The maximum number of open positions is already in use."),
   daily_loss_halt: L("Daily loss limit hit", "Today's losses reached the daily max-loss, so trading stopped for the day."),
@@ -52,7 +52,7 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   // Futures (Wave 2 F2–F4).
   futures_not_configured: L("Futures are OFF", "Futures settings or today's futures margin budget are not set, so futures do not trade.", "Fill in the Futures page and the futures margin budget on Setup.", "warn"),
   invalid_exit_config: L("Stop/target not usable", "This symbol's stop-loss or target is missing or zero.", "Fix the stop and target on Symbols.", "warn"),
-  contract_unresolved: L("No futures contract", "No tradeable contract was found for this index today.", "Check the index name on Symbols; " + TELL_DEV.toLowerCase(), "warn"),
+  contract_unresolved: L("No futures contract", "No tradeable contract was found for this index or commodity today (on MCX: every month may be past its roll day or blocked by Angel, or MCX contracts are not loaded).", "Check the symbol on Symbols; " + TELL_DEV.toLowerCase(), "warn"),
   expiry_cutoff: L("Expiry-day cut-off", "The contract expires today and it is past the expiry-day cut-off time."),
   band_ref_unavailable: L("No reference price", "The price the band is checked against (spot or chart contract) had no live price.", "Check the feed on Home → System health.", "warn"),
   band_ref_invalid: L("Band reference not allowed", "An equity symbol has a futures band reference.", "Re-save the symbol on Symbols.", "warn"),
@@ -62,6 +62,9 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   risk_per_trade: L("Too much risk per trade", "The loss at the stop would be more than the max ₹ risk per trade.", "Use fewer lots or a tighter stop, or raise the limit on Futures."),
   risk_budget: L("Daily risk budget used", "Today's losses plus the risk of open trades plus this one would pass the daily max-loss."),
   fut_carry_disabled: L("Carry-forward is off", "Overnight (NRML) futures are not built yet; only intraday (MIS) futures trade."),
+  // MCX M4 / M8 — the MCX segment.
+  segment_disabled: L("MCX is switched off", "An alert came for an MCX symbol while MCX trading is off, so it was not traded.", "Turn MCX on in Settings → MCX when you want MCX traded.", "info"),
+  exchange_mismatch: L("Wrong exchange's contract", "The contract found for this symbol is on a different exchange than the symbol names, so nothing was traded.", TELL_DEV, "warn"),
   // Trading rules v3 (GO LONG / GO SHORT / EXIT).
   delayed_data_alert: L("Delayed chart refused", "The alert came from a delayed TradingView chart (e.g. NSE_DLY), 15 minutes late, so it was not traded.", "Put the alert on a real-time chart.", "warn"),
   exit_not_enabled: L("EXIT not used here", "An EXIT alert came for a symbol on the entry-only rules; it was ignored.", "Switch the symbol to Long / short / exit on Symbols, or remove the EXIT alert."),
@@ -160,7 +163,7 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   stop_gap_flatten_failed: L("Exit after a gap failed", "That exit was refused; the stop and target were put back.", "Check why Angel refused it (price band, margin).", "urgent"),
   stop_gap_flatten_exhausted: L("ACT BY HAND: stop not working", "Every exit attempt after the price jumped past the stop failed. The position is effectively unprotected.", ACT_BY_HAND, "urgent"),
   stop_gap_unpriceable: L("No price to exit at", "No live price to place the exit at; the stop and target stay.", "Check the price feed on Home → System health.", "urgent"),
-  exit_reprice_exhausted: L("ACT BY HAND: exit not filling", "An exit order was repriced the maximum number of times and is still not filled.", "Close it by hand before Angel's cut-off (equity 15:10, F&O 15:20).", "urgent"),
+  exit_reprice_exhausted: L("ACT BY HAND: exit not filling", "An exit order was repriced the maximum number of times and is still not filled.", "Close it by hand before Angel's cut-off (equity 15:10, F&O 15:20, MCX 15 minutes before MCX closes).", "urgent"),
   // Square-off (docs/runbooks/square-off.md).
   squareoff_error: L("Square-off error", "The day-end square-off failed to run.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
   squareoff_no_session: L("Square-off: not logged in", "No Angel session at square-off time, so no live exit can be sent.", "Generate the session, or close by hand in the Angel app.", "urgent"),

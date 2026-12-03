@@ -358,9 +358,10 @@ export function SymbolEditDialog({
 }) {
   const creating = symbol === null;
   const [form, setForm] = useState<FormState>(() => toForm(symbol));
-  // MCX M8 — the commodity table (only fetched when the dialog is on a commodity future).
-  const mcxOverview = useMcxOverview(form.kind === "MCX");
-  const mcxSpecs = mcxOverview.data?.specs ?? null;
+  // MCX M8 — the commodity table: fetched (by McxOverviewProbe) only while the dialog is on a commodity
+  // future, so a dialog for shares / an index future needs no query client for it.
+  const [mcxData, setMcxData] = useState<McxOverviewData>(MCX_DATA_LOADING);
+  const mcxSpecs = mcxData.specs;
   const [errors, setErrors] = useState<Errors>({});
   const [refPrice, setRefPrice] = useState("");
 
@@ -411,6 +412,7 @@ export function SymbolEditDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {mcx ? <McxOverviewProbe onChange={setMcxData} /> : null}
         <form onSubmit={handleSubmit} noValidate className="max-h-[70vh] overflow-y-auto pr-1">
           <div className={cn("grid gap-8", fut && "md:grid-cols-[minmax(0,1fr)_minmax(0,25rem)]")}>
             <FieldGroup>
@@ -494,10 +496,10 @@ export function SymbolEditDialog({
                   errors={errors}
                   set={set}
                   specs={mcxSpecs}
-                  loading={mcxOverview.isPending}
+                  loading={mcxData.loading}
                   spec={mcxSpec}
                   creating={creating}
-                  blockDays={mcxOverview.data?.defaults.blockDaysBeforeTender ?? 5}
+                  blockDays={mcxData.blockDays}
                 />
               ) : fut ? (
                 <FuturesFields form={form} errors={errors} set={set} />
@@ -1001,3 +1003,23 @@ const MCX_BAND_REF_OPTIONS: ReadonlyArray<{ value: "chart_contract" | "traded"; 
   { value: "chart_contract", label: "The chart's contract", help: "Your chart is the continuous future (e.g. CRUDEOIL1!): checked against the month the chart shows." },
   { value: "traded", label: "The traded contract", help: "Check the alert price against the exact contract we trade." },
 ];
+
+interface McxOverviewData {
+  specs: readonly CoreMcxSpec[] | null;
+  loading: boolean;
+  blockDays: number;
+}
+
+const MCX_DATA_LOADING: McxOverviewData = { specs: null, loading: true, blockDays: 5 };
+
+/** MCX M8 — reads GET /api/mcx (the commodity table) and hands it to the dialog; mounted only for MCX. */
+function McxOverviewProbe({ onChange }: { onChange: (d: McxOverviewData) => void }) {
+  const q = useMcxOverview();
+  const specs = q.data?.specs ?? null;
+  const loading = q.isPending;
+  const blockDays = q.data?.defaults.blockDaysBeforeTender ?? 5;
+  useEffect(() => {
+    onChange({ specs, loading, blockDays });
+  }, [specs, loading, blockDays, onChange]);
+  return null;
+}

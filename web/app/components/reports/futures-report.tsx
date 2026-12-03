@@ -44,9 +44,9 @@ export function FuturesReport({ report }: { report: CoreFuturesReport }) {
         <>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {report.byUnderlying.map((u) => (
-              <Card key={u.underlying} role="group" aria-label={`${u.underlying} futures`}>
+              <Card key={`${u.exchange ?? "NFO"}|${u.underlying}`} role="group" aria-label={`${u.underlying} futures`}>
                 <CardHeader>
-                  <CardDescription>{u.underlying} futures</CardDescription>
+                  <CardDescription>{u.underlying} futures{u.exchange === "MCX" ? " (MCX)" : ""}</CardDescription>
                   <CardTitle className="text-2xl">
                     <Pnl v={u.grossPnl} />
                   </CardTitle>
@@ -68,7 +68,8 @@ export function FuturesReport({ report }: { report: CoreFuturesReport }) {
                 <Table aria-label="Futures by contract">
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Index</TableHead>
+                      <TableHead>Index / commodity</TableHead>
+                      <TableHead>Market</TableHead>
                       <TableHead>Contract</TableHead>
                       <TableHead>Lane</TableHead>
                       <TableHead className="text-right">Trades</TableHead>
@@ -80,8 +81,9 @@ export function FuturesReport({ report }: { report: CoreFuturesReport }) {
                   </TableHeader>
                   <TableBody>
                     {report.rows.map((r) => (
-                      <TableRow key={`${r.underlying}|${r.contract}|${r.mode}`}>
+                      <TableRow key={`${r.exchange ?? "NFO"}|${r.underlying}|${r.contract}|${r.mode}`}>
                         <TableCell className="font-medium">{r.underlying}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground">{r.exchange === "MCX" ? "MCX" : "NSE F&O"}</TableCell>
                         <TableCell className="font-mono text-xs">{r.contract}</TableCell>
                         <TableCell className={cn("text-xs font-semibold", r.mode === "live" ? "text-loss" : "text-profit")}>{r.mode.toUpperCase()}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatNumber(r.trades)}</TableCell>
