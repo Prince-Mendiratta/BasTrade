@@ -1013,7 +1013,8 @@ export class AlertWorker {
         if (d.type === "EXIT") inboxRepo.finish(db, row.id, { state: "failed", decision: "EXIT", reason: kind, at: now(), mode });
         else inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason: kind, at: now(), mode });
         auditRepo.append(db, "decision", row.body, d.type === "EXIT" ? "EXIT" : "SKIP", kind, sinceReceiptMs());
-        auditRepo.append(db, "error", payload, "P1", `alert:P1:${kind}`);
+        // Literal reasons (R4's alert catalogue scans for them; both are labelled in trader-labels.ts).
+        auditRepo.append(db, "error", payload, "P1", d.type === "EXIT" ? "alert:P1:exit_close_failed" : "alert:P1:reverse_close_failed");
       })();
     } catch (e) {
       getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
