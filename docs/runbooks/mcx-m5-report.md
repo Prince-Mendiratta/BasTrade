@@ -6,15 +6,15 @@ Branch `feat/v2-mcx-m5`, from `c053c25` (`feat/v2` 168a47a + v3 939dfac). M4 was
 
 ## 1. Results
 
-Final, after the merges (`154a4be` + this report).
+Final, after the merges (`154a4be`) and the lead's one-underlying guard (`d8e2aff`).
 
 | Check | Result |
 |---|---|
-| New tests: `mcx.alertExchange` (unit), `mcx.m5.routing` (unit), `mcx.m5.webhook`, `mcx.m5.worker` (integration) | **46 pass, 0 fail**, five runs in a row |
+| New tests: `mcx.alertExchange`, `mcx.m5.routing`, `decide.mcx.m5.oneUnderlying` (unit), `mcx.m5.webhook`, `mcx.m5.worker` (integration) | **all pass**; the first four new files, **46 pass, 0 fail**, five runs in a row |
 | Contract and emulator additions: `alertContract` (f), `tvEmulate` "MCX M5 scenarios" | pass |
-| `bun run test:core` (whole suite, parallel, plus the typecheck and the serial latency lane) | **3895 pass, 0 fail, 1 skip**; typecheck clean; **latency lane 10 pass, 0 fail** |
+| `bun run test:core` (whole suite, parallel, plus the typecheck and the serial latency lane) | **3901 pass, 0 fail, 1 skip**; typecheck clean; **latency lane 10 pass, 0 fail** |
 | `bun run test:sims` (equity and futures golden days) | **both PASS**; no unexplained P1 |
-| The v3 golden day (`sim-run --day v3`; M5 touches `{{exchange}}` and EXIT routing) | **V01–V07 PASS** |
+| The v3 golden day (`sim-run --day v3`; M5 touches `{{exchange}}` and EXIT routing) | **V01–V07 PASS** in every run. The day's verdict is **flaky, and the flake is not from M5**: in about half the runs, `exit_capacity_refused` + `rearm_held` P1s fire at 10:40:02 and are not explained by any scenario. The same flake reproduces on plain `feat/v2` c0c0b5b, without M5: 2 of 4 runs. Reported to the lead for v3. |
 | Existing webhook, idempotency, v3 and futures-worker tests (unmodified) | pass |
 | `test:web` | not run: `web/node_modules` is missing in this worktree. M5 changes nothing under `web/`; `src/server/webhook.ts` changes only `/webhook`, not the dashboard API. |
 
@@ -73,6 +73,11 @@ Production (`bootstrap.ts`) passes none of them yet, so it runs on the defaults.
   - an MCX config matches only MCX rows;
   - a non-MCX config matches only non-MCX rows;
   - a legacy row with no exchange counts as non-MCX, which is today's behaviour.
+- **One MCX underlying, two tickers (the lead's guard).** `MCX:CRUDEOIL1!`, `MCX:CRUDEOIL2!` and `MCX:CRUDEOILF2027` all trade CRUDEOIL. Only one position per underlying may exist, and a ticker's alerts act only on its own position:
+  - an entry on another ticker of a held underlying is `position_exists`. Gate 9 already matched FUT rows by underlying, so this holds for v2 and v3, either side, pending rows included;
+  - an MCX symbol's v3 close matches **its own key only** (`positionFor`). So the other ticker's opposite signal is not a reversal: it falls to the entry path and gets `position_exists`. Its EXIT is `exit_no_position`. The ticker that holds the position still reverses and exits it;
+  - NSE / NFO keep F2's cross-ticker underlying match (`NIFTY2!` can still reverse a `NIFTY1!` position; unchanged, see §4);
+  - refusing a second **enabled** MCX symbol on the same underlying when it is saved is **MCX M8's**, in `src/server/dashboard.ts`: 400 `mcx_underlying_taken: <OTHER KEY> already trades <U>`, on `POST /api/symbols` and on the enable route. M8 owns that file's MCX validation, which avoids a merge clash. Tests: `tests/unit/decide.mcx.m5.oneUnderlying.test.ts` and the worker test "one underlying, two tickers".
 - **For that, positions carry their exchange.** `positionsRepo` `f2Fields` sets `OpenPosition.exchange` from `inst_exchange`. M4 had logged this for M5–M7; it also gives M4's per-segment margin budget its real split. NFO decisions are unchanged: an NFO entry charged NFO rows and unknown rows before, and NFO rows now.
 - **The close order itself is M6's.** Until M6's MCX order policy lands, the square-off round refuses the MCX close: `order policy: no MCX order policy yet (MCX M6)`. The result is P1 `exit_close_failed`, and the position keeps its stop, so it fails safe. The test asserts only the routing (decision `EXIT`, the close started for the MCX row id), so it stays valid after M6.
 
@@ -123,6 +128,7 @@ TradingView's placeholder help names both suffixes (02 §8.2 [M33]). v3's `isDel
 | 6 | The no-fall-back check is in the worker (SKIP `symbol_not_allowed`), not the webhook (400). | The refused alert stays in the inbox and the audit, and the webhook keeps no extra branch. |
 | 7 | The `mcx.settings` seam rather than storage. | M7 opens the gates and wires the stored settings. The seam lets the tests prove the MCX PLACE path (contract, label, readiness) without opening anything in production. |
 | 8 | `qtyUnit` / `pointValue` come from the snapshot as M3b builds it (the spec table). | M4's "only when confirmed (canary C2/C3)" is enforced operationally: `mcxEnabled` stays off until the canary settles `MCX_SPEC_UNVERIFIED`. M4's `contractResolved` cross-checks the pair against the spec table. |
+| 9 | One MCX underlying, two tickers: an MCX v3 close acts on its own key only; the other ticker's opposite signal is `position_exists`, its EXIT `exit_no_position`. | The lead's guard. The save-time refusal is M8's. NFO's v3 still reverses across tickers of one underlying (F2); changing that would change live v3 behaviour, so that is the lead's call. |
 
 ## 4. Left for later batches
 
@@ -137,7 +143,9 @@ TradingView's placeholder help names both suffixes (02 §8.2 [M33]). v3's `isDel
   - trader labels for `segment_disabled` / `exchange_mismatch`;
   - saving an `MCX:<ticker>` row with `underlying` set to the ticker's root. Without it, the engine refuses `contract_unresolved`;
   - URI-encoding `:` and `!` in symbol routes.
-- **The one-position rule (gate 9)** still matches FUT rows by underlying across exchanges. It over-blocks, which is the safe side; M4 noted it. Only v3's close match was made exchange-aware.
+- **The one-position rule (gate 9)** still matches FUT rows by underlying across exchanges. It over-blocks, which is the safe side; M4 noted it. Only v3's close match was made exchange-aware (and, on MCX, ticker-scoped).
+- **NFO v3 across tickers (for the lead):** a v3 `NIFTY2!` GO SHORT still reverses an open `NIFTY1!` long, and its EXIT closes it, through F2's underlying match. M5 left that unchanged on purpose (NSE byte-identical). Apply MCX's own-key rule to NFO too only if the trader wants it.
+- **The v3 golden day's flake** (`exit_capacity_refused` + `rearm_held` at 10:40:02, about 1 run in 2, also on `feat/v2` without M5) belongs to v3.
 - **The trader:** widen the Intraday Session input on MCX charts (now in the setup doc).
 
 ## 5. Files
@@ -147,6 +155,7 @@ TradingView's placeholder help names both suffixes (02 §8.2 [M33]). v3's `isDel
   - `contracts/tv-alert.mcx-examples.json`
   - `tests/unit/mcx.alertExchange.test.ts`
   - `tests/unit/mcx.m5.routing.test.ts`
+  - `tests/unit/decide.mcx.m5.oneUnderlying.test.ts`
   - `tests/integration/mcx.m5.webhook.test.ts`
   - `tests/integration/mcx.m5.worker.test.ts`
   - this report
