@@ -1,0 +1,125 @@
+# BasTrade site for Caddy (Wave 2 R5; audit R11, R27, §4.9–4.10). TEMPLATE ONLY — nothing installs it.
+# Written for the VM's Caddy v2.6.2 (`remote_ip`, not 2.7's `client_ip`; `trusted_ca_cert_file`).
+#
+# Install (docs/runbooks/first-migration.md, step 9), as a separate site file BasTrade owns, so the
+# shared /etc/caddy/Caddyfile (link-stack, brain) keeps exactly one import line for us:
+#   sudo install -m 0644 deploy/caddy/bastrade.caddy /etc/caddy/bastrade.caddy
+#   # in /etc/caddy/Caddyfile, replace the inline `bastrade.princem.si { … }` block with:
+#   #   import /etc/caddy/bastrade.caddy
+#   sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+#
+# Routing:
+#   POST /webhook from TradingView's 4 source IPs → the core (127.0.0.1:8080), body ≤ 16 KB
+#   /webhook from anywhere else, or not a POST   → 403
+#   /health, /health/live                         → the core (public liveness)
+#   /health/<anything else> (e.g. /health/ready)  → 404 (R4's rich readiness stays loopback-only)
+#   everything else                               → the dashboard (127.0.0.1:3000)
+#
+# TradingView's webhook source addresses, IPv4 only (TradingView: "About webhooks",
+# https://www.tradingview.com/support/solutions/43000529348-about-webhooks/, fetched 2026-12-03):
+#   52.89.214.238  34.212.75.30  54.218.53.128  52.32.178.7
+# The same page: only ports 80/443, IPv6 is not supported, and a request taking longer than 3 s is
+# cancelled. If TradingView changes these, alerts get 403 here: re-check the page monthly.
+
+bastrade.princem.si {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		-Server
+	}
+
+	# ── 1. TradingView alerts ─────────────────────────────────────────────────────────────
+	@tradingview {
+		path /webhook
+		method POST
+		remote_ip 52.89.214.238 34.212.75.30 54.218.53.128 52.32.178.7
+	}
+	handle @tradingview {
+		# TradingView alert bodies are well under 1 KB; the core also caps at WEBHOOK_MAX_BODY_BYTES.
+		request_body {
+			max_size 16KB
+		}
+		reverse_proxy 127.0.0.1:8080 {
+			# During a core restart (a deploy), hold the alert and retry the dial for up to 2 s
+			# (TradingView gives up after 3 s). The core listens first on boot (~300 ms), and its
+			# inbox makes a late alert safe. Buffer the small body so a retried dial can replay it
+			# (Caddy 2.6 syntax; on Caddy ≥ 2.7 write `request_buffers 16KB` instead).
+			lb_try_duration 2s
+			lb_try_interval 100ms
+			buffer_requests
+			transport http {
+				dial_timeout 500ms
+				response_header_timeout 2500ms
+			}
+		}
+	}
+	handle /webhook* {
+		respond "forbidden" 403
+	}
+
+	# ── 2. Health: public liveness only ───────────────────────────────────────────────────
+	handle /health {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle /health/live {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle /health/* {
+		respond "not found" 404
+	}
+
+	# ── 3. Everything else: the dashboard ─────────────────────────────────────────────────
+	handle {
+		reverse_proxy 127.0.0.1:3000 {
+			transport http {
+				dial_timeout 2s
+			}
+		}
+	}
+}
+
+# ── OPTIONAL: verify TradingView's client certificate ────────────────────────────────────────
+# TradingView presents a TLS client certificate with every HTTPS webhook (TradingView: "Webhook
+# authentication", https://www.tradingview.com/support/solutions/43000680459-webhook-authentication/):
+#   Subject: C=US, ST=Ohio, L=Westerville, O=TradingView, Inc., CN=webhook-server@tradingview.com
+#   SAN:     email:webhook-server@tradingview.com
+# Client-auth is negotiated per TLS host, so asking for a certificate on bastrade.princem.si would
+# make browsers prompt on the dashboard. Use a DEDICATED webhook host instead (a new DNS A record →
+# 20.219.30.202), and point the TradingView alerts at https://hook.bastrade.princem.si/webhook.
+# The CA file must be the chain that issued TradingView's certificate: capture it first
+# (docs/runbooks/deploy.md §"Caddy: TradingView client certificate"). Without the CA check the
+# subject could be forged — never match on the subject alone.
+#
+#hook.bastrade.princem.si {
+#	tls {
+#		client_auth {
+#			mode require_and_verify
+#			trusted_ca_cert_file /etc/caddy/tradingview-webhook-ca.pem
+#		}
+#	}
+#	@tradingview {
+#		path /webhook
+#		method POST
+#		remote_ip 52.89.214.238 34.212.75.30 54.218.53.128 52.32.178.7
+#		expression {http.request.tls.client.subject}.contains("CN=webhook-server@tradingview.com")
+#	}
+#	handle @tradingview {
+#		request_body {
+#			max_size 16KB
+#		}
+#		reverse_proxy 127.0.0.1:8080 {
+#			lb_try_duration 2s
+#			lb_try_interval 100ms
+#			buffer_requests
+#			transport http {
+#				dial_timeout 500ms
+#				response_header_timeout 2500ms
+#			}
+#		}
+#	}
+#	respond "forbidden" 403
+#}

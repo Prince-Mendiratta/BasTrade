@@ -1,0 +1,16 @@
+# Nightly backups: 16:10 IST (after the close) and 08:15 IST (before the no-deploy window).
+# Persistent=true: a run missed while the VM was down happens at the next boot (and skips itself if
+# that is inside market hours). TEMPLATE ONLY.
+
+[Unit]
+Description=BasTrade nightly encrypted backup
+
+[Timer]
+OnCalendar=*-*-* 16:10:00 Asia/Kolkata
+OnCalendar=*-*-* 08:15:00 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=120
+Unit=bastrade-backup.service
+
+[Install]
+WantedBy=timers.target

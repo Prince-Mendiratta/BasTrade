@@ -1,0 +1,48 @@
+# BasTrade — on-change backup (Wave 2 R5). TEMPLATE ONLY. Every 2 min it fingerprints the hand-set
+# config (settings, symbols, the morning capital confirm) with ONE read; when it changed and has been
+# stable for BACKUP_ONCHANGE_DEBOUNCE_S (60 s), the core DB is backed up to the onchange/ tier.
+# --allow-market-hours: the capital confirm happens around 09:00; the snapshot is read-only (WAL:
+# it never blocks the core's writer).
+
+[Unit]
+Description=BasTrade on-change backup (debounced)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=prince
+Group=prince
+WorkingDirectory=/home/prince/bastrade/current
+ExecStart=/home/prince/bastrade/current/runtime/bun scripts/ops/backup.ts --on-change --allow-market-hours
+TimeoutStartSec=5min
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/prince/bastrade/shared /home/prince/bastrade/logs
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+UMask=0077
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastrade-backup-onchange

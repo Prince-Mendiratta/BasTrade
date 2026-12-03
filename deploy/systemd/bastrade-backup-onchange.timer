@@ -1,0 +1,12 @@
+# TEMPLATE ONLY.
+[Unit]
+Description=BasTrade on-change backup check (every 2 min)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=bastrade-backup-onchange.service
+
+[Install]
+WantedBy=timers.target
