@@ -14,6 +14,7 @@ import {
   isMcxUnderlying,
   mcxSpec,
   type McxUnderlying,
+  type McxUnit,
 } from "../../src/market/mcx/index.ts";
 
 const IN_SCOPE = [
@@ -117,7 +118,7 @@ describe("MCX spec table — settlement and tender", () => {
 });
 
 // [lotsize, lotsize unit, tick (paise), freeze_qty, point value, max lots per order]
-const PINNED: Record<McxUnderlying, [number, string, number, number, number, number]> = {
+const PINNED: Record<McxUnderlying, [number, McxUnit, number, number, number, number]> = {
   CRUDEOIL: [100, "bbl", 100, 10000, 100, 100],
   CRUDEOILM: [10, "bbl", 100, 10000, 10, 1000],
   NATURALGAS: [1250, "mmBtu", 10, 60000, 1250, 48],

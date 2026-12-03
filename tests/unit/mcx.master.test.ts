@@ -45,7 +45,7 @@ describe("parseMcxMaster — the real excerpt", () => {
   });
 
   it("holds every in-scope commodity present in the excerpt", () => {
-    expect([...master.heldUnderlyings].sort()).toEqual(
+    expect(([...master.heldUnderlyings] as string[]).sort()).toEqual(
       ["ALUMINI", "ALUMINIUM", "COPPER", "CRUDEOIL", "CRUDEOILM", "GOLD", "GOLDM", "GOLDPETAL", "LEAD", "LEADMINI",
         "NATGASMINI", "NATURALGAS", "NICKEL", "SILVER", "SILVERM", "SILVERMIC", "ZINC", "ZINCMINI"].sort(),
     );
