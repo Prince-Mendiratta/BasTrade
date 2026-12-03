@@ -184,6 +184,14 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "mcx_exit_limit_buffer_pct", def: "REAL" },
   { table: "settings", column: "mcx_stop_limit_gap_pct", def: "REAL" },
   { table: "settings", column: "xw_mcx_entry_ttl_s", def: "REAL" },
+  // MCX M8 — the MCX segment settings the dashboard edits (M4's McxSettings). Nullable, no default: NULL =
+  // MCX OFF (mcx_enabled), no margin budget (every MCX entry refused) or the engine default (times, basis).
+  // THE TRADER'S DECISION. Read by the alert worker once M7 wires the `mcx.settings` seam (mcxEngineSettingsOf).
+  { table: "settings", column: "mcx_enabled", def: "INTEGER" },
+  { table: "settings", column: "mcx_entry_start", def: "TEXT" },
+  { table: "settings", column: "mcx_last_entry", def: "TEXT" },
+  { table: "settings", column: "mcx_max_basis_pct", def: "REAL" },
+  { table: "settings", column: "mcx_margin_budget", def: "REAL" },
 ];
 
 /**

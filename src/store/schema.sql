@@ -91,6 +91,14 @@ CREATE TABLE IF NOT EXISTS settings (
   mcx_exit_limit_buffer_pct   REAL,
   mcx_stop_limit_gap_pct      REAL,
   xw_mcx_entry_ttl_s          REAL,
+  -- MCX M8 — the MCX segment settings the dashboard edits (M4's McxSettings): the master switch (NULL = OFF),
+  -- the trader's entry window (NULL = 09:15 / 22:30), the basis bound (NULL = 2%) and the MCX margin budget
+  -- (NULL = every MCX entry refused). THE TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them too.)
+  mcx_enabled                 INTEGER,
+  mcx_entry_start             TEXT,
+  mcx_last_entry              TEXT,
+  mcx_max_basis_pct           REAL,
+  mcx_margin_budget           REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).

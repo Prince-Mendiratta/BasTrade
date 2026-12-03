@@ -442,6 +442,16 @@ export interface FuturesStoredSettings {
   mcxExitLimitBufferPct?: number;
   mcxStopLimitGapPct?: number;
   mcxEntryTtlS?: number;
+  /**
+   * MCX M8 — the MCX segment settings (M4's McxSettings; src/server/futuresSettings.ts validates them):
+   * the master switch (absent = OFF), the trader's entry window, the basis bound and the MCX margin budget
+   * (absent = every MCX entry refused).
+   */
+  mcxEnabled?: boolean;
+  mcxEntryStart?: string;
+  mcxLastEntry?: string;
+  mcxMaxBasisPct?: number;
+  mcxMarginBudget?: number;
 }
 
 /** A partial update: a value sets it, null clears it (back to "not configured" / the default). */
@@ -470,7 +480,15 @@ export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: s
   mcxExitLimitBufferPct: "mcx_exit_limit_buffer_pct",
   mcxStopLimitGapPct: "mcx_stop_limit_gap_pct",
   mcxEntryTtlS: "xw_mcx_entry_ttl_s",
+  mcxEnabled: "mcx_enabled",
+  mcxEntryStart: "mcx_entry_start",
+  mcxLastEntry: "mcx_last_entry",
+  mcxMaxBasisPct: "mcx_max_basis_pct",
+  mcxMarginBudget: "mcx_margin_budget",
 };
+
+/** MCX M8 — stored settings kept as SQLite integers (0 / 1) and read back as booleans. */
+const FUTURES_BOOLEAN_KEYS: ReadonlySet<string> = new Set(["mcxEnabled"]);
 
 export const futuresSettingsRepo = {
   /** Only the CONFIGURED keys (a fresh DB → {}). */
@@ -480,7 +498,7 @@ export const futuresSettingsRepo = {
     if (!row) return out as FuturesStoredSettings;
     for (const [key, col] of Object.entries(FUTURES_SETTINGS_COLUMNS)) {
       const v = row[col];
-      if (v !== null && v !== undefined) out[key] = v;
+      if (v !== null && v !== undefined) out[key] = FUTURES_BOOLEAN_KEYS.has(key) ? v === 1 || v === true : v;
     }
     return out as FuturesStoredSettings;
   },
@@ -493,7 +511,7 @@ export const futuresSettingsRepo = {
       const col = FUTURES_SETTINGS_COLUMNS[key as keyof FuturesStoredSettings];
       if (!col) throw new Error(`futuresSettingsRepo.update: unknown key ${key}`);
       sets.push(`${col} = ?`);
-      values.push(v as string | number | null);
+      values.push(typeof v === "boolean" ? (v ? 1 : 0) : (v as string | number | null));
     }
     if (sets.length === 0) return;
     db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...values);
