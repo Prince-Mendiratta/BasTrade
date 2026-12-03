@@ -323,10 +323,11 @@ describe("MCX M5 — v3 EXIT / reversal on an MCX symbol is routed by exchange",
     const id = openMcxLong();
     const { fetch } = app();
     const r = await alert(fetch, { symbol: "CRUDEOIL1!", exchange: "MCX", action: "EXIT", barTime: bar(DATE, "19:55") });
-    // Routed: decided EXIT for the MCX row. (The close ORDER itself is M6's MCX order policy: until it
-    // lands the round refuses it — P1 exit_close_failed, the position keeps its stop. Fail safe.)
-    expect(r.decision).toBe("EXIT");
+    // Routed: the close round runs for the MCX row. What it then finds is the close machinery's (M6's MCX
+    // order policy, v3's broker-held check): the row was written straight into the store, so the mock
+    // broker holds nothing and the round ends exit_broker_flat (nothing sent) — never an entry-side SKIP.
     expect(closeStarts()).toEqual([{ reason: "exit_close_start", positionId: id }]);
+    expect(r.decision === "EXIT" || (r.decision === "SKIP" && r.reason === "exit_broker_flat")).toBe(true);
   });
 
   it("a delayed MCX chart's EXIT (MCX_DLY) still closes the MCX position (+ P2)", async () => {
