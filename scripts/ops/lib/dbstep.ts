@@ -102,7 +102,7 @@ export function swapDbFile(livePath: string, from: string): void {
   const tmp = `${livePath}.restore-tmp`;
   rmSync(tmp, { force: true });
   copyFileSync(from, tmp);
-  chmodSync(tmp, 0o644);
+  chmodSync(tmp, 0o600); // the DB holds positions, P&L and the session: owner-only (review-r5 LOW)
   rmSync(`${livePath}-wal`, { force: true });
   rmSync(`${livePath}-shm`, { force: true });
   renameSync(tmp, livePath);

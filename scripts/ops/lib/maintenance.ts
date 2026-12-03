@@ -18,9 +18,20 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { hostname, userInfo } from "node:os";
+import { readEnvFile } from "./services.ts";
 
 export function maintenancePath(root: string, env: Record<string, string | undefined> = process.env): string {
   return env.BASTRADE_MAINTENANCE_FILE?.trim() || join(root, "shared", "MAINTENANCE");
+}
+
+/**
+ * THE flag path the ops tools use — ONE source shared with R4's watchdog (review-r5 LOW): the
+ * watchdog's unit loads shared/.env (EnvironmentFile), so the tools read BASTRADE_MAINTENANCE_FILE
+ * from shared/.env too, and ONLY from there. ops.env and the calling shell are deliberately ignored:
+ * an override in one place but not the other would split the flag in two.
+ */
+export function maintenanceFileFor(root: string, _ignoredShellEnv: Record<string, string | undefined> = process.env): string {
+  return maintenancePath(root, readEnvFile(join(root, "shared", ".env")));
 }
 
 export interface MaintenanceHold {

@@ -23,14 +23,17 @@
 //   --no-fetch               do not `git fetch` before checking origin (offline; still checks)
 //   --build-only             build + pre-flight + finalize the release, then stop (no DB step, no switch,
 //                            no restart; the first migration uses this before the units exist)
+//   --recover                only finish an INTERRUPTED deploy / rollback (logs/inflight.json): re-run the
+//                            health gate on `current`, keep it if healthy, else roll back. (Every deploy
+//                            and rollback also does this first.) --ref is not needed.
 // Exit: 0 deployed / built · 1 failed · 2 usage · 3 refused · 4 failed the health gate and rolled back.
 
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { calendarFromEnv } from "./lib/marketGuard.ts";
-import { loadSchedule } from "./lib/schedule.ts";
-import { maintenancePath, releaseOnSignals } from "./lib/maintenance.ts";
-import { deploy } from "./lib/deployer.ts";
+import { loadScheduleSafe } from "./lib/schedule.ts";
+import { maintenanceFileFor, releaseOnSignals } from "./lib/maintenance.ts";
+import { deploy, recoverInflight } from "./lib/deployer.ts";
 import { exportTree, resolveDeploySource } from "./lib/git.ts";
 import { realBuilder, realPreflight, defaultNpmCli } from "./lib/build.ts";
 import { SystemdServices } from "./lib/services.ts";
@@ -38,7 +41,7 @@ import { waitHealthy } from "./lib/health.ts";
 import { DEFAULT_STABILITY_MS } from "./lib/deployer.ts";
 import { UsageError, bool, fileLog, int, opsAlert, parseArgs, rejectUnknown, rootFrom, sharedEnv, str } from "./lib/cli.ts";
 
-const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "help"];
+const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "recover", "help"];
 const VALUES = ["ref", "repo", "root", "reason", "tests-reason", "keep", "bun", "node", "npm-cli", "health-timeout", "stability-s"];
 
 async function gitTop(cwd: string): Promise<string> {
@@ -58,7 +61,7 @@ async function main(): Promise<number> {
     console.log("usage: bun scripts/ops/deploy.ts --ref <tag|sha> [--emergency --reason …] [--with-sims] (see the header)");
     return 0;
   }
-  const ref = str(a, "ref");
+  const ref = str(a, "ref") ?? (bool(a, "recover") ? "(recover)" : undefined);
   if (!ref) throw new UsageError("--ref is required (a tag or commit that exists on origin)");
   if (bool(a, "emergency") && !str(a, "reason")?.trim()) throw new UsageError("--emergency needs --reason \"<why>\"");
   if (bool(a, "skip-tests") && !str(a, "tests-reason")?.trim()) throw new UsageError("--skip-tests needs --tests-reason \"<why>\"");
@@ -78,13 +81,12 @@ async function main(): Promise<number> {
   const services = new SystemdServices();
   if (!bool(a, "build-only")) await services.verifyUnitsUse(root); // never restart units that do not run from this root
 
-  const out = await deploy(
-    {
+  const deps = (): Parameters<typeof deploy>[0] => ({
       root,
       now: () => new Date(),
       calendar: calendarFromEnv(env.core),
-      schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
-      maintenanceFile: maintenancePath(root, { ...env.ops, ...process.env }),
+      schedule: loadScheduleSafe({ env: { ...env.ops, ...process.env } }),
+      maintenanceFile: maintenanceFileFor(root),
       log,
       source: {
         resolve: () => resolveDeploySource({ repo, ref, fetch: !bool(a, "no-fetch") }),
@@ -105,7 +107,14 @@ async function main(): Promise<number> {
       db: { coreDb: existsSync(coreDb) ? realpathSync(coreDb) : coreDb, authDb },
       keep: int(a, "keep", 5, 2),
       alert: opsAlert(coreDb, "deploy"),
-    },
+  });
+  if (bool(a, "recover")) {
+    const r = await recoverInflight(deps());
+    console.log(r ? `${r.status.toUpperCase()}: ${r.message}` : "nothing to recover (no interrupted deploy / rollback)");
+    return r === null || r.status === "completed" || r.status === "rolled_back" ? 0 : 1;
+  }
+  const out = await deploy(
+    deps(),
     {
       emergency: bool(a, "emergency"),
       ...(str(a, "reason") ? { reason: str(a, "reason")! } : {}),

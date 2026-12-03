@@ -12,7 +12,7 @@
 // Exit: 0 ok or nothing to do · 1 failed (a P1 was raised) · 2 usage.
 
 import { calendarFromEnv } from "./lib/marketGuard.ts";
-import { loadSchedule } from "./lib/schedule.ts";
+import { loadScheduleSafe } from "./lib/schedule.ts";
 import { encryptorFromRecipient } from "./lib/crypto.ts";
 import { runBackup, runOnChange, type BackupDeps } from "./lib/backup.ts";
 import { backupConfig } from "./lib/backupConfig.ts";
@@ -43,7 +43,7 @@ async function main(): Promise<number> {
     remotePrune: cfg.remotePrune,
     now: () => new Date(),
     calendar: calendarFromEnv(env.core),
-    schedule: loadSchedule({ env: { ...env.ops, ...process.env } }),
+    schedule: loadScheduleSafe({ env: { ...env.ops, ...process.env } }),
     alert: opsAlert(cfg.coreDb, "backup"),
     log,
   };

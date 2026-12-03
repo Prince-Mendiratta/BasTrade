@@ -112,7 +112,7 @@ export interface DeployOutcome {
 
 interface HistoryLine {
   at: string;
-  action: "deploy" | "auto-rollback" | "rollback";
+  action: "deploy" | "auto-rollback" | "rollback" | "recovered";
   from: string | null;
   to: string;
   sha?: string;
@@ -144,6 +144,128 @@ function appendHistory(root: string, h: HistoryLine): void {
   const logs = deployPaths(root).logs;
   mkdirSync(logs, { recursive: true });
   appendFileSync(join(logs, "history.jsonl"), `${JSON.stringify(h)}\n`);
+}
+
+function lastHistory(root: string): HistoryLine | null {
+  const p = join(deployPaths(root).logs, "history.jsonl");
+  if (!existsSync(p)) return null;
+  const lines = readFileSync(p, "utf8").trim().split("\n").filter(Boolean);
+  try {
+    return lines.length ? (JSON.parse(lines[lines.length - 1]!) as HistoryLine) : null;
+  } catch {
+    return null;
+  }
+}
+
+// ── the in-flight marker: an interrupted deploy / rollback is finished next time ───────────────
+
+/**
+ * Written just before `current` flips, removed once the outcome is settled (deployed, rolled back,
+ * failed). A Ctrl-C, an SSH drop (SIGHUP), a kill -9 or an OOM kill between the switch and the end of
+ * the health gate leaves it behind, naming an UNVERIFIED release. The next deploy / rollback (or
+ * `deploy.ts --recover`) finds it and finishes the job: it re-runs the gate on `current` and keeps it
+ * if healthy, else marks it FAILED and rolls back to the release that ran before.
+ */
+export const INFLIGHT_FILE = "logs/inflight.json";
+
+interface Inflight {
+  action: "deploy" | "rollback";
+  release: string;
+  previous: string | null;
+  pid: number;
+  startedAt: string;
+}
+
+function writeInflight(root: string, f: Omit<Inflight, "pid" | "startedAt">): void {
+  mkdirSync(deployPaths(root).logs, { recursive: true });
+  writeFileSync(join(root, INFLIGHT_FILE), JSON.stringify({ ...f, pid: process.pid, startedAt: new Date().toISOString() }));
+}
+
+function clearInflight(root: string): void {
+  rmSync(join(root, INFLIGHT_FILE), { force: true });
+}
+
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+export interface RecoverOutcome {
+  status: "completed" | "rolled_back" | "failed" | "busy";
+  release: string;
+  message: string;
+}
+
+/** Recover an interrupted deploy / rollback (takes the deploy lock). null when there is nothing to do. */
+export async function recoverInflight(deps: DeployDeps): Promise<RecoverOutcome | null> {
+  let unlock: (() => void) | null = null;
+  try {
+    unlock = acquireLock(deps.root);
+  } catch (e) {
+    return { status: "busy", release: "", message: errText(e) };
+  }
+  try {
+    return await recoverLocked(deps);
+  } finally {
+    unlock();
+  }
+}
+
+async function recoverLocked(deps: DeployDeps): Promise<RecoverOutcome | null> {
+  const path = join(deps.root, INFLIGHT_FILE);
+  if (!existsSync(path)) return null;
+  let inf: Inflight;
+  try {
+    inf = JSON.parse(readFileSync(path, "utf8")) as Inflight;
+  } catch {
+    deps.log("inflight_unreadable", { path });
+    clearInflight(deps.root);
+    return null;
+  }
+  if (inf.pid !== process.pid && pidAlive(inf.pid)) return { status: "busy", release: inf.release, message: `pid ${inf.pid} is still running` };
+  const user = whoami();
+  const current = readCurrent(deps.root);
+  deps.log("inflight_detected", { ...inf, current });
+  const maint = holdMaintenance(deps.maintenanceFile ?? maintenancePath(deps.root, {}), `recover an interrupted ${inf.action} of ${inf.release}`);
+  try {
+    const h = await deps.health.wait();
+    const unstable = h.ok ? await stabilityProblem(deps) : null;
+    if (h.ok && !unstable) {
+      deps.log("inflight_completed", { release: current });
+      appendHistory(deps.root, { at: deps.now().toISOString(), action: "recovered", from: inf.previous, to: current ?? inf.release, ok: true, user, detail: `interrupted ${inf.action} finished: health gate passed` });
+      clearInflight(deps.root);
+      return { status: "completed", release: current ?? inf.release, message: `the interrupted ${inf.action} of ${inf.release} is complete: ${current} passed the health gate` };
+    }
+    const problem = unstable ?? healthProblem(h);
+    // Only an interrupted DEPLOY is rolled back automatically, and only if `current` is still its release.
+    if (inf.action === "deploy" && current === inf.release && inf.previous && listReleases(deps.root).some((r) => r.name === inf.previous && r.complete)) {
+      markRelease(deps.root, inf.release, FAILED_MARKER, { reason: "interrupted deploy failed its health gate on recovery", detail: problem });
+      deps.log("inflight_rolling_back", { from: inf.release, to: inf.previous, problem });
+      const back = await switchAndCheck(deps, inf.previous);
+      appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: inf.release, to: inf.previous, ok: back.ok, user, detail: `interrupted deploy: ${problem}` });
+      await deps.alert?.(back.ok ? "deploy_failed" : "rollback_failed", {
+        why: `an interrupted deploy of ${inf.release} failed its health gate on recovery (${problem}); ${back.ok ? `rolled back to ${inf.previous}` : `the rollback to ${inf.previous} ALSO failed (${healthProblem(back)})`}`,
+        fix: back.ok ? "The old version is back. See logs/deploy.log." : "ACT NOW: check the positions in the Angel app; `rollback.ts --list` / `--to` (docs/runbooks/deploy.md §5).",
+        release: inf.release,
+      });
+      deps.log(back.ok ? "inflight_rolled_back" : "inflight_rollback_failed", { from: inf.release, to: inf.previous });
+      clearInflight(deps.root);
+      return { status: back.ok ? "rolled_back" : "failed", release: inf.release, message: `interrupted deploy of ${inf.release} failed health (${problem}); ${back.ok ? "rolled back" : "rollback failed"} to ${inf.previous}` };
+    }
+    await deps.alert?.("rollback_failed", {
+      why: `an interrupted ${inf.action} of ${inf.release} left ${current ?? "(no current)"} unhealthy (${problem}); nothing safe to roll back to automatically`,
+      fix: "ACT NOW: check the positions in the Angel app; `rollback.ts --list` / `--to` (docs/runbooks/deploy.md §5).",
+      release: inf.release,
+    });
+    clearInflight(deps.root);
+    return { status: "failed", release: inf.release, message: `interrupted ${inf.action}: ${current} is unhealthy (${problem}); not rolled back automatically` };
+  } finally {
+    maint.release();
+  }
 }
 
 // ── the lock ────────────────────────────────────────────────────────────────────────────────
@@ -274,6 +396,9 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
   const user = whoami();
   let buildDir: string | null = null;
   try {
+    // An interrupted deploy / rollback is finished (or rolled back) BEFORE anything new happens.
+    const recovered = await recoverLocked(deps);
+    if (recovered) deps.log("inflight_recovered", { ...recovered });
     const guard = (stage: string): DeployOutcome | null => {
       const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
       if (!d.allow) {
@@ -372,9 +497,11 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
     deps.log("maintenance_flag", { path: maint.path, created: maint.created });
     try {
       const emergencyFields = opts.emergency && opts.reason?.trim() ? { emergency: true, reason: opts.reason.trim() } : {};
+      writeInflight(deps.root, { action: "deploy", release: name, previous });
       const h = await switchAndCheck(deps, name);
       appendHistory(deps.root, { at: deps.now().toISOString(), action: "deploy", from: previous, to: name, sha: src.sha, ok: h.ok, user, ...emergencyFields });
       if (h.ok) {
+        clearInflight(deps.root);
         prune(deps, name, previous);
         return { status: "deployed", release: name, previous, message: `deployed ${name} (health ${h.ms} ms)`, health: h };
       }
@@ -391,6 +518,7 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
         rollbackTo: previous,
       });
       if (!previous) {
+        clearInflight(deps.root);
         return {
           status: "failed",
           release: name,
@@ -402,6 +530,7 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
       deps.log("auto_rollback", { from: name, to: previous });
       const back = await switchAndCheck(deps, previous);
       appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: healthProblem(h) });
+      clearInflight(deps.root);
       if (!back.ok) {
         await deps.alert?.("rollback_failed", {
           why: `automatic rollback from ${name} to ${previous} ALSO failed its health check (${healthProblem(back)})`,
@@ -456,8 +585,14 @@ function prune(deps: DeployDeps, current: string, previous: string | null): void
 export interface RollbackOptions {
   to?: string;
   allowFailed?: boolean;
-  /** Put back the pre-deploy snapshot taken before switching to the CURRENT release. */
+  /**
+   * Put back a pre-deploy DB snapshot. Default: the one taken before the CURRENT release went live —
+   * or, right after an AUTO-rollback, the one taken before the FAILED release went live (the DB just
+   * before the failed deploy touched it).
+   */
   restoreDb: boolean;
+  /** Restore predeploy/<release>/core.db instead (implies restoreDb). */
+  restoreFrom?: string;
   emergency: boolean;
   reason?: string;
   /** Shown the summary; resolves true to proceed. */
@@ -481,6 +616,8 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
   }
   const user = whoami();
   try {
+    const recovered = await recoverLocked(deps);
+    if (recovered) deps.log("inflight_recovered", { ...recovered });
     const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
     if (!d.allow) return { status: "refused", message: d.message };
     if (d.emergencyUsed) deps.log("emergency_override", { stage: "rollback", reason: opts.reason?.trim(), user });
@@ -488,14 +625,27 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
     const sel = selectRollbackTarget({ releases: listReleases(deps.root), current, to: opts.to, allowFailed: opts.allowFailed ?? false });
     if (!sel.ok) return { status: "refused", from: current, message: sel.error };
     const shared = deployPaths(deps.root).shared;
-    const snap = current ? join(predeployDir(shared, current), "core.db") : null;
-    if (opts.restoreDb && (!snap || !existsSync(snap))) {
-      return { status: "refused", from: current, to: sel.name, message: `no pre-deploy DB snapshot for ${current ?? "(none)"}: cannot --restore-db` };
+    const restoreDb = opts.restoreDb || opts.restoreFrom !== undefined;
+    // Which snapshot: --restore-from; else, right after an AUTO-rollback, the FAILED release's (the DB
+    // just before that deploy touched it); else the current release's (review-r5 LOW).
+    const last = lastHistory(deps.root);
+    let snapOf = current;
+    let snapWhy = `taken just before ${current} went live`;
+    if (opts.restoreFrom !== undefined) {
+      snapOf = opts.restoreFrom;
+      snapWhy = `taken just before ${opts.restoreFrom} went live (--restore-from)`;
+    } else if (last?.action === "auto-rollback" && last.to === current && last.from) {
+      snapOf = last.from;
+      snapWhy = `taken just before ${last.from} went live — the release the last auto-rollback undid, i.e. the DB right before that failed deploy`;
+    }
+    const snap = snapOf ? join(predeployDir(shared, snapOf), "core.db") : null;
+    if (restoreDb && (!snap || !existsSync(snap))) {
+      return { status: "refused", from: current, to: sel.name, message: `no pre-deploy DB snapshot for ${snapOf ?? "(none)"}: cannot restore the DB` };
     }
     const lines = [
       `ROLLBACK ${current ?? "(no current)"}  →  ${sel.name}`,
-      opts.restoreDb
-        ? `AND RESTORE the core DB from ${snap} — taken just before ${current} went live. EVERYTHING written since then (trades, fills, P&L, capital confirms) is REMOVED from the live DB. A safety copy of the live DB is kept in shared/backups/prerestore/.`
+      restoreDb
+        ? `AND RESTORE the core DB from ${snap} — ${snapWhy}. EVERYTHING written since then (trades, fills, P&L, capital confirms) is REMOVED from the live DB. A safety copy of the live DB is kept in shared/backups/prerestore/.`
         : "The live DB is kept as it is (migrations are additive; older code ignores new columns).",
       "Both services restart.",
     ];
@@ -511,7 +661,7 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
       let stopped = false;
       let switched = false;
       try {
-        if (opts.restoreDb && snap) {
+        if (restoreDb && snap) {
           stopped = true;
           await deps.services.stop("web");
           await deps.services.stop("core");
@@ -523,10 +673,12 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
           restoredFrom = snap;
           deps.log("db_restored", { from: snap, safety: safetyDir });
         }
-        if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
+        if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb });
         switched = true;
+        writeInflight(deps.root, { action: "rollback", release: sel.name, previous: current });
         const h = await switchAndCheck(deps, sel.name);
         appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
+        clearInflight(deps.root);
         if (!h.ok) {
           await deps.alert?.("rollback_failed", {
             why: `rollback to ${sel.name} failed its health check (${healthProblem(h)})`,

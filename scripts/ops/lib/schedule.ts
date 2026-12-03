@@ -114,3 +114,17 @@ export function loadSchedule(o: { file?: string; env?: Record<string, string | u
   }
   return { ...validate(s), source: sources.join(" + ") };
 }
+
+/**
+ * loadSchedule, but a broken schedule (a bad OPS_QUIET_WINDOWS, an unreadable file) never blocks a
+ * deploy or an --emergency rollback (review-r5 LOW): it falls back to the NSE default and warns.
+ */
+export function loadScheduleSafe(o: { file?: string; env?: Record<string, string | undefined> } = {}, warn: (msg: string) => void = (m) => process.stderr.write(`${m}\n`)): OpsSchedule {
+  try {
+    return loadSchedule(o);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    warn(`WARNING: the ops schedule is invalid (${why}); using the built-in NSE default (08:40–15:40 IST on NSE trading days). Fix deploy/ops-schedule.json or OPS_QUIET_WINDOWS.`);
+    return { ...structuredClone(DEFAULT_SCHEDULE), source: `built-in NSE default (fallback: ${why})` };
+  }
+}
