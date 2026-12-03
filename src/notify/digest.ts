@@ -32,6 +32,10 @@ export interface DigestOptions {
   /** AUTO_MINT_SESSION: the morning login is automatic (else Prince presses Generate Session). */
   autoMint: boolean;
   instance: Instance;
+  /** The checklist's times (config: NO_SESSION_ALERT_AT, CAPITAL_ALERT_AT, AUTO_MINT_AT). NSE defaults. */
+  loginBy?: string;
+  capitalBy?: string;
+  autoMintAt?: string;
 }
 
 interface TradeRow {
@@ -122,11 +126,13 @@ export function buildDigest(db: Database, o: DigestOptions): string {
   // ── Tomorrow ──
   const next = o.calendar.nextTradingDay(o.date);
   lines.push("", `<b>Next trading day: ${prettyDate(next)}</b>`);
-  if (o.autoMint) lines.push("• The Angel auto-login runs at 08:45; check the dashboard shows a session by 09:10.");
-  else lines.push("• Press Generate Session before 09:10 (the Angel login is manual).");
-  lines.push("• Confirm the capital before 09:10 (Setup).");
+  const loginBy = escapeHtml(o.loginBy ?? "09:10");
+  if (o.autoMint) lines.push(`• The Angel auto-login runs at ${escapeHtml(o.autoMintAt ?? "08:45")}; check the dashboard shows a session by ${loginBy}.`);
+  else lines.push(`• Press Generate Session before ${loginBy} (the Angel login is manual).`);
+  lines.push(`• Confirm the capital before ${escapeHtml(o.capitalBy ?? "09:10")} (Setup).`);
   const carried = open.filter((p) => p.product !== "MIS").length;
-  if (carried > 0) lines.push(`• ${carried} position${carried === 1 ? "" : "s"} carr${carried === 1 ? "ies" : "y"} overnight: check ${carried === 1 ? "it" : "them"} at 09:15.`);
+  const openAt = o.calendar.sessionHours(next)?.open ?? "09:15";
+  if (carried > 0) lines.push(`• ${carried} position${carried === 1 ? "" : "s"} carr${carried === 1 ? "ies" : "y"} overnight: check ${carried === 1 ? "it" : "them"} at ${escapeHtml(openAt)}.`);
   const cov = o.calendar.coverageWarning(o.date);
   if (cov) lines.push(`• The NSE holiday list ends ${escapeHtml(cov.completeUntil)} (${cov.daysLeft} days): tell Prince to add next year's holidays.`);
   return lines.join("\n");

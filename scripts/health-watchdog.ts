@@ -56,7 +56,9 @@ const live = liveRes !== null && liveRes.status === 200 && liveRes.body.ok === t
 const readyRes = live ? await probe("/health/ready", 3_000) : null;
 const ready = readyRes === null ? null : readyRes.status === 200;
 const reasons = Array.isArray(readyRes?.body.reasons) ? (readyRes!.body.reasons as unknown[]).map(String) : [];
-const marketHours = nseCalendar().inMarketHours(now);
+// The core's own notion of market hours (its configured trading window) when it answers; the NSE
+// calendar only when it does not (then only liveness matters anyway).
+const marketHours = typeof readyRes?.body.marketHours === "boolean" ? (readyRes.body.marketHours as boolean) : nseCalendar().inMarketHours(now);
 
 const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime() });
 if (d.restart && !dryRun) {

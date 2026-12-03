@@ -631,7 +631,7 @@ export function wireApp(cfg: WireConfig): WiredApp {
       backlogAlertMs: cfg.health?.backlogAlertMs ?? config.alerting.backlogAlertMs,
       processingAlertMs: cfg.health?.processingAlertMs ?? config.alerting.processingAlertMs,
       feedFreshMs: cfg.health?.feedFreshMs ?? config.alerting.feedFreshMs,
-      ...(cfg.health?.feedGraceMs !== undefined ? { feedGraceMs: cfg.health.feedGraceMs } : {}),
+      feedGraceMs: cfg.health?.feedGraceMs ?? config.alerting.feedGraceMs,
     },
   });
   const app = withHealthRoutes(recordedApp, health, cfg.auth);

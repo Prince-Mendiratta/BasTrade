@@ -175,6 +175,8 @@ const alerting = startAlerting({
   isTradingDay: wired.isTradingDay,
   calendar: nseCalendar(),
   autoMint: config.r3a.autoMintSession,
+  autoMintAt: config.r3a.autoMintAt,
+  loginBy: config.r3a.noSessionAlertAt,
   p1,
 });
 const systemd = sdNotify();
@@ -335,6 +337,7 @@ await listenFirstBoot({
           run: () => {
             obsMaintenance = startObservabilityMaintenance({
               tracer: wired.tracer,
+              ...config.maintenance, // R4 — the prune time / window are configurable (NSE defaults)
               retentionDays: config.traceRetentionDays,
               clockIntervalMs: config.clockCheckIntervalMs,
             });

@@ -154,6 +154,16 @@ without `--i-mean-it`**. Development tooling never runs it.
 | `HEALTH_FEED_FRESH_S` | 60 | In market hours the newest tick must be younger than this (checked from 2 min after the open). |
 | `DIGEST_AT` | 15:45 | IST time of the daily digest (trading days only). |
 | `CAPITAL_ALERT_AT` | 09:10 | IST time of the P1 when today's capital is still unconfirmed (with `no_session`: one morning moment; 09:05 would race a confirm made at 09:05). |
+| `CAPITAL_ALERT_UNTIL` | 15:30 | No capital P1 at or after this IST time (the NSE close). |
+| `HEALTH_FEED_GRACE_S` | 120 | No feed-freshness check until this long after the session open. |
+| `TRACE_PRUNE_AT` | 16:00 | IST time of the daily trace-retention prune. |
+| `TRACE_PRUNE_BLOCKED_IST` | 09:00-16:00 | IST window in which a boot does not prune (start < end). |
+
+Every exchange-hour constant R4 uses is one of these settings: the digest time, the capital window,
+the feed grace and the trace prune schedule. The digest's checklist times come from
+`NO_SESSION_ALERT_AT`, `CAPITAL_ALERT_AT` and `AUTO_MINT_AT`, and market hours come from the core's
+trading window (the watchdog reads the core's own `marketHours`). The values above are the NSE
+defaults; a longer session (MCX) passes its own.
 
 The sim guard (src/sim/guard.ts) refuses every `TELEGRAM_*` and `HEALTHCHECKS*` variable, so a
 practice session can never page. The test suite's network guard blocks api.telegram.org,

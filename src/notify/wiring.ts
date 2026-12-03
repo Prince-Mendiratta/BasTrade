@@ -31,6 +31,9 @@ export interface AlertingDeps {
   calendar: TradingCalendar;
   /** AUTO_MINT_SESSION (the digest's checklist). */
   autoMint: boolean;
+  /** AUTO_MINT_AT / NO_SESSION_ALERT_AT for the digest's checklist (defaults 08:45 / 09:10). */
+  autoMintAt?: string;
+  loginBy?: string;
   /** The P1 sink (an `alert:P1:<kind>` audit row + a log line). */
   p1: (kind: string, payload: Record<string, unknown>) => void;
   log?: Logger;
@@ -87,6 +90,7 @@ export function startAlerting(d: AlertingDeps): Alerting {
     notify: (ev) => notifier.notify(ev),
     isTradingDay: d.isTradingDay,
     capitalAlertAt: cfg.capitalAlertAt,
+    dayEndAt: cfg.capitalAlertUntil,
     log,
   });
   monitor.start();
@@ -96,7 +100,16 @@ export function startAlerting(d: AlertingDeps): Alerting {
     now: d.now,
     isTradingDay: d.isTradingDay,
     digestAt: cfg.digestAt,
-    build: (date) => buildDigest(db, { date, calendar: d.calendar, autoMint: d.autoMint, instance: d.instance }),
+    build: (date) =>
+      buildDigest(db, {
+        date,
+        calendar: d.calendar,
+        autoMint: d.autoMint,
+        instance: d.instance,
+        capitalBy: cfg.capitalAlertAt,
+        ...(d.loginBy ? { loginBy: d.loginBy } : {}),
+        ...(d.autoMintAt ? { autoMintAt: d.autoMintAt } : {}),
+      }),
   });
   digest.start();
   const pinger = cfg.healthchecks

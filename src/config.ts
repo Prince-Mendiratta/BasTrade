@@ -179,6 +179,8 @@ export interface AlertingConfig {
   processingAlertMs: number;
   /** HEALTH_FEED_FRESH_S — in market hours the newest LTP tick must be younger than this. */
   feedFreshMs: number;
+  /** HEALTH_FEED_GRACE_S — no feed-freshness check until this long after the session open. */
+  feedGraceMs: number;
   /** DIGEST_AT — IST time of the daily digest on trading days. */
   digestAt: string;
   /**
@@ -186,6 +188,8 @@ export interface AlertingConfig {
    * the same moment as no_session (the audit's 09:05 would race a confirm made at 09:05 itself).
    */
   capitalAlertAt: string;
+  /** CAPITAL_ALERT_UNTIL — no capital page at or after this IST time (default 15:30, the NSE close). */
+  capitalAlertUntil: string;
 }
 
 const TELEGRAM_TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{30,}$/;
@@ -239,9 +243,29 @@ export function alertingConfigFromEnv(env: Record<string, string | undefined>): 
     backlogAlertMs: numberFromEnv(env.INBOX_BACKLOG_ALERT_S, 120, 30) * 1000,
     processingAlertMs: numberFromEnv(env.INBOX_PROCESSING_ALERT_S, 300, 30) * 1000,
     feedFreshMs: numberFromEnv(env.HEALTH_FEED_FRESH_S, 60, 10) * 1000,
+    feedGraceMs: numberFromEnv(env.HEALTH_FEED_GRACE_S, 120, 0) * 1000,
     digestAt: hhmmFromEnv(env.DIGEST_AT, "15:45"),
     capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:10"),
+    capitalAlertUntil: hhmmFromEnv(env.CAPITAL_ALERT_UNTIL, "15:30"),
   };
+}
+
+/**
+ * The trace-retention prune's schedule (src/observability/maintenance.ts): the daily prune time and
+ * the IST window in which a boot does NOT prune (a large DELETE while alerts arrive). NSE defaults
+ * 16:00 and 09:00–16:00; a longer session (MCX) passes its own. TRACE_PRUNE_AT "HH:MM",
+ * TRACE_PRUNE_BLOCKED_IST "HH:MM-HH:MM" (start < end; anything else → the defaults).
+ */
+export function maintenanceScheduleFromEnv(env: Record<string, string | undefined>): { pruneAtIst: string; marketWindowIst: [string, string] } {
+  const pruneAtIst = hhmmFromEnv(env.TRACE_PRUNE_AT, "16:00");
+  let marketWindowIst: [string, string] = ["09:00", "16:00"];
+  const m = /^\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*$/.exec(env.TRACE_PRUNE_BLOCKED_IST ?? "");
+  if (m) {
+    const a = hhmmFromEnv(m[1], "");
+    const b = hhmmFromEnv(m[2], "");
+    if (a !== "" && b !== "" && a < b) marketWindowIst = [a, b];
+  }
+  return { pruneAtIst, marketWindowIst };
 }
 
 export const config = {
@@ -343,4 +367,6 @@ export const config = {
   r3a: r3aConfigFromEnv(process.env),
   // ── Wave 2 R4 — alerting, health monitors, the daily digest ──────────────────────
   alerting: alertingConfigFromEnv(process.env),
+  /** Trace-retention prune schedule (NSE defaults; TRACE_PRUNE_AT / TRACE_PRUNE_BLOCKED_IST). */
+  maintenance: maintenanceScheduleFromEnv(process.env),
 } as const;

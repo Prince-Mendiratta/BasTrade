@@ -27,7 +27,7 @@ export interface HealthMonitorDeps {
   notify: (ev: NotifyEvent) => void;
   isTradingDay: (istDate: string) => boolean;
   capitalAlertAt: string;
-  /** No capital page at or after this IST time (default 15:30). */
+  /** No capital page at or after this IST time (default 15:30; config CAPITAL_ALERT_UNTIL). */
   dayEndAt?: string;
   realertMs?: number;
   intervalMs?: number;
