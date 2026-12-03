@@ -19,12 +19,14 @@
 //   mcx    — MCX M0: 1 lot of the near-month MCX future (default CRUDEOILM: cash-settled, lotsize
 //            10 so units ≠ lots), producttype INTRADAY, in the quantity unit the margin probe
 //            settled (--qty-unit units → qty = lotsize; lots → qty = 1; required, no default).
-//            Far BUY LIMIT 2.5% below LTP, never below the band (DPR) → modify → cancel, then
-//            probe orders, each closed before the next: a far BUY SL-L above the market, an
-//            off-tick LIMIT and a LIMIT below the lower circuit (never marketable). Two interlocks
-//            stop a too-big order BEFORE it is sent: a margin preflight on the exact order (more
-//            than one lot's margin → refused), and, for --qty-unit units, a qty-1 order first that
-//            must NOT rest (if Angel accepts quantity 1, quantity is in lots: stop). Window
+//            Far BUY LIMIT at the bottom of the band (DPR) → modify → cancel, then probe orders,
+//            each closed before the next: a far BUY SL-L just under the upper circuit, an off-tick
+//            LIMIT and a LIMIT below the lower circuit (never marketable). Two interlocks stop a
+//            too-big order BEFORE it is sent: a margin preflight on the exact order, INTRADAY and
+//            CARRYFORWARD (more than one lot's margin → refused), and, for --qty-unit units, a
+//            qty-1 order first that must be rejected AS a lot-multiple error (anything else:
+//            STOP). Fill risk: every order is re-priced from a quote ≤ 10 s old taken right
+//            before it, ≥ 2% from LTP; no order in the US-data / EIA blackouts. Window
 //            09:15–22:30 IST Mon–Fri; the fixture records the session (day / evening).
 //
 // Guards (all hard): qty capped at 1 share / exactly 1 lot; refuses outside 09:20–15:00 IST on
@@ -51,9 +53,12 @@ import {
   MCX_CANARY_WINDOW,
   MCX_DEFAULT_UNDERLYING,
   MCX_MAX_LOT_UNITS,
+  MCX_MIN_OFFSET_PCT,
   MCX_POINT_VALUE,
   belowBandPrice,
   isBullion,
+  isLotMultipleRejection,
+  mcxBlackout,
   isMcxCanaryWindow,
   istTimeOf,
   judgePreflightMargin,
@@ -102,6 +107,8 @@ export const CANARY_TAG_PREFIX = "BTCANARY";
 export const MIN_LIVE_SETTLE_MS = 1000;
 /** A quote older than this (by its exchFeedTime) is not trusted. */
 const DEFAULT_MAX_QUOTE_AGE_SEC = 60;
+/** MCX (review M2): a far order is priced from a quote at most this old. */
+const MCX_MAX_QUOTE_AGE_SEC = 10;
 
 /** The run was aborted (SIGINT / SIGTERM / SIGHUP, or an AbortSignal with any reason). */
 export class CanaryAborted extends Error {
@@ -142,12 +149,7 @@ export async function checkLiveGuards(d: LiveGuardDeps): Promise<void> {
     throw new CanaryRefused("confirm_live_missing", "live run refused: pass --confirm-live to place a real (far-from-market) order");
   }
   if (d.mode === "mcx") {
-    if (!isMcxCanaryWindow(d.now())) {
-      throw new CanaryRefused(
-        "outside_window",
-        `refused: the MCX live canary runs only ${MCX_CANARY_WINDOW.open.slice(0, 5)}–${MCX_CANARY_WINDOW.close.slice(0, 5)} IST, Monday to Friday (clear of Angel's MCX square-offs)`,
-      );
-    }
+    assertMcxOrderTime(d.now());
   } else if (!isCanaryWindow(d.now())) {
     throw new CanaryRefused("outside_window", "refused: the live canary runs only 09:20–15:00 IST on weekdays");
   }
@@ -161,6 +163,18 @@ export async function checkLiveGuards(d: LiveGuardDeps): Promise<void> {
   if (ip !== expected) {
     throw new CanaryRefused("ip_mismatch", `refused: public IP ${ip} is not the registered static IP ${expected}; run it on the VM`);
   }
+}
+
+/** MCX: inside the window and outside every news blackout, else refused. Checked before EVERY MCX order. */
+export function assertMcxOrderTime(now: Date): void {
+  if (!isMcxCanaryWindow(now)) {
+    throw new CanaryRefused(
+      "outside_window",
+      `refused: the MCX live canary runs only ${MCX_CANARY_WINDOW.open.slice(0, 5)}–${MCX_CANARY_WINDOW.close.slice(0, 5)} IST, Monday to Friday (clear of Angel's MCX square-offs)`,
+    );
+  }
+  const b = mcxBlackout(now);
+  if (b) throw new CanaryRefused("news_blackout", `refused: news blackout — ${b}`);
 }
 
 function assertPositive(v: number, code: string, what: string): void {
@@ -337,11 +351,9 @@ export interface CanaryOptions {
   maxQuoteAgeSec?: number;
   /** MCX: the quantity unit the margin probe settled. Required for mcx (no default). */
   qtyUnit?: QtyUnit | null;
-  /** MCX: far-LIMIT distance below LTP, % (1.0–3.5, default 2.5). */
+  /** MCX: far-LIMIT distance below LTP, % (2–10). Default: two ticks above the lower circuit. */
   mcxOffsetPct?: number;
-  /** MCX: modify distance below the fresh LTP, % (default 3.0). */
-  mcxModifyOffsetPct?: number;
-  /** MCX: SL-L trigger distance above LTP, % (1.0–3.5, default 2.5). */
+  /** MCX: SL-L trigger distance above LTP, % (2–10). Default: just under the upper circuit. */
   mcxStopOffsetPct?: number;
   /** MCX: probe orders / reads to leave out. */
   mcxSkip?: readonly McxCheckName[];
@@ -420,12 +432,13 @@ export interface McxCanaryReport {
   pointValue: number;
   freezeQty: number | null;
   session: McxSession;
+  /** INTRADAY and CARRYFORWARD margin for the exact order (CARRYFORWARD carries no broker leverage). */
   marginPreflight: {
     qty: number;
     price: number;
-    totalMarginRequired: number | null;
-    fraction: number | null;
     notionalPerLot: number;
+    intraday: { totalMarginRequired: number; fraction: number } | null;
+    carryforward: { totalMarginRequired: number; fraction: number } | null;
     verdict: "ok" | "refused" | "unavailable";
     note: string;
   } | null;
@@ -651,6 +664,8 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   let tick = 0;
   let firstLc: number | null = null;
   let firstUc: number | null = null;
+  /** MCX: the quote the latest order was priced from. */
+  let lastMcxQuote: QuoteSnapshot | null = null;
 
   /** A real position now exists: say so loudly, once, with square-off instructions. Exit code 3. */
   function markFilled(r: OrderRow | undefined, when: string, a: OrderAttempt = main): void {
@@ -748,8 +763,10 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       }
       if (!(modifyPrice < price)) modifyPrice = null;
     } else {
+      // Provisional (for the margin preflight and the log): every MCX order is re-priced from a
+      // fresh quote right before it is placed.
       price = mcxLimitPrice({ ltp, tick, lowerCircuit, offsetPct: opts.mcxOffsetPct });
-      modifyPrice = mcxModifyPrice({ ltp, tick, lowerCircuit, placed: price, offsetPct: opts.mcxModifyOffsetPct });
+      modifyPrice = mcxModifyPrice({ ltp, tick, lowerCircuit, placed: price });
     }
     report.prices = { place: price, modify: modifyPrice };
     log(
@@ -796,8 +813,10 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     // MCX interlock 2 — with --qty-unit units, quantity 1 is NOT a whole lot and must not rest.
     // If Angel accepts it, quantity is in LOTS and the 1-lot order (quantity = lotsize) would be
     // lotsize lots: stop before sending it.
-    if (opts.mode === "mcx" && opts.qtyUnit === "units" && report.mcx!.lotSize > 1 && !mcxSkip.has("lot")) {
-      const res = await probeOrder("lotMultiple", "lot_", "Q", limitBody(price, 1));
+    // Review H1: continue ONLY on a rejection that is positively the lot-multiple one.
+    if (opts.mode === "mcx" && opts.qtyUnit === "units" && report.mcx!.lotSize > 1) {
+      const lp = await freshMcxPrice("lot_");
+      const res = await probeOrder("lotMultiple", "lot_", "Q", limitBody(lp, 1));
       if (res.outcome === "filled" || report.outcome.status !== "ok") return report;
       if (res.outcome === "accepted_resting" || res.outcome === "unknown") {
         throw new Error(
@@ -805,10 +824,20 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
             `(quantity ${qty}) would be ${qty} lots, so it was NOT placed; the quantity-1 order was cancelled. Re-run scripts/mcx-margin-probe.ts and use --qty-unit lots if it agrees`,
         );
       }
-      const why = `${res.message ?? ""} ${res.text ?? ""}`;
-      if (!/lot/i.test(why)) {
-        report.outcome.warnings.push(`the quantity-1 order was rejected, but the reason does not mention the lot size: "${why.trim()}"`);
+      if (!isLotMultipleRejection(res)) {
+        const why = `${res.errorcode ? `${res.errorcode} ` : ""}${res.message ?? ""} ${res.text ?? ""}`.trim();
+        throw new Error(
+          `the quantity-1 check was rejected for a reason that is not the lot size ("${why}"), so it proves nothing about the quantity unit — ` +
+            `STOPPED before the 1-lot order (quantity ${qty}). Re-run later; if it repeats, tell the lead`,
+        );
       }
+    }
+
+    // MCX — re-quote and re-price right before the place (review M2): the first quote is seconds old.
+    if (opts.mode === "mcx") {
+      price = await freshMcxPrice("");
+      modifyPrice = mcxModifyPrice({ ltp: lastMcxQuote!.ltp, tick, lowerCircuit: lastMcxQuote!.lowerCircuit ?? firstLc, placed: price });
+      report.prices = { place: price, modify: modifyPrice };
     }
 
     // 5. Place.
@@ -934,6 +963,12 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     if (opts.qtyUnit !== "units" && opts.qtyUnit !== "lots") {
       throw new CanaryRefused("qty_unit_missing", "refused: MCX mode needs --qty-unit units|lots (run scripts/mcx-margin-probe.ts first; there is no default)");
     }
+    if (opts.qtyUnit === "units" && mcxSkip.has("lot")) {
+      throw new CanaryRefused(
+        "lot_check_required",
+        "refused: --mcx-skip lot is not allowed with --qty-unit units — the quantity-1 check is what stops a lots-reading Angel from getting a lotsize× order",
+      );
+    }
     const underlying = (opts.underlying ?? MCX_DEFAULT_UNDERLYING).toUpperCase();
     if (isBullion(underlying) && !opts.allowBullion) {
       throw new CanaryRefused(
@@ -1001,40 +1036,76 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     };
   }
 
-  /** MCX interlock 1: margin/v1/batch for the exact order; more than one lot's margin → refused. */
+  /**
+   * MCX interlock 1: margin/v1/batch for the exact order, INTRADAY and CARRYFORWARD. More than one
+   * lot's margin in either → refused. CARRYFORWARD carries no broker leverage (a 4× leveraged
+   * INTRADAY margin can make ten lots look like one), so with quantity > 1 it must be available.
+   */
   async function marginPreflight(ltp: number, price: number): Promise<void> {
     const m = report.mcx!;
     const notional = oneLotNotional(ltp, m.pointValue);
-    let total: number | null = null;
-    let note = "";
-    try {
-      const data = await step<{ totalMarginRequired?: unknown } | null>("margin_preflight", CANARY_PATHS.margin, {
-        positions: [{ exchange, qty, price, productType: producttype, token: symboltoken, tradeType: "BUY", orderType: "LIMIT" }],
-      });
-      const t = num(data?.totalMarginRequired);
-      total = t !== null && t > 0 ? t : null;
-      if (total === null) note = `no usable totalMarginRequired (${String(data?.totalMarginRequired)})`;
-    } catch (e) {
-      note = msg(e instanceof StepError ? e.inner : e);
+    const one = async (product: "INTRADAY" | "CARRYFORWARD"): Promise<{ total: number | null; note: string }> => {
+      try {
+        const data = await step<{ totalMarginRequired?: unknown } | null>(`margin_preflight_${product.toLowerCase()}`, CANARY_PATHS.margin, {
+          positions: [{ exchange, qty, price, productType: product, token: symboltoken, tradeType: "BUY", orderType: "LIMIT" }],
+        });
+        const t = num(data?.totalMarginRequired);
+        return t !== null && t > 0 ? { total: t, note: "" } : { total: null, note: `no usable totalMarginRequired (${String(data?.totalMarginRequired)})` };
+      } catch (e) {
+        return { total: null, note: msg(e instanceof StepError ? e.inner : e) };
+      }
+    };
+    const intra = await one("INTRADAY");
+    const cf = await one("CARRYFORWARD");
+    const judged = (t: number | null) => (t === null ? null : { t, j: judgePreflightMargin({ margin: t, notionalPerLot: notional }) });
+    const ji = judged(intra.total);
+    const jc = judged(cf.total);
+    const mp: NonNullable<McxCanaryReport["marginPreflight"]> = {
+      qty,
+      price,
+      notionalPerLot: notional,
+      intraday: ji ? { totalMarginRequired: ji.t, fraction: ji.j.fraction } : null,
+      carryforward: jc ? { totalMarginRequired: jc.t, fraction: jc.j.fraction } : null,
+      verdict: "ok",
+      note: "",
+    };
+    m.marginPreflight = mp;
+    const bad = [ji && !ji.j.ok ? `INTRADAY: ${ji.j.reason}` : null, jc && !jc.j.ok ? `CARRYFORWARD: ${jc.j.reason}` : null].filter((x): x is string => x !== null);
+    if (bad.length > 0) {
+      mp.verdict = "refused";
+      mp.note = bad.join("; ");
+      log(`[canary] margin preflight: qty ${qty} → ${mp.note}`);
+      throw new CanaryRefused("margin_too_high", `refused: ${mp.note}. Nothing was placed. Re-run scripts/mcx-margin-probe.ts; if it says LOTS, use --qty-unit lots`);
     }
-    if (total === null) {
-      m.marginPreflight = { qty, price, totalMarginRequired: null, fraction: null, notionalPerLot: notional, verdict: "unavailable", note };
+    if (jc === null) {
+      mp.verdict = "unavailable";
+      mp.note = `CARRYFORWARD margin unavailable (${cf.note})${ji ? `; INTRADAY: ${ji.j.reason}` : `; INTRADAY unavailable (${intra.note})`}`;
       if (qty > 1) {
         throw new CanaryRefused(
           "margin_unavailable",
-          `refused: the margin preflight failed (${note}). With --qty-unit units the quantity (${qty}) is > 1, and the preflight is what proves it is ONE lot — not placing. Re-run, or run scripts/mcx-margin-probe.ts`,
+          `refused: the margin preflight failed — ${mp.note}. With --qty-unit units the quantity (${qty}) is > 1, and the CARRYFORWARD margin (no broker leverage) ` +
+            "is what proves it is ONE lot — not placing. Re-run, or run scripts/mcx-margin-probe.ts",
         );
       }
-      report.outcome.warnings.push(`margin preflight unavailable (${note}); the quantity is 1, so a misread unit cannot oversize the order — continuing`);
-      log(`[canary] WARNING: margin preflight unavailable (${note}); quantity 1 — continuing`);
+      report.outcome.warnings.push(`margin preflight unavailable (${mp.note}); the quantity is 1, so a misread unit cannot oversize the order — continuing`);
+      log(`[canary] WARNING: margin preflight unavailable; quantity 1 — continuing`);
       return;
     }
-    const j = judgePreflightMargin({ margin: total, notionalPerLot: notional });
-    m.marginPreflight = { qty, price, totalMarginRequired: total, fraction: j.fraction, notionalPerLot: notional, verdict: j.ok ? "ok" : "refused", note: j.reason };
-    log(`[canary] margin preflight: qty ${qty} → ${j.reason}`);
-    if (!j.ok) {
-      throw new CanaryRefused("margin_too_high", `refused: ${j.reason}. Nothing was placed. Re-run scripts/mcx-margin-probe.ts; if it says LOTS, use --qty-unit lots`);
-    }
+    mp.note = `CARRYFORWARD: ${jc.j.reason}${ji ? `; INTRADAY: ${ji.j.reason}` : `; INTRADAY unavailable (${intra.note})`}`;
+    if (!ji) report.outcome.warnings.push(`INTRADAY margin preflight unavailable (${intra.note}); CARRYFORWARD shows one lot`);
+    log(`[canary] margin preflight: qty ${qty} → ${mp.note}`);
+  }
+
+  /**
+   * MCX (review M2): the window and blackouts re-checked, a fresh quote (≤ 10 s old) for THIS order,
+   * and the far LIMIT re-priced from it (≥ 2% below LTP). Refuses (CanaryRefused) otherwise.
+   */
+  async function freshMcxPrice(prefix: string): Promise<number> {
+    checkAbort();
+    assertMcxOrderTime(deps.now());
+    const q = await readQuote(prefix === "" ? "quote_before_place" : `${prefix}quote`);
+    lastMcxQuote = q;
+    return mcxLimitPrice({ ltp: q.ltp, tick, lowerCircuit: q.lowerCircuit ?? firstLc, offsetPct: opts.mcxOffsetPct });
   }
 
   /**
@@ -1128,74 +1199,59 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     return res;
   }
 
-  /** MCX probe orders after the 1-lot order is closed: SL-L, off-tick, below-band (each closed in turn). */
+  /**
+   * MCX probe orders after the 1-lot order is closed: SL-L, off-tick, below-band, each closed in turn.
+   * Each is priced from its own fresh quote, with the window and blackouts re-checked; if that
+   * refuses (too close, stale, blackout), the probe is skipped, not sent.
+   */
   async function mcxProbeOrders(): Promise<void> {
-    const want = (["sl", "tick", "band"] as const).filter((k) => !mcxSkip.has(k));
-    if (want.length === 0) return;
-    const skipped = (key: keyof McxCanaryReport["checks"], why: string): void => {
-      report.mcx!.checks[key] = { ordertag: "", orderId: null, request: {}, outcome: "skipped", note: why };
-      report.outcome.warnings.push(`${key} probe skipped: ${why}`);
-      log(`[canary] ${key} probe skipped: ${why}`);
-    };
-    checkAbort();
-    let fq: QuoteSnapshot;
-    try {
-      fq = await readQuote("quote_before_extras");
-    } catch (e) {
-      if (!(e instanceof CanaryRefused)) throw e;
-      for (const k of want) skipped(k === "sl" ? "stopLossLimit" : k === "tick" ? "offTick" : "outOfBand", `fresh quote unusable (${e.message.replace(/^refused: /, "")})`);
-      return;
-    }
-    const lc = fq.lowerCircuit ?? firstLc;
-    const uc = fq.upperCircuit ?? firstUc;
-    const stop = (): boolean => report.outcome.status !== "ok";
-
-    if (want.includes("sl")) {
-      let sl: { trigger: number; limit: number } | null = null;
+    const plan: { k: "sl" | "tick" | "band"; key: keyof McxCanaryReport["checks"]; prefix: string; letter: string }[] = [
+      { k: "sl", key: "stopLossLimit", prefix: "sl_", letter: "S" },
+      { k: "tick", key: "offTick", prefix: "tick_", letter: "T" },
+      { k: "band", key: "outOfBand", prefix: "band_", letter: "B" },
+    ];
+    for (const p of plan) {
+      if (mcxSkip.has(p.k)) continue;
+      checkAbort();
+      let body: Record<string, unknown>;
       try {
-        sl = mcxStopLossPrices({ ltp: fq.ltp, tick, upperCircuit: uc, offsetPct: opts.mcxStopOffsetPct });
+        assertMcxOrderTime(deps.now());
+        const q = await readQuote(`${p.prefix}quote`);
+        lastMcxQuote = q;
+        const lc = q.lowerCircuit ?? firstLc;
+        const uc = q.upperCircuit ?? firstUc;
+        if (p.k === "sl") {
+          const sl = mcxStopLossPrices({ ltp: q.ltp, tick, upperCircuit: uc, offsetPct: opts.mcxStopOffsetPct });
+          body = {
+            variety: "STOPLOSS",
+            tradingsymbol,
+            symboltoken,
+            transactiontype: "BUY",
+            exchange,
+            ordertype: "STOPLOSS_LIMIT",
+            producttype,
+            duration: "DAY",
+            price: String(sl.limit),
+            triggerprice: String(sl.trigger),
+            squareoff: "0",
+            stoploss: "0",
+            quantity: String(qty),
+          };
+        } else if (p.k === "tick") {
+          body = limitBody(offTickPrice(mcxLimitPrice({ ltp: q.ltp, tick, lowerCircuit: lc, offsetPct: opts.mcxOffsetPct }), tick), qty);
+        } else {
+          body = limitBody(belowBandPrice({ lowerCircuit: lc, tick }), qty);
+        }
       } catch (e) {
-        skipped("stopLossLimit", msg(e).replace(/^refused: /, ""));
+        if (!(e instanceof CanaryRefused)) throw e;
+        const why = e.message.replace(/^refused: /, "");
+        report.mcx!.checks[p.key] = { ordertag: "", orderId: null, request: {}, outcome: "skipped", note: why };
+        report.outcome.warnings.push(`${p.key} probe skipped: ${why}`);
+        log(`[canary] ${p.key} probe skipped: ${why}`);
+        continue;
       }
-      if (sl) {
-        await probeOrder("stopLossLimit", "sl_", "S", {
-          variety: "STOPLOSS",
-          tradingsymbol,
-          symboltoken,
-          transactiontype: "BUY",
-          exchange,
-          ordertype: "STOPLOSS_LIMIT",
-          producttype,
-          duration: "DAY",
-          price: String(sl.limit),
-          triggerprice: String(sl.trigger),
-          squareoff: "0",
-          stoploss: "0",
-          quantity: String(qty),
-        });
-        if (stop()) return;
-      }
-    }
-    if (want.includes("tick")) {
-      let far: number | null = null;
-      try {
-        far = mcxLimitPrice({ ltp: fq.ltp, tick, lowerCircuit: lc, offsetPct: opts.mcxOffsetPct });
-      } catch (e) {
-        skipped("offTick", msg(e).replace(/^refused: /, ""));
-      }
-      if (far !== null) {
-        await probeOrder("offTick", "tick_", "T", limitBody(offTickPrice(far, tick), qty));
-        if (stop()) return;
-      }
-    }
-    if (want.includes("band")) {
-      let below: number | null = null;
-      try {
-        below = belowBandPrice({ lowerCircuit: lc, tick });
-      } catch (e) {
-        skipped("outOfBand", msg(e).replace(/^refused: /, ""));
-      }
-      if (below !== null) await probeOrder("outOfBand", "band_", "B", limitBody(below, qty));
+      await probeOrder(p.key, p.prefix, p.letter, body);
+      if (report.outcome.status !== "ok") return;
     }
   }
 
@@ -1216,6 +1272,18 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     }
     const pos = m.positionRows.find((r) => String(r.symboltoken ?? "") === symboltoken);
     const netqty = num(pos?.netqty);
+    // Review L2 — a position on the contract, or a trade of one of our orders, means something
+    // filled (ours, or a position the account already had): FILLED, loud, exit 3.
+    if (netqty !== null && netqty !== 0) {
+      markFilled({ filledshares: netqty, averageprice: pos?.buyavgprice ?? pos?.netprice ?? "?" }, `— getPosition shows netqty ${netqty} on ${tradingsymbol}`);
+    }
+    const ids = new Set(attempts.map((a) => a.orderId).filter((x): x is string => x !== null));
+    const tags = new Set(attempts.map((a) => a.tag));
+    const ourTrades = m.tradeRows.filter((r) => ids.has(String(r.orderid ?? "")) || tags.has(String(r.ordertag ?? "")));
+    if (ourTrades.length > 0) {
+      const t = ourTrades[0]!;
+      markFilled({ filledshares: t.fillsize ?? "?", averageprice: t.fillprice ?? "?" }, `— getTradeBook has ${ourTrades.length} trade(s) of our order(s) (${String(t.orderid ?? t.ordertag)})`);
+    }
     m.netqtyNote =
       netqty !== null && netqty !== 0
         ? `getPosition netqty ${netqty} for ${tradingsymbol} (lotsize ${m.lotSize}): compare it with the filled quantity — ` +
@@ -1244,7 +1312,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     const feedMs = parseExchangeTime(row.exchFeedTime);
     const ageSec = feedMs === undefined ? null : Math.round((deps.now().getTime() - feedMs) / 100) / 10;
     if (ltp === null || ltp <= 0) throw new CanaryRefused("no_ltp", "refused: the quote carried no LTP");
-    const maxAge = opts.maxQuoteAgeSec ?? DEFAULT_MAX_QUOTE_AGE_SEC;
+    const maxAge = opts.maxQuoteAgeSec ?? (opts.mode === "mcx" ? MCX_MAX_QUOTE_AGE_SEC : DEFAULT_MAX_QUOTE_AGE_SEC);
     if (ageSec === null) throw new CanaryRefused("quote_time_unknown", "refused: the quote carried no usable exchFeedTime, so its LTP cannot be trusted");
     if (Math.abs(ageSec) > maxAge) {
       throw new CanaryRefused(
@@ -1288,9 +1356,9 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     }
     if (opts.mode === "mcx") {
       const offNow = ((fq.ltp - placed) / fq.ltp) * 100;
-      if (offNow < 1.0) return skip(`the market moved towards the order (it is now ${offNow.toFixed(2)}% below LTP ${fq.ltp})`);
-      const m = mcxModifyPrice({ ltp: fq.ltp, tick, lowerCircuit: fq.lowerCircuit ?? firstLc, placed, offsetPct: opts.mcxModifyOffsetPct });
-      if (m === null) return skip("no lower price inside the band from the fresh LTP");
+      if (offNow < MCX_MIN_OFFSET_PCT) return skip(`the market moved towards the order (it is now ${offNow.toFixed(2)}% below LTP ${fq.ltp})`);
+      const m = mcxModifyPrice({ ltp: fq.ltp, tick, lowerCircuit: fq.lowerCircuit ?? firstLc, placed });
+      if (m === null) return skip("no lower price inside the band, ≥ 2% below the fresh LTP");
       return m;
     }
     const offNow = ((fq.ltp - placed) / fq.ltp) * 100;
@@ -1482,6 +1550,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       const mp = m.marginPreflight;
       log(`[canary] MCX ${tradingsymbol}: lotsize ${m.lotSize}, point value ₹${m.pointValue}, --qty-unit ${m.qtyUnit} (qty ${qty}), session ${report.session?.name} ${report.session?.istTime} IST`);
       log(`  margin preflight : ${mp ? `${mp.verdict} — ${mp.note}` : "(not run)"}`);
+      if (report.prices.place !== undefined) log(`  1-lot order      : BUY LIMIT ${qty} @ ${report.prices.place} (re-priced from a fresh quote), modify → ${report.prices.modify ?? "(skipped)"}`);
       if (m.qtyUnit === "units") log(`  qty 1 (lot check): ${describeCheck(m.checks.lotMultiple)}`);
       log(`  SL-L             : ${describeCheck(m.checks.stopLossLimit)}`);
       log(`  off-tick price   : ${describeCheck(m.checks.offTick)}`);

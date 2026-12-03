@@ -79,6 +79,14 @@ export interface MockMcxOptions {
   nonMultiple?: "reject" | "prorata" | "roundup";
   /** margin/v1/batch answers status:false. */
   marginFails?: boolean;
+  /** margin/v1/batch answers status:false for this product only. */
+  marginFailProduct?: "INTRADAY" | "CARRYFORWARD";
+  /** INTRADAY margin = the CARRYFORWARD margin ÷ this (broker leverage). Default 1. */
+  intradayLeverage?: number;
+  /** The calculator ignores the quantity: one lot's margin whatever qty is asked. */
+  flatMargin?: boolean;
+  /** The CRUDEOILM LTP of each successive quote (called once per quote of that token). */
+  ltpSequence?: () => number;
   /** A STOPLOSS_LIMIT is rejected by the exchange (else it rests as "trigger pending"). */
   rejectStopLoss?: boolean;
   /** An off-tick price is accepted (else placeOrder answers status:false AB1007). */
@@ -110,6 +118,11 @@ export interface MockAngelOptions {
   positions?: Record<string, unknown>[];
   /** getTradeBook rows (default data:null). */
   trades?: Record<string, unknown>[];
+  /**
+   * Per placeOrder: answer status:false (`restFail`), or accept and reject in the book
+   * (`rejectText`); null = the normal rules. Applied before every other rule.
+   */
+  orderRule?: (body: Record<string, unknown>) => { restFail?: { message: string; errorcode: string }; rejectText?: string } | null;
 }
 
 interface MockOrder {
@@ -193,6 +206,14 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
   /** LTP and band of an MCX token as the mock quotes it. */
   const mcxQuote = (t: string): { ltp: number; lc: number; uc: number; band: boolean } | null => {
     if (t === MOCK_MCX_TOKEN) return { ltp: mcx.ltp, lc: mcx.lowerCircuit, uc: mcx.upperCircuit, band: mcx.band };
+    return marketQuote(t);
+  };
+  /** As mcxQuote, but advances ltpSequence: call it once per quote served. */
+  const servedQuote = (t: string): { ltp: number; lc: number; uc: number; band: boolean } | null => {
+    if (t === MOCK_MCX_TOKEN && mo.ltpSequence) mcx.ltp = mo.ltpSequence();
+    return mcxQuote(t);
+  };
+  const marketQuote = (t: string): { ltp: number; lc: number; uc: number; band: boolean } | null => {
     const m = MCX_MARKET[t];
     if (!m) return null;
     return { ltp: m.ltp, lc: Math.round(m.prevClose * (1 - m.bandPct / 100)), uc: Math.round(m.prevClose * (1 + m.bandPct / 100)), band: true };
@@ -271,7 +292,7 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
             } else if (t === future.token) {
               fetched.push({ exchange, exchFeedTime: angelTime(new Date(now().getTime() - 2000)), tradingSymbol: future.tradingsymbol, symbolToken: t, ltp: future.ltp, opnInterest: 15_000_000, lowerCircuit: Math.round(future.ltp * 0.9), upperCircuit: Math.round(future.ltp * 1.1) });
             } else if (exchange === "MCX" && mcxRows.has(t)) {
-              const q = mcxQuote(t)!;
+              const q = servedQuote(t)!;
               fetched.push({
                 exchange,
                 exchFeedTime: angelTime(new Date(now().getTime() - 2000)),
@@ -297,6 +318,8 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
         // MCX M0 — validate an MCX order the way Angel / the exchange would.
         let mcxStatus: "open" | "rejected" | "trigger pending" | null = null;
         let mcxText = "";
+        const rule = opts.orderRule?.(body) ?? null;
+        if (rule?.restFail) return fail(rule.restFail.message, rule.restFail.errorcode);
         const mcxRow = body.exchange === "MCX" ? mcxRows.get(String(body.symboltoken ?? "")) : undefined;
         if (body.exchange === "MCX") {
           if (!mcxRow) return fail("Invalid symboltoken (mock: not an MCX futures token)", "AB1019");
@@ -307,7 +330,10 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
           const lot = Number(mcxRow.lotsize);
           const qn = Number(body.quantity);
           mcxStatus = "open";
-          if (orderUnit === "units" && qn % lot !== 0) {
+          if (rule?.rejectText) {
+            mcxStatus = "rejected";
+            mcxText = rule.rejectText;
+          } else if (orderUnit === "units" && qn % lot !== 0) {
             mcxStatus = "rejected";
             mcxText = "RMS:Rule: Quantity should be multiple of lot size (mock)";
           } else if (q.band && !mo.acceptOutOfBand && (px < q.lc || px > q.uc)) {
@@ -396,17 +422,20 @@ export async function startMockAngel(opts: MockAngelOptions = {}): Promise<MockA
         const positions = Array.isArray(body.positions) ? (body.positions as Record<string, unknown>[]) : [];
         let total = 0;
         for (const pos of positions) {
+          if (mo.marginFailProduct && pos.productType === mo.marginFailProduct) return fail("Margin calculation failed (mock)", "AB9000");
           const row = mcxRows.get(String(pos.token ?? ""));
           const perLot = perLotOf(String(pos.token ?? ""));
           if (pos.exchange !== "MCX" || !row || perLot === undefined) return fail("Invalid token (mock)", "AB1019");
           const L = Number(row.lotsize);
           const q = Number(pos.qty);
+          const lev = pos.productType === "INTRADAY" ? (mo.intradayLeverage ?? 1) : 1;
           if (!(q > 0)) return fail("Invalid quantity (mock)", "AB4036");
-          if (marginUnit === "lots") total += perLot * q;
-          else if (q % L === 0) total += (perLot * q) / L;
+          if (mo.flatMargin) total += perLot / lev;
+          else if (marginUnit === "lots") total += (perLot * q) / lev;
+          else if (q % L === 0) total += (perLot * q) / L / lev;
           else if ((mo.nonMultiple ?? "reject") === "reject") return fail("Quantity should be multiple of lot size (mock)", "AB4036");
-          else if (mo.nonMultiple === "prorata") total += (perLot * q) / L;
-          else total += perLot * Math.ceil(q / L);
+          else if (mo.nonMultiple === "prorata") total += (perLot * q) / L / lev;
+          else total += (perLot * Math.ceil(q / L)) / lev;
         }
         const t = Math.round(total * 100) / 100;
         return ok({

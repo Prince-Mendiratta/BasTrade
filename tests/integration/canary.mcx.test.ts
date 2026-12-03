@@ -279,7 +279,7 @@ describe("MCX canary — the units/lots interlocks (the 10× order can never be 
       expect(canaryExitCode(r.outcome.status)).toBe(2);
       expect(places).toHaveLength(0);
       expect(r.outcome.errors.join(" ")).toMatch(/lots/i);
-      expect(r.mcx?.marginPreflight).toMatchObject({ verdict: "refused", totalMarginRequired: 88000 });
+      expect(r.mcx?.marginPreflight).toMatchObject({ verdict: "refused", intraday: { totalMarginRequired: 88000 }, carryforward: { totalMarginRequired: 88000 } });
       expect(existsSync(r.fixturePath)).toBe(true);
     } finally {
       mock.close();

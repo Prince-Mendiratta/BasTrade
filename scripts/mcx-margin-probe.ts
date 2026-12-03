@@ -13,6 +13,7 @@
 //
 // Session: today's session from the trading DB (read-only), as the canary does. With none, it
 // REFUSES unless --mint-session (a second TOTP login; not while the core is trading).
+// Unknown flags are refused. A verdict needs CARRYFORWARD (no broker leverage) to be conclusive.
 // Exit codes: 0 a verdict (units or lots) · 1 error · 2 refused · 5 inconclusive.
 
 import { config } from "../src/config.ts";
@@ -22,7 +23,7 @@ import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
 import type { ScripMasterRow } from "../src/broker/instruments.ts";
 import type { AngelSession } from "../src/store/repositories.ts";
 import { lookupPublicIp, makeCapturingRest } from "../src/canary/io.ts";
-import { reuseTodaySession } from "../src/canary/liveSession.ts";
+import { chooseSession, type SessionChoice } from "../src/canary/liveSession.ts";
 import { CanaryRefused } from "../src/canary/errors.ts";
 import { MCX_DEFAULT_UNDERLYING, extractMcxFuturesRows } from "../src/canary/mcx.ts";
 import {
@@ -35,13 +36,21 @@ import {
   type ProbeProduct,
 } from "../src/canary/marginProbe.ts";
 
+const KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  "live", "confirm-live", "underlying", "qtys", "products", "point-value", "min-days-to-expiry", "mint-session", "out", "simulate", "nonmultiple",
+]);
+
 function parseArgs(argv: readonly string[]): Map<string, string> {
   const m = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]!;
-    if (!a.startsWith("--")) continue;
+    // Review L2 — a typo must never silently change a run against Angel: unknown flags and stray
+    // words are refused.
+    if (!a.startsWith("--")) refuse(`unexpected argument "${a}" (flags start with --)`);
+    const key = a.slice(2);
+    if (!KNOWN_FLAGS.has(key)) refuse(`unknown flag --${key}`);
     const next = argv[i + 1];
-    m.set(a.slice(2), next !== undefined && !next.startsWith("--") ? (i += 1, next) : "true");
+    m.set(key, next !== undefined && !next.startsWith("--") ? (i += 1, next) : "true");
   }
   return m;
 }
@@ -106,13 +115,18 @@ async function main(): Promise<void> {
     throw e;
   }
 
-  let session: AngelSession | undefined = args.has("mint-session") ? undefined : reuseTodaySession(config.dbPath);
-  if (session) {
+  let session: AngelSession;
+  let choice: SessionChoice;
+  try {
+    choice = chooseSession({ dbPath: config.dbPath, mintSession: args.has("mint-session") });
+  } catch (e) {
+    if (e instanceof CanaryRefused) refuse(e.message.replace(/^refused: /, ""));
+    throw e;
+  }
+  if (choice.kind === "reuse") {
+    session = choice.session;
     log(`[probe] reusing today's session from ${config.dbPath} (generated ${session.generatedAt}; read-only)`);
   } else {
-    if (!args.has("mint-session")) {
-      refuse(`no Angel session for today in ${config.dbPath}. Log in from the dashboard first (POST /api/session), or pass --mint-session (a second TOTP login — NOT while the core is trading)`);
-    }
     if (!mpin || !totpSecret) refuse("--mint-session needs ANGEL_MPIN / ANGEL_TOTP_SECRET");
     log("[probe] minting an Angel session (TOTP login)…");
     const { rest: loginRest } = makeCapturingRest({ baseUrl: config.angel.restBaseUrl, apiKey, getJwt: () => "" });

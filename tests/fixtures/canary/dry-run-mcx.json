@@ -10,7 +10,7 @@
   "startedAt": "2026-11-30T05:00:00.000Z",
   "finishedAt": "2026-11-30T05:00:00.000Z",
   "ordertag": "BTCANARYM1130103000",
-  "orderId": "261130000000002",
+  "orderId": "261130000000001",
   "instrument": {
     "exchange": "MCX",
     "tradingsymbol": "CRUDEOILM18DEC26FUT",
@@ -29,8 +29,8 @@
     "ageSec": 2
   },
   "prices": {
-    "place": 7761,
-    "modify": 7722
+    "place": 7586,
+    "modify": 7585
   },
   "steps": [
     {
@@ -68,7 +68,7 @@
           "unfetched": []
         }
       },
-      "atUs": 1796303296175829,
+      "atUs": 1796304909897939,
       "name": "quote"
     },
     {
@@ -81,7 +81,7 @@
         "errorcode": "",
         "data": null
       },
-      "atUs": 1796303296176875,
+      "atUs": 1796304909899058,
       "name": "orderbook_preflight"
     },
     {
@@ -90,8 +90,8 @@
         "positions": [
           {
             "exchange": "MCX",
-            "qty": 10,
-            "price": 7761,
+            "qty": 1,
+            "price": 7586,
             "productType": "INTRADAY",
             "token": "***",
             "tradeType": "BUY",
@@ -101,23 +101,78 @@
       },
       "httpStatus": 200,
       "response": {
+        "status": false,
+        "message": "Quantity should be multiple of lot size (mock)",
+        "errorcode": "AB4036",
+        "data": null
+      },
+      "atUs": 1796304909899906,
+      "error": "Quantity should be multiple of lot size (mock)",
+      "name": "margin_preflight_intraday"
+    },
+    {
+      "path": "/rest/secure/angelbroking/margin/v1/batch",
+      "request": {
+        "positions": [
+          {
+            "exchange": "MCX",
+            "qty": 1,
+            "price": 7586,
+            "productType": "CARRYFORWARD",
+            "token": "***",
+            "tradeType": "BUY",
+            "orderType": "LIMIT"
+          }
+        ]
+      },
+      "httpStatus": 200,
+      "response": {
+        "status": false,
+        "message": "Quantity should be multiple of lot size (mock)",
+        "errorcode": "AB4036",
+        "data": null
+      },
+      "atUs": 1796304909900429,
+      "error": "Quantity should be multiple of lot size (mock)",
+      "name": "margin_preflight_carryforward"
+    },
+    {
+      "path": "/rest/secure/angelbroking/market/v1/quote/",
+      "request": {
+        "mode": "FULL",
+        "exchangeTokens": {
+          "MCX": [
+            "576265"
+          ]
+        }
+      },
+      "httpStatus": 200,
+      "response": {
         "status": true,
         "message": "SUCCESS",
         "errorcode": "",
         "data": {
-          "totalMarginRequired": 8800,
-          "marginComponents": {
-            "netPremium": 0,
-            "spanMargin": 7040,
-            "marginBenefit": 0,
-            "deliveryMargin": 0,
-            "nonNFOMargin": 0,
-            "totOptionsPremium": 0
-          }
+          "fetched": [
+            {
+              "exchange": "MCX",
+              "exchFeedTime": "30-Nov-2026 10:29:58",
+              "tradingSymbol": "CRUDEOILM18DEC26FUT",
+              "symbolToken": "576265",
+              "ltp": 7961,
+              "open": 7961,
+              "high": 7961,
+              "low": 7961,
+              "close": 7961,
+              "opnInterest": 12000,
+              "lowerCircuit": 7584,
+              "upperCircuit": 8216
+            }
+          ],
+          "unfetched": []
         }
       },
-      "atUs": 1796303296177530,
-      "name": "margin_preflight"
+      "atUs": 1796304909904676,
+      "name": "quote_before_place"
     },
     {
       "path": "/rest/secure/angelbroking/order/v1/placeOrder",
@@ -130,11 +185,11 @@
         "ordertype": "LIMIT",
         "producttype": "INTRADAY",
         "duration": "DAY",
-        "price": "7761",
+        "price": "7586",
         "squareoff": "0",
         "stoploss": "0",
         "quantity": "1",
-        "ordertag": "BTCANARYQ1130103000"
+        "ordertag": "BTCANARYM1130103000"
       },
       "httpStatus": 200,
       "response": {
@@ -147,81 +202,7 @@
           "uniqueorderid": "mock-uniq-261130000000001"
         }
       },
-      "atUs": 1796303296184815,
-      "name": "lot_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303296486006,
-      "name": "lot_orderbook_after_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
-      "request": {
-        "variety": "NORMAL",
-        "tradingsymbol": "CRUDEOILM18DEC26FUT",
-        "symboltoken": "576265",
-        "transactiontype": "BUY",
-        "exchange": "MCX",
-        "ordertype": "LIMIT",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "price": "7761",
-        "squareoff": "0",
-        "stoploss": "0",
-        "quantity": "10",
-        "ordertag": "BTCANARYM1130103000"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "script": "CRUDEOILM18DEC26FUT",
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002"
-        }
-      },
-      "atUs": 1796303296486693,
+      "atUs": 1796304909905212,
       "name": "place"
     },
     {
@@ -238,13 +219,13 @@
             "ordertype": "LIMIT",
             "producttype": "INTRADAY",
             "duration": "DAY",
-            "price": 7761,
+            "price": 7586,
             "quantity": "1",
             "tradingsymbol": "CRUDEOILM18DEC26FUT",
             "symboltoken": "576265",
             "exchange": "MCX",
             "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
+            "ordertag": "BTCANARYM1130103000",
             "orderid": "261130000000001",
             "uniqueorderid": "mock-uniq-261130000000001",
             "orderstatus": "rejected",
@@ -253,38 +234,9 @@
             "filledshares": "0",
             "unfilledshares": "1",
             "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "open",
-            "status": "open",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
+            "updatetime": "03-Dec-2026 19:05:09",
+            "exchtime": "03-Dec-2026 19:05:09",
+            "exchorderupdatetime": "03-Dec-2026 19:05:09",
             "triggerprice": 0,
             "symbolname": "CRUDEOILM",
             "lotsize": "10",
@@ -293,817 +245,8 @@
           }
         ]
       },
-      "atUs": 1796303296787722,
+      "atUs": 1796304909936187,
       "name": "orderbook_after_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/market/v1/quote/",
-      "request": {
-        "mode": "FULL",
-        "exchangeTokens": {
-          "MCX": [
-            "576265"
-          ]
-        }
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "fetched": [
-            {
-              "exchange": "MCX",
-              "exchFeedTime": "30-Nov-2026 10:29:58",
-              "tradingSymbol": "CRUDEOILM18DEC26FUT",
-              "symbolToken": "576265",
-              "ltp": 7961,
-              "open": 7961,
-              "high": 7961,
-              "low": 7961,
-              "close": 7961,
-              "opnInterest": 12000,
-              "lowerCircuit": 7584,
-              "upperCircuit": 8216
-            }
-          ],
-          "unfetched": []
-        }
-      },
-      "atUs": 1796303296788766,
-      "name": "quote_before_modify"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/modifyOrder",
-      "request": {
-        "variety": "NORMAL",
-        "orderid": "261130000000002",
-        "ordertype": "LIMIT",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "price": "7722",
-        "quantity": "10",
-        "tradingsymbol": "CRUDEOILM18DEC26FUT",
-        "symboltoken": "576265",
-        "exchange": "MCX"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002"
-        }
-      },
-      "atUs": 1796303296789235,
-      "name": "modify"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "open",
-            "status": "open",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303297090240,
-      "name": "orderbook_after_modify"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/cancelOrder",
-      "request": {
-        "variety": "NORMAL",
-        "orderid": "261130000000002"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002"
-        }
-      },
-      "atUs": 1796303297090645,
-      "name": "cancel"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303297392253,
-      "name": "orderbook_final"
-    },
-    {
-      "path": "/rest/secure/angelbroking/market/v1/quote/",
-      "request": {
-        "mode": "FULL",
-        "exchangeTokens": {
-          "MCX": [
-            "576265"
-          ]
-        }
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "fetched": [
-            {
-              "exchange": "MCX",
-              "exchFeedTime": "30-Nov-2026 10:29:58",
-              "tradingSymbol": "CRUDEOILM18DEC26FUT",
-              "symbolToken": "576265",
-              "ltp": 7961,
-              "open": 7961,
-              "high": 7961,
-              "low": 7961,
-              "close": 7961,
-              "opnInterest": 12000,
-              "lowerCircuit": 7584,
-              "upperCircuit": 8216
-            }
-          ],
-          "unfetched": []
-        }
-      },
-      "atUs": 1796303297393133,
-      "name": "quote_before_extras"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
-      "request": {
-        "variety": "STOPLOSS",
-        "tradingsymbol": "CRUDEOILM18DEC26FUT",
-        "symboltoken": "576265",
-        "transactiontype": "BUY",
-        "exchange": "MCX",
-        "ordertype": "STOPLOSS_LIMIT",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "price": "8169",
-        "triggerprice": "8161",
-        "squareoff": "0",
-        "stoploss": "0",
-        "quantity": "10",
-        "ordertag": "BTCANARYS1130103000"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "script": "CRUDEOILM18DEC26FUT",
-          "orderid": "261130000000003",
-          "uniqueorderid": "mock-uniq-261130000000003"
-        }
-      },
-      "atUs": 1796303297393727,
-      "name": "sl_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "STOPLOSS",
-            "ordertype": "STOPLOSS_LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 8169,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYS1130103000",
-            "orderid": "261130000000003",
-            "uniqueorderid": "mock-uniq-261130000000003",
-            "orderstatus": "trigger pending",
-            "status": "trigger pending",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:17",
-            "exchorderupdatetime": "03-Dec-2026 18:38:17",
-            "triggerprice": 8161,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303297694542,
-      "name": "sl_orderbook_after_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/cancelOrder",
-      "request": {
-        "variety": "STOPLOSS",
-        "orderid": "261130000000003"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "orderid": "261130000000003",
-          "uniqueorderid": "mock-uniq-261130000000003"
-        }
-      },
-      "atUs": 1796303297694878,
-      "name": "sl_cancel"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "STOPLOSS",
-            "ordertype": "STOPLOSS_LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 8169,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYS1130103000",
-            "orderid": "261130000000003",
-            "uniqueorderid": "mock-uniq-261130000000003",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:17",
-            "exchorderupdatetime": "03-Dec-2026 18:38:17",
-            "triggerprice": 8161,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303297995736,
-      "name": "sl_orderbook_final"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
-      "request": {
-        "variety": "NORMAL",
-        "tradingsymbol": "CRUDEOILM18DEC26FUT",
-        "symboltoken": "576265",
-        "transactiontype": "BUY",
-        "exchange": "MCX",
-        "ordertype": "LIMIT",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "price": "7761.5",
-        "squareoff": "0",
-        "stoploss": "0",
-        "quantity": "10",
-        "ordertag": "BTCANARYT1130103000"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": false,
-        "message": "Invalid Price (mock: not a multiple of the tick)",
-        "errorcode": "AB1007",
-        "data": null
-      },
-      "atUs": 1796303297996320,
-      "error": "Invalid Price (mock: not a multiple of the tick)",
-      "name": "tick_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "STOPLOSS",
-            "ordertype": "STOPLOSS_LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 8169,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYS1130103000",
-            "orderid": "261130000000003",
-            "uniqueorderid": "mock-uniq-261130000000003",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:17",
-            "exchorderupdatetime": "03-Dec-2026 18:38:17",
-            "triggerprice": 8161,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303297996840,
-      "name": "tick_orderbook_final"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/placeOrder",
-      "request": {
-        "variety": "NORMAL",
-        "tradingsymbol": "CRUDEOILM18DEC26FUT",
-        "symboltoken": "576265",
-        "transactiontype": "BUY",
-        "exchange": "MCX",
-        "ordertype": "LIMIT",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "price": "7508",
-        "squareoff": "0",
-        "stoploss": "0",
-        "quantity": "10",
-        "ordertag": "BTCANARYB1130103000"
-      },
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": {
-          "script": "CRUDEOILM18DEC26FUT",
-          "orderid": "261130000000004",
-          "uniqueorderid": "mock-uniq-261130000000004"
-        }
-      },
-      "atUs": 1796303297997328,
-      "name": "band_place"
-    },
-    {
-      "path": "/rest/secure/angelbroking/order/v1/getOrderBook",
-      "request": {},
-      "httpStatus": 200,
-      "response": {
-        "status": true,
-        "message": "SUCCESS",
-        "errorcode": "",
-        "data": [
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7761,
-            "quantity": "1",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYQ1130103000",
-            "orderid": "261130000000001",
-            "uniqueorderid": "mock-uniq-261130000000001",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
-            "filledshares": "0",
-            "unfilledshares": "1",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:16",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7722,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYM1130103000",
-            "orderid": "261130000000002",
-            "uniqueorderid": "mock-uniq-261130000000002",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:16",
-            "exchorderupdatetime": "03-Dec-2026 18:38:16",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "STOPLOSS",
-            "ordertype": "STOPLOSS_LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 8169,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYS1130103000",
-            "orderid": "261130000000003",
-            "uniqueorderid": "mock-uniq-261130000000003",
-            "orderstatus": "cancelled",
-            "status": "cancelled",
-            "text": "",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:17",
-            "exchorderupdatetime": "03-Dec-2026 18:38:17",
-            "triggerprice": 8161,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          },
-          {
-            "variety": "NORMAL",
-            "ordertype": "LIMIT",
-            "producttype": "INTRADAY",
-            "duration": "DAY",
-            "price": 7508,
-            "quantity": "10",
-            "tradingsymbol": "CRUDEOILM18DEC26FUT",
-            "symboltoken": "576265",
-            "exchange": "MCX",
-            "transactiontype": "BUY",
-            "ordertag": "BTCANARYB1130103000",
-            "orderid": "261130000000004",
-            "uniqueorderid": "mock-uniq-261130000000004",
-            "orderstatus": "rejected",
-            "status": "rejected",
-            "text": "RMS:Rule: Price outside the daily price range (DPR) (mock)",
-            "filledshares": "0",
-            "unfilledshares": "10",
-            "averageprice": 0,
-            "updatetime": "03-Dec-2026 18:38:17",
-            "exchtime": "03-Dec-2026 18:38:17",
-            "exchorderupdatetime": "03-Dec-2026 18:38:17",
-            "triggerprice": 0,
-            "symbolname": "CRUDEOILM",
-            "lotsize": "10",
-            "instrumenttype": "FUTCOM",
-            "expirydate": "18DEC2026"
-          }
-        ]
-      },
-      "atUs": 1796303298297949,
-      "name": "band_orderbook_after_place"
     },
     {
       "path": "/rest/secure/angelbroking/order/v1/getPosition",
@@ -1115,7 +258,7 @@
         "errorcode": "",
         "data": null
       },
-      "atUs": 1796303298298566,
+      "atUs": 1796304909940279,
       "name": "positions"
     },
     {
@@ -1128,7 +271,7 @@
         "errorcode": "",
         "data": null
       },
-      "atUs": 1796303298298833,
+      "atUs": 1796304909940652,
       "name": "tradebook"
     }
   ],
@@ -1138,82 +281,24 @@
       "ordertype": "LIMIT",
       "producttype": "INTRADAY",
       "duration": "DAY",
-      "price": 7761,
-      "quantity": "10",
+      "price": 7586,
+      "quantity": "1",
       "tradingsymbol": "CRUDEOILM18DEC26FUT",
       "symboltoken": "576265",
       "exchange": "MCX",
       "transactiontype": "BUY",
       "ordertag": "BTCANARYM1130103000",
-      "orderid": "261130000000002",
-      "uniqueorderid": "mock-uniq-261130000000002",
-      "orderstatus": "open",
-      "status": "open",
-      "text": "",
+      "orderid": "261130000000001",
+      "uniqueorderid": "mock-uniq-261130000000001",
+      "orderstatus": "rejected",
+      "status": "rejected",
+      "text": "RMS:Rule: Quantity should be multiple of lot size (mock)",
       "filledshares": "0",
-      "unfilledshares": "10",
+      "unfilledshares": "1",
       "averageprice": 0,
-      "updatetime": "03-Dec-2026 18:38:16",
-      "exchtime": "03-Dec-2026 18:38:16",
-      "exchorderupdatetime": "03-Dec-2026 18:38:16",
-      "triggerprice": 0,
-      "symbolname": "CRUDEOILM",
-      "lotsize": "10",
-      "instrumenttype": "FUTCOM",
-      "expirydate": "18DEC2026"
-    },
-    "afterModify": {
-      "variety": "NORMAL",
-      "ordertype": "LIMIT",
-      "producttype": "INTRADAY",
-      "duration": "DAY",
-      "price": 7722,
-      "quantity": "10",
-      "tradingsymbol": "CRUDEOILM18DEC26FUT",
-      "symboltoken": "576265",
-      "exchange": "MCX",
-      "transactiontype": "BUY",
-      "ordertag": "BTCANARYM1130103000",
-      "orderid": "261130000000002",
-      "uniqueorderid": "mock-uniq-261130000000002",
-      "orderstatus": "open",
-      "status": "open",
-      "text": "",
-      "filledshares": "0",
-      "unfilledshares": "10",
-      "averageprice": 0,
-      "updatetime": "03-Dec-2026 18:38:16",
-      "exchtime": "03-Dec-2026 18:38:16",
-      "exchorderupdatetime": "03-Dec-2026 18:38:16",
-      "triggerprice": 0,
-      "symbolname": "CRUDEOILM",
-      "lotsize": "10",
-      "instrumenttype": "FUTCOM",
-      "expirydate": "18DEC2026"
-    },
-    "final": {
-      "variety": "NORMAL",
-      "ordertype": "LIMIT",
-      "producttype": "INTRADAY",
-      "duration": "DAY",
-      "price": 7722,
-      "quantity": "10",
-      "tradingsymbol": "CRUDEOILM18DEC26FUT",
-      "symboltoken": "576265",
-      "exchange": "MCX",
-      "transactiontype": "BUY",
-      "ordertag": "BTCANARYM1130103000",
-      "orderid": "261130000000002",
-      "uniqueorderid": "mock-uniq-261130000000002",
-      "orderstatus": "cancelled",
-      "status": "cancelled",
-      "text": "",
-      "filledshares": "0",
-      "unfilledshares": "10",
-      "averageprice": 0,
-      "updatetime": "03-Dec-2026 18:38:17",
-      "exchtime": "03-Dec-2026 18:38:16",
-      "exchorderupdatetime": "03-Dec-2026 18:38:16",
+      "updatetime": "03-Dec-2026 19:05:09",
+      "exchtime": "03-Dec-2026 19:05:09",
+      "exchorderupdatetime": "03-Dec-2026 19:05:09",
       "triggerprice": 0,
       "symbolname": "CRUDEOILM",
       "lotsize": "10",
@@ -1223,7 +308,7 @@
   },
   "orderUpdates": [
     {
-      "recv_ts_us": 1796303296184207,
+      "recv_ts_us": 1796304909904226,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -1233,7 +318,7 @@
       }
     },
     {
-      "recv_ts_us": 1796303296184682,
+      "recv_ts_us": 1796304909905026,
       "message": {
         "user-id": "***",
         "status-code": "200",
@@ -1244,13 +329,13 @@
           "ordertype": "LIMIT",
           "producttype": "INTRADAY",
           "duration": "DAY",
-          "price": 7761,
+          "price": 7586,
           "quantity": "1",
           "tradingsymbol": "CRUDEOILM18DEC26FUT",
           "symboltoken": "576265",
           "exchange": "MCX",
           "transactiontype": "BUY",
-          "ordertag": "BTCANARYQ1130103000",
+          "ordertag": "BTCANARYM1130103000",
           "orderid": "261130000000001",
           "uniqueorderid": "mock-uniq-261130000000001",
           "orderstatus": "rejected",
@@ -1259,237 +344,9 @@
           "filledshares": "0",
           "unfilledshares": "1",
           "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:16",
-          "exchtime": "03-Dec-2026 18:38:16",
-          "exchorderupdatetime": "03-Dec-2026 18:38:16",
-          "triggerprice": 0,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303296486655,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB01",
-        "error-message": "",
-        "orderData": {
-          "variety": "NORMAL",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 7761,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYM1130103000",
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002",
-          "orderstatus": "open",
-          "status": "open",
-          "text": "",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:16",
-          "exchtime": "03-Dec-2026 18:38:16",
-          "exchorderupdatetime": "03-Dec-2026 18:38:16",
-          "triggerprice": 0,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303296789193,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB04",
-        "error-message": "",
-        "orderData": {
-          "variety": "NORMAL",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 7722,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYM1130103000",
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002",
-          "orderstatus": "open",
-          "status": "open",
-          "text": "",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:16",
-          "exchtime": "03-Dec-2026 18:38:16",
-          "exchorderupdatetime": "03-Dec-2026 18:38:16",
-          "triggerprice": 0,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303297090569,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB02",
-        "error-message": "",
-        "orderData": {
-          "variety": "NORMAL",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 7722,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYM1130103000",
-          "orderid": "261130000000002",
-          "uniqueorderid": "mock-uniq-261130000000002",
-          "orderstatus": "cancelled",
-          "status": "cancelled",
-          "text": "",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:17",
-          "exchtime": "03-Dec-2026 18:38:16",
-          "exchorderupdatetime": "03-Dec-2026 18:38:16",
-          "triggerprice": 0,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303297393693,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB01",
-        "error-message": "",
-        "orderData": {
-          "variety": "STOPLOSS",
-          "ordertype": "STOPLOSS_LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 8169,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYS1130103000",
-          "orderid": "261130000000003",
-          "uniqueorderid": "mock-uniq-261130000000003",
-          "orderstatus": "trigger pending",
-          "status": "trigger pending",
-          "text": "",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:17",
-          "exchtime": "03-Dec-2026 18:38:17",
-          "exchorderupdatetime": "03-Dec-2026 18:38:17",
-          "triggerprice": 8161,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303297694831,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB02",
-        "error-message": "",
-        "orderData": {
-          "variety": "STOPLOSS",
-          "ordertype": "STOPLOSS_LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 8169,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYS1130103000",
-          "orderid": "261130000000003",
-          "uniqueorderid": "mock-uniq-261130000000003",
-          "orderstatus": "cancelled",
-          "status": "cancelled",
-          "text": "",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:17",
-          "exchtime": "03-Dec-2026 18:38:17",
-          "exchorderupdatetime": "03-Dec-2026 18:38:17",
-          "triggerprice": 8161,
-          "symbolname": "CRUDEOILM",
-          "lotsize": "10",
-          "instrumenttype": "FUTCOM",
-          "expirydate": "18DEC2026"
-        }
-      }
-    },
-    {
-      "recv_ts_us": 1796303297997279,
-      "message": {
-        "user-id": "***",
-        "status-code": "200",
-        "order-status": "AB03",
-        "error-message": "",
-        "orderData": {
-          "variety": "NORMAL",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": 7508,
-          "quantity": "10",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "exchange": "MCX",
-          "transactiontype": "BUY",
-          "ordertag": "BTCANARYB1130103000",
-          "orderid": "261130000000004",
-          "uniqueorderid": "mock-uniq-261130000000004",
-          "orderstatus": "rejected",
-          "status": "rejected",
-          "text": "RMS:Rule: Price outside the daily price range (DPR) (mock)",
-          "filledshares": "0",
-          "unfilledshares": "10",
-          "averageprice": 0,
-          "updatetime": "03-Dec-2026 18:38:17",
-          "exchtime": "03-Dec-2026 18:38:17",
-          "exchorderupdatetime": "03-Dec-2026 18:38:17",
+          "updatetime": "03-Dec-2026 19:05:09",
+          "exchtime": "03-Dec-2026 19:05:09",
+          "exchorderupdatetime": "03-Dec-2026 19:05:09",
           "triggerprice": 0,
           "symbolname": "CRUDEOILM",
           "lotsize": "10",
@@ -1582,179 +439,56 @@
         "status": "REJECTED",
         "filledQty": 0,
         "qty": 1,
-        "ordertag": "BTCANARYQ1130103000",
-        "exchangeTimeMs": 1796303296000
-      },
-      null,
-      null,
-      {
-        "orderId": "261130000000002",
-        "status": "CANCELLED",
-        "filledQty": 0,
-        "qty": 10,
         "ordertag": "BTCANARYM1130103000",
-        "exchangeTimeMs": 1796303296000
-      },
-      null,
-      {
-        "orderId": "261130000000003",
-        "status": "CANCELLED",
-        "filledQty": 0,
-        "qty": 10,
-        "ordertag": "BTCANARYS1130103000",
-        "exchangeTimeMs": 1796303297000
-      },
-      {
-        "orderId": "261130000000004",
-        "status": "REJECTED",
-        "filledQty": 0,
-        "qty": 10,
-        "ordertag": "BTCANARYB1130103000",
-        "exchangeTimeMs": 1796303297000
+        "exchangeTimeMs": 1796304909000
       }
     ]
   },
   "outcome": {
-    "status": "ok",
+    "status": "rejected",
     "errors": [],
-    "warnings": [],
+    "warnings": [
+      "margin preflight unavailable (CARRYFORWARD margin unavailable (Quantity should be multiple of lot size (mock)); INTRADAY unavailable (Quantity should be multiple of lot size (mock))); the quantity is 1, so a misread unit cannot oversize the order — continuing"
+    ],
     "openCanaryOrdersRemaining": 0
   },
-  "fixturePath": "/tmp/m0-fx-V4oz/2026-11-30/canary-mcx-day-103000.json",
+  "fixturePath": "/tmp/m0r-RY4b/2026-11-30/canary-mcx-day-103000.json",
   "mcx": {
     "underlying": "CRUDEOILM",
-    "qtyUnit": "units",
+    "qtyUnit": "lots",
     "lotSize": 10,
     "pointValue": 10,
     "freezeQty": 10000,
     "session": "day",
     "marginPreflight": {
-      "qty": 10,
-      "price": 7761,
-      "totalMarginRequired": 8800,
-      "fraction": 0.1105388770254993,
+      "qty": 1,
+      "price": 7586,
       "notionalPerLot": 79610,
-      "verdict": "ok",
-      "note": "the order's margin ₹8,800 is 11.1% of one lot's notional ₹79,610 — one lot"
+      "intraday": null,
+      "carryforward": null,
+      "verdict": "unavailable",
+      "note": "CARRYFORWARD margin unavailable (Quantity should be multiple of lot size (mock)); INTRADAY unavailable (Quantity should be multiple of lot size (mock))"
     },
-    "checks": {
-      "lotMultiple": {
-        "ordertag": "BTCANARYQ1130103000",
-        "orderId": "261130000000001",
-        "request": {
-          "variety": "NORMAL",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "transactiontype": "BUY",
-          "exchange": "MCX",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": "7761",
-          "squareoff": "0",
-          "stoploss": "0",
-          "quantity": "1",
-          "ordertag": "BTCANARYQ1130103000"
-        },
-        "outcome": "rejected_exchange",
-        "orderStatus": "rejected",
-        "text": "RMS:Rule: Quantity should be multiple of lot size (mock)"
-      },
-      "stopLossLimit": {
-        "ordertag": "BTCANARYS1130103000",
-        "orderId": "261130000000003",
-        "request": {
-          "variety": "STOPLOSS",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "transactiontype": "BUY",
-          "exchange": "MCX",
-          "ordertype": "STOPLOSS_LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": "8169",
-          "triggerprice": "8161",
-          "squareoff": "0",
-          "stoploss": "0",
-          "quantity": "10",
-          "ordertag": "BTCANARYS1130103000"
-        },
-        "outcome": "accepted_resting",
-        "orderStatus": "trigger pending",
-        "text": "",
-        "cancelled": true
-      },
-      "offTick": {
-        "ordertag": "BTCANARYT1130103000",
-        "orderId": null,
-        "request": {
-          "variety": "NORMAL",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "transactiontype": "BUY",
-          "exchange": "MCX",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": "7761.5",
-          "squareoff": "0",
-          "stoploss": "0",
-          "quantity": "10",
-          "ordertag": "BTCANARYT1130103000"
-        },
-        "outcome": "rejected_rest",
-        "message": "Invalid Price (mock: not a multiple of the tick)",
-        "errorcode": "AB1007"
-      },
-      "outOfBand": {
-        "ordertag": "BTCANARYB1130103000",
-        "orderId": "261130000000004",
-        "request": {
-          "variety": "NORMAL",
-          "tradingsymbol": "CRUDEOILM18DEC26FUT",
-          "symboltoken": "576265",
-          "transactiontype": "BUY",
-          "exchange": "MCX",
-          "ordertype": "LIMIT",
-          "producttype": "INTRADAY",
-          "duration": "DAY",
-          "price": "7508",
-          "squareoff": "0",
-          "stoploss": "0",
-          "quantity": "10",
-          "ordertag": "BTCANARYB1130103000"
-        },
-        "outcome": "rejected_exchange",
-        "orderStatus": "rejected",
-        "text": "RMS:Rule: Price outside the daily price range (DPR) (mock)"
-      }
-    },
+    "checks": {},
     "orderBookRow": {
       "symbolname": "CRUDEOILM",
       "exchange": "MCX",
       "tradingsymbol": "CRUDEOILM18DEC26FUT",
       "symboltoken": "576265",
-      "quantity": "10",
+      "quantity": "1",
       "lotsize": "10",
       "producttype": "INTRADAY",
       "variety": "NORMAL",
       "ordertype": "LIMIT",
       "instrumenttype": "FUTCOM",
       "expirydate": "18DEC2026",
-      "orderstatus": "open",
-      "status": "open",
-      "text": ""
+      "orderstatus": "rejected",
+      "status": "rejected",
+      "text": "RMS:Rule: Quantity should be multiple of lot size (mock)"
     },
     "quantityEcho": "as_sent",
     "positionRows": [],
     "tradeRows": [],
     "netqtyNote": "no open MCX position for CRUDEOILM18DEC26FUT (nothing filled), so getPosition netqty units cannot be read from a ₹0 canary; the first real MCX fill settles it (research 02 C10)"
-  },
-  "quoteBeforeModify": {
-    "ltp": 7961,
-    "lowerCircuit": 7584,
-    "upperCircuit": 8216,
-    "exchFeedTime": "30-Nov-2026 10:29:58",
-    "ageSec": 2
   }
 }

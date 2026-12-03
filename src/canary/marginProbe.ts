@@ -11,9 +11,14 @@
 //           qty 1 is rejected / pro-rata / rounded up to one lot;
 //   lots  → qty 1 costs one lot and qty = lotsize costs lotsize lots (> one lot's whole notional).
 //
+// Review M1: a verdict needs qty 2 × lotsize priced at twice qty lotsize (a calculator that ignores
+// the quantity proves nothing), and a conclusive CARRYFORWARD verdict that INTRADAY does not
+// contradict (INTRADAY may carry broker leverage, which makes LOTS look like UNITS).
+//
 // Safety: dry run by default (the in-process mock, loopback only — the address guard refuses any
 // other host unless live); live needs --live AND --confirm-live, runs only from the registered
-// static IP, and its REST wrapper refuses every order endpoint. The fixture is redacted, 0600.
+// static IP, and its REST wrapper is an ALLOW-list: the quote and the margin calculator, nothing
+// else. The fixture is redacted, 0600.
 
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,6 +35,7 @@ import { CanaryRefused } from "./errors.ts";
 import { makeCapturingRest } from "./io.ts";
 import {
   MCX_DEFAULT_UNDERLYING,
+  MCX_MIN_LOT_MARGIN,
   MCX_POINT_VALUE,
   combineVerdicts,
   isBullion,
@@ -48,7 +54,18 @@ export const PROBE_PRODUCTS: readonly ProbeProduct[] = ["INTRADAY", "CARRYFORWAR
 /** Angel's margin calculator allows 10 requests/s: a live probe spaces its calls by this much. */
 const LIVE_CALL_GAP_MS = 150;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const ORDER_PATHS = [CANARY_PATHS.place, CANARY_PATHS.modify, CANARY_PATHS.cancel];
+/** The only paths the probe may call (exact match). */
+const PROBE_ALLOWED_PATHS: ReadonlySet<string> = new Set([CANARY_PATHS.quote, CANARY_PATHS.margin]);
+
+/** Review L2 — the probe's REST: an ALLOW-list (the quote and margin/v1/batch); everything else is refused. */
+export function probeRest(rest: CanaryRest): CanaryRest {
+  return {
+    post<T>(path: string, body: unknown): Promise<T> {
+      if (!PROBE_ALLOWED_PATHS.has(path)) return Promise.reject(new Error(`the margin probe never calls ${path}`));
+      return rest.post<T>(path, body);
+    },
+  };
+}
 
 export interface MarginProbeOptions {
   /** true = the real Angel (needs confirmLive too). false = a dry run (loopback targets only). */
@@ -196,13 +213,8 @@ export async function runMarginProbe(opts: MarginProbeOptions, deps: MarginProbe
     fixturePath: "",
   };
 
-  // Read-only by construction: an order endpoint is refused here, whatever the caller passed.
-  const readOnly: CanaryRest = {
-    post<T>(path: string, body: unknown): Promise<T> {
-      if (ORDER_PATHS.some((p) => path.includes(p))) return Promise.reject(new Error(`the margin probe never calls ${path}`));
-      return deps.rest.post<T>(path, body);
-    },
-  };
+  // Read-only by construction: only the quote and the margin calculator, whatever the caller passed.
+  const readOnly = probeRest(deps.rest);
 
   async function step<T>(name: string, path: string, body: unknown): Promise<T> {
     const from = deps.captures.length;
@@ -305,13 +317,33 @@ export async function runMarginProbe(opts: MarginProbeOptions, deps: MarginProbe
       }
     }
 
+    const minFraction = MCX_MIN_LOT_MARGIN[underlying];
     for (const product of products) {
-      report.verdict.perProduct[product] = judgeQtyUnit({ lotSize: c.lotSize, notionalPerLot: N, points: report.results.filter((x) => x.product === product) });
+      report.verdict.perProduct[product] = judgeQtyUnit({
+        lotSize: c.lotSize,
+        notionalPerLot: N,
+        points: report.results.filter((x) => x.product === product),
+        ...(minFraction !== undefined ? { minFraction } : {}),
+      });
     }
-    report.verdict.qtyUnit = combineVerdicts(products.map((p) => report.verdict.perProduct[p]!.qtyUnit));
+    const perVerdict: Partial<Record<string, QtyUnitVerdict["qtyUnit"]>> = {};
+    for (const product of products) perVerdict[product] = report.verdict.perProduct[product]!.qtyUnit;
+    report.verdict.qtyUnit = combineVerdicts(perVerdict);
     for (const product of products) {
       const v = report.verdict.perProduct[product]!;
       report.verdict.reasons.push(`${product}: ${v.qtyUnit}`, ...v.reasons.map((x) => `  ${x}`));
+    }
+    const cf = perVerdict.CARRYFORWARD;
+    if (cf === undefined) {
+      report.verdict.reasons.push("overall: inconclusive — CARRYFORWARD was not probed; it decides (INTRADAY may carry broker leverage)");
+    } else if (report.verdict.qtyUnit === "inconclusive") {
+      report.verdict.reasons.push(
+        cf === "inconclusive"
+          ? "overall: inconclusive — CARRYFORWARD (no broker leverage) is not conclusive"
+          : `overall: inconclusive — CARRYFORWARD says ${cf}, but another product disagrees (INTRADAY leverage can make lots look like units)`,
+      );
+    } else {
+      report.verdict.reasons.push(`overall: ${report.verdict.qtyUnit} — CARRYFORWARD (no broker leverage) is conclusive and nothing disagrees`);
     }
   } catch (e) {
     report.outcome.status = e instanceof CanaryRefused ? "refused" : "error";

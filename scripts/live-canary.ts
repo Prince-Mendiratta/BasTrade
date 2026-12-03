@@ -12,13 +12,16 @@
 //
 // Usage:
 //   bun run scripts/live-canary.ts --dry-run [--mode equity|nfo|mcx] [--qty-unit units|lots] [--mock-unit units|lots] [--settle-ms 300] [--out DIR]
+// Unknown flags are refused. A live run reuses today's session from the DB (read-only) and REFUSES
+// without one unless --mint-session.
+//
 //   bun run scripts/live-canary.ts --mode equity --symbol SBIN [--product DELIVERY|INTRADAY] \
 //       [--equity-pct 0.9] [--settle-ms 3000] [--out ./data/canary] [--mint-session] --confirm-live
 //   bun run scripts/live-canary.ts --mode nfo [--underlying NIFTY] [--nfo-offset-pct 1.5] \
 //       [--nfo-modify-offset-pct 1.75] [--settle-ms 3000] [--mint-session] --confirm-live
 //   bun run scripts/live-canary.ts --mode mcx [--underlying CRUDEOILM] --qty-unit units|lots \
-//       [--mcx-offset-pct 2.5] [--mcx-modify-offset-pct 3.0] [--mcx-sl-offset-pct 2.5] \
-//       [--mcx-skip lot,sl,tick,band,positions] [--allow-bullion] [--point-value N] \
+//       [--mcx-offset-pct N] [--mcx-sl-offset-pct N] \
+//       [--mcx-skip sl,tick,band,positions] [--allow-bullion] [--point-value N] \
 //       [--min-days-to-expiry 1] [--settle-ms 3000] [--mint-session] --confirm-live
 //
 // Exit codes: 0 ok · 1 error · 2 refused by a guard · 3 FILLED or an order left open (act now) ·
@@ -45,17 +48,27 @@ import {
   type McxCheckName,
 } from "../src/canary/canary.ts";
 import { MCX_DEFAULT_UNDERLYING, extractMcxFuturesRows, type QtyUnit } from "../src/canary/mcx.ts";
-import { reuseTodaySession } from "../src/canary/liveSession.ts";
+import { chooseSession, type SessionChoice } from "../src/canary/liveSession.ts";
 import { lookupPublicIp, makeCapturingRest, wsOrderUpdateTap } from "../src/canary/io.ts";
 import { runDryRun } from "../src/canary/dryRun.ts";
+
+const KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  "dry-run", "mode", "exchange", "symbol", "product", "equity-pct", "underlying", "nfo-offset-pct", "nfo-modify-offset-pct",
+  "settle-ms", "out", "mint-session", "confirm-live", "qty-unit", "mock-unit", "mcx-offset-pct", "mcx-sl-offset-pct",
+  "mcx-skip", "allow-bullion", "point-value", "min-days-to-expiry",
+]);
 
 function parseArgs(argv: readonly string[]): Map<string, string> {
   const m = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]!;
-    if (!a.startsWith("--")) continue;
+    // Review L2 — a typo must never silently change a run against Angel: unknown flags and stray
+    // words are refused.
+    if (!a.startsWith("--")) refuse(`unexpected argument "${a}" (flags start with --)`);
+    const key = a.slice(2);
+    if (!KNOWN_FLAGS.has(key)) refuse(`unknown flag --${key}`);
     const next = argv[i + 1];
-    m.set(a.slice(2), next !== undefined && !next.startsWith("--") ? (i += 1, next) : "true");
+    m.set(key, next !== undefined && !next.startsWith("--") ? (i += 1, next) : "true");
   }
   return m;
 }
@@ -121,14 +134,13 @@ const EXCHANGE_MODE: Record<string, CanaryMode> = { NSE: "equity", NFO: "nfo", M
 /** The MCX-only options, validated (refuses on a bad value). */
 function mcxOptions(args: Map<string, string>): Partial<CanaryOptions> {
   const o: Partial<CanaryOptions> = {};
-  const pct = (flag: string, key: "mcxOffsetPct" | "mcxModifyOffsetPct" | "mcxStopOffsetPct"): void => {
+  const pct = (flag: string, key: "mcxOffsetPct" | "mcxStopOffsetPct"): void => {
     if (!args.has(flag)) return;
     const v = num(args.get(flag));
     if (v === undefined) refuse(`--${flag} must be a number`);
     o[key] = v;
   };
   pct("mcx-offset-pct", "mcxOffsetPct");
-  pct("mcx-modify-offset-pct", "mcxModifyOffsetPct");
   pct("mcx-sl-offset-pct", "mcxStopOffsetPct");
   const skip = args.get("mcx-skip");
   if (skip !== undefined) {
@@ -218,12 +230,20 @@ async function main(): Promise<void> {
     throw e;
   }
 
-  // Session: reuse today's (read-only DB), else mint.
-  let session: AngelSession | undefined = args.has("mint-session") ? undefined : reuseTodaySession(config.dbPath);
-  if (session) {
-    log(`[canary] reusing today's session from ${config.dbPath} (generated ${session.generatedAt})`);
+  // Session: reuse today's (read-only DB); mint only with --mint-session (review L1).
+  let session: AngelSession;
+  let choice: SessionChoice;
+  try {
+    choice = chooseSession({ dbPath: config.dbPath, mintSession: args.has("mint-session") });
+  } catch (e) {
+    if (e instanceof CanaryRefused) refuse(e.message.replace(/^refused: /, ""));
+    throw e;
+  }
+  if (choice.kind === "reuse") {
+    session = choice.session;
+    log(`[canary] reusing today's session from ${config.dbPath} (generated ${session.generatedAt}; read-only)`);
   } else {
-    if (!mpin || !totpSecret) refuse("no session today and ANGEL_MPIN / ANGEL_TOTP_SECRET are not set to mint one");
+    if (!mpin || !totpSecret) refuse("--mint-session needs ANGEL_MPIN / ANGEL_TOTP_SECRET");
     log("[canary] minting an Angel session (TOTP login)…");
     const { rest: loginRest } = makeCapturingRest({ baseUrl: config.angel.restBaseUrl, apiKey, getJwt: () => "" });
     session = await generateSession(loginRest, clientCode, mpin, totp(totpSecret));

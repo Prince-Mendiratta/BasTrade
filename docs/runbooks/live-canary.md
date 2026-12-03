@@ -22,7 +22,7 @@ actually sends back. The capture is saved as a redacted fixture that tests can p
 |---|---|---|---|
 | `equity` | BUY LIMIT, **1 share** of `--symbol` | `0.9 × LTP`, rounded **down** to the tick. Hard cap ≤ 0.9 × LTP, and never below the stock's lower circuit (read from the FULL quote). If the quote has no band, it aborts. | `DELIVERY` (default) or `INTRADAY` (`--product`) |
 | `nfo` | BUY LIMIT, **1 lot** (qty = `lotsize` from the scrip master, in units, e.g. 65) of the **near-month NIFTY future** | **1.5 % below LTP**, rounded down to the contract tick (₹0.10; the master stores `10.000000` paise). It is allowed only between 1.0 % and 1.9 % below. | `INTRADAY` |
-| `mcx` | BUY LIMIT, **1 lot** of the near-month MCX future (default CRUDEOILM), in the unit `--qty-unit` names. Then probe orders. See §7. | 2.5 % below LTP, never below the band | `INTRADAY` |
+| `mcx` | BUY LIMIT, **1 lot** of the near-month MCX future (default CRUDEOILM), in the unit `--qty-unit` names. Then probe orders. See §7. | Two ticks above the lower circuit, and at least 2 % below LTP | `INTRADAY` |
 
 Steps: guards → session → quote → order-book preflight → start the order-update listener →
 **place** → wait → order book → **fresh quote** → **modify** (equity −1 % and ≤ 0.9 × the fresh
@@ -106,8 +106,8 @@ The order is tagged `ordertag = BTCANARY<E|F><MMDDhhmmss>` (19 characters; Angel
   well away from both window edges.
 - **After** the morning login (`POST /api/session` from the dashboard). The canary then
   *reuses* today's session from the DB, read-only, and does not mint a second one. If there is
-  no session today, it mints its own with TOTP, as the backtest runner does.
-  `--mint-session` forces that.
+  no session today, or the DB cannot be read, it **refuses** (exit 2) and names the reason. Only
+  `--mint-session` makes it log in with TOTP itself.
 - **Do not use `--mint-session` while the core is trading.** Whether a second TOTP login
   invalidates the core's JWT or feed token is unverified. If it does, the core's order path,
   LTP feed and order-update socket would drop mid-session. Mint a session only when the core
@@ -325,7 +325,14 @@ So there are two tools, run in this order:
 1. **`scripts/mcx-margin-probe.ts`: zero risk.** It places **no order**. It reads one FULL quote
    and asks Angel's margin calculator (`margin/v1/batch`) what one CRUDEOILM contract would cost
    at `quantity` = 10 (its `lotsize`), 1 and 20, for `INTRADAY` and `CARRYFORWARD`. From that it
-   concludes **UNITS**, **LOTS** or **INCONCLUSIVE**.
+   concludes **UNITS**, **LOTS** or **INCONCLUSIVE**. A verdict needs two things:
+   - quantity 20 must cost twice quantity 10. A calculator that ignores the quantity proves
+     nothing.
+   - `CARRYFORWARD` must be conclusive, and `INTRADAY` must not disagree with it. INTRADAY may
+     carry broker leverage, and at 4× leverage ten lots look like one.
+
+   The probe tests Angel's **margin** API. The canary's quantity-1 check then tests the **order**
+   API.
 2. **`scripts/live-canary.ts --mode mcx`: ₹0 if nothing fills.** One far-from-market order of
    1 lot in the unit the probe found (`--qty-unit units|lots`, required, no default). It places,
    modifies and cancels that order, then sends three probe orders, each closed before the next.
@@ -340,9 +347,15 @@ So there are two tools, run in this order:
   allocates margin cash first, then NFO, then MCX, so MCX gets whatever equity and NFO leave free.
 - **Same host and session rules as §2.** Run on the VM (static IP **20.219.30.202**), inside
   tmux, after the morning login. Both tools reuse today's session from the DB, read-only.
-  - The probe **refuses** if there is no session today, unless you pass `--mint-session`.
-  - The canary mints its own session if there is none, as in §2.
+  - Both **refuse** (exit 2) if there is no session today, or the DB cannot be read, unless you
+    pass `--mint-session`.
   - **Do not use `--mint-session` while the core is trading** (§2).
+- **Both tools may rewrite `./data/scripmaster.json` in the production checkout.** If that cached
+  scrip master is more than 12 hours old, they download Angel's current one and replace the file.
+  This is the same file the core reads. The write is atomic (a temp file, then a rename), and the
+  content is what the core would download itself. Still, know it happens. To avoid it, run after
+  the core's morning refresh.
+- **Unknown flags are refused** (exit 2), so a typo cannot silently change a run.
 - **This code is on branch `feat/v2-mcx-m0`, not yet deployed.** Until it is merged and deployed,
   run the scripts from the worktree with the deployed checkout as the working directory. Bun then
   loads `.env`, and finds `./data/bastrade.db` and `./data/scripmaster.json`, from there:
@@ -367,7 +380,8 @@ bun run $S/mcx-margin-probe.ts                                      # [0] VERDIC
 bun run $S/mcx-margin-probe.ts --simulate lots                      # [0] VERDICT: LOTS
 bun run $S/live-canary.ts --dry-run --mode mcx --qty-unit units     # [0] mcx: ok
 bun run $S/live-canary.ts --dry-run --mode mcx --qty-unit units --mock-unit lots
-                                                                    # [2] the interlock refuses: nothing placed
+                                                                    # [2] the margin preflight refuses: nothing placed
+bun run $S/live-canary.ts --dry-run --mode mcx --qty-unit lots      # [4] quantity 1 rejected (the mock reads units)
 
 # 1. The probe: read-only calls to Angel (one quote and six margin calculations). No order.
 bun run $S/mcx-margin-probe.ts --live --confirm-live
@@ -375,7 +389,9 @@ bun run $S/mcx-margin-probe.ts --live --confirm-live
 # 2. The canary, DAY session (10:00–16:30 IST). Use the probe's verdict as --qty-unit:
 bun run $S/live-canary.ts --mode mcx --underlying CRUDEOILM --qty-unit units --confirm-live
 
-# 3. The canary again, EVENING session (after 20:00 IST; see 7.6 for the times to avoid):
+# 3. The canary again, EVENING session. On Fri 4 Dec 2026 (US jobs report, 19:00 IST):
+#    run it at 21:30 or later, or on another day. Otherwise 19:30–20:45 or 21:30–22:30 IST
+#    (see 7.6; the code refuses inside the blackouts).
 bun run $S/live-canary.ts --mode mcx --underlying CRUDEOILM --qty-unit units --confirm-live
 ```
 
@@ -387,7 +403,7 @@ bun run $S/live-canary.ts --mode mcx --underlying CRUDEOILM --qty-unit units --c
 |---|---|---|
 | **VERDICT: UNITS** | 0 | Run the canary with `--qty-unit units`. It then sends quantity 10 (one lot) for its 1-lot order. |
 | **VERDICT: LOTS** | 0 | **Stop and tell the lead first.** Every NFO-style assumption ("quantity = lots × lotsize") is wrong for MCX. Then run the canary with `--qty-unit lots` (quantity 1). |
-| **INCONCLUSIVE** | 5 | Do **not** use `--qty-unit units`. Run the canary with `--qty-unit lots`. It sends quantity 1, which can never be oversized. If Angel rejects it as "not a multiple of lot size", the answer is units: re-run the canary with `--qty-unit units`. If it rests, the answer is lots. |
+| **INCONCLUSIVE** | 5 | Do **not** use `--qty-unit units`. Run the canary with `--qty-unit lots`. It sends quantity 1, which can never be oversized. If Angel rejects it as "not a multiple of lot size", the answer is units: re-run the canary with `--qty-unit units`. If it rests, the answer is lots. The probe's `overall:` line says why it was inconclusive (CARRYFORWARD not conclusive, a disagreement, or a non-linear margin). |
 | REFUSED / error | 2 / 1 | Read the message. Nothing was sent to Angel's order endpoints. |
 
 **What the canary result means** (look at its summary block, 7.5):
@@ -397,6 +413,7 @@ bun run $S/live-canary.ts --mode mcx --underlying CRUDEOILM --qty-unit units --c
 | `units` | `ok`; `qty 1 (lot check): rejected …`; the 1-lot order rested (quantity 10) | **Units, confirmed at the order level.** |
 | `units` | Refused by `margin preflight` (exit 2), nothing placed | Angel prices quantity 10 as more than one lot, so it reads **lots**. The probe and the canary disagree: stop and tell the lead. |
 | `units` | Error "Angel ACCEPTED quantity 1 …" (exit 1); that order was cancelled; the 1-lot order was **not** placed | **Lots.** Stop and tell the lead. |
+| `units` | Error "the quantity-1 check was rejected for a reason that is not the lot size …" (exit 1); the 1-lot order was **not** placed | **Unknown.** The rejection (a rate limit, an RMS rule, a blip) proves nothing. Re-run later; if it repeats, tell the lead. |
 | `lots` | Rejected "… multiple of lot size" (exit 4) | **Units.** Re-run with `--qty-unit units`. |
 | `lots` | `ok` (quantity 1 rested, then was cancelled) | **Lots, confirmed at the order level.** |
 
@@ -404,24 +421,33 @@ bun run $S/live-canary.ts --mode mcx --underlying CRUDEOILM --qty-unit units --c
 
 | # | Step | Price / quantity | Closed by |
 |---|---|---|---|
-| 1 | Guards: `--confirm-live`, `--qty-unit`, window **09:15–22:30 IST Mon–Fri**, static IP, no `BTCANARY…` order already open | — | — |
+| 1 | Guards: `--confirm-live`, `--qty-unit`, window **09:15–22:30 IST Mon–Fri** and outside the **news blackouts** (7.6), static IP, no `BTCANARY…` order already open. With `--qty-unit units`, `--mcx-skip lot` is refused. | — | — |
 | 2 | Contract: the nearest MCX future with `exch_seg` **MCX** (never the NCO row that shares the name), skipping one expiring today | CRUDEOILM: lotsize 10, tick ₹1 | — |
-| 3 | FULL quote: LTP, plus the band. **No band in the quote → refused.** | — | — |
-| 4 | **Margin preflight (interlock 1):** `margin/v1/batch` for the exact order. More than 45 % of one lot's notional (LTP × ₹10 point value) means Angel reads the quantity as lots: **refused, nothing placed.** If the call fails, a units run (quantity > 1) is refused; a lots run (quantity 1) continues with a warning. | — | — |
-| 5 | **Quantity-1 check (interlock 2; `units` only):** BUY LIMIT quantity **1**, tag `BTCANARYQ…`. It must be rejected. If Angel accepts it, the run cancels it and stops before the 1-lot order. | far price, quantity 1 | rejection, or cancel |
-| 6 | The 1-lot order: BUY LIMIT, tag `BTCANARYM…`, `INTRADAY`, `DAY` | 2.5 % below LTP, rounded down; never below one tick above the lower circuit, and never less than 1 % below LTP | — |
-| 7 | Modify, priced from a fresh quote | 3 % below the fresh LTP | — |
+| 3 | FULL quote: LTP, plus the band. **No band in the quote → refused.** The quote must be **at most 10 s old**. | — | — |
+| 4 | **Margin preflight (interlock 1):** `margin/v1/batch` for the exact order, **INTRADAY and CARRYFORWARD**. More than 45 % of one lot's notional (LTP × ₹10 point value) in either means Angel reads the quantity as lots: **refused, nothing placed.** CARRYFORWARD carries no broker leverage, so a units run (quantity > 1) is refused if the CARRYFORWARD call fails. A lots run (quantity 1) continues with a warning. | — | — |
+| 5 | **Quantity-1 check (interlock 2; `units` only):** BUY LIMIT quantity **1**, tag `BTCANARYQ…`. It must be rejected **as a lot-multiple error** (the text mentions the lot size or "multiple"). If Angel accepts it: lots, so stop. If it is rejected for any other reason: it proves nothing, so stop. Either way the run cancels or verifies the order and **never sends the 1-lot order** (exit ≠ 0). | far price, quantity 1 | rejection, or cancel |
+| 6 | The 1-lot order: BUY LIMIT, tag `BTCANARYM…`, `INTRADAY`, `DAY` | **Two ticks above the lower circuit** (as far as the band allows; one tick is left for the modify), and at least **2 %** below LTP, else refused. `--mcx-offset-pct N` sets a distance from LTP instead, but never under that floor. | — |
+| 7 | Modify, priced from a fresh quote | One tick lower; still ≥ 2 % below the fresh LTP and inside the band, else skipped (the order is cancelled) | — |
 | 8 | Cancel, then verify the order book | — | cancel |
-| 9 | **SL-L probe:** BUY `STOPLOSS_LIMIT`, `variety: STOPLOSS`, tag `BTCANARYS…` | trigger 2.5 % **above** LTP (rounded up); limit = trigger + max(1 tick, 0.1 % of LTP); both under the upper circuit | cancel (variety STOPLOSS) |
-| 10 | **Tick probe:** BUY LIMIT exactly half a tick off the grid (e.g. 7761.5 on a ₹1 tick), tag `BTCANARYT…` | far below the market | rejection, or cancel |
+| 9 | **SL-L probe:** BUY `STOPLOSS_LIMIT`, `variety: STOPLOSS`, tag `BTCANARYS…` | **Just under the upper circuit:** limit = upper circuit − 1 tick, trigger = limit − max(1 tick, 0.1 % of LTP). The trigger must be ≥ 2 % above LTP. `--mcx-sl-offset-pct N` puts the trigger N % above LTP instead, clamped under the band. | cancel (variety STOPLOSS) |
+| 10 | **Tick probe:** BUY LIMIT exactly half a tick off the grid (e.g. 7586.5 on a ₹1 tick), tag `BTCANARYT…` | the far price + ½ tick | rejection, or cancel |
 | 11 | **Band probe:** BUY LIMIT about 1 % **below the lower circuit**, tag `BTCANARYB…`. Deliberately below, not above: a BUY above the upper circuit would be a marketable price. | below the band | rejection, or cancel |
-| 12 | `getPosition` and `getTradeBook`, read-only (only MCX rows are kept) | — | — |
+| 12 | `getPosition` and `getTradeBook`, read-only (only MCX rows are kept). A non-zero `netqty` on the contract, or a trade of one of our orders, means **FILLED** (exit 3, with square-off instructions). That holds even if the position was the account's own. | — | — |
+
+**Before every order (steps 5, 6, 9, 10 and 11):**
+- the window and blackouts are re-checked;
+- a fresh quote is taken (at most 10 s old);
+- the price is recomputed from it.
+
+If that refuses (stale, too close, a blackout began), the 1-lot order is refused and the run
+stops, while a probe order is skipped, not sent.
 
 Every probe order is placed, read back from the order book, and cancelled and verified if it
 rests, before the next one is sent. On any error or abort (Ctrl-C, SIGTERM, SIGHUP), the final
 check covers **every** order the run sent, each with its own variety. The rules of §1 still apply:
 any fill means FILLED and exit 3; an order that cannot be confirmed closed means exit 3.
-`--mcx-skip lot,sl,tick,band,positions` leaves out the chosen steps.
+`--mcx-skip sl,tick,band,positions` leaves out the chosen steps. `lot` can be skipped only with
+`--qty-unit lots`, which has no quantity-1 check anyway.
 
 ### 7.5 What each captured field settles
 
@@ -429,7 +455,8 @@ The summary block, from a dry run:
 
 ```
 [canary] MCX CRUDEOILM18DEC26FUT: lotsize 10, point value ₹10, --qty-unit units (qty 10), session day 10:30:00 IST
-  margin preflight : ok — the order's margin ₹8,800 is 11.1% of one lot's notional ₹79,610 — one lot
+  margin preflight : ok — CARRYFORWARD: the order's margin ₹8,800 is 11.1% of one lot's notional ₹79,610 — one lot; INTRADAY: …
+  1-lot order      : BUY LIMIT 10 @ 7586 (re-priced from a fresh quote), modify → 7585
   qty 1 (lot check): rejected by the broker/exchange: RMS:Rule: Quantity should be multiple of lot size (mock)
   SL-L             : ACCEPTED (trigger pending), cancelled
   off-tick price   : rejected at placeOrder AB1007: Invalid Price (mock: not a multiple of the tick)
@@ -441,7 +468,7 @@ The summary block, from a dry run:
 | Fixture field | Settles | Needed by |
 |---|---|---|
 | probe `verdict.qtyUnit` and `results[]` | `quantity` units or lots; whether intraday margin equals carry-forward; the real ₹ per lot | M3 (quantity), the morning capital check |
-| `mcx.marginPreflight` | The margin of the exact 1-lot order | M6 (margin cache for MCX) |
+| `mcx.marginPreflight` | The margin of the exact 1-lot order, INTRADAY and CARRYFORWARD (whether Angel gives MCX intraday leverage) | M6 (margin cache for MCX) |
 | `mcx.checks.lotMultiple` | Whether a non-multiple quantity is rejected, and the exact rejection text | M3, M6 (classify the rejection) |
 | `mcx.orderBookRow`, `mcx.quantityEcho` | `symbolname`, `exchange`, and whether the order book shows `quantity` as sent (`as_sent`), in lots (`book_in_lots`) or multiplied (`sent_read_as_lots`) | M6 (reconciler, broker views) |
 | `observed.ordertagEchoed`, `orderUpdates[]` | `ordertag` echo on MCX; the order-update message shape for MCX | M6, M7 (R1 adopt-first; fills) |
@@ -470,20 +497,27 @@ The summary block, from a dry run:
   22:45. The devolvement-day time is itself unconfirmed: it could be 22:55 (7.9). The 22:30 end
   keeps the canary clear of every reading. MCX holidays are not modelled: on one, Angel rejects
   the order (exit 4).
-- **The evening run: 20:00–20:45 IST is best.** Avoid these times in US winter time (research
-  `../research/2026-11-28-algo/09-mcx.md` §9.3):
-  - **19:00 ± 15 min:** US data releases (08:30 New York). The US jobs report (NFP) is on the
-    first Friday of the month, including **Fri 4 Dec 2026**.
-  - **21:00 ± 15 min on Wednesdays:** the EIA crude-inventory report.
+- **News blackouts, enforced in code** (research `../research/2026-11-28-algo/09-mcx.md` §9.3).
+  No MCX canary order is placed inside these windows (IST, US winter time; an hour earlier in US
+  summer time, from Sun 14 Mar 2027):
+  - **18:45–19:30 every weekday:** US data releases (08:30 New York). The US jobs report (NFP)
+    is on the first Friday of the month, including **Fri 4 Dec 2026**.
+  - **20:45–21:30 on Wednesdays:** the EIA crude-inventory report (10:30 New York).
 
-  Crude can move several percent in a minute then. In US summer time both are an hour earlier.
-- **The interlocks are not optional.** The margin preflight and the quantity-1 check are what stop
-  a units/lots mix-up from sending a 10× order. There is no flag to skip the margin preflight. The
-  quantity-1 check can be skipped (`--mcx-skip lot`), but don't skip it on the first run.
+  Crude can move several percent in a minute then. A run that reaches a blackout mid-way stops
+  before its next order.
+- **The evening run:** 19:30–20:45 IST, or 21:30–22:30 IST. **On Fri 4 Dec 2026 (NFP), run it at
+  21:30 or later, or on another day.**
+- **The interlocks are not optional.** The margin preflight (INTRADAY and CARRYFORWARD) and the
+  quantity-1 check are what stop a units/lots mix-up from sending a 10× order. Neither can be
+  skipped with `--qty-unit units`. The quantity-1 check lets the run continue only on a
+  lot-multiple rejection; anything else stops it.
+- **Far prices.** Every order is at least 2 % from LTP, and by default at the edge of the daily
+  band. A rejection at the band is harmless and is captured.
 - **INTRADAY only.** Carry-forward stays disabled. The canary refuses `--product DELIVERY` in MCX
   mode. If something fills, square it off at once in the Angel app (exit 3 prints how).
 - **The probe is read-only by construction.**
-  - Its REST wrapper refuses the place, modify and cancel endpoints.
+  - Its REST wrapper is an allow-list: the quote and `margin/v1/batch`, nothing else.
   - A dry run may only talk to a loopback address.
   - `--live` needs `--confirm-live` as well, and the registered static IP.
 - **Tag letters.** All MCX tags start with `BTCANARY`, so the one-at-a-time preflight (§1) sees
@@ -500,10 +534,9 @@ The summary block, from a dry run:
 |---|---|---|
 | `--qty-unit units\|lots` | **required** | The probe's verdict. `units` → quantity = `lotsize`; `lots` → quantity 1. |
 | `--underlying CRUDEOILM` | `CRUDEOILM` | The MCX root (`exch_seg` MCX). |
-| `--mcx-offset-pct 2.5` | `2.5` | Far LIMIT distance below LTP, 1.0–3.5. |
-| `--mcx-modify-offset-pct 3.0` | `3.0` | Modify distance below the fresh LTP. |
-| `--mcx-sl-offset-pct 2.5` | `2.5` | SL-L trigger distance above LTP, 1.0–3.5. |
-| `--mcx-skip lot,sl,tick,band,positions` | none | Leave out probe steps. |
+| `--mcx-offset-pct N` | band floor + 2 ticks | Far LIMIT distance below LTP, 2–10 (never under the band floor). |
+| `--mcx-sl-offset-pct N` | upper circuit − 1 tick | SL-L trigger distance above LTP, 2–10 (clamped under the band). |
+| `--mcx-skip sl,tick,band,positions` | none | Leave out probe steps. `lot` only with `--qty-unit lots`. |
 | `--allow-bullion` | off | Allow GOLD* / SILVER* (see 7.6). |
 | `--point-value N` | from the built-in table | ₹ per ₹1 move per lot, for a root not in `MCX_POINT_VALUE` (`src/canary/mcx.ts`). |
 | `--min-days-to-expiry 1` | `1` | Skip contracts expiring within N days. |
@@ -521,7 +554,11 @@ The summary block, from a dry run:
 | `--out ./data/canary` | `./data/canary` (`./data/canary/dry-run` for a dry run) | Fixture root. |
 
 Probe exit codes: **0** a verdict (units or lots) · **1** error · **2** refused (nothing sent) ·
-**5** inconclusive. Canary exit codes are those of §3.
+**5** inconclusive. Canary exit codes are those of §3, with two MCX differences:
+- **Exit 2 may follow an order that was already sent.** For example, the quantity-1 check went out
+  and was closed, and then the re-price before the 1-lot order refused. That order was closed and
+  verified.
+- **Exit 1 is how the quantity-1 interlock stops the run.**
 
 ### 7.8 Pin the fixtures
 
