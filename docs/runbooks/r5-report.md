@@ -1,7 +1,8 @@
 # R5 report — operations: release-folder deploys, the quiet-window guard, rollback
 
 **Branch:** `feat/v2-r5` (worktree `.worktrees/v2-r5`). It started from `feat/v2` 86da032; `feat/v2`
-was merged in at 23a91b2 and again at 806c47a. Not pushed.
+was merged in at 23a91b2, 806c47a and 13695a5 (with R4: the watchdog and its MAINTENANCE rules). Not
+pushed.
 
 **Status:** done for the reduced scope below. Nothing was installed or run on the live system.
 
@@ -47,11 +48,11 @@ their libs. Their tests still run in `bun test`, so they do not rot.
 
 | Check | Result |
 |---|---|
-| `bun test --parallel` from the root | **2536 pass, 1 skip, 0 fail** (2537 tests, 215 files), at 019c99d |
+| `bun test --parallel` from the root | **2962 pass, 1 skip, 0 fail** (2963 tests, 244 files, with R4 merged), at 15fcfd1 |
 | Typecheck (`tsc --noEmit`) | clean |
 | Web vitest (`web/`: `npm ci` with fnm's node 24.16.0, then `vitest run`) for the label change | 45 files, **388 passed** (final commit) |
-| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 163 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 164 tests, 16 files |
-| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 019c99d, 406 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 205 s + typecheck 7 s, health gate, then a 30 s stability window. Deploy 2 `ROLLED_BACK`, and the rollback passed its own 30 s stability window. The maintenance flag and the in-flight marker were both gone at the end |
+| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 168 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 169 tests, 18 files |
+| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 15fcfd1, 290 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 187 s + typecheck 8 s, health gate, then a 30 s stability window. Deploy 2 `ROLLED_BACK` in 50 s: "the web process exited (it crashed on start)" was caught at once by the liveness probe. The maintenance flag and the in-flight marker were both gone at the end |
 
 ### 1.1 The dry run
 
@@ -103,6 +104,15 @@ the real paths or Azure.
 | The full rollback after step 7 enabled the watchdog | step 7's rollback and the full rollback disable `bastrade-watchdog.timer` FIRST | (runbook) |
 | Start limits | **the lead's decision:** keep `Restart=always` with NO start limit (a limit would leave a crash-looping core stopped). `OnFailure` therefore does not fire for crash loops, by design; R4 pages them (`process_crash`, `core_started`, the watchdog's not-ready). Documented in the units and in `deploy.md` | `ops.templates`: `Restart=always`, no hardening |
 | Parked items | noted in `deploy/parked/README.md` as "fix before reviving": Caddy 16 KB vs 16 KiB; the Azure lifecycle can delete the newest copy; a SAS of `rcl`, not `rcwl`; backoff for on-change backups; restore-drill row-count false failures; `--key-stdin` puts the key in VM memory | — |
+
+**Round 4 (after merging `feat/v2` with R4):**
+
+| Item | Fix | Test |
+|---|---|---|
+| R4 × R5 agree on the MAINTENANCE flag | R4's `parseMaintenanceFlag` / `evaluateMaintenance` read R5's `key=value` flag: pid, host, start time, reason. A dead writer is ignored; an old flag is overdue (`maintenance_stale`). One path source: the watchdog unit loads `shared/.env` and passes no `--maintenance-file`, and R5 reads the same file | `ops.maintenance.contract` (3 tests) |
+| A pre-flight failure under heavy load (load average 26): the rig's 4 s health deadline was too tight for slow starts | the health gate takes an optional liveness probe (`alive`), so a child process that exited fails AT ONCE and names the service. The deadline can then be generous (rig 20 s); a broken release now fails in seconds, not at the deadline | `ops.health` "liveness probe" |
+| A failed pre-flight showed only the tail of the output | `runStep` reports the `(fail)` / `error:` / `Expected` / `Received` lines from anywhere in the output, plus the tail | `ops.build` |
+| The snapshot fixture was slow under disk load (100 single-row fsyncs) | one transaction for the fixture's rows (they stay in the WAL) | `ops.snapshot` |
 
 ### 1.3 Test table
 
@@ -176,7 +186,14 @@ the real paths or Azure.
 | `03a5ed0` | test(ops): review-r5 LOWs — an interrupted deploy is finished or rolled back next time, --restore-from and the auto-rollback default, DB mode 600, pruning never touches shared/, schedule fallback, one source for the flag path (failing) |
 | `234728f` | fix(ops): review-r5 LOWs — an interrupted deploy/rollback (logs/inflight.json) is finished or rolled back by the next run or deploy.ts --recover; --restore-from and the auto-rollback default snapshot; restored DB mode 600; ONE flag-path source (shared/.env); a broken schedule falls back to the NSE default with a warning |
 | `019c99d` | docs: review-r5 LOWs — interrupted-deploy recovery, --restore-from and the auto-rollback default, one flag-path source, the schedule fallback, Restart=always with no start limit by design; first migration: env prepared in step 3, path/secret checks (grep -c), ${REL:?}, ls -la inventory, DBs mode 600, watchdog disabled in step 7's and the full rollback; parked README: fix-before-reviving notes |
-| (this commit) | docs(r5): report for review-r5 round 3 |
+| `105d701` | docs(r5): report for review-r5 round 3 — LOWs → fix → test, the start-limit decision, results at 019c99d |
+| `e1cdc28` | docs: R4 confirmed the stale-flag rules — dead pid ignored (same host), P1 maintenance_stale after 30 min (re-paged every 10 min), manual flags age-only |
+| `e196ad6` | test(ops): R4×R5 contract after merging feat/v2 — R4's watchdog parses R5's MAINTENANCE flag (pid, host, started, reason), ignores a dead writer, pages when overdue; one path source (shared/.env, no --maintenance-file) |
+| `416a0ac` | test(ops): snapshot fixture commits its 100 rows in one transaction (fast under a loaded shared disk; still in the WAL) |
+| `57f5dcc` | test(ops): the health gate's liveness probe fails at once when a process exited; a failed step names the failing tests; the deploy rig's deadline is generous for a loaded VM (failing) |
+| `d07dfd8` | fix(ops): the health gate takes a liveness probe (a crashed child process fails at once; the dry run uses it); a failed build/pre-flight step reports the (fail)/error/Expected lines from anywhere in its output |
+| `15fcfd1` | fix(ops): the liveness probe names the service whose process exited (the dashboard, not 'core', in the broken-dashboard dry run) |
+| (this commit) | docs(r5): report after merging feat/v2 (R4) |
 
 ## 3. Files
 
