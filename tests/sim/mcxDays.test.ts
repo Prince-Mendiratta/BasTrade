@@ -5,7 +5,7 @@
 // Plus the runner's PENDING scenarios (reported, never run) and the CLI's MCX days.
 
 import { describe, it, expect } from "bun:test";
-import { MCX_DAYS, MCX_SUMMER_DAY, MCX_WINTER_DAY, PENDING_PART_A } from "../../src/sim/goldenMcx.ts";
+import { MCX_DAYS, MCX_SUMMER_DAY, MCX_WINTER_DAY } from "../../src/sim/goldenMcx.ts";
 import { formatReport, runGoldenDay, type SimDay } from "../../src/sim/runner.ts";
 import { SimWorld, MCX_SWITCH_STORED } from "../../src/sim/world.ts";
 import { McxCalendar, MCX_DEVOLVEMENT_DAY_LIST, devolvementFromMaster, parseMcxHolidayList } from "../../src/util/mcxCalendar.ts";
@@ -57,16 +57,9 @@ describe("the MCX golden days", () => {
     expect(MCX_SUMMER_DAY.mcxRmsAt).toBe("23:15");
   });
 
-  it("until M7 Part A is in, only the scenarios that need no open gate run (M02, M10); the rest are PENDING with the reason", () => {
-    const all = MCX_DAYS.flatMap((d) => d.scenarios());
-    const runnable = all.filter((s) => s.pending === undefined).map((s) => s.id).sort();
-    if (!MCX_SWITCH_STORED) {
-      expect(runnable).toEqual(["M02", "M10"]);
-      for (const s of all.filter((x) => x.pending !== undefined)) expect(s.pending).toBe(PENDING_PART_A);
-    } else {
-      // Part A merged: every MCX scenario must have been enabled.
-      expect(all.filter((s) => s.pending !== undefined).map((s) => s.id)).toEqual([]);
-    }
+  it("M7 Part A is in (the build stores the MCX switch): every MCX scenario runs, none is pending", () => {
+    expect(MCX_SWITCH_STORED).toBe(true);
+    expect(MCX_DAYS.flatMap((d) => d.scenarios()).filter((s) => s.pending !== undefined).map((s) => s.id)).toEqual([]);
   });
 });
 
@@ -97,7 +90,6 @@ describe("the runner's pending scenarios", () => {
     const out: string[] = [];
     const code = await simRunMain(["--day", "mcx-winter", "--list"], { runGoldenDay, writeFile: () => {}, out: (l) => out.push(l), err: () => {} });
     expect(code).toBe(0);
-    expect(out.find((l) => l.startsWith("M02"))).not.toMatch(/PENDING/);
-    if (!MCX_SWITCH_STORED) expect(out.find((l) => l.startsWith("M01"))).toMatch(/PENDING/);
+    expect(out.filter((l) => /PENDING/.test(l))).toEqual([]);
   });
 });
