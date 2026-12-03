@@ -152,6 +152,95 @@ export function r3aConfigFromEnv(env: Record<string, string | undefined>): R3aCo
   };
 }
 
+/**
+ * Wave 2 R4 — alerting (Telegram + Healthchecks.io), the health monitors and the daily digest.
+ * Telegram is ON only with BOTH a well-formed TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID; a half-set or
+ * malformed value is a `problem` (the core raises it as a P1 at boot) rather than silence. The sim
+ * guard (src/sim/guard.ts) refuses every TELEGRAM_* / HEALTHCHECKS* variable in a practice session.
+ */
+export interface AlertingConfig {
+  telegram: { botToken: string; chatId: string; apiBase: string } | null;
+  healthchecks: { pingUrl: string; intervalMs: number } | null;
+  /** Misconfigurations found while parsing (never echo a secret). */
+  problems: string[];
+  /** NOTIFY_POLL_MS — how often new `alert:*` audit rows are picked up. */
+  pollMs: number;
+  /** NOTIFY_DEDUPE_MIN — the same kind + symbol is sent at most once per window. */
+  dedupeMs: number;
+  /** NOTIFY_QUEUE_MAX — the bounded buffer while Telegram is unreachable. */
+  queueMax: number;
+  /** NOTIFY_BURST — more pending than this collapses into one summary (ACT BY HAND stays separate). */
+  burst: number;
+  /** NOTIFY_MIN_INTERVAL_MS — the global rate cap (Telegram: about 1 message/s per chat). */
+  minIntervalMs: number;
+  /** INBOX_BACKLOG_ALERT_S — the oldest 'received' inbox row older than this pages (and /health/ready fails). */
+  backlogAlertMs: number;
+  /** INBOX_PROCESSING_ALERT_S — the oldest 'processing' row older than this pages. */
+  processingAlertMs: number;
+  /** HEALTH_FEED_FRESH_S — in market hours the newest LTP tick must be younger than this. */
+  feedFreshMs: number;
+  /** DIGEST_AT — IST time of the daily digest on trading days. */
+  digestAt: string;
+  /** CAPITAL_ALERT_AT — IST time of the P1 when today's capital is still unconfirmed. */
+  capitalAlertAt: string;
+}
+
+const TELEGRAM_TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{30,}$/;
+const TELEGRAM_CHAT_RE = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$/;
+
+function loopbackHttp(u: URL): boolean {
+  const h = u.hostname.replace(/^\[|\]$/g, "");
+  return u.protocol === "http:" && (h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h));
+}
+
+/** Parse the R4 alerting settings from an env map (pure; tested). */
+export function alertingConfigFromEnv(env: Record<string, string | undefined>): AlertingConfig {
+  const problems: string[] = [];
+  const token = env.TELEGRAM_BOT_TOKEN?.trim() ?? "";
+  const chat = env.TELEGRAM_CHAT_ID?.trim() ?? "";
+  let telegram: AlertingConfig["telegram"] = null;
+  if (token !== "" || chat !== "") {
+    if (token === "") problems.push("TELEGRAM_CHAT_ID is set but TELEGRAM_BOT_TOKEN is not: Telegram alerts are OFF");
+    else if (!TELEGRAM_TOKEN_RE.test(token)) problems.push("TELEGRAM_BOT_TOKEN does not look like a bot token (<digits>:<35 chars> from @BotFather): Telegram alerts are OFF");
+    if (chat === "") problems.push("TELEGRAM_BOT_TOKEN is set but TELEGRAM_CHAT_ID is not: Telegram alerts are OFF");
+    else if (!TELEGRAM_CHAT_RE.test(chat)) problems.push("TELEGRAM_CHAT_ID must be a numeric chat id (or @channel): Telegram alerts are OFF");
+    if (problems.length === 0) {
+      const base = (env.TELEGRAM_API_BASE?.trim() || "https://api.telegram.org").replace(/\/+$/, "");
+      telegram = { botToken: token, chatId: chat, apiBase: base };
+    }
+  }
+  let healthchecks: AlertingConfig["healthchecks"] = null;
+  const ping = env.HEALTHCHECKS_PING_URL?.trim() ?? "";
+  if (ping !== "") {
+    let u: URL | null = null;
+    try {
+      u = new URL(ping);
+    } catch {
+      u = null;
+    }
+    if (!u || !(u.protocol === "https:" || loopbackHttp(u))) {
+      problems.push("HEALTHCHECKS_PING_URL must be an https URL (e.g. https://hc-ping.com/<uuid>): the dead-man's switch is OFF");
+    } else {
+      healthchecks = { pingUrl: ping.replace(/\/+$/, ""), intervalMs: numberFromEnv(env.HEALTHCHECKS_INTERVAL_S, 60, 30) * 1000 };
+    }
+  }
+  return {
+    telegram,
+    healthchecks,
+    problems,
+    pollMs: numberFromEnv(env.NOTIFY_POLL_MS, 2_000, 200),
+    dedupeMs: numberFromEnv(env.NOTIFY_DEDUPE_MIN, 10, 1) * 60_000,
+    queueMax: numberFromEnv(env.NOTIFY_QUEUE_MAX, 200, 20),
+    burst: numberFromEnv(env.NOTIFY_BURST, 5, 2),
+    minIntervalMs: numberFromEnv(env.NOTIFY_MIN_INTERVAL_MS, 1_100, 100),
+    backlogAlertMs: numberFromEnv(env.INBOX_BACKLOG_ALERT_S, 120, 30) * 1000,
+    processingAlertMs: numberFromEnv(env.INBOX_PROCESSING_ALERT_S, 300, 30) * 1000,
+    feedFreshMs: numberFromEnv(env.HEALTH_FEED_FRESH_S, 60, 10) * 1000,
+    digestAt: hhmmFromEnv(env.DIGEST_AT, "15:45"),
+    capitalAlertAt: hhmmFromEnv(env.CAPITAL_ALERT_AT, "09:05"),
+  };
+}
+
 export const config = {
   /** v2 Wave 2 T0 — deployment identity on /health (default "prod"; see instanceFromEnv). */
   instance: instanceFromEnv(process.env.BASTRADE_INSTANCE),
@@ -249,4 +338,6 @@ export const config = {
   squareOffDeadlineMarginS: numberFromEnv(process.env.SQUAREOFF_DEADLINE_MARGIN_S, 60, 0),
   // ── Wave 2 R3a — session, feeds, scrip master ─────────────────────────────────────
   r3a: r3aConfigFromEnv(process.env),
+  // ── Wave 2 R4 — alerting, health monitors, the daily digest ──────────────────────
+  alerting: alertingConfigFromEnv(process.env),
 } as const;
