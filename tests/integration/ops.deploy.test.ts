@@ -5,15 +5,15 @@
 // runs in seconds; scripts/ops/dry-run-deploy.ts does the same with the REAL build.
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, closeDb } from "../../src/store/db.ts";
 import { TradingCalendar } from "../../src/util/calendar.ts";
-import { deploy, rollback, type DeployDeps, type Source } from "../../scripts/ops/lib/deployer.ts";
+import { deploy, recoverInflight, rollback, INFLIGHT_FILE, type DeployDeps, type Source } from "../../scripts/ops/lib/deployer.ts";
 import { ProcessServices } from "../../scripts/ops/lib/services.ts";
 import { waitHealthy } from "../../scripts/ops/lib/health.ts";
-import { listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MARKER } from "../../scripts/ops/lib/releases.ts";
+import { flipCurrent, listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MARKER } from "../../scripts/ops/lib/releases.ts";
 import { freePort, linkFakeRuntimes, writeFakeApp, type FakeAppOptions } from "../helpers/fakeRelease.ts";
 import { loadSchedule } from "../../scripts/ops/lib/schedule.ts";
 
@@ -344,6 +344,82 @@ describe("the maintenance flag (R4's watchdog leaves a core alone while it exist
   });
 });
 
+/** A pid that is certainly dead (a child that already exited). */
+async function deadPid(): Promise<number> {
+  const p = Bun.spawn([process.execPath, "-e", "0"], { stdout: "ignore", stderr: "ignore" });
+  await p.exited;
+  return p.pid;
+}
+
+describe("an interrupted deploy (signal / SSH drop between the switch and the gate) is finished next time", () => {
+  test("the in-flight marker exists during the switch + gate and is gone after a completed deploy", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const seen: boolean[] = [];
+    const base = r.deps({ sha: A });
+    await deploy({ ...base, health: { wait: async () => (seen.push(existsSync(join(r.root, INFLIGHT_FILE))), base.health.wait()) } }, { emergency: false });
+    expect(seen).toEqual([true]);
+    expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(false);
+  });
+
+  test("a left-behind marker for a HEALTHY release: the gate is re-run and the deploy is completed", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B }), { emergency: false });
+    writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: b.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
+    const out = await recoverInflight(r.deps());
+    expect(out?.status).toBe("completed");
+    expect(readCurrent(r.root)).toBe(b.release!);
+    expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(false);
+  });
+
+  test("a left-behind marker for a BROKEN release: it is marked FAILED and rolled back; a new deploy recovers first", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const built = await deploy(r.deps({ sha: B }), { emergency: false, buildOnly: true });
+    // Simulate the killed deploy: current flipped to B, B started, the process died before its gate.
+    flipCurrent(r.root, built.release!);
+    await r.services.restart("core");
+    writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: built.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
+    r.apps.set(C, { label: "relC" });
+    const next = await deploy(r.deps({ sha: C }), { emergency: false }); // recovery runs first
+    expect(r.events.map((e) => e.event)).toContain("inflight_rolled_back");
+    expect(listReleases(r.root).find((x) => x.name === built.release)?.failed).toBe(true);
+    expect(next.status).toBe("deployed");
+    expect((await r.coreHealth()).release).toBe("relC");
+    expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(false);
+  });
+});
+
+describe("pruning never touches shared/ (regression)", () => {
+  test("deleting old releases (read-only, with symlinks into shared/) leaves every shared file, its content and mode intact", async () => {
+    const r = rig();
+    const shared = join(r.root, "shared");
+    const before = {
+      env: readFileSync(join(shared, ".env"), "utf8"),
+      dbMode: statSync(join(shared, "data", "bastrade.db")).mode & 0o777,
+      envMode: statSync(join(shared, ".env")).mode & 0o777,
+    };
+    for (const [sha, label] of [[A, "relA"], [B, "relB"], [C, "relC"]] as const) {
+      r.apps.set(sha, { label });
+      expect((await deploy(r.deps({ sha, keep: 2 }), { emergency: false })).status).toBe("deployed");
+    }
+    expect(listReleases(r.root)).toHaveLength(2); // A was pruned
+    expect(readFileSync(join(shared, ".env"), "utf8")).toBe(before.env);
+    expect(statSync(join(shared, ".env")).mode & 0o777).toBe(before.envMode);
+    expect(statSync(join(shared, "data", "bastrade.db")).mode & 0o777).toBe(before.dbMode);
+    const db = new Database(join(shared, "data", "bastrade.db"), { readonly: true });
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM symbols").get()?.n).toBe(1);
+    db.close();
+    expect(existsSync(join(shared, "web-data", "auth.db"))).toBe(true);
+    expect(existsSync(join(shared, "web.env"))).toBe(true);
+  });
+});
+
 describe("rollback", () => {
   test("flips to the previous release after confirmation, marks the old one ROLLED_BACK, health passes", async () => {
     const r = rig();
@@ -413,6 +489,30 @@ describe("rollback", () => {
     expect((await r.coreHealth()).release).toBe("relB");
     expect(r.services.pid("web")).not.toBeNull();
     expect(existsSync(join(r.root, "shared", "MAINTENANCE"))).toBe(false);
+  });
+
+  test("after an AUTO-rollback, --restore-db defaults to the FAILED release's pre-deploy snapshot; --restore-from overrides", async () => {
+    const r = rig();
+    const Z = "d".repeat(40);
+    r.apps.set(Z, { label: "relZ" });
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    await deploy(r.deps({ sha: Z }), { emergency: false });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B }), { emergency: false });
+    expect(b.status).toBe("rolled_back"); // current is A again
+    let summary = "";
+    const out = await rollback(r.deps(), { emergency: false, restoreDb: true, confirm: async (s) => ((summary = s), true) });
+    expect(out.status).toBe("rolled_back");
+    // NOT predeploy/<A> (the DB before A went live): predeploy/<B>, the DB right before the failed deploy.
+    expect(out.restoredFrom).toContain(join("predeploy", b.release!));
+    expect(summary).toContain(b.release!);
+    expect(summary).toMatch(/auto-rollback/i);
+    // The restored live DB is mode 600.
+    expect(statSync(join(r.root, "shared", "data", "bastrade.db")).mode & 0o777).toBe(0o600);
+    // --restore-from picks any release's snapshot explicitly.
+    const r2 = await rollback(r.deps(), { emergency: false, restoreDb: true, restoreFrom: a.release!, to: a.release!, confirm: async () => true });
+    expect(r2.restoredFrom).toContain(join("predeploy", a.release!));
   });
 
   test("inside market hours it needs --emergency and a reason", async () => {

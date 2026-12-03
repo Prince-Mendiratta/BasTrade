@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { TradingCalendar } from "../../src/util/calendar.ts";
 import { deployWindow } from "../../scripts/ops/lib/marketGuard.ts";
-import { DEFAULT_SCHEDULE, SCHEDULE_FILE, loadSchedule, parseQuietWindowsEnv } from "../../scripts/ops/lib/schedule.ts";
+import { DEFAULT_SCHEDULE, SCHEDULE_FILE, loadSchedule, loadScheduleSafe, parseQuietWindowsEnv } from "../../scripts/ops/lib/schedule.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const ist = (date: string, time: string): Date => new Date(`${date}T${time}+05:30`);
@@ -83,5 +83,30 @@ describe("an MCX-style schedule from the file or the env", () => {
   test("'daily' windows apply on weekends too", () => {
     const s = loadSchedule({ file: SCHEDULE_FILE, env: { OPS_QUIET_WINDOWS: "daily@00:00-00:10" } });
     expect(deployWindow(ist("2026-12-05", "00:05:00"), cal, { schedule: s }).blocked).toBe(true);
+  });
+});
+
+describe("loadScheduleSafe: a broken schedule never blocks a deploy / an --emergency rollback", () => {
+  test("an invalid OPS_QUIET_WINDOWS falls back to the NSE default, with a warning", () => {
+    const warnings: string[] = [];
+    const s = loadScheduleSafe({ file: SCHEDULE_FILE, env: { OPS_QUIET_WINDOWS: "weekdays@25:00-26:00" } }, (w) => warnings.push(w));
+    expect(s.quietWindows).toEqual(DEFAULT_SCHEDULE.quietWindows);
+    expect(warnings.join(" ")).toContain("OPS_QUIET_WINDOWS");
+    expect(s.source).toContain("fallback");
+  });
+
+  test("an unreadable schedule file falls back too", () => {
+    const d = tmp();
+    writeFileSync(join(d, "bad.json"), "{");
+    const warnings: string[] = [];
+    expect(loadScheduleSafe({ file: join(d, "bad.json"), env: {} }, (w) => warnings.push(w)).quietWindows).toEqual(DEFAULT_SCHEDULE.quietWindows);
+    expect(warnings).toHaveLength(1);
+  });
+
+  test("a valid schedule passes through untouched (no warning)", () => {
+    const warnings: string[] = [];
+    const s = loadScheduleSafe({ file: SCHEDULE_FILE, env: { OPS_QUIET_WINDOWS: "weekdays@08:40-24:00" } }, (w) => warnings.push(w));
+    expect(s.quietWindows[0]!.to).toBe("24:00");
+    expect(warnings).toEqual([]);
   });
 });

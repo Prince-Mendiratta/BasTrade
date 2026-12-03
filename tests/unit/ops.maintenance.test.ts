@@ -4,7 +4,8 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { holdMaintenance, maintenancePath } from "../../scripts/ops/lib/maintenance.ts";
+import { holdMaintenance, maintenanceFileFor, maintenancePath } from "../../scripts/ops/lib/maintenance.ts";
+import { mkdirSync } from "node:fs";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -74,4 +75,14 @@ setInterval(() => {}, 1000);
     await proc.exited;
     expect(existsSync(p), sig).toBe(false);
   }
+});
+
+test("ONE source for the path: shared/.env (what R4's watchdog loads via EnvironmentFile), never ops.env or the shell", () => {
+  const root = tmp();
+  mkdirSync(join(root, "shared"), { recursive: true });
+  expect(maintenanceFileFor(root, { BASTRADE_MAINTENANCE_FILE: "/from/the/shell" })).toBe(join(root, "shared", "MAINTENANCE"));
+  writeFileSync(join(root, "shared", "ops.env"), "BASTRADE_MAINTENANCE_FILE=/from/ops.env\n");
+  expect(maintenanceFileFor(root, {})).toBe(join(root, "shared", "MAINTENANCE"));
+  writeFileSync(join(root, "shared", ".env"), "PORT=8080\nBASTRADE_MAINTENANCE_FILE=/run/bastrade/maint\n");
+  expect(maintenanceFileFor(root, { BASTRADE_MAINTENANCE_FILE: "/from/the/shell" })).toBe("/run/bastrade/maint");
 });
