@@ -233,16 +233,18 @@ export function mcxDayTimes(
   const sessions = mcx.sessions(date);
   const regime = mcx.closeRegime(date);
   if (!sessions || !regime) return null;
-  for (const [k, v] of Object.entries(offsets)) if (!Number.isFinite(v)) throw new RangeError(`mcxDayTimes: ${k} must be a finite number of minutes (got ${v})`);
+  // A non-finite offset (a corrupt row) falls back to that field's default: this runs on the
+  // square-off path and must never throw there (the validator refuses such values at entry).
+  const off = (k: keyof McxEodOffsets): number => (Number.isFinite(offsets[k]) ? Math.ceil(offsets[k]) : DEFAULT_MCX_EOD_OFFSETS[k]);
   const open = sessions[0]!.open;
   const close = sessions[sessions.length - 1]!.close;
   const cutoff = brokerCutoff("MCX_FUT", date, cals)!;
   const deadline = cutoff;
   const cutMin = hhmmToMinutes(cutoff);
   const closeMin = hhmmToMinutes(close);
-  const squareMin = clamp(cutMin - Math.ceil(offsets.squareOffBeforeCutoffMin), 0, hhmmToMinutes(deadline) - 1);
-  const lastMin = clamp(cutMin - Math.ceil(offsets.lastEntryBeforeCutoffMin), 0, squareMin);
-  const startMin = clamp(hhmmToMinutes(open) + Math.ceil(offsets.entryStartAfterOpenMin), 0, closeMin);
+  const squareMin = clamp(cutMin - off("squareOffBeforeCutoffMin"), 0, hhmmToMinutes(deadline) - 1);
+  const lastMin = clamp(cutMin - off("lastEntryBeforeCutoffMin"), 0, squareMin);
+  const startMin = clamp(hhmmToMinutes(open) + off("entryStartAfterOpenMin"), 0, closeMin);
   const entryStart = minutesToHhmm(startMin);
   const lastEntry = minutesToHhmm(lastMin);
   return {

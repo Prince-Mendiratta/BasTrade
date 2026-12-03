@@ -42,7 +42,9 @@
 //                               MCX circular, so treated as verified; replaces a built-in switch of
 //                               the same date. A switch in a later year extends the data horizon.
 //   MCX_DEVOLVEMENT_DAYS        comma list of DATE; a listed day also declares its month known.
-// Malformed entries are ignored and listed in `configIssues` (for a P1 later), never thrown.
+// Malformed entries, and well-formed ones that would break a day's sessions (an evening opening
+// after the close, a close that empties a built-in evening-only day), are ignored and listed in
+// `configIssues` (for a P1 later), never thrown: mcxCalendar() is read on hot paths.
 
 import { addDays, istDate, istHHMM, parseHolidayList, type SpecialSession } from "./calendar.ts";
 import {
@@ -288,6 +290,7 @@ export class McxCalendar implements MarketCalendar {
     // The IST-day invariant, checked once over the data: every holiday's and special session's
     // hours fit inside its day (open < close ≤ 23:59). Bad built-in or option data throws here.
     for (const x of this.holidayMap.values()) {
+      if (x.eveningOpen !== undefined && x.eveningOpen <= MCX_OPEN) throw new RangeError(`mcx calendar: ${x.date} evening opens at ${x.eveningOpen}, not after the ${MCX_OPEN} open`);
       for (const g of ["non_agri", "select_agri", "other_agri"] as const) assertSessionsWithinDay(x.date, this.sessions(x.date, g));
     }
     for (const sp of this.specials.values()) assertSessionsWithinDay(sp.date, [{ open: sp.open, close: sp.close, kind: "special" }]);
@@ -460,7 +463,7 @@ export function parseMcxHolidayList(raw: string | undefined): { holidays: McxHol
       continue;
     }
     const [, date, half, at] = m as unknown as [string, string, "E" | "M" | undefined, string | undefined];
-    if (at !== undefined && (half !== "E" || !validHhmm(at))) {
+    if (at !== undefined && (half !== "E" || !validHhmm(at) || at <= MCX_OPEN)) {
       bad();
       continue;
     }
@@ -509,13 +512,38 @@ export function mcxCalendar(): McxCalendar {
     const dev = devRaw.filter(realDate);
     const devIssues = devRaw.filter((d) => !realDate(d)).map((d) => `MCX_DEVOLVEMENT_DAYS: ignored "${d}" (expected YYYY-MM-DD)`);
     const declared = parseHolidayList(process.env.MCX_CALENDAR_COMPLETE_UNTIL)[0];
-    shared = new McxCalendar({
-      extraHolidays: hol.holidays,
-      extraCloseSwitches: sw.switches,
+    const issues = [...hol.issues, ...sw.issues, ...devIssues];
+    // Well-formed entries can still break a day (an evening opening after the close; a close that
+    // empties a built-in evening-only day). The constructor throws on those, and this calendar is
+    // read on hot paths, so each env entry is tried against the built-in data first: one that does
+    // not fit is dropped and recorded, never thrown.
+    const fits = (o: McxCalendarOptions): string | null => {
+      try {
+        new McxCalendar(o);
+        return null;
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    };
+    const switches = sw.switches.filter((x) => {
+      const why = fits({ extraCloseSwitches: [x] });
+      if (why) issues.push(`MCX_CLOSE_SWITCHES: ignored "${x.from}=${x.close}" (${why})`);
+      return !why;
+    });
+    const holidays = hol.holidays.filter((x) => {
+      const why = fits({ extraCloseSwitches: switches, extraHolidays: [x] });
+      if (why) issues.push(`MCX_HOLIDAYS: ignored "${x.date}" (${why})`);
+      return !why;
+    });
+    const opts: McxCalendarOptions = {
+      extraHolidays: holidays,
+      extraCloseSwitches: switches,
       extraDevolvementDays: dev,
       ...(declared !== undefined && declared > MCX_CALENDAR_COMPLETE_UNTIL ? { completeUntil: declared } : {}),
-      configIssues: [...hol.issues, ...sw.issues, ...devIssues],
-    });
+      configIssues: issues,
+    };
+    const why = fits(opts);
+    shared = why ? new McxCalendar({ configIssues: [...issues, `MCX env overrides refused together (${why}); using the built-in MCX calendar`] }) : new McxCalendar(opts);
   }
   return shared;
 }
