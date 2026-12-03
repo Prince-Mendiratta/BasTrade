@@ -719,7 +719,7 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
         }
         tl = (await res.json()) as Timeline;
         if (!accepted || (tl.events ?? []).some((e) => e.stage === "inbox.done") || attempt >= FOLLOW_POLLS) break;
-        await new Promise((r) => setTimeout(r, FOLLOW_POLL_MS));
+        await sleep(FOLLOW_POLL_MS);
       }
       const done = (tl.events ?? []).find((e) => e.stage === "inbox.done");
       if (done) {

@@ -47,6 +47,12 @@ Public HTTPS required for TradingView webhooks.
 
 ## How to work here
 - **TDD**: write tests first — unit (engine rules/math, idempotency, lockout, caps), integration (webhook→engine→order, mocked SmartAPI + real sqlite), e2e (full pipeline against a mock SmartAPI server).
+- **Testing** — `docs/testing.md` has the "what changed → what to run" table. In short:
+  - `bun run test:quick` while coding;
+  - `bun run test:core` (whole suite once, parallel, plus the typecheck) before every hand-over and every merge;
+  - add `test:web` / `test:sims` where the table says so, and `test:release` before a deploy.
+
+  New tests must be parallel-safe. Run a new test alone ×5.
 - **Minimum latency** on the webhook→order path: no blocking work, async logging, warm clients.
 - **Security**: secrets only via `.env`/`config.ts`; webhook guarded by shared secret; dashboard by session auth.
 - Follow `src/engine/types.ts` and `src/store/schema.sql` as the source of truth for shapes.

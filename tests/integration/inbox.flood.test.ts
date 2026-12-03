@@ -18,6 +18,7 @@ import { handleReportsApi } from "../../src/server/reports.ts";
 import { getMetrics } from "../../src/observability/metrics.ts";
 import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
 import { countCommits } from "../helpers/commitCounter.ts";
+import { diskTmpdir } from "../helpers/tmp.ts";
 
 const SECRET = "shared-secret";
 const NOW = new Date("2026-05-23T04:30:00.000Z");
@@ -42,7 +43,7 @@ describe("unauthenticated flood (review M1)", () => {
   it("a wrong-secret or a junk flood of 1500 requests cannot push a real alert's 200 past 500 ms", async () => {
     const prev = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    const dir = mkdtempSync(join(tmpdir(), "bastrade-r2-flood-"));
+    const dir = mkdtempSync(join(diskTmpdir(), "bastrade-r2-flood-")); // the real disk: the real alert's fsync is in the budget
     const { db, app } = setup(dir);
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: app.fetch });
     const url = `http://127.0.0.1:${server.port}/webhook`;

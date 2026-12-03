@@ -117,6 +117,13 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   squareoff_segment_unwired: L("No automatic square-off (MCX)", "An open intraday position is on a segment our end-of-day square-off does not handle yet (MCX): it will not be squared off automatically.", ACT_BY_HAND, "urgent"),
   mcx_pnl_unknown_halt: L("MCX halted for today", "An MCX position closed with its profit/loss unknown (no ₹-per-point figure), so the daily loss limit may have been passed: new MCX entries in that lane are stopped until tomorrow.", "Book its profit/loss by hand from the Angel app, then tell Prince.", "urgent"),
   mcx_point_value_missing: L("MCX contract value unknown", "An MCX position has no ₹-per-point figure, so its profit/loss, risk and exposure are not counted and new futures entries are blocked.", "Book its profit/loss by hand from the Angel app, then tell Prince.", "urgent"),
+  // MCX M7a — the daily MCX checks (src/execution/mcxChecks.ts).
+  mcx_review_expiring: L("MCX commodity stops soon", "Within 10 trading days an MCX commodity will stop taking new trades: the next contract it would trade has not been checked against MCX's contract rules yet.", "Tell Prince: the MCX contract details need re-checking before that day.", "warn"),
+  mcx_review_expired: L("MCX commodity stopped", "An MCX commodity is no longer taking new trades: the contract it would trade now has not been checked against MCX's contract rules.", "Tell Prince: the MCX contract details need re-checking before it can trade again.", "urgent"),
+  mcx_review_check_failed: L("MCX contract check did not run", "The daily check of which MCX contracts can still be traded could not run for a commodity.", TELL_DEV, "warn"),
+  mcx_devolvement_expected_missing: L("MCX option dates missing", "Angel's instrument list is missing MCX option rows for some commodities, so every MCX day is treated as an early-close day: the MCX square-off and last entry run 30 minutes early.", TELL_DEV, "warn"),
+  mcx_calendar_config_issue: L("MCX calendar setting ignored", "One or more MCX calendar settings (holidays, closing times, option-expiry days) were ignored or need checking.", TELL_DEV, "warn"),
+  mcx_checks_error: L("MCX daily checks failed", "One of the daily MCX checks could not run.", TELL_DEV, "warn"),
   ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
   ltp_symbol_stale: L("Price stale for a symbol", "One symbol has had no price for a while.", "Check Home → System health.", "warn"),
   order_updates_down: L("Order updates down", "The connection that reports fills is down.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
@@ -178,6 +185,12 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   squareoff_missed_stop_not_rearmed: L("No stop (missed square-off)", "After a missed square-off, the stop could not be put back.", ACT_BY_HAND, "urgent"),
   squareoff_fill_no_price: L("Square-off price unknown", "A squared-off trade was booked without a price, so its P&L is blank.", "Take the price from the contract note."),
   mis_overnight_eod_unpriced: L("Closed by Angel overnight", "Angel squared off an intraday position while the system was down; P&L is blank.", "Take the price from that day's contract note.", "warn"),
+  // Operations (Wave 2 R5, scripts/ops; docs/runbooks/deploy.md). Raised by the disk check and the
+  // deploy / rollback tools as audit rows; they do not affect trading directly.
+  disk_low: L("Disk space low", "The server's disk is getting full; the trading database needs room to write.", TELL_DEV, "warn"),
+  release_damaged: L("Installed version damaged", "Files the running version needs are missing (for example removed by a cleanup); a restart would fail.", "Do not restart anything. " + TELL_DEV, "urgent"),
+  deploy_failed: L("Update failed", "A software update failed its checks; the previous version is kept or was put back automatically.", "Check the dashboard loads. " + TELL_DEV, "warn"),
+  rollback_failed: L("Update AND roll-back failed", "A software update failed and putting the previous version back also failed.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
   // Supervisor.
   tradebook_unreadable: L("Trade book unreadable", "Angel's trade book could not be read.", null, "warn"),
   positions_unreadable: L("Positions unreadable", "Angel's position book could not be read.", CHECK_ANGEL, "urgent"),
