@@ -154,7 +154,11 @@ async function main(): Promise<number> {
     preflight,
     services,
     health: {
-      wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 90_000, intervalMs: 500, expectInstance: "test" }),
+      wait: () =>
+        waitHealthy(
+          { coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` },
+          { timeoutMs: 90_000, intervalMs: 500, expectInstance: "test", alive: () => services.pid("core") !== null && services.pid("web") !== null },
+        ),
       once: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 0, expectInstance: "test" }),
     },
     stabilityMs: 30_000,

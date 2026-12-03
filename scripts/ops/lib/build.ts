@@ -38,7 +38,12 @@ export async function runStep(argv: string[], o: RunOptions): Promise<{ out: str
   const ms = Math.round(performance.now() - t0);
   const out = `${stdout}${stderr ? `\n${stderr}` : ""}`;
   if (code !== 0) {
-    const tail = out.trim().split("\n").slice(-40).join("\n");
+    const lines = out.trim().split("\n");
+    // The failing tests and their assertion lines, from ANYWHERE in the output (bun prints the
+    // details next to the failing test, far above the tail), then the tail.
+    const keyRe = /^\s*(\(fail\)|error:|Expected|Received|✗)/;
+    const key = lines.filter((l) => keyRe.test(l)).slice(0, 40);
+    const tail = `${key.length ? `${key.join("\n")}\n…\n` : ""}${lines.slice(-40).join("\n")}`;
     o.log("step_failed", { step: o.name, code, ms });
     throw new Error(`${o.name} failed (exit ${code}${proc.signalCode ? `, ${proc.signalCode}` : ""}, ${ms} ms):\n${tail}`);
   }
