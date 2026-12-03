@@ -262,6 +262,23 @@ describe("/health/live and /health/ready over HTTP", () => {
     }
   });
 
+  it("a ready() that THROWS answers 503 WITHOUT marketHours (the watchdog then falls back to the calendar)", async () => {
+    const { db, h } = model();
+    h.ready = () => {
+      throw new Error("boom");
+    };
+    const s = serve(h, db);
+    try {
+      const res = await fetch(`${s.base}/health/ready`);
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({ ready: false, reasons: ["health_error"] });
+      expect("marketHours" in body).toBe(false);
+    } finally {
+      s.stop();
+    }
+  });
+
   it("other routes pass straight through (the webhook still answers)", async () => {
     const { db, h } = model();
     const s = serve(h, db);

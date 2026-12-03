@@ -4,7 +4,7 @@
 // loopback mock). No real token appears here: the values are shaped like real ones but invented.
 
 import { describe, it, expect } from "bun:test";
-import { alertingConfigFromEnv, maintenanceScheduleFromEnv } from "../../src/config.ts";
+import { alertingConfigFromEnv, maintenanceScheduleFromEnv, r3aConfigFromEnv } from "../../src/config.ts";
 
 const TOKEN = "123456789:AAFakeFakeFakeFakeFakeFakeFakeFake00"; // invented, the Bot API's shape
 
@@ -119,9 +119,55 @@ describe("exchange-hour settings (NSE defaults, configurable)", () => {
   });
 
   it("trace prune time and its no-prune-at-boot window", () => {
-    expect(maintenanceScheduleFromEnv({})).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
-    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "23:59", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" })).toEqual({ pruneAtIst: "23:59", marketWindowIst: ["09:00", "23:55"] });
+    expect(maintenanceScheduleFromEnv({})).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"], problems: [] });
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "23:59", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" })).toEqual({ pruneAtIst: "23:59", marketWindowIst: ["09:00", "23:55"], problems: [] });
     // Malformed or backwards → the NSE defaults.
-    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "25:00", TRACE_PRUNE_BLOCKED_IST: "16:00-09:00" })).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "25:00", TRACE_PRUNE_BLOCKED_IST: "16:00-09:00" })).toMatchObject({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
+  });
+});
+
+// R4 review round 2 — a WELL-FORMED but wrong value must never silently switch a page off: it falls
+// back to the default AND is reported (P1 alerting_misconfigured in the dashboard).
+describe("well-formed but wrong settings fall back + are reported", () => {
+  it("CAPITAL_ALERT_UNTIL at or before CAPITAL_ALERT_AT (the page could never fire) → both defaults + a problem", () => {
+    const c = alertingConfigFromEnv({ CAPITAL_ALERT_AT: "15:00", CAPITAL_ALERT_UNTIL: "14:00" });
+    expect([c.capitalAlertAt, c.capitalAlertUntil]).toEqual(["09:10", "15:30"]);
+    expect(c.problems.join(" ")).toMatch(/CAPITAL_ALERT_UNTIL.*CAPITAL_ALERT_AT/);
+    expect(alertingConfigFromEnv({ CAPITAL_ALERT_AT: "10:00", CAPITAL_ALERT_UNTIL: "10:00" }).capitalAlertAt).toBe("09:10");
+    expect(alertingConfigFromEnv({ CAPITAL_ALERT_AT: "09:00", CAPITAL_ALERT_UNTIL: "12:00" }).problems).toEqual([]);
+  });
+
+  it("NO_SESSION_ALERT_AT after the 09:15 open (or past the 15:30 day end) → 09:10 + a problem, in BOTH the session config and the alerting problems", () => {
+    for (const bad of ["16:00", "15:30", "10:00"]) {
+      expect(r3aConfigFromEnv({ NO_SESSION_ALERT_AT: bad }).noSessionAlertAt).toBe("09:10");
+      expect(alertingConfigFromEnv({ NO_SESSION_ALERT_AT: bad }).problems.join(" ")).toMatch(/NO_SESSION_ALERT_AT/);
+    }
+    for (const ok of ["08:50", "09:15"]) {
+      expect(r3aConfigFromEnv({ NO_SESSION_ALERT_AT: ok }).noSessionAlertAt).toBe(ok);
+      expect(alertingConfigFromEnv({ NO_SESSION_ALERT_AT: ok }).problems).toEqual([]);
+    }
+  });
+
+  it("upper bounds: a huge grace / backlog / freshness / supervisor threshold would disable the check → default + a problem", () => {
+    const c = alertingConfigFromEnv({ HEALTH_FEED_GRACE_S: "999999", INBOX_BACKLOG_ALERT_S: "999999", HEALTH_FEED_FRESH_S: "999999", SUPERVISOR_STALE_S: "999999", INBOX_PROCESSING_ALERT_S: "999999" });
+    expect(c.feedGraceMs).toBe(120_000);
+    expect(c.backlogAlertMs).toBe(120_000);
+    expect(c.feedFreshMs).toBe(60_000);
+    expect(c.supervisorStaleMs).toBe(60_000);
+    expect(c.processingAlertMs).toBe(300_000);
+    for (const k of ["HEALTH_FEED_GRACE_S", "INBOX_BACKLOG_ALERT_S", "HEALTH_FEED_FRESH_S", "SUPERVISOR_STALE_S", "INBOX_PROCESSING_ALERT_S"]) expect(c.problems.join(" ")).toContain(k);
+    const atCap = alertingConfigFromEnv({ HEALTH_FEED_GRACE_S: "1800", INBOX_BACKLOG_ALERT_S: "900", HEALTH_FEED_FRESH_S: "900", SUPERVISOR_STALE_S: "900" });
+    expect(atCap.problems).toEqual([]);
+    expect(atCap.feedGraceMs).toBe(1_800_000);
+  });
+
+  it("TRACE_PRUNE_AT inside the no-prune window (a DELETE during trading) → 16:00 + a problem", () => {
+    const m = maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "10:30" });
+    expect(m.pruneAtIst).toBe("16:00");
+    expect(m.problems.join(" ")).toMatch(/TRACE_PRUNE_AT/);
+    expect(alertingConfigFromEnv({ TRACE_PRUNE_AT: "10:30" }).problems.join(" ")).toMatch(/TRACE_PRUNE_AT/);
+    // A window that contains the 16:00 default too (a long session): the fallback is the window's end.
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "22:00", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" }).pruneAtIst).toBe("23:55");
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" })).toEqual({ pruneAtIst: "23:55", marketWindowIst: ["09:00", "23:55"], problems: [] });
   });
 });

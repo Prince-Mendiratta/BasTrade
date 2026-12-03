@@ -211,6 +211,23 @@ describe("startObservabilityMaintenance", () => {
     m.stop();
   });
 
+  it("a prune that FIRES inside the market window is deferred to the window's end (R4 review round 2)", async () => {
+    const rec = seededRecorder();
+    // 10:29:59.950 IST with the prune at 10:30 (passed directly, bypassing the config check).
+    const m = startObservabilityMaintenance({
+      tracer: rec,
+      retentionDays: 30,
+      probe: async () => probeClock(runner({})),
+      pruneAtIst: "10:30",
+      now: () => new Date("2026-05-23T04:59:59.950Z"),
+    });
+    await m.ready;
+    await new Promise((r) => setTimeout(r, 120)); // the timer fires
+    expect(ancient()).toBe(1); // not pruned during trading
+    expect(m.nextPruneInMs()).toBe(5 * 3_600_000 + 30 * 60_000 + 50); // → 16:00 IST
+    m.stop();
+  });
+
   it("boot DURING market hours (10:00 IST) does NOT prune; the prune is scheduled for 16:00 IST", async () => {
     const rec = seededRecorder();
     const m = startObservabilityMaintenance({
