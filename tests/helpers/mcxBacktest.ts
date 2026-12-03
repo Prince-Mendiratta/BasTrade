@@ -1,42 +1,25 @@
 // MCX M9a — shared fixtures for the MCX backtest tests.
 //
 // Contracts are built the real way: scrip-master rows (02 §1.3 shapes) through M3a's
-// parseMcxMaster (src/market/mcx/master.ts), which validates them against M3a's spec table and
-// stamps the multiplier fields. So a contract carries, under M3a's names:
-//   pointValue           ₹ per 1.0 move per LOT          (CRUDEOIL 100, GOLDM 10, GOLD 100, ZINC 5000)
-//   pointValuePerQtyUnit ₹ per 1.0 move per order unit  (CRUDEOIL 1,   GOLDM 0.1, GOLD 100, ZINC 1000)
-//   lotSize              Angel's lotsize = order units per lot (CRUDEOIL 100, GOLDM 100 g, GOLD 1, ZINC 5)
+// parseMcxMaster (src/market/mcx/master.ts), which validates them against M3a's spec table.
+// M3a is mid-fix (renaming the per-lot field), so the tests read the multiplier only through names
+// that keep their meaning across that rename: mcxSpec(u).pointValuePerQtyUnit (₹ per 1.0 move per
+// unit of order quantity: CRUDEOIL 1, GOLDM 0.1, GOLD 100, ZINC 1000), the contract's lotSize (order
+// units per lot), and literal per-lot values (CRUDEOIL 100, GOLDM 10, GOLD 100, ZINC 5000).
 
 import type { Candle } from "../../src/broker/candles.ts";
 import type { BacktestSignal } from "../../src/backtest/replay.ts";
 import type { McxBacktestContract } from "../../src/backtest/mcxContracts.ts";
 import type { McxContractDayFetch, McxDayTimes, McxReplayInput, McxSource } from "../../src/backtest/mcxReplay.ts";
 import type { SymbolConfig } from "../../src/engine/types.ts";
-import { mcxSpec, parseMcxMaster, type McxMasterRow } from "../../src/market/mcx/index.ts";
+import { parseMcxMaster } from "../../src/market/mcx/index.ts";
+import { synthMasterRow } from "../../src/backtest/mcxContracts.ts";
 import { futSettings, SECRET } from "./futures.ts";
 
 export { futSettings, SECRET };
 
-const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-
 /** A valid MCX FUTCOM master row for `underlying` expiring `expiry` (YYYY-MM-DD), per M3a's spec. */
-export function mcxMasterRow(underlying: string, expiry: string, token: string): McxMasterRow {
-  const s = mcxSpec(underlying);
-  const [y, m, d] = expiry.split("-");
-  const mmm = MON[Number(m) - 1]!;
-  return {
-    token,
-    symbol: `${underlying}${d}${mmm}${y!.slice(2)}FUT`,
-    name: underlying,
-    exch_seg: "MCX",
-    tick_size: `${s.tickPaise}.000000`,
-    expiry: `${d}${mmm}${y}`,
-    lotsize: String(s.lotsizeExpected),
-    instrumenttype: "FUTCOM",
-    strike: "0.000000",
-    freeze_qty: String(s.freezeQtyExpected),
-  };
-}
+export const mcxMasterRow = synthMasterRow;
 
 /** The live contract M3a's parseMcxMaster builds from that row. */
 export function liveContract(underlying: string, expiry: string, token: string): McxBacktestContract {
@@ -49,6 +32,7 @@ export const CRUDE_JAN = liveContract("CRUDEOIL", "2027-01-19", "580377");
 export const GOLDM_JAN = liveContract("GOLDM", "2027-01-05", "578779");
 export const GOLD_FEB = liveContract("GOLD", "2027-02-05", "559933");
 export const ZINC_DEC = liveContract("ZINC", "2026-12-31", "587001");
+export const ZINC_JAN = liveContract("ZINC", "2027-01-29", "587002");
 
 export const at = (date: string, hhmm: string) => `${date}T${hhmm}:00+05:30`;
 
@@ -102,7 +86,7 @@ export const mcxCfg = (symbol: string, underlying: string, over: Partial<SymbolC
   underlying,
   lots: 1,
   exitMode: "pct",
-  bandRef: "chart_contract",
+  bandRef: "traded",
   ...over,
 });
 
@@ -155,7 +139,7 @@ export function mcxInput(over: Partial<McxReplayInput>): McxReplayInput {
     symbols: { "CRUDEOIL1!": { config: mcxCfg("CRUDEOIL1!", "CRUDEOIL") } },
     settings: futSettings,
     dayTimes: weekdayTimes,
-    contracts: [CRUDE_DEC, CRUDE_JAN, GOLDM_JAN, GOLD_FEB, ZINC_DEC],
+    contracts: [CRUDE_DEC, CRUDE_JAN, GOLDM_JAN, GOLD_FEB, ZINC_DEC, ZINC_JAN],
     rollDays: 1,
     marginPct: 11,
     getContractCandles: () => ({ ok: false, error: "none" }),

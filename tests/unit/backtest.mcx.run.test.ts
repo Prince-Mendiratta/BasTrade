@@ -1,14 +1,16 @@
 // MCX M9a — the MCX backtest CLI's pure parts (--exchange MCX): argument parsing, the per-date MCX
-// session times (taken as parameters until M2's calendar merges), the "Exact test setup" listing,
-// and the report (costs from the MCX schedule; the config and the data source always stated).
+// times (M2's MCX calendar and mcxDayTimes, with flags as overrides), the "Exact test setup" listing,
+// and the report (costs from the MCX schedule; the config, the calendar coverage and the data
+// source always stated).
 
 import { describe, it, expect } from "bun:test";
 import { argMap } from "../../src/backtest/futuresRun.ts";
-import { mcxDayTimesFromFlags, mcxRunWarnings, mcxSetupLines, parseMcxArgs, type McxRunConfig } from "../../src/backtest/mcxRun.ts";
+import { mcxDayTimesFor, mcxRunWarnings, mcxSetupLines, parseMcxArgs, type McxRunConfig } from "../../src/backtest/mcxRun.ts";
 import { buildMcxReport, renderMcxReportConsole, renderMcxReportMarkdown } from "../../src/backtest/mcxReport.ts";
 import { replayMcx } from "../../src/backtest/mcxReplay.ts";
 import { costsMcx } from "../../src/backtest/mcxCosts.ts";
-import { at, bar, mcxFlatDay, mcxInput, mcxStore, sig, withBars } from "../helpers/mcxBacktest.ts";
+import { mcxDayTimes } from "../../src/util/segmentTimes.ts";
+import { WINTER_TIMES, at, bar, mcxFlatDay, mcxInput, mcxStore, sig, withBars } from "../helpers/mcxBacktest.ts";
 
 const BASE = [
   "--exchange", "MCX",
@@ -16,7 +18,6 @@ const BASE = [
   "--trades", "./crude.csv",
   "--qty-unit", "lots",
   "--from", "2026-12-01", "--to", "2026-12-31",
-  "--mcx-close", "23:55",
   "--leverage-cap", "2", "--max-risk-per-trade", "20000", "--margin-budget", "500000",
 ];
 const parse = (extra: string[] = [], base = BASE) => parseMcxArgs(argMap([...base, ...extra]));
@@ -38,21 +39,11 @@ describe("parseMcxArgs (--exchange MCX)", () => {
       ["CRUDEOILM1!", "CRUDEOILM", "a.csv", 2],
       ["GOLDM1!", "GOLDM", "b.csv", 1],
     ]);
-    expect(c.configs["GOLDM1!"]).toMatchObject({ kind: "FUT", underlying: "GOLDM", lots: 1, product: "MIS", bandRef: "chart_contract" });
+    expect(c.configs["GOLDM1!"]).toMatchObject({ kind: "FUT", underlying: "GOLDM", lots: 1, product: "MIS", bandRef: "traded" });
   });
 
   it("requires --qty-unit (TradingView's qty column: lots or units)", () => {
     expect(() => parse([], without("--qty-unit"))).toThrow(/--qty-unit/);
-  });
-
-  it("requires the MCX close (until M2's calendar): --mcx-close or --mcx-close-switches", () => {
-    expect(() => parse([], without("--mcx-close"))).toThrow(/--mcx-close/);
-    const c = parse(["--mcx-close-switches", "2026-11-02=23:55"], without("--mcx-close"));
-    expect(c.times.closeSwitches).toEqual([{ from: "2026-11-02", close: "23:55" }]);
-  });
-
-  it("refuses a window with a weekday no close covers", () => {
-    expect(() => parse(["--from", "2026-10-30", "--mcx-close-switches", "2026-11-02=23:55"], without("--mcx-close"))).toThrow(/2026-10-30/);
   });
 
   it("refuses a commodity outside M3a's spec table (fail closed: never traded, never guessed)", () => {
@@ -68,8 +59,10 @@ describe("parseMcxArgs (--exchange MCX)", () => {
     expect(() => parse(["--holding", "nrml"])).toThrow(/intraday \(MIS\) only/);
   });
 
-  it("refuses bandRef spot (commodities have no spot series)", () => {
+  it("the band reference is the traded contract: spot and chart_contract are refused (review HIGH-1)", () => {
     expect(() => parse(["--band-ref", "spot"])).toThrow(/spot/);
+    expect(() => parse(["--band-ref", "chart_contract"])).toThrow(/volume/);
+    expect(parse(["--band-ref", "traded"]).configs["CRUDEOIL1!"]!.bandRef).toBe("traded");
   });
 
   it("refuses clock-time --last-entry / --square-off / --expiry-cutoff: MCX times are offsets from Angel's cut-off", () => {
@@ -84,38 +77,73 @@ describe("parseMcxArgs (--exchange MCX)", () => {
     expect(c).toMatchObject({ rollDays: 1, blockDaysBeforeTender: 5, maxRowsPerRequest: 8000, fetchDelayMs: 1500, timeframe: "ONE_MINUTE" });
   });
 
-  it("validates the offsets: square-off ≥ 2 min before the cut-off, last entry before the square-off, whole minutes", () => {
-    expect(() => parse(["--square-off-before-cutoff", "1"])).toThrow(/square-off-before-cutoff/);
-    expect(() => parse(["--last-entry-before-cutoff", "40"])).toThrow(/last-entry-before-cutoff/);
+  it("validates the offsets with M2's validator (square-off before the cut-off, last entry before it, whole minutes)", () => {
+    expect(() => parse(["--square-off-before-cutoff", "1"])).toThrow(/squareOffBeforeCutoffMin/);
+    expect(() => parse(["--last-entry-before-cutoff", "40"])).toThrow(/lastEntryBeforeCutoffMin/);
     expect(() => parse(["--square-off-before-cutoff", "2.5"])).toThrow(/whole/);
+  });
+
+  it("--margin-pct must be in [5, 100] (the engine's margin plausibility floor is 5% of a lot)", () => {
+    expect(() => parse(["--margin-pct", "4.9"])).toThrow(/margin-pct/);
+    expect(() => parse(["--margin-pct", "101"])).toThrow(/margin-pct/);
+    expect(parse(["--margin-pct", "5"]).marginPct).toBe(5);
+  });
+
+  it("--block-days-before-tender below Angel's five days is refused", () => {
+    expect(() => parse(["--block-days-before-tender", "4"])).toThrow(/block-days-before-tender/);
+  });
+
+  it("malformed calendar overrides are refused, never ignored", () => {
+    expect(() => parse(["--mcx-holidays", "2026-12-07:X"])).toThrow(/--mcx-holidays/);
+    expect(() => parse(["--mcx-close-switches", "2026-12-07=25:00"])).toThrow(/--mcx-close-switches/);
+    expect(() => parse(["--devolvement-days", "2026-13-01"])).toThrow(/--devolvement-days/);
   });
 });
 
-describe("mcxDayTimesFromFlags — the per-date session (matches M2's mcxDayTimes for the same facts)", () => {
-  const times = parse([
-    "--mcx-close-switches", "2026-03-09=23:30,2026-11-02=23:55",
-    "--devolvement-days", "2026-12-16",
-    "--evening-only-days", "2026-11-24",
-    "--holidays", "2026-12-25",
-  ], without("--mcx-close")).times;
+describe("mcxDayTimesFor — M2's MCX calendar and mcxDayTimes, flags as overrides (review MED-3, M2 seam)", () => {
+  it("with no overrides it IS M2's mcxDayTimes (default offsets)", () => {
+    const times = mcxDayTimesFor(parse());
+    for (const d of ["2026-12-07", "2026-12-16", "2026-11-24", "2026-01-01", "2026-06-15", "2026-12-25", "2028-06-01"]) {
+      const m2 = mcxDayTimes(d);
+      expect(times(d)).toEqual(m2 === null ? null : expect.objectContaining({ open: m2.open, close: m2.close, brokerCutoff: m2.brokerCutoff, squareOffAt: m2.squareOffAt, lastEntry: m2.lastEntry, entryStart: m2.entryStart }));
+    }
+  });
 
-  it("a winter day: 09:00–23:55, cut-off 23:40, entries 09:15–22:30, square-off 23:00", () => {
-    expect(mcxDayTimesFromFlags("2026-12-07", times)).toEqual({
+  it("a winter day: 09:00–23:55, cut-off 23:40, entries 09:15–22:30, square-off 23:00; covered and close verified", () => {
+    expect(mcxDayTimesFor(parse())("2026-12-07")).toMatchObject({
       open: "09:00", close: "23:55", brokerCutoff: "23:40", entryStart: "09:15", lastEntry: "22:30", squareOffAt: "23:00",
+      covered: true, closeVerified: true, devolvement: "no",
     });
   });
-  it("a summer day (close 23:30): cut-off 23:15, last entry 22:05, square-off 22:35", () => {
-    expect(mcxDayTimesFromFlags("2026-06-15", times)).toMatchObject({ close: "23:30", brokerCutoff: "23:15", lastEntry: "22:05", squareOffAt: "22:35" });
+
+  it("1 Jan 2026 (MCX's morning-only day, 09:00–17:00): the square-off comes before that day's cut-off", () => {
+    const t = mcxDayTimesFor(parse())("2026-01-01")!;
+    expect(t).toMatchObject({ open: "09:00", close: "17:00", brokerCutoff: "16:15", squareOffAt: "15:35", lastEntry: "15:05" });
   });
-  it("an option-devolvement day: Angel squares off 45 min before the close (23:10) → square-off 22:30, last entry 22:00", () => {
-    expect(mcxDayTimesFromFlags("2026-12-16", times)).toMatchObject({ brokerCutoff: "23:10", squareOffAt: "22:30", lastEntry: "22:00" });
+
+  it("an option-devolvement day (M2's list): cut-off 23:10 → square-off 22:30, last entry 22:00", () => {
+    expect(mcxDayTimesFor(parse())("2026-12-16")).toMatchObject({ brokerCutoff: "23:10", squareOffAt: "22:30", lastEntry: "22:00", devolvement: "yes" });
   });
-  it("an evening-only holiday opens at 17:00 (entries from 17:15)", () => {
-    expect(mcxDayTimesFromFlags("2026-11-24", times)).toMatchObject({ open: "17:00", entryStart: "17:15", close: "23:55" });
+
+  it("an evening-only holiday (M2's list) opens at 17:00 (entries from 17:15)", () => {
+    expect(mcxDayTimesFor(parse())("2026-11-24")).toMatchObject({ open: "17:00", entryStart: "17:15" });
   });
-  it("weekends and full holidays have no session", () => {
-    expect(mcxDayTimesFromFlags("2026-12-05", times)).toBeNull();
-    expect(mcxDayTimesFromFlags("2026-12-25", times)).toBeNull();
+
+  it("flags override M2's data: --mcx-holidays (M2's MCX_HOLIDAYS format), --devolvement-days, --mcx-close-switches", () => {
+    const times = mcxDayTimesFor(
+      parse(["--mcx-holidays", "2026-12-07:M,2026-12-08", "--devolvement-days", "2026-12-09", "--mcx-close-switches", "2026-12-10=23:30"]),
+    );
+    expect(times("2026-12-07")).toMatchObject({ close: "17:00", brokerCutoff: "16:45", squareOffAt: "16:05" });
+    expect(times("2026-12-08")).toBeNull();
+    expect(times("2026-12-09")).toMatchObject({ brokerCutoff: "23:10", devolvement: "yes" });
+    expect(times("2026-12-10")).toMatchObject({ close: "23:30" });
+  });
+
+  it("weekends, MCX holidays and dates past M2's data horizon have no session", () => {
+    const times = mcxDayTimesFor(parse());
+    expect(times("2026-12-05")).toBeNull();
+    expect(times("2026-12-25")).toBeNull();
+    expect(times("2028-06-01")).toBeNull();
   });
 });
 
@@ -123,13 +151,29 @@ describe("mcxSetupLines — the exact configuration and the data source", () => 
   const c: McxRunConfig = parse(["--recorded-dir", "./data/recorded-candles", "--margin-pct", "11"]);
   const lines = new Map(mcxSetupLines(c));
 
-  it("names the exchange, segment and contract rule", () => {
+  it("names the exchange, segment and symbols", () => {
     expect(lines.get("Exchange")).toContain("MCX");
     expect(lines.get("Symbols")).toContain("CRUDEOIL1! → CRUDEOIL");
   });
-  it("states the session model and its offsets", () => {
-    expect(lines.get("MCX session")).toContain("23:55");
+  it("states the session model (M2's calendar, its coverage, the overrides) and the offsets", () => {
+    const s = lines.get("MCX session")!;
+    expect(s).toContain("M2");
+    expect(s).toContain("complete until");
+    expect(s).toContain("overrides: none");
     expect(lines.get("Square-off")).toContain("40 min before Angel's MCX cut-off");
+  });
+  it("states the fill and band rules (HIGH-1): the traded contract's candle, never the alert price", () => {
+    expect(lines.get("Fill")).toContain("candle open");
+    expect(lines.get("Fill")).toContain("volume");
+    expect(lines.get("Band")).toContain("traded");
+  });
+  it("states the exit conventions: a candle touching both levels counts as a stop; % levels are not snapped to the tick", () => {
+    const e = lines.get("Exit")!;
+    expect(e).toContain("touching both levels");
+    expect(e).toContain("not snapped to the tick");
+  });
+  it("states the contract rule, including delivery commodities' block window", () => {
+    expect(lines.get("Contract choice")).toContain("resolveMcxFuture");
   });
   it("states the data source chain and the request cap", () => {
     const ds = lines.get("Data source")!;
@@ -149,8 +193,22 @@ describe("mcxSetupLines — the exact configuration and the data source", () => 
   it("says how the engine sees the contract until M1/M4", () => {
     expect(lines.get("Engine")).toContain("decide()");
   });
-  it("warns when no devolvement days are given", () => {
-    expect(mcxRunWarnings(c).join(" ")).toContain("devolvement");
+});
+
+describe("mcxRunWarnings", () => {
+  it("lists window dates M2 does not fully cover (here 1–2 Dec: devolvement status assumed before 3 Dec)", () => {
+    expect(mcxRunWarnings(parse()).join(" ")).toMatch(/not fully covered.*2026-12-01/);
+  });
+  it("natural gas: a roll-day month spread beyond the band skips (outside_price_band)", () => {
+    const w = mcxRunWarnings(parse(["--symbols", "NATURALGAS1!"])).join(" ");
+    expect(w).toContain("NATURALGAS");
+    expect(w).toContain("spread");
+  });
+  it("delivery commodities: says which ones and the block window", () => {
+    const w = mcxRunWarnings(parse(["--symbols", "ZINC1!,GOLDM1!", "--trades", "a.csv,b.csv"])).join(" ");
+    expect(w).toContain("ZINC");
+    expect(w).toContain("GOLDM");
+    expect(w).toContain("delivery");
   });
 });
 
@@ -159,7 +217,13 @@ describe("buildMcxReport — costs from the MCX schedule, config always included
   const store = mcxStore({
     [`CRUDEOIL18DEC26FUT|${D1}`]: withBars(mcxFlatDay(D1, 8000), bar(D1, "21:05", 8100, 8165, 8090, 8150)),
   });
-  const replay = await replayMcx(mcxInput({ signals: [sig("CRUDEOIL1!", at(D1, "19:30"), 8000)], getContractCandles: store.get }));
+  const replay = await replayMcx(
+    mcxInput({
+      dayTimes: () => ({ ...WINTER_TIMES, covered: false, closeVerified: true, devolvement: "assumed" }),
+      signals: [sig("CRUDEOIL1!", at(D1, "19:30"), 8000)],
+      getContractCandles: store.get,
+    }),
+  );
   const report = buildMcxReport({ replay, setup: [["Exchange", "MCX (test)"]], title: "CRUDEOIL1! test", warnings: ["a warning"] });
   const t = report.trades[0]!;
 
@@ -170,11 +234,12 @@ describe("buildMcxReport — costs from the MCX schedule, config always included
     expect(report.totals).toMatchObject({ trades: 1, wins: 1, grossPnl: 16_000 });
   });
 
-  it("the markdown ends with the exact setup and lists the per-day session times and sources", () => {
+  it("the markdown ends with the exact setup; the Days table shows times, coverage, close verification, devolvement and sources", () => {
     const md = renderMcxReportMarkdown(report);
     expect(md).toContain("## Exact test setup");
     expect(md).toContain("MCX (test)");
-    expect(md).toContain("23:40"); // the day's Angel cut-off
+    expect(md).toContain("| Covered | Close verified | Devolvement |");
+    expect(md).toMatch(/\| 2026-12-01 \| 09:00–23:55 \| 23:40 \|.*\| no \| yes \| assumed \|/);
     expect(md).toContain("live contract");
     expect(md).toContain("a warning");
     expect(md.indexOf("## Exact test setup")).toBeGreaterThan(md.indexOf("## Trades"));

@@ -23,7 +23,6 @@ const ARGS = [
   "--trades", "crude.csv",
   "--qty-unit", "lots",
   "--from", "2026-11-16", "--to", "2026-12-02",
-  "--mcx-close", "23:55",
   "--recorded-dir", "./rec",
   "--contracts", "./expired.json",
   "--leverage-cap", "2", "--max-risk-per-trade", "20000", "--margin-budget", "500000",
@@ -92,10 +91,8 @@ describe("runMcxBacktest — Angel MCX (live contracts) + recorded (expired) →
 
   it("keeps only the MCX FUTCOM rows of the underlying, plus the expired contract for recorded data", () => {
     expect(out.contracts.map((k) => k.tradingsymbol)).toEqual(["CRUDEOIL18NOV26FUT", "CRUDEOIL18DEC26FUT", "CRUDEOIL19JAN27FUT"]);
-    expect(out.contracts.find((k) => k.tradingsymbol === "CRUDEOIL18DEC26FUT")).toMatchObject({
-      symboltoken: "576264", lotSize: 100, tickSize: 1, pointValue: 100, pointValuePerQtyUnit: 1, synthetic: false,
-    });
-    expect(CRUDE_NOV).toMatchObject({ symboltoken: "synthetic:CRUDEOIL18NOV26FUT", lotSize: 100, pointValue: 100, synthetic: true });
+    expect(out.contracts.find((k) => k.tradingsymbol === "CRUDEOIL18DEC26FUT")).toMatchObject({ symboltoken: "576264", lotSize: 100, tickSize: 1, synthetic: false });
+    expect(CRUDE_NOV).toMatchObject({ symboltoken: "synthetic:CRUDEOIL18NOV26FUT", lotSize: 100, tickSize: 1, synthetic: true });
   });
 
   it("asks Angel once, for exchange MCX, the live contract and the full sessions of both its dates", () => {
@@ -110,12 +107,14 @@ describe("runMcxBacktest — Angel MCX (live contracts) + recorded (expired) →
     expect(out.result.days.find((x) => x.date === "2026-11-16")!.sources).toEqual([{ contract: "CRUDEOIL18NOV26FUT", source: "recorded" }]);
   });
 
-  it("replays all three trades at ₹100 per point", () => {
+  it("replays all three trades at ₹100 per point, on M2's day times (1–2 Dec and 16 Nov: devolvement assumed → square-off 22:30)", () => {
     expect(out.result.trades.map((t) => [t.contract, t.side, t.exitReason, t.pnl, t.source])).toEqual([
       ["CRUDEOIL18NOV26FUT", "LONG", "eod", 0, "recorded"],
       ["CRUDEOIL18DEC26FUT", "LONG", "target", 16_000, "live_contract"],
       ["CRUDEOIL18DEC26FUT", "SHORT", "eod", 0, "live_contract"],
     ]);
+    expect(out.result.trades[2]!.exitTime).toBe(at("2026-12-02", "22:30"));
+    expect(out.result.trades.every((t) => t.fillFrom === "contract_candle")).toBe(true);
   });
 
   it("the report carries the TradingView baseline, the exact setup and every data source", () => {

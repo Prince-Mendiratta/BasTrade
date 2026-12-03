@@ -10,7 +10,9 @@ import {
   MCX_EXPIRED_HISTORY,
   MCX_MAX_ROWS_PER_REQUEST,
   fetchMcxCandles,
+  makeMcxCandleSource,
   planMcxFetches,
+  trimToSession,
   sessionRows,
   type McxSession,
 } from "../../src/backtest/mcxCandles.ts";
@@ -276,5 +278,62 @@ describe("fetchMcxCandles — chunked, paced, split per date (fake transport)", 
     const out = await fetchMcxCandles({ contract: CRUDE_JAN, dates: ["2026-12-01"], sessionOf: weekdays, asOf: "2026-12-03", fetchWindow: t.fetchWindow, delayMs: 0, sleep });
     const d = out.get("2026-12-01")!;
     expect(d.ok && d.candles[0]!.timestamp).toBe("2026-12-01T09:00:00+05:30");
+  });
+});
+
+describe("trimToSession and recorded candles (review LOW-5)", () => {
+  const D = "2026-12-01";
+  const c = (ts: string, px = 8000): Candle => ({ timestamp: ts, open: px, high: px, low: px, close: px, volume: 1 });
+
+  it("sorts, keeps only the date's bars inside its session, and drops other dates", () => {
+    const raw = [
+      c(`${D}T10:01:00+05:30`),
+      c(`${D}T08:59:00+05:30`), // before the open
+      c(`${D}T10:00:00+05:30`),
+      c("2026-12-02T10:00:00+05:30"), // another date
+      c(`${D}T23:56:00+05:30`), // after the close
+    ];
+    expect(trimToSession(raw, D, weekdays).map((x) => x.timestamp)).toEqual([`${D}T10:00:00+05:30`, `${D}T10:01:00+05:30`]);
+  });
+
+  it("a closed date keeps nothing", () => {
+    expect(trimToSession([c("2026-12-05T10:00:00+05:30")], "2026-12-05", weekdays)).toEqual([]);
+  });
+
+  it("recorded candles go through the same trim before the replay sees them", () => {
+    const src = makeMcxCandleSource({
+      live: () => ({ ok: false, error: "expired" }),
+      fetchRecorded: () => ({ ok: true, candles: [c(`${D}T10:01:00+05:30`, 2), c("2026-11-30T10:00:00+05:30"), c(`${D}T10:00:00+05:30`, 1)] }),
+      sessionOf: weekdays,
+    });
+    const f = src(CRUDE_JAN, D);
+    expect(f.ok && f.source).toBe("recorded");
+    expect(f.ok && f.candles.map((x) => x.open)).toEqual([1, 2]);
+  });
+
+  it("recorded candles with nothing inside the session are a data gap, never used", () => {
+    const src = makeMcxCandleSource({ live: () => undefined, fetchRecorded: () => ({ ok: true, candles: [c("2026-11-30T10:00:00+05:30")] }), sessionOf: weekdays });
+    expect(src(CRUDE_JAN, D)).toEqual({ ok: false, error: expect.stringContaining("recorded: 0 candles") });
+  });
+});
+
+describe("a morning-only day (1 Jan: 09:00–17:00, review MED-3)", () => {
+  const NY = "2026-01-01";
+  const morningOnly = (d: string): McxSession | null => (d === NY ? { open: "09:00", close: "17:00" } : weekdays(d));
+
+  it("plans the short session, and a response ending at 17:00 is complete (not refused as truncated)", async () => {
+    expect(planMcxFetches({ dates: [NY], sessionOf: morningOnly }).windows).toEqual([
+      { fromdate: `${NY} 09:00`, todate: `${NY} 17:00`, dates: [NY], plannedRows: 481 },
+    ]);
+    const out = await fetchMcxCandles({
+      contract: CRUDE_JAN,
+      dates: [NY],
+      sessionOf: morningOnly,
+      asOf: "2026-01-02",
+      fetchWindow: async () => sessionCandles(NY, { open: "09:00", close: "16:59" }),
+      delayMs: 0,
+      sleep: async () => {},
+    });
+    expect(out.get(NY)!.ok).toBe(true);
   });
 });
