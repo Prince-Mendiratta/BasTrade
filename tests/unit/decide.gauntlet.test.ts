@@ -171,7 +171,8 @@ describe("decide gauntlet — each SKIP reason in isolation (in §7 order)", () 
     // Batch B (v2): SELL is now a valid action (open a SHORT), so an UNKNOWN action stands in
     // for the "not a recognised entry action" case this gate covers.
     const d = decide(
-      { ...baseSignal, action: "EXIT" } as unknown as Signal,
+      // v3: EXIT is a real action now (exit_not_enabled on a v2 symbol); "CLOSE" is still unknown.
+      { ...baseSignal, action: "CLOSE" } as unknown as Signal,
       baseMarket,
       baseConfig,
       baseSettings,

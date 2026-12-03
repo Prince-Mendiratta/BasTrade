@@ -19,7 +19,7 @@ import type { Decision, OpenPosition } from "../../src/engine/types.ts";
 import { NOW, openEq, openFut, reason, runFut } from "./../helpers/futures.ts";
 
 function placed(d: Decision) {
-  if (d.type !== "PLACE") throw new Error(`expected PLACE, got SKIP ${d.reason}`);
+  if (d.type !== "PLACE") throw new Error(`expected PLACE, got ${d.type === "SKIP" ? `SKIP ${d.reason}` : d.type}`);
   return d.order;
 }
 

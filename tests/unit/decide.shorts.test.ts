@@ -142,7 +142,8 @@ describe("decide — SELL opens a SHORT", () => {
   });
 
   it("an unknown action is still bad_action", () => {
-    const d = run({ signal: { action: "EXIT" as unknown as "SELL" } });
+    // v3: EXIT is a real action now (exit_not_enabled on a v2 symbol); "CLOSE" is still unknown.
+    const d = run({ signal: { action: "CLOSE" as unknown as "SELL" } });
     expect(d).toEqual({ type: "SKIP", reason: "bad_action" });
   });
 
