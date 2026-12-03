@@ -607,6 +607,11 @@ House rules apply: TDD, separate test and fix commits, hermetic tests, one imple
 
 ### M7 — Live wiring across the evening, sim golden days (after M2, M6; with R4/R5)
 
+**Carried from the M7a review and order types (2026-12-03):**
+- `squareOff.ts` `windowOf()` throws on a null MCX window (e.g. an MCX holiday) before the `tradingDay &&` check. Once MCX_FUT is swept, treat null as "no window today" and page once per row per day.
+- The supervisor's `afterClose` uses the default MCX offsets, not the trader's.
+- The order-types fast stop pass (`ExitWatchdog`, 2 s) runs only in the NSE market window (09:00–15:35) and every 5 min otherwise. It must cover the MCX session (to 23:55) once MCX is live.
+
 **Carried from the M4 review (2026-12-03):**
 - `repositories.ts` `toOpenPosition` never maps `inst_exchange` → `OpenPosition.exchange`. Every live futures row counts against BOTH margin budgets (the safe side, but the per-segment budget is inert until mapped). Do it in M6/M7.
 - `orderManager.ts:2889` writes the lockout key `FUT:<u>` for an MCX stop; pass `inst.exchange` when MCX goes live (the engine's legacy `FUT:<u>` match must stay until then).
