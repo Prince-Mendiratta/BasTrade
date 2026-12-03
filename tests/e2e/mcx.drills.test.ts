@@ -189,6 +189,8 @@ describe("K-MCX2 — an MCX order rejected for QUANTITY", () => {
 describe("K-MCX3 — the held MCX contract is MISSING from a refreshed master", () => {
   it("the square-off at 23:00 still exits it by its stored snapshot (MCX 576264, 100 units, ₹1 tick), booked 'eod'", async () => {
     const id = await openCrude();
+    // The sim invariants hold an MCX position by its contract (exchange + token), as NFO's.
+    expect(checkInvariants(core.db, api, DATE)).toEqual([]);
     // The refresh drops CRUDEOIL18DEC26FUT (token 576264); the resolver in use is swapped.
     core.resolver.set(buildResolver(ROWS.filter((r) => r.token !== "576264"), ["NSE", "NFO", "MCX"]));
     expect(() => core.resolver.byKey({ exchange: "MCX", token: "576264" })).toThrow();
