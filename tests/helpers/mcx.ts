@@ -17,6 +17,11 @@ export const GOLDM_JAN: ContractSnapshot = {
   kind: "FUT", underlying: "GOLDM", exchange: "MCX", token: "578779", tradingsymbol: "GOLDM05JAN27FUT", expiry: "2027-01-05",
   lotSize: 100, tickSize: 1, qtyUnit: "units", pointValue: 0.1,
 };
+/** GOLD: 1 lot = 1 kg (Angel lotsize 1), quoted per 10 g → ₹100 per ₹1 move per lot = pointValue 100 per unit. */
+export const GOLD_FEB: ContractSnapshot = {
+  kind: "FUT", underlying: "GOLD", exchange: "MCX", token: "573100", tradingsymbol: "GOLD05FEB27FUT", expiry: "2027-02-05",
+  lotSize: 1, tickSize: 1, qtyUnit: "units", pointValue: 100,
+};
 export const ZINC_DEC: ContractSnapshot = {
   kind: "FUT", underlying: "ZINC", exchange: "MCX", token: "581719", tradingsymbol: "ZINC31DEC26FUT", expiry: "2026-12-31",
   lotSize: 5, tickSize: 0.05, qtyUnit: "units", pointValue: 1000,

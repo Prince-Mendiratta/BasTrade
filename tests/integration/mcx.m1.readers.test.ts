@@ -33,7 +33,7 @@ import { TradingCalendar } from "../../src/util/calendar.ts";
 import { auditRepo, dayStateRepo, eodRunRepo, paperOrdersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { NFO_ROWS } from "../helpers/nfo.ts";
-import { GOLDM_JAN, MCX_ROWS, ZINC_DEC, insertMcxRow } from "../helpers/mcx.ts";
+import { GOLD_FEB, GOLDM_JAN, MCX_ROWS, ZINC_DEC, insertMcxRow } from "../helpers/mcx.ts";
 
 const TODAY = "2026-12-04"; // a Friday, an NSE trading day
 const at = (hhmm: string, plusS = 0) => new Date(Date.parse(`${TODAY}T${hhmm}:00.000+05:30`) + plusS * 1000);
@@ -198,12 +198,15 @@ describe("the square-off and the exit watchdog over an MCX row", () => {
 });
 
 describe("P&L of an MCX position is booked × pointValue", () => {
-  it("exitPnl: GOLDM 1 lot +₹100 = ₹1,000; ZINC 1 lot +₹1 = ₹5,000", () => {
+  it("exitPnl: GOLDM 1 lot (qty 100) +₹100 = ₹1,000; ZINC 1 lot (qty 5) +₹1 = ₹5,000; GOLD 1 lot (qty 1) +₹100 = ₹10,000", () => {
     const mgr = new OrderManager(new MockBroker(), db, () => at("11:00"));
     const g = insertMcxRow(db);
     const z = insertMcxRow(db, { snapshot: ZINC_DEC, qty: 5, entryPrice: 280, slPrice: 277.2, targetPrice: 285.6, entryOrderId: "Z-E", slOrderId: "Z-S", targetOrderId: "Z-T" });
+    const gold = insertMcxRow(db, { snapshot: GOLD_FEB, qty: 1, entryPrice: 1_300_000, slPrice: 1_287_000, targetPrice: 1_326_000, entryOrderId: "G-E", slOrderId: "G-S", targetOrderId: "G-T" });
+    expect(positionsRepo.getById(db, g)!.instrument!.pointValue).toBe(0.1); // per unit of order quantity
     expect(mgr.exitPnl(positionsRepo.getById(db, g)!, 130_100)).toBe(1_000);
     expect(mgr.exitPnl(positionsRepo.getById(db, z)!, 281)).toBe(5_000);
+    expect(mgr.exitPnl(positionsRepo.getById(db, gold)!, 1_300_100)).toBe(10_000);
   });
 
   it("a target fill books (target − entry) × qty × pointValue to the row AND the day (GOLDM: 2,600 × 100 × 0.1 = ₹26,000)", async () => {

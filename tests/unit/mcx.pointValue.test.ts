@@ -5,14 +5,16 @@
 // ₹10 per ₹1 move per lot; ZINC lotsize 5 (tonnes) at ₹5,000 per ₹1 move per lot. A snapshot
 // therefore carries:
 //   • qtyUnit   — what the broker quantity counts ("units" = lots × lotSize, as on NFO; or "lots");
-//   • pointValue — ₹ of P&L per 1.0 price move per ONE unit of that quantity:
-//                  GOLDM (units) 10 / 100 = 0.1;  ZINC (units) 5000 / 5 = 1000.
+//   • pointValue — ₹ of P&L per 1.0 price move per ONE UNIT OF ORDER QUANTITY — NOT per lot (that is
+//                  M3a's `pointValuePerLot`): GOLDM 10 / 100 = 0.1; GOLD 100 / 1 = 100; ZINC 5000 / 5 = 1000;
+//                  CRUDEOIL 100 / 100 = 1. Using the per-lot value would be a 100× error on GOLDM.
 // P&L = Δprice × qty × pointValue; notional = price × qty × pointValue; risk = stop × qty × pointValue.
 // An absent pointValue / qtyUnit is 1 / units, and pointValue = 1 must change NOTHING.
 
 import { describe, it, expect } from "bun:test";
 import { realizedPnl } from "../../src/engine/side.ts";
 import { openRiskOf, sizeFutures, snapshotOf } from "../../src/engine/futures.ts";
+import { snapshotOf as contractSnapshotOf, type Contract } from "../../src/broker/instruments.ts";
 import type { InstrumentContext, OpenPosition, PositionSide } from "../../src/engine/types.ts";
 import { NIFTY_DEC, NOW, futConfig, futSettings, openFut, reason, runFut } from "../helpers/futures.ts";
 
@@ -55,6 +57,16 @@ describe("MCX M1 — realizedPnl × pointValue", () => {
     expect(realizedPnl("SHORT", 130_000, 130_100, 100, 0.1)).toBe(-1_000);
     expect(realizedPnl("LONG", 130_000, 129_950, 200, 0.1)).toBe(-1_000); // 2 lots, −₹50
     expect(realizedPnl("SHORT", 130_000, 129_950, 200, 0.1)).toBe(1_000);
+  });
+
+  it("GOLD: 1 lot (qty 1, lotsize 1 kg quoted per 10 g) moving ₹100 is ₹10,000 (pointValue 100 per unit), not ₹100", () => {
+    expect(realizedPnl("LONG", 1_300_000, 1_300_100, 1, 100)).toBe(10_000);
+    expect(realizedPnl("SHORT", 1_300_000, 1_300_100, 1, 100)).toBe(-10_000);
+  });
+
+  it("the per-LOT value would be wrong: GOLDM with 10 (per lot) books ₹1,00,000 for +₹100 — 100× the truth", () => {
+    expect(realizedPnl("LONG", 130_000, 130_100, 100, 10)).toBe(100_000);
+    expect(realizedPnl("LONG", 130_000, 130_100, 100, 0.1)).toBe(1_000); // per unit of order quantity: right
   });
 
   it("ZINC: 1 lot (qty 5) moving ₹1 is ₹5,000 (5,000 per point per lot), not ₹5", () => {
@@ -184,6 +196,20 @@ describe("MCX M1 — open-position risk and the notional cap take the multiplier
 });
 
 describe("MCX M1 — the snapshot carries qtyUnit / pointValue end to end", () => {
+  it("a resolved Contract → its snapshot passes pointValue PER QTY UNIT through unchanged (GOLDM 0.1, GOLD 100, ZINC 1000, CRUDEOIL 1)", () => {
+    const c = (underlying: string, lotSize: number, pointValue: number): Contract => ({
+      tradingsymbol: `${underlying}05JAN27FUT`, symboltoken: "1", tickSize: 1, exchange: "MCX", kind: "FUT", underlying, expiry: "2027-01-05", lotSize, qtyUnit: "units", pointValue,
+    });
+    expect(contractSnapshotOf(c("GOLDM", 100, 0.1)).pointValue).toBe(0.1);
+    expect(contractSnapshotOf(c("GOLD", 1, 100)).pointValue).toBe(100);
+    expect(contractSnapshotOf(c("ZINC", 5, 1000)).pointValue).toBe(1000);
+    expect(contractSnapshotOf(c("CRUDEOIL", 100, 1)).pointValue).toBe(1);
+    expect(contractSnapshotOf(c("GOLDM", 100, 0.1)).qtyUnit).toBe("units");
+    // An NFO contract has neither: its snapshot is unchanged.
+    const nfo = contractSnapshotOf({ tradingsymbol: "NIFTY29DEC26FUT", symboltoken: "58875", tickSize: 0.1, exchange: "NFO", kind: "FUT", underlying: "NIFTY", expiry: "2026-12-29", lotSize: 65 });
+    expect("pointValue" in nfo || "qtyUnit" in nfo).toBe(false);
+  });
+
   it("snapshotOf copies them when present and adds nothing when absent (NFO snapshots unchanged)", () => {
     const s = snapshotOf(GOLDM);
     expect(s).toEqual({

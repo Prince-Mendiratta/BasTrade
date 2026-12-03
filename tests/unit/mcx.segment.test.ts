@@ -30,7 +30,13 @@ import {
 } from "../../src/market/segment.ts";
 import { DAY_ORDER_SEGMENTS, SQUARE_OFF_SEGMENTS, profileOf, segmentProfile } from "../../src/market/segmentProfile.ts";
 import { MARKET_CLOSE } from "../../src/util/calendar.ts";
-import { SEGMENTS as SEGMENTS_M2, dayOrderLapse as segDayOrderLapse, inOrderBlock as segInOrderBlock, squareOffWindowFor } from "../../src/util/segmentTimes.ts";
+import {
+  DEFAULT_MCX_EOD_OFFSETS,
+  SEGMENTS as SEGMENTS_M2,
+  dayOrderLapse as segDayOrderLapse,
+  inOrderBlock as segInOrderBlock,
+  squareOffWindowFor,
+} from "../../src/util/segmentTimes.ts";
 import { inSmartApiEntryBlock, nfoCloseTime, squareOffWindow } from "../../src/execution/eodTimes.ts";
 import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../../src/broker/orderSpec.ts";
 import { EXCHANGE_TYPE } from "../../src/broker/feedPlan.ts";
@@ -164,13 +170,15 @@ describe("MCX M1 — NSE profiles reproduce today's constants byte for byte", ()
     for (const s of shapes) {
       for (const d of DATES) {
         for (const expiry of [false, true]) {
-          expect(segmentProfile("NSE_EQ").squareOffWindow(s, d, expiry)).toEqual(squareOffWindow("EQ", s));
-          expect(segmentProfile("NSE_FUT").squareOffWindow(s, d, expiry)).toEqual(squareOffWindow("FUT", s, expiry));
+          expect(segmentProfile("NSE_EQ").squareOffWindow(d, { settings: s, expiryToday: expiry })).toEqual(squareOffWindow("EQ", s));
+          expect(segmentProfile("NSE_FUT").squareOffWindow(d, { settings: s, expiryToday: expiry })).toEqual(squareOffWindow("FUT", s, expiry));
         }
       }
     }
-    expect(segmentProfile("NSE_EQ").squareOffWindow({}, "2026-12-04")).toEqual({ at: "15:00", deadline: "15:10" });
-    expect(segmentProfile("NSE_FUT").squareOffWindow({}, "2026-12-04")).toEqual({ at: "15:10", deadline: "15:15" });
+    expect(segmentProfile("NSE_EQ").squareOffWindow("2026-12-04", {})).toEqual({ at: "15:00", deadline: "15:10" });
+    expect(segmentProfile("NSE_FUT").squareOffWindow("2026-12-04", {})).toEqual({ at: "15:10", deadline: "15:15" });
+    // MCX offsets in the input are M7's (the MCX profile); they never move an NSE window.
+    expect(segmentProfile("NSE_FUT").squareOffWindow("2026-12-04", { mcx: { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: 90 } })).toEqual({ at: "15:10", deadline: "15:15" });
   });
 
   it("DAY orders lapse at the close: F&O at nfoCloseTime (15:30, 15:45 from 7 Dec 2026), cash at 15:30; equity PAPER orders carry no DAY validity", () => {
@@ -191,7 +199,7 @@ describe("MCX M1 — NSE profiles reproduce today's constants byte for byte", ()
         expect(segmentProfile(seg).dayOrderLapse(d)).toBe(segDayOrderLapse(seg, d));
         for (const settings of shapes) {
           for (const expiryToday of [false, true]) {
-            expect(segmentProfile(seg).squareOffWindow(settings, d, expiryToday)).toEqual(squareOffWindowFor(seg, d, { settings, expiryToday }));
+            expect(segmentProfile(seg).squareOffWindow(d, { settings, expiryToday })).toEqual(squareOffWindowFor(seg, d, { settings, expiryToday }));
           }
         }
       }
@@ -229,9 +237,10 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     expect(mcx).toMatchObject({ segment: "MCX_FUT", exchanges: ["MCX"], futures: true, eodLabel: "MCX", calendar: "MCX" });
   });
 
-  it("per-date times are not known here (null: M2 owns the MCX calendar, cut-offs and DAY lapse)", () => {
+  it("per-date times are not wired in M1 (null): M2 is the time source, M7 wires it — even when the caller passes MCX offsets", () => {
     for (const d of DATES) {
-      expect(mcx.squareOffWindow({}, d, false)).toBeNull();
+      expect(mcx.squareOffWindow(d, {})).toBeNull();
+      expect(mcx.squareOffWindow(d, { mcx: DEFAULT_MCX_EOD_OFFSETS })).toBeNull();
       expect(mcx.dayOrderLapse(d)).toBeNull();
     }
   });
