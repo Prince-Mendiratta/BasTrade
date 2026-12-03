@@ -13,10 +13,10 @@ import {
   resolveMcxTvTicker,
   tvContractTicker,
 } from "../../src/market/mcx/index.ts";
-import { loadMcxExcerpt, mcxTestTradingDay } from "../helpers/mcx.ts";
+import { loadMcxExcerpt, mcxTestCalendar } from "../helpers/mcx.ts";
 
 const master = parseMcxMaster(loadMcxExcerpt());
-const opts = { master, isTradingDay: mcxTestTradingDay };
+const opts = { master, calendar: mcxTestCalendar };
 
 function codeOf(fn: () => unknown): string | undefined {
   try {

@@ -10,15 +10,21 @@
 // THE INTERFACE (stable; other MCX batches import it):
 //   • `mcxSpec(underlying)` → the McxSpec, or THROWS McxError("unknown_commodity"). Fail closed: a
 //     commodity not in this table is never traded, even if Angel lists it (agri, GOLDTEN, MCXBULLDEX).
-//   • `pointValue` is ₹ per 1.0 price move per LOT. `pointValuePerQtyUnit` is ₹ per 1.0 move per unit
-//     of Angel's order quantity (= pointValue ÷ lotsize): that is the multiplier for a snapshot whose
-//     P&L is `Δprice × qty × multiplier` (research 03 §3.2/§3.9 defines the snapshot `pointValue` that
-//     way — use `pointValuePerQtyUnit` there, NOT `pointValue`).
+//   • TWO point values, never a bare `pointValue` (M1's `ContractSnapshot.pointValue` means per qty
+//     unit; a per-lot number under that name would compile and be wrong ×100 on crude):
+//       `pointValuePerLot`     ₹ per 1.0 price move per LOT (TradingView's `pointvalue`): GOLDM 10.
+//       `pointValuePerQtyUnit` ₹ per 1.0 move per unit of Angel's order quantity (÷ lotsize): GOLDM 0.1.
+//     P&L = Δprice × qty × pointValuePerQtyUnit = Δprice × lots × pointValuePerLot. A parsed contract
+//     (master.ts) carries `pointValue` = pointValuePerQtyUnit, matching M1, plus `pointValuePerLot`.
 //   • `qtyUnit: "units"`: Angel's order `quantity` = lots × lotsize (UNVERIFIED; see MCX_SPEC_UNVERIFIED).
+//   • `reviewedThroughExpiry`: the table vouches only for contracts expiring on or before it (the last
+//     listed expiry on 3 Dec 2026, every governing spec PDF read). Later contracts fail closed in the
+//     resolver until the table is re-reviewed (tender periods do change: SILVERM went 5 → 3 days).
 //
 // SOURCES. MCX contract-specification PDFs (mcxindia.com, read 3 Dec 2026 from local copies fetched by
 // the research run), Angel's scrip master (data/scripmaster.json written 3 Dec 2026), and TradingView's
-// published `pointvalue` (docs/research/2026-12-03-mcx/02 §1.4). Every entry is checked at load time:
+// published `pointvalue` (docs/research/2026-12-03-mcx/02 §1.4). Every MCX value was read from the PDF
+// that governs each listed contract (later "onwards" PDFs included). Every entry is checked at load time:
 // lotsize × unit = MCX trading unit; point value = trading unit ÷ quotation = TradingView pointvalue;
 // freeze_qty × unit = MCX maximum order size. A typo throws on import, so nothing can trade on it.
 //
@@ -28,11 +34,11 @@
 import { McxError } from "./errors.ts";
 
 /** The in-scope MCX commodities (energy, bullion, base metals; agri out). */
-export const MCX_UNDERLYINGS = [
+export const MCX_UNDERLYINGS = Object.freeze([
   "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
   "GOLD", "GOLDM", "GOLDPETAL", "SILVER", "SILVERM", "SILVERMIC",
   "COPPER", "ZINC", "ZINCMINI", "ALUMINIUM", "ALUMINI", "LEAD", "LEADMINI", "NICKEL",
-] as const;
+] as const);
 
 export type McxUnderlying = (typeof MCX_UNDERLYINGS)[number];
 
@@ -77,7 +83,7 @@ export interface McxSpec {
   readonly tickPaise: number;
   /** Tick in rupees. */
   readonly tick: number;
-  /** The master's `freeze_qty` (lotsize units) = MCX's maximum order size exactly (no +1; UNVERIFIED). */
+  /** The master's expected `freeze_qty` (lotsize units) = MCX's maximum order size (no +1; UNVERIFIED). */
   readonly freezeQtyExpected: number;
   /** MCX's maximum order size in lots (freezeQtyExpected ÷ lotsizeExpected). */
   readonly maxLotsPerOrder: number;
@@ -89,12 +95,15 @@ export interface McxSpec {
   readonly quotation: McxMeasure;
   /** MCX's maximum order size. */
   readonly maxOrder: McxMeasure;
-  /** ₹ per 1.0 price move per LOT (= tradingUnit ÷ quotation). */
-  readonly pointValue: number;
-  /** ₹ per 1.0 price move per unit of Angel's order quantity (= pointValue ÷ lotsizeExpected). */
+  /** ₹ per 1.0 price move per LOT (= tradingUnit ÷ quotation). Display, sizing by lots. */
+  readonly pointValuePerLot: number;
+  /**
+   * ₹ per 1.0 price move per unit of Angel's order quantity (= pointValuePerLot ÷ lotsizeExpected).
+   * THIS is what M1's `ContractSnapshot.pointValue` holds.
+   */
   readonly pointValuePerQtyUnit: number;
-  /** TradingView's `pointvalue` for MCX:<ROOT>1! (cross-check; must equal pointValue). */
-  readonly tvPointValue: number;
+  /** TradingView's `pointvalue` (per lot) for MCX:<ROOT>1! (cross-check; must equal pointValuePerLot). */
+  readonly tvPointValuePerLot: number;
   /**
    * Staggered delivery tender period in trading days, expiry day included (0 for cash-settled).
    * Angel's pre-tender block is added on top by the resolver (resolve.ts).
@@ -104,6 +113,11 @@ export interface McxSpec {
   readonly cycle: string;
   /** Documentation only; the expiry is always read from the master. */
   readonly expiryRule: string;
+  /**
+   * ISO date: the table was checked against every MCX spec governing contracts that expire on or before
+   * this day (the last expiry Angel listed on 3 Dec 2026). A later contract is "unreviewed": never traded.
+   */
+  readonly reviewedThroughExpiry: string;
 
   readonly sources: readonly McxSource[];
   /** Entry-specific caveats. */
@@ -125,7 +139,8 @@ export const MCX_SPEC_UNVERIFIED: readonly { readonly item: string; readonly why
       item: "freezeQtyExpected",
       why:
         "Angel's MCX freeze_qty equals MCX's maximum order size exactly in every row checked (no +1 as on NFO), " +
-        "but Angel has not confirmed the semantics (research 02 §1.6). The parser requires the exact value.",
+        "but Angel has not confirmed the semantics (research 02 §1.6). A differing value is a parser warning and " +
+        "the contract carries min(master, spec).",
       settle: "Angel question 10; size orders well below it meanwhile",
     },
     {
@@ -177,8 +192,13 @@ function define(s: SpecInput): McxSpec {
   if (!Number.isInteger(s.lotsizeExpected) || s.lotsizeExpected <= 0) bad("lotsize must be a positive integer");
   if (lDim !== tuDim || lQty !== tuQty) bad("lotsize × lotsizeUnit is not one MCX trading unit");
   if (qDim !== tuDim || !(qQty > 0)) bad("quotation is not in the trading unit's dimension");
-  if (tuQty / qQty !== s.pointValue) bad(`pointValue ${s.pointValue} ≠ trading unit ÷ quotation (${tuQty / qQty})`);
-  if (s.tvPointValue !== s.pointValue) bad(`TradingView pointvalue ${s.tvPointValue} ≠ pointValue ${s.pointValue}`);
+  if (tuQty / qQty !== s.pointValuePerLot) {
+    bad(`pointValuePerLot ${s.pointValuePerLot} ≠ trading unit ÷ quotation (${tuQty / qQty})`);
+  }
+  if (s.tvPointValuePerLot !== s.pointValuePerLot) {
+    bad(`TradingView pointvalue ${s.tvPointValuePerLot} ≠ pointValuePerLot ${s.pointValuePerLot}`);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.reviewedThroughExpiry)) bad("reviewedThroughExpiry must be YYYY-MM-DD");
   if (fDim !== mDim || fQty !== mQty) bad("freezeQtyExpected × lotsizeUnit is not MCX's maximum order size");
   if (!Number.isInteger(s.freezeQtyExpected) || s.freezeQtyExpected % s.lotsizeExpected !== 0) {
     bad("freezeQtyExpected is not a whole number of lots");
@@ -190,12 +210,14 @@ function define(s: SpecInput): McxSpec {
   }
   const kinds = new Set(s.sources.map((x) => x.kind));
   for (const k of ["mcx_spec", "angel_master", "tradingview"] as const) if (!kinds.has(k)) bad(`no ${k} source`);
+  const perQty = s.pointValuePerLot / s.lotsizeExpected;
+  if (perQty * s.lotsizeExpected !== s.pointValuePerLot) bad("pointValuePerQtyUnit × lotsize does not round-trip exactly");
   return Object.freeze({
     ...s,
     qtyUnit: "units",
     tick: s.tickPaise / 100,
     maxLotsPerOrder: s.freezeQtyExpected / s.lotsizeExpected,
-    pointValuePerQtyUnit: s.pointValue / s.lotsizeExpected,
+    pointValuePerQtyUnit: s.pointValuePerLot / s.lotsizeExpected,
     tradingUnit: Object.freeze({ ...s.tradingUnit }),
     quotation: Object.freeze({ ...s.quotation }),
     maxOrder: Object.freeze({ ...s.maxOrder }),
@@ -231,11 +253,13 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "CRUDEOIL", group: "energy", settlement: "cash",
     lotsizeExpected: 100, lotsizeUnit: "bbl", tickPaise: 100, freezeQtyExpected: 10_000,
     tradingUnit: { qty: 100, unit: "bbl" }, quotation: { qty: 1, unit: "bbl" }, maxOrder: { qty: 10_000, unit: "bbl" },
-    pointValue: 100, tvPointValue: 100, tenderTradingDays: 0,
+    pointValuePerLot: 100, tvPointValuePerLot: 100, tenderTradingDays: 0,
+    reviewedThroughExpiry: "2028-03-20", // last expiry Angel listed on 3 Dec 2026
     cycle: CASH_MONTHLY,
     expiryRule: "Per MCX's contract launch calendar, near NYMEX CL expiry (~19th); DDR = NYMEX CL settlement × RBI USDINR.",
     sources: [
-      spec("about-us/crude-oil-january-2027-contract-onwards.pdf"),
+      spec("about-us/crude-oil-january-2027-contract-onwards.pdf", "Jan–Feb 2027 contracts"),
+      spec("about-us/crude-oil-march-2027-contract-onwards.pdf", "Mar 2027 onwards; same values"),
       spec("products/contract-specification/crude-oil/crude-oil-january-2026-contract-onwards267be8c1-650a-4baa-aabd-ffcc9364c100.pdf", "covers the Dec 2026 contract; same values"),
       MASTER, TV,
     ],
@@ -245,11 +269,13 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "CRUDEOILM", group: "energy", settlement: "cash",
     lotsizeExpected: 10, lotsizeUnit: "bbl", tickPaise: 100, freezeQtyExpected: 10_000,
     tradingUnit: { qty: 10, unit: "bbl" }, quotation: { qty: 1, unit: "bbl" }, maxOrder: { qty: 10_000, unit: "bbl" },
-    pointValue: 10, tvPointValue: 10, tenderTradingDays: 0,
+    pointValuePerLot: 10, tvPointValuePerLot: 10, tenderTradingDays: 0,
+    reviewedThroughExpiry: "2028-03-20", // last expiry Angel listed on 3 Dec 2026
     cycle: CASH_MONTHLY,
     expiryRule: "Same expiry dates as CRUDEOIL (launch calendar).",
     sources: [
-      spec("about-us/crude-oil-mini-january-2027-contract-onwards.pdf"),
+      spec("about-us/crude-oil-mini-january-2027-contract-onwards.pdf", "Jan–Feb 2027 contracts"),
+      spec("about-us/crude-oil-mini-march-2027-contract-onwards.pdf", "Mar 2027 onwards; same values"),
       spec("products/contract-specification/crude-oil-mini/crude-oil-mini-january-2026-contract-onwardsdbdf4c09-a735-4396-a2f5-091dad12f14f.pdf", "covers the Dec 2026 contract; same values"),
       MASTER, TV,
     ],
@@ -259,7 +285,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "NATURALGAS", group: "energy", settlement: "cash",
     lotsizeExpected: 1250, lotsizeUnit: "mmBtu", tickPaise: 10, freezeQtyExpected: 60_000,
     tradingUnit: { qty: 1250, unit: "mmBtu" }, quotation: { qty: 1, unit: "mmBtu" }, maxOrder: { qty: 60_000, unit: "mmBtu" },
-    pointValue: 1250, tvPointValue: 1250, tenderTradingDays: 0,
+    pointValuePerLot: 1250, tvPointValuePerLot: 1250, tenderTradingDays: 0,
+    reviewedThroughExpiry: "2027-05-25", // last expiry Angel listed on 3 Dec 2026
     cycle: CASH_MONTHLY,
     expiryRule: "Per MCX's contract launch calendar (late month); DDR = NYMEX NG settlement × RBI USDINR.",
     sources: [
@@ -273,7 +300,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "NATGASMINI", group: "energy", settlement: "cash",
     lotsizeExpected: 250, lotsizeUnit: "mmBtu", tickPaise: 10, freezeQtyExpected: 60_000,
     tradingUnit: { qty: 250, unit: "mmBtu" }, quotation: { qty: 1, unit: "mmBtu" }, maxOrder: { qty: 60_000, unit: "mmBtu" },
-    pointValue: 250, tvPointValue: 250, tenderTradingDays: 0,
+    pointValuePerLot: 250, tvPointValuePerLot: 250, tenderTradingDays: 0,
+    reviewedThroughExpiry: "2027-05-25", // last expiry Angel listed on 3 Dec 2026
     cycle: CASH_MONTHLY,
     expiryRule: "Same expiry dates as NATURALGAS (launch calendar).",
     sources: [
@@ -287,7 +315,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "GOLD", group: "bullion", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "kg", tickPaise: 100, freezeQtyExpected: 10,
     tradingUnit: { qty: 1, unit: "kg" }, quotation: { qty: 10, unit: "g" }, maxOrder: { qty: 10, unit: "kg" },
-    pointValue: 100, tvPointValue: 100, tenderTradingDays: 3,
+    pointValuePerLot: 100, tvPointValuePerLot: 100, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-10-05", // last expiry Angel listed on 3 Dec 2026
     cycle: "Bi-monthly: Feb, Apr, Jun, Aug, Oct, Dec.",
     expiryRule: `5th of the expiry month; if a holiday, the preceding working day. ${THREE_DAY_TENDER}`,
     sources: [
@@ -301,42 +330,36 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "GOLDM", group: "bullion", settlement: "delivery",
     lotsizeExpected: 100, lotsizeUnit: "g", tickPaise: 100, freezeQtyExpected: 10_000,
     tradingUnit: { qty: 100, unit: "g" }, quotation: { qty: 10, unit: "g" }, maxOrder: { qty: 10, unit: "kg" },
-    pointValue: 10, tvPointValue: 10, tenderTradingDays: 3,
+    pointValuePerLot: 10, tvPointValuePerLot: 10, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-05-05", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `5th of the expiry month; if a holiday, the preceding working day. ${THREE_DAY_TENDER}`,
     sources: [
-      spec("about-us/gold-mini-august-2026-contract-onwards8a79913a-e8de-4136-9f0b-25d31dc163c4.pdf", "max order 10 kg, tick ₹1 per 10 g, 3-day tender"),
-      spec("about-us/gold-mini-may-2026-contract-onwards.pdf", "trading unit 100 g, quotation 10 g"),
+      spec("about-us/gold-mini-august-2026-contract-onwards8a79913a-e8de-4136-9f0b-25d31dc163c4.pdf", "governs every listed contract (Dec 2026 – May 2027)"),
       MASTER, TV,
     ],
-    notes: [
-      "The Aug 2026 spec PDF's text layer omits the trading-unit and quotation cells; they are taken from the " +
-        "May 2026 spec, and agree with Angel's lotsize 100 and TradingView's pointvalue 10.",
-      "Angel's lotsize 100 is grams: lotsize overstates P&L 10× (₹10 per ₹1 move per lot, not ₹100).",
-    ],
+    notes: ["Angel's lotsize 100 is grams: lotsize overstates P&L 10× (₹10 per ₹1 move per lot, not ₹100)."],
   }),
   GOLDPETAL: define({
     underlying: "GOLDPETAL", group: "bullion", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "g", tickPaise: 100, freezeQtyExpected: 10_000,
     tradingUnit: { qty: 1, unit: "g" }, quotation: { qty: 1, unit: "g" }, maxOrder: { qty: 10, unit: "kg" },
-    pointValue: 1, tvPointValue: 1, tenderTradingDays: 3,
+    pointValuePerLot: 1, tvPointValuePerLot: 1, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-05-31", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
-      spec("about-us/gold-petal-july-2026-contract-onwards.pdf", "max order 10 kg, tick ₹1 per 1 g, 3-day tender"),
-      spec("products/contract-specification/gold-petal/gold-petal-december-2025-contracts-onwards7a08564857fb64e3bdfdff00007acb35.pdf", "trading unit 1 g, quotation 1 g"),
+      spec("about-us/gold-petal-july-2026-contract-onwards.pdf", "governs every listed contract (Dec 2026 – May 2027)"),
       MASTER, TV,
     ],
-    notes: [
-      "The Jul 2026 spec PDF's text layer omits the trading-unit and quotation cells; they are taken from the " +
-        "Dec 2025 spec, and agree with Angel's lotsize 1 and TradingView's pointvalue 1.",
-    ],
+    notes: [],
   }),
   SILVER: define({
     underlying: "SILVER", group: "bullion", settlement: "delivery",
     lotsizeExpected: 30, lotsizeUnit: "kg", tickPaise: 100, freezeQtyExpected: 600,
     tradingUnit: { qty: 30, unit: "kg" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 600, unit: "kg" },
-    pointValue: 30, tvPointValue: 30, tenderTradingDays: 3,
+    pointValuePerLot: 30, tvPointValuePerLot: 30, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-03", // last expiry Angel listed on 3 Dec 2026
     cycle: "Mar, May, Jul, Sep, Dec.",
     expiryRule: `5th of the expiry month; if a holiday, the preceding working day. ${THREE_DAY_TENDER}`,
     sources: [
@@ -350,7 +373,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "SILVERM", group: "bullion", settlement: "delivery",
     lotsizeExpected: 5, lotsizeUnit: "kg", tickPaise: 100, freezeQtyExpected: 600,
     tradingUnit: { qty: 5, unit: "kg" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 600, unit: "kg" },
-    pointValue: 5, tvPointValue: 5, tenderTradingDays: 3,
+    pointValuePerLot: 5, tvPointValuePerLot: 5, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-11-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Feb, Apr, Jun, Aug, Nov.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
@@ -363,7 +387,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "SILVERMIC", group: "bullion", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "kg", tickPaise: 100, freezeQtyExpected: 600,
     tradingUnit: { qty: 1, unit: "kg" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 600, unit: "kg" },
-    pointValue: 1, tvPointValue: 1, tenderTradingDays: 3,
+    pointValuePerLot: 1, tvPointValuePerLot: 1, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-08-31", // last expiry Angel listed on 3 Dec 2026
     cycle: "Feb, Apr, Jun, Aug.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
@@ -376,12 +401,14 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "COPPER", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 2500, lotsizeUnit: "kg", tickPaise: 5, freezeQtyExpected: 70_000,
     tradingUnit: { qty: 2500, unit: "kg" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 70, unit: "t" },
-    pointValue: 2500, tvPointValue: 2500, tenderTradingDays: 3,
+    pointValuePerLot: 2500, tvPointValuePerLot: 2500, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
       spec("products/contract-specification/copper/copper-may-2026-contracts-onwards.pdf", "covers the Dec 2026 contract"),
-      spec("about-us/copper-january-2027-contracts-onwardsdb1e51e8-1a16-490b-83b2-def10b9ee0e8.pdf"),
+      spec("about-us/copper-january-2027-contracts-onwardsdb1e51e8-1a16-490b-83b2-def10b9ee0e8.pdf", "Jan–Jun 2027 contracts"),
+      spec("about-us/copper-july-2027-contracts-onwards.pdf", "Jul 2027 onwards; same values"),
       MASTER, TV,
     ],
     notes: [],
@@ -390,7 +417,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "ZINC", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 5, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 100,
     tradingUnit: { qty: 5, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 100, unit: "t" },
-    pointValue: 5000, tvPointValue: 5000, tenderTradingDays: 3,
+    pointValuePerLot: 5000, tvPointValuePerLot: 5000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [spec("about-us/zinc-november-2026-contracts-onwards9852a09b-dd77-4018-8299-ef0ad31cfe51.pdf"), MASTER, TV],
@@ -400,7 +428,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "ZINCMINI", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 100,
     tradingUnit: { qty: 1, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 100, unit: "t" },
-    pointValue: 1000, tvPointValue: 1000, tenderTradingDays: 3,
+    pointValuePerLot: 1000, tvPointValuePerLot: 1000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [spec("about-us/zinc-mini-november-2026-contracts-onwards7368c6ee-6394-44f2-a495-e128b7de82c1.pdf"), MASTER, TV],
@@ -410,32 +439,42 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "ALUMINIUM", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 5, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 150,
     tradingUnit: { qty: 5, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 150, unit: "t" },
-    pointValue: 5000, tvPointValue: 5000, tenderTradingDays: 3,
+    pointValuePerLot: 5000, tvPointValuePerLot: 5000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
-    sources: [spec("about-us/aluminium-august-2026-contracts-onwards.pdf"), MASTER, TV],
+    sources: [
+      spec("about-us/aluminium-august-2026-contracts-onwards.pdf", "covers the Dec 2026 contract"),
+      spec("products/contract-specification/aluminium/aluminium-january-2027-contracts-onwards.pdf", "Jan 2027 onwards; same values"),
+      MASTER, TV,
+    ],
     notes: [],
   }),
   ALUMINI: define({
     underlying: "ALUMINI", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 150,
     tradingUnit: { qty: 1, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 150, unit: "t" },
-    pointValue: 1000, tvPointValue: 1000, tenderTradingDays: 3,
+    pointValuePerLot: 1000, tvPointValuePerLot: 1000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-09-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
-    sources: [spec("about-us/aluminium-mini-august-2026-contracts-onwards.pdf"), MASTER, TV],
+    sources: [
+      spec("about-us/aluminium-mini-august-2026-contracts-onwards.pdf", "covers the Dec 2026 contract"),
+      spec("about-us/aluminium-mini-january-2027-contracts-onwards.pdf", "Jan 2027 onwards; same values"),
+      MASTER, TV,
+    ],
     notes: [],
   }),
   LEAD: define({
     underlying: "LEAD", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 5, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 100,
     tradingUnit: { qty: 5, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 100, unit: "t" },
-    pointValue: 5000, tvPointValue: 5000, tenderTradingDays: 3,
+    pointValuePerLot: 5000, tvPointValuePerLot: 5000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-04-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
       spec("about-us/lead-november-2026-contracts-onwards6335e296-232f-455c-83d4-c205c105f78e.pdf"),
-      spec("products/contract-specification/lead/lead-april-2026-contracts-onwards.pdf", "same values, cleaner text layer"),
       MASTER, TV,
     ],
     notes: ["Very thin on TradingView (77 contracts on 3 Dec 2026, research 02 §7): a poor marketable-limit candidate."],
@@ -444,12 +483,12 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "LEADMINI", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 1, lotsizeUnit: "t", tickPaise: 5, freezeQtyExpected: 100,
     tradingUnit: { qty: 1, unit: "t" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 100, unit: "t" },
-    pointValue: 1000, tvPointValue: 1000, tenderTradingDays: 3,
+    pointValuePerLot: 1000, tvPointValuePerLot: 1000, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-04-30", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `${LAST_CAL_DAY} ${THREE_DAY_TENDER}`,
     sources: [
       spec("about-us/lead-mini-november-2026-contracts-onwards9f79dcaf-efae-4a80-a5a5-3de9ae72d48a.pdf"),
-      spec("products/contract-specification/lead-mini/lead-mini-april-2026-contracts-onwards.pdf", "same values, cleaner text layer"),
       MASTER, TV,
     ],
     notes: [],
@@ -458,7 +497,8 @@ export const MCX_SPECS: Readonly<Record<McxUnderlying, McxSpec>> = Object.freeze
     underlying: "NICKEL", group: "base_metal", settlement: "delivery",
     lotsizeExpected: 250, lotsizeUnit: "kg", tickPaise: 10, freezeQtyExpected: 24_000,
     tradingUnit: { qty: 250, unit: "kg" }, quotation: { qty: 1, unit: "kg" }, maxOrder: { qty: 24, unit: "t" },
-    pointValue: 250, tvPointValue: 250, tenderTradingDays: 3,
+    pointValuePerLot: 250, tvPointValuePerLot: 250, tenderTradingDays: 3,
+    reviewedThroughExpiry: "2027-04-21", // last expiry Angel listed on 3 Dec 2026
     cycle: "Monthly.",
     expiryRule: `Third Wednesday of the expiry month; if a holiday, the preceding working day. ${THREE_DAY_TENDER}`,
     sources: [spec("products/contract-specification/nickel/nickel-may-2026-contracts-onwards.pdf"), MASTER, TV],

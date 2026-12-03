@@ -37,6 +37,9 @@ export {
 export {
   MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER,
   MCX_DEFAULT_ROLL_DAYS,
+  MCX_INCOMPLETE_CALENDAR_BUFFER_DAYS,
+  MCX_MIN_BLOCK_DAYS_BEFORE_TENDER,
+  MCX_MIN_DELIVERY_ROLL_DAYS,
   firstBlockedDayOf,
   mcxContractStatus,
   resolveMcxFuture,
@@ -44,6 +47,7 @@ export {
   tenderStartOf,
   type McxContractState,
   type McxContractStatus,
+  type McxTradingCalendar,
   type McxWindowOptions,
   type ResolveMcxOptions,
 } from "./resolve.ts";
