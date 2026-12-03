@@ -13,7 +13,7 @@
 import type { Database } from "bun:sqlite";
 import type { RecorderConfig } from "../config.ts";
 import type { InstrumentResolver } from "../broker/instruments.ts";
-import { pickIndexFutures, type FuturesMasterRow } from "../broker/futuresContracts.ts";
+import { parseFuturesName, pickFutures, type FuturesMasterRow } from "../broker/futuresContracts.ts";
 import { instrumentKey } from "../broker/wsTick.ts";
 import { angelSessionRepo } from "../store/repositories.ts";
 import { enabledSubscriptions } from "../bootstrap.ts";
@@ -41,7 +41,7 @@ export interface RecorderStreamsDeps {
   cfg: RecorderConfig;
   db: Database;
   resolver: InstrumentResolver;
-  /** NFO FUTIDX rows kept from the scrip master at boot (extractFuturesRows). */
+  /** Futures rows kept from the scrip master at boot (extractFuturesRows: NFO FUTIDX; MCX M3b: MCX FUTCOM for "MCX:<u>"). */
   futuresRows: () => readonly FuturesMasterRow[];
   /** Today's IST date "YYYY-MM-DD" (picks unexpired contracts). */
   today: string;
@@ -68,8 +68,10 @@ export function recorderStreams(deps: RecorderStreamsDeps): RecorderStream[] {
   add({ exchangeType: 1, token: NIFTY_SPOT_TOKEN, mode: 1, label: "NIFTY 50" });
   try {
     const rows = deps.futuresRows();
-    for (const u of deps.cfg.futUnderlyings) {
-      for (const c of pickIndexFutures(rows, { underlying: u, today: deps.today, count: deps.cfg.futContracts })) {
+    for (const name of deps.cfg.futUnderlyings) {
+      // A bare name is an NFO index (as before); "MCX:<underlying>" an MCX commodity future (MCX M3b).
+      const { exchange, underlying } = parseFuturesName(name);
+      for (const c of pickFutures(rows, { exchange, underlying, today: deps.today, count: deps.cfg.futContracts })) {
         add({ exchangeType: c.exchangeType, token: c.token, mode, label: c.tradingsymbol });
       }
     }
