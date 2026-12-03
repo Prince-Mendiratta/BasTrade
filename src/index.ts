@@ -38,7 +38,7 @@ import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContr
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
-import { countMcxFutcom, enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement } from "./broker/mcxInstruments.ts";
+import { enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement, scanMcxBootRows } from "./broker/mcxInstruments.ts";
 import { TRADED_EXCHANGES } from "./market/segment.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
@@ -63,6 +63,8 @@ let bootEquityRows = 0;
 let bootFutRows = 0;
 /** MCX M3b — the boot master's MCX FUTCOM rows (the refresh's MCX baseline once MCX is enabled). */
 let bootMcxRows = 0;
+/** MCX M3b review (a) — the IST day the boot paged mcx_master_invalid (the refresher's page is spent). */
+let bootMcxAlertDay: string | null = null;
 let scripRefresher: ScripMasterRefresher | null = null;
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
@@ -300,22 +302,23 @@ await listenFirstBoot({
               bootScripRows = rows.length;
               bootEquityRows = countEquity(rows, ["NSE"]);
               bootFutRows = countFutIdx(rows);
-              bootMcxRows = countMcxFutcom(rows);
               if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
-              // MCX M3b — the M2 carry-over: the boot master's devolvement days feed the MCX calendar
-              // (never fatal: the static list stays).
-              try {
-                refreshMcxDevolvement(rows, istDate(new Date()));
-              } catch (e) {
-                log.error("mcx_devolvement_refresh_failed", { message: safeMsg(e) });
-              }
+              // MCX M3b — the MCX baseline count and the M2 carry-over (the boot master's devolvement
+              // days feed the MCX calendar), in one call that never throws: a corrupt MCX row must not
+              // fail the boot (review MED). On failure the static devolvement list stays.
+              const mcxScan = scanMcxBootRows(rows, istDate(new Date()));
+              bootMcxRows = mcxScan.futcomRows;
+              if (mcxScan.error) log.error("mcx_devolvement_refresh_failed", { message: safeMsg(mcxScan.error) });
             },
           }),
         );
         // MCX M3b — a commodity whose rows fail the spec cross-check is not tradable: page (never a
         // throw that stops the boot). Nothing to report while MCX is not a traded exchange.
         const mcxIssue = mcxMasterIssue(resolver.mcxMaster());
-        if (mcxIssue) p1("mcx_master_invalid", { underlyings: mcxIssue.underlyings, problems: mcxIssue.problems });
+        if (mcxIssue) {
+          p1("mcx_master_invalid", { underlyings: mcxIssue.underlyings, problems: mcxIssue.problems });
+          bootMcxAlertDay = istDate(new Date());
+        }
       },
       optional: [
         {
@@ -360,6 +363,7 @@ await listenFirstBoot({
             scripRefresher.noteCounts(bootScripRows, bootEquityRows);
             scripRefresher.noteFutures(bootFutRows);
             scripRefresher.noteMcxFutures(bootMcxRows);
+            scripRefresher.noteMcxMasterAlerted(bootMcxAlertDay); // review (a): one page a day, boot included
             scripRefresher.start(60_000);
           },
         },

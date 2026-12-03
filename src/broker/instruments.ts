@@ -229,6 +229,12 @@ export function buildResolver(
   const mcxRows: McxMasterRow[] = [];
 
   for (const row of rows) {
+    // MCX M3b — MCX rows never reach the equity / NFO branches below; route them first, through the
+    // name-guarded isMcxFutcomRow (a corrupt MCX row is skipped, never a throw — review MED).
+    if (row?.exch_seg === "MCX") {
+      if (allowed.has("MCX") && isMcxFutcomRow(row)) mcxRows.push(row as McxMasterRow);
+      continue;
+    }
     if (!allowed.has(row.exch_seg) || isExchangeTestRow(row)) continue;
     const tickSize = Number(row.tick_size) / 100;
 
@@ -266,10 +272,7 @@ export function buildResolver(
       const list = futuresByUnderlying.get(row.name) ?? [];
       list.push(contract);
       futuresByUnderlying.set(row.name, list);
-      continue;
     }
-
-    if (row.exch_seg === "MCX" && isMcxFutcomRow(row)) mcxRows.push(row as McxMasterRow);
   }
   const mcx: McxMaster | null = allowed.has("MCX") ? parseMcxMaster(mcxRows) : null;
   if (mcx) {

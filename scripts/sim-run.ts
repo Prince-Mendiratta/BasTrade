@@ -23,10 +23,11 @@ import { writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type RunReport, type SimDay } from "../src/sim/runner.ts";
 import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
+import { V3_DAY } from "../src/sim/goldenV3.ts";
 import { shutdownAllWorlds } from "../src/sim/world.ts";
 
-/** Wave 2 F4 — the simulated days (`--day`): the T1 equity golden day (default) and the futures day. */
-const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTURES_DAY };
+/** Wave 2 F4 — the simulated days (`--day`): the T1 equity golden day (default), the futures day and (v3) the GO LONG / GO SHORT / EXIT day. */
+const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTURES_DAY, v3: V3_DAY };
 
 class UsageError extends Error {}
 

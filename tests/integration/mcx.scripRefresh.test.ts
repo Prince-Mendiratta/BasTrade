@@ -208,6 +208,6 @@ describe("index.ts wires the MCX refresh hooks (the gate itself stays TRADED_EXC
     expect(src).toMatch(/mcxDevolvement:\s*refreshMcxDevolvement/);
     expect(src).toMatch(/requiredMcxFutures:\s*\(\)\s*=>\s*enabledMcxFutures\(/);
     expect(src).toMatch(/noteMcxFutures\(/);
-    expect(src).toMatch(/refreshMcxDevolvement\(rows,/); // the boot master feeds the calendar too
+    expect(src).toMatch(/scanMcxBootRows\(rows,/); // the boot master feeds the calendar too (review MED: never throws)
   });
 });

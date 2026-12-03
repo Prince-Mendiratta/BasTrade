@@ -48,6 +48,8 @@ interface SymbolRow {
   target_points?: number | null;
   band_ref?: string | null;
   roll_days_before_expiry?: number | null;
+  signal_mode?: string | null;
+  target_mode?: string | null;
 }
 
 interface SettingsRow {
@@ -103,6 +105,10 @@ interface PositionRow {
   inbox_id?: number | null;
   risk_at_stop?: number | null;
   entry_estimate?: number | null;
+  target_mode?: string | null;
+  exit_signal?: string | null;
+  /** v3 — getActive's LEFT JOIN: the bar time of the alert that opened the row. */
+  signal_bar_time?: string | null;
   order_policy?: string | null;
 }
 
@@ -153,7 +159,25 @@ function toSymbolConfig(row: SymbolRow): SymbolConfig {
     allowLong: row.allow_long === 1,
     allowShort: row.allow_short === 1,
     ...futSymbolFields(row),
+    ...v3SymbolFields(row),
   };
+}
+
+/**
+ * Trading rules v3 — the signal mode, target mode and (for an EQUITY v3 symbol) the points exit. A
+ * v2 row (signal_mode NULL) gets none of these keys. An unknown stored mode is kept RAW, so the
+ * engine refuses it (symbol_not_allowed / invalid_exit_config) — it is never read as v2.
+ */
+function v3SymbolFields(row: SymbolRow): Partial<SymbolConfig> {
+  const out: Partial<SymbolConfig> = {};
+  if (row.signal_mode === null || row.signal_mode === undefined) return out;
+  out.signalMode = row.signal_mode as SymbolConfig["signalMode"];
+  if (row.target_mode !== null && row.target_mode !== undefined) out.targetMode = row.target_mode as SymbolConfig["targetMode"];
+  if (row.kind !== "FUT") {
+    if (typeof row.sl_points === "number") out.slPoints = row.sl_points;
+    if (typeof row.target_points === "number") out.targetPoints = row.target_points;
+  }
+  return out;
 }
 
 /**
@@ -215,12 +239,18 @@ export const symbolsRepo = {
     // of a former FUT symbol clears them).
     const isFut = cfg.kind === "FUT";
     const f = (v: unknown) => (isFut && v !== undefined ? v : null);
+    // Trading rules v3 — the signal / target mode; a v3 symbol keeps its points exit whatever its kind
+    // (a v2 EQUITY re-save clears all of them, exactly as it clears the futures fields).
+    const isV3 = cfg.signalMode !== undefined && cfg.signalMode !== "v2_entry_only";
+    const pts = (v: number | undefined) => ((isFut || isV3) && v !== undefined ? v : null);
     db.query(
       `INSERT INTO symbols
          (symbol, enabled, product, qty, sl_pct, target_pct, band_lower_pct, band_upper_pct, paper_mode, paper_slippage_ticks, allow_long, allow_short,
-          kind, underlying, lots, exit_mode, sl_points, target_points, band_ref, roll_days_before_expiry)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          kind, underlying, lots, exit_mode, sl_points, target_points, band_ref, roll_days_before_expiry, signal_mode, target_mode)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(symbol) DO UPDATE SET
+         signal_mode          = excluded.signal_mode,
+         target_mode          = excluded.target_mode,
          kind                 = excluded.kind,
          underlying           = excluded.underlying,
          lots                 = excluded.lots,
@@ -257,10 +287,12 @@ export const symbolsRepo = {
       f(cfg.underlying) as string | null,
       f(cfg.lots) as number | null,
       f(cfg.exitMode) as string | null,
-      f(cfg.slPoints) as number | null,
-      f(cfg.targetPoints) as number | null,
+      pts(cfg.slPoints),
+      pts(cfg.targetPoints),
       f(cfg.bandRef) as string | null,
       f(cfg.rollDaysBeforeExpiry) as number | null,
+      isV3 ? (cfg.signalMode as string) : null,
+      isV3 && cfg.targetMode !== undefined ? cfg.targetMode : null,
     );
   },
 
@@ -649,6 +681,8 @@ export interface PositionRecord {
   flattenOrderId: string | null;
   closedAt: string | null;
   openedAt: string | null;
+  /** Trading rules v3 — a no-target row (positions.target_mode 'none'): only the stop is ever placed. */
+  noTarget?: boolean;
   /**
    * Equity order-type swap — the equity policy this row's entry used; every later order of the row is
    * built with it. Null: a pre-swap row (it was market_slm) or a FUT row (always LIMIT / SL-L).
@@ -728,6 +762,7 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     flattenOrderId: row.flatten_order_id,
     closedAt: row.closed_at,
     openedAt: row.opened_at,
+    ...(row.target_mode === "none" ? { noTarget: true } : {}),
     orderPolicy: isEquityOrderPolicyName(row.order_policy) ? row.order_policy : null,
   };
 }
@@ -744,7 +779,10 @@ export type ExitReason =
   | "entry_failed"
   // Wave 2 R1b — status 'orphan': a position the broker held that no row explained, flattened
   // by the orphan policy (the row exists to give its flatten order a tag).
-  | "orphan";
+  | "orphan"
+  // Trading rules v3 — closed by an EXIT alert / by the close half of a reversal (no lockout).
+  | "signal_exit"
+  | "reversal";
 
 /**
  * Wave 2 R2 review F2(c) — the engine-facing F2 fields of an active row: its contract kind,
@@ -786,7 +824,8 @@ function toOpenPosition(row: PositionRow): OpenPosition {
   if (row.sl_price === null) {
     throw new Error(`positionsRepo: open position id=${row.id} has null sl_price (corrupt row)`);
   }
-  if (row.target_price === null) {
+  // v3 — a no-target row (target_mode 'none') legitimately has none; any other NULL is corrupt.
+  if (row.target_price === null && row.target_mode !== "none") {
     throw new Error(`positionsRepo: open position id=${row.id} has null target_price (corrupt row)`);
   }
   if (row.opened_at === null) {
@@ -797,12 +836,17 @@ function toOpenPosition(row: PositionRow): OpenPosition {
     qty: row.qty,
     entryPrice: row.entry_price,
     slPrice: row.sl_price,
-    targetPrice: row.target_price,
+    targetPrice: row.target_price ?? 0,
     product: row.product as Product,
     openedAt: new Date(row.opened_at),
     side: toSide(row.side),
     ...f2Fields(row),
   };
+}
+
+/** Trading rules v3 — what an EXIT / a reversal checks on an active row (id, strategy, bar time). */
+function v3Fields(row: PositionRow): Partial<OpenPosition> {
+  return { id: row.id, strategyId: row.strategy_id, signalBarTime: row.signal_bar_time ?? null };
 }
 
 /**
@@ -867,8 +911,8 @@ export const positionsRepo = {
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
                               inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,
                               capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points, order_policy,
-                              inst_qty_unit, inst_point_value)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              inst_qty_unit, inst_point_value, target_mode)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -895,11 +939,13 @@ export const positionsRepo = {
       finiteOrNull(p.entryEstimate),
       p.exit ? p.exit.mode : null,
       p.exit && p.exit.mode === "points" ? p.exit.sl : null,
-      p.exit && p.exit.mode === "points" ? p.exit.target : null,
+      p.exit && p.exit.mode === "points" && p.exit.noTarget !== true ? p.exit.target : null,
       isEquityOrderPolicyName(p.orderPolicy) ? p.orderPolicy : null,
       // MCX M1 — FUT only, and only when the snapshot has them (NULL = 'units' / 1).
       i?.kind === "FUT" ? (i.qtyUnit ?? null) : null,
       i?.kind === "FUT" ? (i.pointValue ?? null) : null,
+      // v3 — a no-target row.
+      p.exit?.noTarget === true ? "none" : null,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -1063,6 +1109,25 @@ export const positionsRepo = {
     db.query(`UPDATE positions SET eod_state = ?${bumpAttempts ? ", eod_attempts = eod_attempts + 1" : ""} WHERE id = ?`).run(state, id);
   },
 
+  /**
+   * The square-off write-ahead (one statement): eod_state 'squaring' (+ an EOD round's attempt) and
+   * the PURPOSE of this close — v3 'signal_exit' / 'reversal', or NULL for the EOD square-off.
+   */
+  setSquaring(db: Database, id: number, p: { bumpAttempts: boolean; exitSignal: "signal_exit" | "reversal" | null }): void {
+    db.query(`UPDATE positions SET eod_state = 'squaring', exit_signal = ?${p.bumpAttempts ? ", eod_attempts = eod_attempts + 1" : ""} WHERE id = ?`).run(p.exitSignal, id);
+  },
+
+  /** v3 — the purpose of the current square-off-style close (null = EOD). */
+  getExitSignal(db: Database, id: number): "signal_exit" | "reversal" | null {
+    const v = db.query<{ s: string | null }, [number]>("SELECT exit_signal AS s FROM positions WHERE id = ?").get(id)?.s ?? null;
+    return v === "signal_exit" || v === "reversal" ? v : null;
+  },
+
+  /** v3 — a signal close that ended without a close: the row is no longer being squared off. */
+  endSignalClose(db: Database, id: number): void {
+    db.query("UPDATE positions SET eod_state = NULL, exit_signal = NULL WHERE id = ? AND eod_state = 'squaring' AND exit_signal IS NOT NULL").run(id);
+  },
+
   getNakedSince(db: Database, id: number): string | null {
     return db.query<{ f: string | null }, [number]>("SELECT naked_since AS f FROM positions WHERE id = ?").get(id)?.f ?? null;
   },
@@ -1183,13 +1248,15 @@ export const positionsRepo = {
    * guard only and is never persisted back.
    */
   getActive(db: Database): OpenPosition[] {
+    // v3 — the opening alert's bar time comes along (an EXIT never closes a row from a LATER bar).
     return db
       .query<PositionRow, []>(
-        "SELECT * FROM positions WHERE status IN ('open', 'pending') ORDER BY id",
+        `SELECT p.*, i.bar_time AS signal_bar_time FROM positions p LEFT JOIN alert_inbox i ON i.id = p.inbox_id
+          WHERE p.status IN ('open', 'pending') ORDER BY p.id`,
       )
       .all()
       .map((row) => {
-        if (row.status === "open") return toOpenPosition(row);
+        if (row.status === "open") return { ...toOpenPosition(row), ...v3Fields(row) };
         // pending: identity + qty/product are known; protective levels are not yet.
         return {
           symbol: row.symbol,
@@ -1202,6 +1269,8 @@ export const positionsRepo = {
           openedAt: row.opened_at ? new Date(row.opened_at) : new Date(0),
           side: toSide(row.side),
           ...f2Fields(row),
+          ...v3Fields(row),
+          pending: true,
         };
       });
   },
@@ -1215,11 +1284,16 @@ export const positionsRepo = {
   /** Wave 2 F4 — a position's stored exit spec (null for a pre-F4 / equity % row: use sl_pct / target_pct). */
   exitSpecOf(db: Database, id: number): ExitSpec | null {
     const r = db
-      .query<{ m: string | null; sl: number | null; tg: number | null; slp: number | null; tgp: number | null }, [number]>(
-        "SELECT exit_mode AS m, sl_points AS sl, target_points AS tg, sl_pct AS slp, target_pct AS tgp FROM positions WHERE id = ?",
+      .query<{ m: string | null; sl: number | null; tg: number | null; slp: number | null; tgp: number | null; tm: string | null }, [number]>(
+        "SELECT exit_mode AS m, sl_points AS sl, target_points AS tg, sl_pct AS slp, target_pct AS tgp, target_mode AS tm FROM positions WHERE id = ?",
       )
       .get(id);
     if (!r || r.m === null) return null;
+    // v3 — a no-target row: its stop only.
+    if (r.tm === "none") {
+      if (r.m === "points") return r.sl !== null ? { mode: "points", sl: r.sl, target: 0, noTarget: true } : null;
+      return r.slp !== null ? { mode: "pct", sl: r.slp, target: 0, noTarget: true } : null;
+    }
     if (r.m === "points") return r.sl !== null && r.tg !== null ? { mode: "points", sl: r.sl, target: r.tg } : null;
     return r.slp !== null && r.tgp !== null ? { mode: "pct", sl: r.slp, target: r.tgp } : null;
   },
@@ -1712,6 +1786,7 @@ interface InboxDbRow {
   price: number | null;
   strategy_id: string | null;
   fired_at: string | null;
+  exchange?: string | null;
   state: string;
   decision: string | null;
   reason: string | null;
@@ -1739,6 +1814,8 @@ export interface InboxRecord {
   price: number;
   strategyId: string | null;
   firedAt: string | null;
+  /** v3 — TradingView {{exchange}} (null when the alert did not carry it). */
+  exchange: string | null;
   state: InboxState;
   decision: string | null;
   reason: string | null;
@@ -1763,6 +1840,8 @@ export interface InboxInsert {
   price: number;
   strategyId: string | null;
   firedAt: string | null;
+  /** v3 — TradingView {{exchange}}, when the alert carried it. */
+  exchange?: string | null;
 }
 
 function toInboxRecord(r: InboxDbRow): InboxRecord {
@@ -1780,6 +1859,7 @@ function toInboxRecord(r: InboxDbRow): InboxRecord {
     price: r.price ?? NaN,
     strategyId: r.strategy_id,
     firedAt: r.fired_at,
+    exchange: r.exchange ?? null,
     state: (INBOX_STATES as readonly string[]).includes(r.state) ? (r.state as InboxState) : "failed",
     decision: r.decision,
     reason: r.reason,
@@ -1806,8 +1886,8 @@ export const inboxRepo = {
     const { changes, lastInsertRowid } = db
       .query(
         `INSERT OR IGNORE INTO alert_inbox
-           (trace_id, idem_key, received_at, received_us, source_ip, body, symbol, action, bar_time, price, strategy_id, fired_at, state, updated_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?
+           (trace_id, idem_key, received_at, received_us, source_ip, body, symbol, action, bar_time, price, strategy_id, fired_at, exchange, state, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?
           WHERE NOT EXISTS (SELECT 1 FROM idempotency WHERE key = ?)`,
       )
       .run(
@@ -1823,6 +1903,7 @@ export const inboxRepo = {
         Number.isFinite(p.price) ? p.price : null,
         p.strategyId,
         p.firedAt,
+        p.exchange ?? null,
         at,
         p.idemKey,
       );

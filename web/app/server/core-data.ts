@@ -103,7 +103,15 @@ export interface CoreSymbol {
   bandRef?: BandRef;
   /** FUT: trading days before expiry when new entries move to the next contract. */
   rollDaysBeforeExpiry?: number;
+  // ── Trading rules v3 ──
+  /** v2_entry_only (absent on an older core) | v3_long_short_exit (GO LONG / GO SHORT / EXIT). */
+  signalMode?: SignalMode;
+  /** v3: none (the default: profit only by EXIT) | fixed (targetPoints). */
+  targetMode?: "fixed" | "none";
 }
+
+/** Trading rules v3 — per symbol: entry-only (v2) or GO LONG / GO SHORT / EXIT with reversal. */
+export type SignalMode = "v2_entry_only" | "v3_long_short_exit";
 
 /** traded = the contract we trade; chart_contract = the near-month (NIFTY1!); spot = the index. */
 export type BandRef = "traded" | "chart_contract" | "spot";
@@ -138,6 +146,8 @@ export async function fetchSymbols(client: CoreClient): Promise<CoreSymbol[]> {
     allowShort: s.allowShort === true,
     kind: s.kind === "FUT" ? "FUT" : "EQ",
     exitMode: s.exitMode === "points" ? "points" : "pct",
+    // v3 — absent (an older core, or a v2 symbol) = entry-only.
+    signalMode: s.signalMode === "v3_long_short_exit" ? "v3_long_short_exit" : "v2_entry_only",
   }));
 }
 

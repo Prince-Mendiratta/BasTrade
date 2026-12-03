@@ -68,11 +68,12 @@ const REPO_ROOT = join(import.meta.dir, "..");
 const CONTRACT_DIR = join(REPO_ROOT, "contracts");
 const PINE_PATH = join(REPO_ROOT, "script.pine");
 
-export type Action = "BUY" | "SELL";
+/** BUY = GO LONG, SELL = GO SHORT, EXIT = close (trading rules v3; v2 symbols skip it). */
+export type Action = "BUY" | "SELL" | "EXIT";
 
-/** Path of the checked-in alert template for an action (Condition 3 = BUY, Condition 4 = SELL). */
+/** Path of the checked-in alert template for an action (BUY / SELL / v3 EXIT). */
 export function templatePath(action: Action): string {
-  return join(CONTRACT_DIR, action === "BUY" ? "tv-alert.buy.json" : "tv-alert.sell.json");
+  return join(CONTRACT_DIR, action === "BUY" ? "tv-alert.buy.json" : action === "SELL" ? "tv-alert.sell.json" : "tv-alert.exit.json");
 }
 
 /** The raw template text (NOT valid JSON until rendered: `{{close}}` is unquoted). */
@@ -163,6 +164,7 @@ export function extractPineAlertMessages(pine: string): PineAlertMessage[] {
 
 /** script.pine's CURRENT plain-text message for Condition 3 (BUY) / Condition 4 (SELL). */
 export function pinePlainTextMessage(action: Action, pine = readFileSync(PINE_PATH, "utf8")): string {
+  if (action === "EXIT") throw new Error("script.pine has no EXIT alertcondition");
   const want = action === "BUY" ? "Breakout Retest Confirmed" : "Breakdown Retest Confirmed";
   const m = extractPineAlertMessages(pine).find((x) => x.title?.includes(want));
   if (!m) throw new Error(`script.pine has no alertcondition titled "*${want}*"`);
@@ -183,6 +185,10 @@ export interface EmulatorOptions {
   price: number;
   /** Explicit `{{time}}` (ISO). Default: now, to the second. */
   barTime?: string;
+  /** v3 — `{{exchange}}` (default "NSE"; "NSE_DLY" is a delayed chart, refused by the core). */
+  exchange?: string;
+  /** v3 — override the template's strategyId (an EXIT from "another indicator"). */
+  strategyId?: string;
   interval: string;
   csv?: string;
   /** Wall-clock speed-up for --csv (1 = real time). Infinity = back to back ("max"). */
@@ -250,8 +256,20 @@ export function parseArgs(argv: readonly string[]): EmulatorOptions {
         break;
       case "--action": {
         const v = value(i++, a).trim().toUpperCase();
-        if (v !== "BUY" && v !== "SELL") throw new UsageError(`--action must be BUY or SELL`);
+        if (v !== "BUY" && v !== "SELL" && v !== "EXIT") throw new UsageError(`--action must be BUY, SELL or EXIT`);
         o.action = v;
+        break;
+      }
+      case "--exchange": {
+        const v = value(i++, a).trim();
+        if (!/^[A-Za-z0-9_]{1,32}$/.test(v)) throw new UsageError(`--exchange must be like NSE or NSE_DLY`);
+        o.exchange = v;
+        break;
+      }
+      case "--strategy-id": {
+        const v = value(i++, a).trim();
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(v)) throw new UsageError(`--strategy-id must be 1–32 of [A-Za-z0-9_-]`);
+        o.strategyId = v;
         break;
       }
       case "--price": {
@@ -521,8 +539,11 @@ export async function runEmulator(opts: EmulatorOptions, deps: EmulatorDeps = {}
 
   // ── 2. The plan ──
   const barDate = (): Date => (opts.barTime ? new Date(opts.barTime) : now());
-  const render = (action: Action, close: number, time: Date, sec: string): string =>
-    renderTvTemplate(loadTemplate(action), { ticker: opts.symbol, close, time, timenow: now(), secret: sec });
+  const render = (action: Action, close: number, time: Date, sec: string): string => {
+    const out = renderTvTemplate(loadTemplate(action), { ticker: opts.symbol, close, time, timenow: now(), secret: sec, ...(opts.exchange ? { exchange: opts.exchange } : {}) });
+    // v3 — another indicator's alert: the template's strategyId swapped (validated [A-Za-z0-9_-]).
+    return opts.strategyId ? out.replace(/"strategyId": "[^"]*"/, `"strategyId": "${opts.strategyId}"`) : out;
+  };
   const memo = (f: () => string): (() => string) => {
     let v: string | undefined;
     return () => (v ??= f());

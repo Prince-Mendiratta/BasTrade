@@ -158,8 +158,12 @@ function sizeText(s: CoreSymbol): string {
   return formatNumber(s.qty);
 }
 
-/** Stop / target: % or index points (FUT points mode). */
+/** Stop / target: % or index points (FUT points mode); v3: the stop in points, target or "no target". */
 function exitsText(s: CoreSymbol): string {
+  if (s.signalMode === "v3_long_short_exit") {
+    const stop = `${formatNumber(s.slPoints ?? 30)} pts`;
+    return s.targetMode === "fixed" ? `${stop} / ${formatNumber(s.targetPoints ?? 0)} pts` : `${stop} / no target`;
+  }
   if (s.kind === "FUT" && s.exitMode === "points") return `${formatNumber(s.slPoints ?? 0)} / ${formatNumber(s.targetPoints ?? 0)} pts`;
   return `${pct(s.slPct)} / ${pct(s.targetPct)}`;
 }
