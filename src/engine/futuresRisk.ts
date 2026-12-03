@@ -19,6 +19,7 @@
 
 import type { DayState, EngineSettings, InstrumentContext, OpenPosition, SkipReason } from "./types.ts";
 import { isFutPosition, marginUsable, openRiskOf, type FuturesSizing } from "./futures.ts";
+import { pointValueOf } from "../market/segment.ts";
 
 export function futuresRiskGate(
   sizing: FuturesSizing,
@@ -53,13 +54,15 @@ export function futuresRiskGate(
     Number.isFinite(day.deployedCapital) && day.deployedCapital >= 0;
   if (!capitalSane || sizing.capitalCharge > s.totalCapital - day.deployedCapital) return "insufficient_capital";
 
-  // 4. Leverage cap on notional. Open futures are valued at ENTRY (qty × entryPrice), not marked
-  //    to market — deterministic and backtestable; F4 may switch to MTM. An open future with no
-  //    usable entry price (e.g. a pending row) has an unknown notional → fail closed.
+  // 4. Leverage cap on notional. Open futures are valued at ENTRY (qty × entryPrice × pointValue —
+  //    MCX M1; absent = 1), not marked to market — deterministic and backtestable; F4 may switch to
+  //    MTM. An open future with no usable entry price (e.g. a pending row) has an unknown notional →
+  //    fail closed.
   let openNotional = 0;
   for (const p of openFut) {
-    if (!(p.entryPrice > 0) || !(p.qty > 0) || !Number.isFinite(p.entryPrice * p.qty)) return "notional_cap";
-    openNotional += p.qty * p.entryPrice;
+    const pv = pointValueOf(p); // null = an open future of UNKNOWN value (MCX without its pair) → fail closed
+    if (pv === null || !(p.entryPrice > 0) || !(p.qty > 0) || !Number.isFinite(p.entryPrice * p.qty)) return "notional_cap";
+    openNotional += p.qty * p.entryPrice * pv;
   }
   if (openNotional + sizing.notional > (s.futLeverageCap as number) * s.totalCapital) return "notional_cap";
 

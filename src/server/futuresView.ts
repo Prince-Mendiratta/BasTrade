@@ -21,6 +21,7 @@ import { DEFAULT_EXIT_WATCHDOG_SETTINGS } from "../execution/exitWatchdog.ts";
 import { futuresSettingsRepo } from "../store/repositories.ts";
 import { exitWatchdogSettingsOf } from "./futuresSettings.ts";
 import { istDate } from "../util/calendar.ts";
+import { qtyPerLot, storedPointValue, storedValuePair } from "../market/segment.ts";
 
 // ── protection ─────────────────────────────────────────────────────────────────
 
@@ -116,6 +117,8 @@ interface Row {
   entry_estimate: number | null;
   inst_exchange: string | null;
   inst_token: string | null;
+  inst_qty_unit?: string | null;
+  inst_point_value?: number | null;
   naked_since: string | null;
   stop_gap_seen_at: string | null;
   stop_reprices: number | null;
@@ -126,9 +129,27 @@ interface Row {
 
 const finite = (v: number | null | undefined): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
+/** MCX M1 — a stored row's value columns (the point value and quantity unit decide its ₹ views). */
+function valueCols(r: { inst_kind: string | null; inst_exchange: string | null; inst_point_value?: number | null; inst_qty_unit?: string | null }) {
+  return { kind: r.inst_kind, exchange: r.inst_exchange, pointValue: r.inst_point_value ?? null, qtyUnit: r.inst_qty_unit ?? null };
+}
+
+/** ₹ per point per unit of qty: 1 for EQ / NFO (unchanged); null = UNKNOWN (no ₹ figure is shown). */
+function pointValueOfRow(r: Parameters<typeof valueCols>[0]): number | null {
+  return storedPointValue(valueCols(r));
+}
+
+/** One lot in qty units (lotSize, or 1 when the quantity counts lots); null = unknown unit or lot size. */
+function perLotOfRow(r: Parameters<typeof valueCols>[0], lotSize: number | null): number | null {
+  if (!lotSize) return null;
+  const c = valueCols(r);
+  return qtyPerLot({ exchange: c.exchange, lotSize, ...storedValuePair(c) });
+}
+
 function contractFields(r: Row): Record<string, unknown> {
   const fut = r.inst_kind === "FUT";
   const lotSize = finite(r.inst_lot_size);
+  const perLot = fut ? perLotOfRow(r, lotSize) : null; // MCX M1 — a quantity in lots is its own lot count
   return {
     id: r.id,
     mode: r.mode === "live" ? "live" : "paper",
@@ -138,7 +159,7 @@ function contractFields(r: Row): Record<string, unknown> {
     contract: r.inst_tradingsymbol,
     expiry: r.inst_expiry,
     lotSize,
-    lots: fut && lotSize ? r.qty / lotSize : null,
+    lots: fut && perLot ? r.qty / perLot : null,
     capitalCharge: finite(r.capital_charge),
     riskAtStop: finite(r.risk_at_stop),
   };
@@ -201,7 +222,8 @@ export function dashboardPositions(db: Database, deps: PositionsViewDeps = {}): 
       ...contractFields(r),
       ltp,
       pnlPoints,
-      pnlRupees: pnlPoints !== null ? round2(pnlPoints * r.qty) : null,
+      // MCX M1 — × the point value (1 for EQ / NFO); unknown (MCX without its pair) → no ₹ figure.
+      pnlRupees: pnlPoints !== null && pointValueOfRow(r) !== null ? round2(pnlPoints * r.qty * pointValueOfRow(r)!) : null,
       protection: protectionOf(
         {
           status: r.status,
@@ -234,7 +256,8 @@ export function dashboardPositions(db: Database, deps: PositionsViewDeps = {}): 
       closedAt: r.closed_at,
       side: r.side === "SHORT" ? "SHORT" : "LONG",
       ...contractFields(r),
-      pnlPoints: r.pnl !== null && r.qty > 0 ? round2(r.pnl / r.qty) : null,
+      // MCX M1 — the ₹ figure includes the point value: points = pnl ÷ (qty × pv); unknown pv → null.
+      pnlPoints: r.pnl !== null && r.qty > 0 && pointValueOfRow(r) !== null ? round2(r.pnl / (r.qty * pointValueOfRow(r)!)) : null,
     }));
   return { active, closed };
 }
@@ -330,8 +353,12 @@ export function futuresBreakdown(db: Database, f: { from: string; to: string; mo
     params.push(f.mode);
   }
   const trades = db
-    .query<{ u: string | null; c: string | null; e: string | null; mode: string; qty: number; lot: number | null; pnl: number | null }, (string | number)[]>(
-      `SELECT inst_underlying AS u, inst_tradingsymbol AS c, inst_expiry AS e, mode, qty, inst_lot_size AS lot, pnl FROM positions WHERE ${where} ORDER BY id`,
+    .query<
+      { u: string | null; c: string | null; e: string | null; mode: string; qty: number; lot: number | null; pnl: number | null; inst_kind: string | null; inst_exchange: string | null; inst_point_value: number | null; inst_qty_unit: string | null },
+      (string | number)[]
+    >(
+      `SELECT inst_underlying AS u, inst_tradingsymbol AS c, inst_expiry AS e, mode, qty, inst_lot_size AS lot, pnl,
+              inst_kind, inst_exchange, inst_point_value, inst_qty_unit FROM positions WHERE ${where} ORDER BY id`,
     )
     .all(...params);
   const groups = new Map<string, FuturesBreakdownRow>();
@@ -345,9 +372,12 @@ export function futuresBreakdown(db: Database, f: { from: string; to: string; mo
     const pnl = t.pnl ?? 0;
     if (pnl > 0) g.wins += 1;
     else if (pnl < 0) g.losses += 1;
-    if (t.lot && t.lot > 0) g.lots += t.qty / t.lot;
+    // MCX M1 — lots by the quantity unit; points = pnl ÷ (qty × pv). An unknown unit / pv adds neither.
+    const perLot = t.lot && t.lot > 0 ? perLotOfRow(t, t.lot) : null;
+    if (perLot) g.lots += t.qty / perLot;
     g.grossPnl = round2(g.grossPnl + pnl);
-    if (t.qty > 0) g.pointsPnl = round2(g.pointsPnl + pnl / t.qty);
+    const pv = pointValueOfRow(t);
+    if (t.qty > 0 && pv !== null) g.pointsPnl = round2(g.pointsPnl + pnl / (t.qty * pv));
     groups.set(key, g);
   }
   const rows = [...groups.values()].sort((a, b) => a.underlying.localeCompare(b.underlying) || a.contract.localeCompare(b.contract) || a.mode.localeCompare(b.mode));

@@ -37,6 +37,7 @@ import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContr
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
+import { TRADED_EXCHANGES } from "./market/segment.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
 import { failurePager } from "./notify/failureStreak.ts";
@@ -49,8 +50,8 @@ assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config
 const log = getLogger();
 const bootT0 = performance.now();
 const resolver = new DeferredResolver();
-/** Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX). */
-const TRADED_EXCHANGES = ["NSE", "NFO"] as const;
+// Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX).
+// MCX M1 — GATE 1: defined in src/market/segment.ts (tested there); MCX stays out until MCX M7.
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];

@@ -49,14 +49,11 @@ import { hhmmToMinutes, inSessions, istInstant, minutesToHhmm, type CalendarExch
 
 // ── Segments ─────────────────────────────────────────────────────────────────────────────────
 
-/**
- * The segment of a position or symbol. M1 owns the CANONICAL type in src/market/segment.ts (with
- * `segmentOf` and `segmentProfile`); this local copy is identical in shape and order, and at merge
- * becomes `export type { Segment } from "../market/segment.ts"` (SEGMENTS likewise).
- */
-export type Segment = "NSE_EQ" | "NSE_FUT" | "MCX_FUT";
-
-export const SEGMENTS: readonly Segment[] = ["NSE_EQ", "NSE_FUT", "MCX_FUT"];
+// The segment of a position or symbol: the CANONICAL type and order live in src/market/segment.ts
+// (MCX M1, with `segmentOf` and `segmentProfile`); re-exported here so this module's callers keep one
+// import.
+import { SEGMENTS, type Segment } from "../market/segment.ts";
+export { SEGMENTS, type Segment };
 
 /** The exchange whose calendar a segment trades on. */
 export const SEGMENT_EXCHANGE: Readonly<Record<Segment, CalendarExchange>> = { NSE_EQ: "NSE", NSE_FUT: "NSE", MCX_FUT: "MCX" };

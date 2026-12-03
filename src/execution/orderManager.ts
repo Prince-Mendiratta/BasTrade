@@ -52,7 +52,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrder, BrokerOrderStatus, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
-import type { ContractKind, ContractSnapshot, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
+import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
@@ -62,7 +62,8 @@ import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
-import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
+import { MCX_PNL_UNKNOWN_HALT, POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, segmentOf } from "../market/segment.ts";
+import { profileOf } from "../market/segmentProfile.ts";
 import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
@@ -73,6 +74,7 @@ import {
   auditRepo,
   ordersRepo,
   exitWatchRepo,
+  segmentHaltRepo,
 } from "../store/repositories.ts";
 import { getTracer, nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { currentTraceId, mark, runWithTrace } from "../observability/traceContext.ts";
@@ -402,6 +404,12 @@ export class OrderManager {
    * this entry in the one-per-symbol, max-open and capital gates before its broker call returns.
    */
   reserveEntry(intent: OrderIntent, opts: ReserveEntryOptions = {}): EntryReservation {
+    // MCX M1 — FAIL-SAFE: a lane whose MCX segment is halted today (a close of unknown P&L) takes no new
+    // MCX entry (defence in depth; M4 / M5 SKIP before this). Only MCX can be halted: NSE reads nothing.
+    if (intent.instrument && segmentOf(intent.instrument) === "MCX_FUT") {
+      const halt = segmentHaltRepo.get(this.db, this.today(), intent.mode ?? "live", "MCX_FUT");
+      if (halt) throw new Error(`reserveEntry: ${intent.symbol} — the ${intent.mode ?? "live"} lane's MCX segment is halted today (${halt.reason}, position ${halt.positionId}); refused`);
+    }
     const side = positionSideFor(intent.side);
     // F3 review HIGH-1 — carry-forward futures are off until F7 (defence in depth behind decide()).
     if (intent.instrument?.kind === "FUT" && intent.product === "NRML" && this.opts.futCarryEnabled !== true) {
@@ -1570,8 +1578,15 @@ export class OrderManager {
     if (pos.entryPrice === null) return null;
     const held = this.heldQty(pos);
     if (held > 0 && remainderPrice === null) return null;
-    const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty), 0);
-    return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held) : 0) + legs;
+    // MCX M1 — × the contract's point value (absent = 1: EQ / NFO unchanged). FAIL-SAFE: unknown (an
+    // MCX row without its pair) → the P&L is unknown (null), never computed with a guessed 1.
+    const pv = pointValueOf(pos.instrument);
+    if (pv === null) {
+      this.notePointValueMissing(pos, "exit P&L");
+      return null;
+    }
+    const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty, pv), 0);
+    return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held, pv) : 0) + legs;
   }
 
   /**
@@ -2014,7 +2029,8 @@ export class OrderManager {
     if (!pos || pos.status !== "open" || this.heldQty(pos) > 0) return false;
     const priced = ordersRepo.exitFills(this.db, pos.id).reduce((n, f) => n + f.qty, 0);
     const pnl = priced === ordersRepo.exitedQty(this.db, pos.id) ? this.exitPnl(pos, null) : null;
-    if (pnl === null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
+    // MCX M1 — a missing point value has its own P1 (mcx_point_value_missing): not a "no price" fill.
+    if (pnl === null && pointValueOf(pos.instrument) !== null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
     const qId = orderId ?? ordersRepo.latestForRole(this.db, pos.id, "Q")?.brokerOrderId ?? null;
     this.closeOpenRow(pos, "eod", pnl, qId);
     positionsRepo.setEodState(this.db, positionId, "done");
@@ -2135,6 +2151,7 @@ export class OrderManager {
       positionsRepo.closeOpen(this.db, pos.id, reason, pnl, closedAt, flattenOrderId);
       positionsRepo.markEodDoneIfSquaring(this.db, pos.id); // R3b nit N1
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
+      this.haltMcxIfValueUnknown(pos, today, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       // G1b — remember what this close really subtracts (clamped at 0) for a possible re-open.
       const deployedBefore = pos.mode === "paper" ? day.paperDeployedCapital : day.deployedCapital;
@@ -2596,9 +2613,16 @@ export class OrderManager {
     const others = ordersRepo.exitFills(this.db, pos.id).filter((f) => f.brokerOrderId !== filledOrderId);
     const otherFilled = others.reduce((n, f) => n + f.qty, 0);
     const entry = pos.entryPrice;
-    const pnl =
-      realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled) +
-      others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty), 0);
+    // MCX M1 — × the point value (absent = 1: EQ / NFO unchanged). FAIL-SAFE: unknown → the close is
+    // booked with NO P&L (NULL): the day's P&L and halt are left untouched (as for any unknown P&L,
+    // closeOpenRow), and P1 mcx_point_value_missing asks a human to book it.
+    const pv = pointValueOf(pos.instrument);
+    if (pv === null) this.notePointValueMissing(pos, "exit fill");
+    const pnl: number | null =
+      pv === null
+        ? null
+        : realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled, pv) +
+          others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty, pv), 0);
     const cost = this.notional(pos, pos.entryPrice * pos.qty);
     const closedAt = this.now();
     const today = this.today();
@@ -2629,6 +2653,7 @@ export class OrderManager {
       positionsRepo.close(this.db, positionId, exitReason, pnl, closedAt);
       positionsRepo.markEodDoneIfSquaring(this.db, positionId); // R3b nit N1
       ordersRepo.markExitsDone(this.db, positionId, closedAt); // the legs are no longer working
+      this.haltMcxIfValueUnknown(pos, today, closedAt);
       const day = dayStateRepo.ensureToday(this.db, today);
       // J.2 — branch on the position's mode so paper and live each maintain their own halt
       // + deployed-capital ledger. maxDailyLoss is a single threshold but is evaluated
@@ -2636,18 +2661,18 @@ export class OrderManager {
       // run-down trips halted only. The single cap is fine for v1 — a per-lane cap is a
       // configuration concern operators can add later via the settings repo if needed.
       if (mode === "paper") {
-        const newPnl = day.paperRealizedPnl + pnl;
+        const newPnl = day.paperRealizedPnl + (pnl ?? 0);
         const halted =
-          day.paperHalted || (settings.maxDailyLoss > 0 && newPnl <= -settings.maxDailyLoss);
+          day.paperHalted || (pnl !== null && settings.maxDailyLoss > 0 && newPnl <= -settings.maxDailyLoss);
         dayStateRepo.update(this.db, today, {
           paperDeployedCapital: day.paperDeployedCapital - cost,
           paperRealizedPnl: newPnl,
           paperHalted: halted,
         });
       } else {
-        const newRealizedPnl = day.realizedPnl + pnl;
+        const newRealizedPnl = day.realizedPnl + (pnl ?? 0);
         const halted =
-          day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
+          day.halted || (pnl !== null && settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
         dayStateRepo.update(this.db, today, {
           deployedCapital: day.deployedCapital - cost,
           realizedPnl: newRealizedPnl,
@@ -2750,6 +2775,7 @@ export class OrderManager {
       }
       positionsRepo.closeUnprotected(this.db, pos.id, fillPrice, closedAt, flattenOrderId, pos.qty);
       ordersRepo.markExitsDone(this.db, pos.id, closedAt);
+      this.haltMcxIfValueUnknown(pos, this.today(), closedAt);
     })();
     auditRepo.append(
       this.db,
@@ -2876,7 +2902,8 @@ export class OrderManager {
   /** The FRESH quote of a position's own contract (FUT: its feed label; EQ: the symbol), or undefined. */
   private freshQuote(pos: PositionRecord): number | undefined {
     const i = pos.instrument;
-    const label = i && (i.kind === "FUT" || i.exchange === "NFO") ? `${i.exchange}:${i.token}` : pos.symbol;
+    // MCX M1 — any futures segment (NFO, MCX) quotes its contract's key label.
+    const label = i && segmentOf(i) !== "NSE_EQ" ? `${i.exchange}:${i.token}` : pos.symbol;
     try {
       const q = this.broker.getLtp(label);
       return Number.isFinite(q) && q > 0 ? q : undefined;
@@ -3007,19 +3034,69 @@ export class OrderManager {
     return { kind: "exhausted", flattens, repriced: error === null };
   }
 
-  /** The nearest limit to `limit` the exchange's SL-L gap cap allows (NFO; equity: unchanged). */
+  /**
+   * The nearest limit to `limit` the exchange's SL-L gap cap allows. MCX M1 — the cap is the position's
+   * SEGMENT's (NFO: 2%; equity: none known; MCX: none known until M6).
+   */
   private clampToSlLimitGap(pos: PositionRecord, trigger: number, limit: number, side: "BUY" | "SELL"): number {
-    if (pos.instrument?.exchange !== "NFO") return limit;
-    const tick = pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0;
-    const room = (trigger * NFO_SL_LIMIT_GAP_MAX_PCT) / 100 - tick;
+    const cap = this.slLimitGapCap(pos);
+    if (cap === null) return limit;
+    const tick = pos.instrument!.tickSize > 0 ? pos.instrument!.tickSize : 0;
+    const room = (trigger * cap) / 100 - tick;
     return side === "SELL" ? Math.max(limit, trigger - room) : Math.min(limit, trigger + room);
   }
 
   /** The exchange's SL-L gap cap (NFO: ≤ 2% of the trigger, one tick of rounding margin). Equity: no cap known. */
   private withinSlLimitGap(pos: PositionRecord, trigger: number, limit: number): boolean {
-    if (pos.instrument?.exchange !== "NFO") return true;
-    const tick = pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0;
-    return Math.abs(limit - trigger) + tick <= (trigger * NFO_SL_LIMIT_GAP_MAX_PCT) / 100;
+    const cap = this.slLimitGapCap(pos);
+    if (cap === null) return true;
+    const tick = pos.instrument!.tickSize > 0 ? pos.instrument!.tickSize : 0;
+    return Math.abs(limit - trigger) + tick <= (trigger * cap) / 100;
+  }
+
+  /**
+   * MCX M1 — FAIL-SAFE: a ₹ computation was refused because the position's point value is unknown (an
+   * MCX row without its pair). P1 mcx_point_value_missing, once per position (the same marker the
+   * supervisor and the square-off use).
+   */
+  private notePointValueMissing(pos: PositionRecord, where: string): void {
+    const seen = `seen:${pointValueMissingKey(pos.id)}`;
+    if (this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+    const charge = this.db.query<{ c: number | null }, [number]>("SELECT capital_charge AS c FROM positions WHERE id = ?").get(pos.id)?.c ?? null;
+    const payload = {
+      positionId: pos.id, symbol: pos.symbol, mode: pos.mode, status: pos.status, where,
+      instrument: pos.instrument ? `${pos.instrument.exchange}:${pos.instrument.token}` : null,
+      pointValue: pos.instrument?.pointValue ?? null, qtyUnit: pos.instrument?.qtyUnit ?? null,
+      message: pointValueMissingMessage(pos.mode, charge !== null),
+    };
+    auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", seen);
+    auditRepo.append(this.db, "error", JSON.stringify(payload), "P1", `alert:P1:${POINT_VALUE_MISSING}`);
+  }
+
+  /**
+   * MCX M1 — FAIL-SAFE, scoped (lead decision, 3 Dec 2026): a position CLOSING with its P&L unknown
+   * because its MCX point value is missing — we cannot know whether the daily loss limit was breached,
+   * so assume it was: halt new entries in this lane's MCX segment for the rest of the IST day, and page
+   * P1 mcx_pnl_unknown_halt naming the position (once per position). Inside the close's transaction.
+   * Any other unknown-P&L close (NSE / NFO, or a known MCX value) keeps today's rule: no halt.
+   */
+  private haltMcxIfValueUnknown(pos: PositionRecord, today: string, at: Date): void {
+    if (!pos.instrument || segmentOf(pos.instrument) !== "MCX_FUT" || pointValueOf(pos.instrument) !== null) return;
+    segmentHaltRepo.set(this.db, today, pos.mode, "MCX_FUT", "mcx_pnl_unknown", pos.id, at);
+    const seen = `seen:${MCX_PNL_UNKNOWN_HALT}:${pos.id}`;
+    if (this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+    const payload = {
+      positionId: pos.id, symbol: pos.symbol, lane: pos.mode, segment: "MCX_FUT", date: today,
+      instrument: `${pos.instrument.exchange}:${pos.instrument.token}`,
+      message: `closed with its P&L UNKNOWN (no ₹ per point): the daily loss limit may have been breached, so new MCX entries in the ${pos.mode} lane are halted for the rest of ${today} — book its P&L by hand`,
+    };
+    auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", seen);
+    auditRepo.append(this.db, "error", JSON.stringify(payload), "P1", `alert:P1:${MCX_PNL_UNKNOWN_HALT}`);
+  }
+
+  /** The position's segment's SL-L gap cap (%), or null — always null without a stored contract. */
+  private slLimitGapCap(pos: PositionRecord): number | null {
+    return pos.instrument ? profileOf(pos.instrument).slLimitGapMaxPct : null;
   }
 
   /**
@@ -3304,8 +3381,12 @@ export class OrderManager {
    * LTP by its feed label ("NFO:<token>") — never the alert symbol, which is not a contract.
    */
   private policyFor(instrument: { exchange: string; token: string; kind?: ContractKind } | null | undefined): OrderTypePolicy {
-    if (!instrument || (instrument.kind !== "FUT" && instrument.exchange !== "NFO")) return this.policy;
+    // MCX M1 — by SEGMENT: equity (or no contract) is the policy itself, exactly as before; any futures
+    // segment gets the contract view below, which also tells the policy the exchange (an MCX request
+    // is refused there until MCX M6 — it must never fall onto the equity policy).
+    if (!instrument || segmentOf(instrument) === "NSE_EQ") return this.policy;
     const p = this.policy;
+    const exchange = instrument.exchange as InstrumentExchange;
     const label = `${instrument.exchange}:${instrument.token}`;
     const quote = (): number => this.broker.getLtp(label);
     // Review MEDIUM-4 — an EXIT on a stale feed is priced off the LAST LTP regardless of age (paged),
@@ -3333,13 +3414,13 @@ export class OrderManager {
     };
     const view: OrderTypePolicy = {
       name: p.name,
-      entry: (r) => p.entry({ ...r, kind: "FUT", quote }),
-      stop: (r) => p.stop({ ...r, kind: "FUT" }),
-      target: (r) => p.target({ ...r, kind: "FUT" }),
-      flatten: (r) => p.flatten({ ...r, kind: "FUT", quote: exitQuote(r) }),
+      entry: (r) => p.entry({ ...r, kind: "FUT", exchange, quote }),
+      stop: (r) => p.stop({ ...r, kind: "FUT", exchange }),
+      target: (r) => p.target({ ...r, kind: "FUT", exchange }),
+      flatten: (r) => p.flatten({ ...r, kind: "FUT", exchange, quote: exitQuote(r) }),
     };
-    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", quote: r.quote ?? exitQuote(r) });
-    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", quote: r.quote ?? quote });
+    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", exchange, quote: r.quote ?? exitQuote(r) });
+    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", exchange, quote: r.quote ?? quote });
     return view;
   }
 

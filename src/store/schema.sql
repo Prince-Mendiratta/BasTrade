@@ -119,12 +119,17 @@ CREATE TABLE IF NOT EXISTS positions (
   -- at insert; pre-F1 rows stay NULL (legacy: follow-ups re-resolve the symbol as in v1).
   inst_kind          TEXT,                          -- 'EQ' | 'FUT'
   inst_underlying    TEXT,                          -- EQ: the symbol; FUT: e.g. 'NIFTY'
-  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO'
+  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO' | 'MCX' (MCX M1: representable, not tradeable)
   inst_token         TEXT,                          -- SmartAPI symboltoken
   inst_tradingsymbol TEXT,                          -- e.g. 'RELIANCE-EQ', 'NIFTY29DEC26FUT'
   inst_expiry        TEXT,                          -- FUT only, YYYY-MM-DD
   inst_lot_size      INTEGER,                       -- units per lot (EQ: 1)
   inst_tick_size     REAL,                          -- RUPEES (the scrip master stores paise)
+  -- MCX M1 (03 §3.9): what the order quantity counts ('units' = lots x lot size | 'lots') and the
+  -- rupees per 1.0 price move per unit of it (MCX: GOLDM 0.1, ZINC 1000 — the master's lotsize is not
+  -- the multiplier). FUT only. NULL = 'units' / 1: every EQ and NFO row (the migration rewrites none).
+  inst_qty_unit      TEXT,
+  inst_point_value   REAL,
   -- Wave 2 R1b: the quantity the ENTRY ORDER asked for. `qty` is what is actually held once the
   -- position opens (a partial fill opens with the filled part and grows). NULL on old rows = qty.
   entry_qty          INTEGER,
@@ -409,4 +414,18 @@ CREATE TABLE IF NOT EXISTS notify_sent (
 CREATE TABLE IF NOT EXISTS health_probe (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   at TEXT    NOT NULL
+);
+
+-- MCX M1 — a SEGMENT halted for the rest of an IST day in one lane (fail-safe, scoped). Written when a
+-- position closes with its P&L UNKNOWN because its MCX point value is missing: we cannot know whether
+-- the daily loss limit was breached, so new entries in that lane's MCX segment stop for the day (P1
+-- mcx_pnl_unknown_halt). The first such close is recorded; the IST date is the key (no reset needed).
+CREATE TABLE IF NOT EXISTS segment_halt (
+  date         TEXT    NOT NULL,                     -- IST YYYY-MM-DD
+  lane         TEXT    NOT NULL,                     -- 'live' | 'paper'
+  segment      TEXT    NOT NULL,                     -- 'MCX_FUT' (src/market/segment.ts)
+  reason       TEXT    NOT NULL,                     -- 'mcx_pnl_unknown'
+  position_id  INTEGER,                              -- the position whose close caused it
+  at           TEXT    NOT NULL,
+  PRIMARY KEY (date, lane, segment)
 );

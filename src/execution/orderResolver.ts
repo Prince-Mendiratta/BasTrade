@@ -338,7 +338,10 @@ export class UnknownOrderResolver {
     return book.filter((o) => {
       if (o.status !== "open" && o.status !== "complete") return false;
       if (tracked.has(o.orderId) || o.side !== intent.side) return false;
-      const same = o.instrument && intent.instToken ? o.instrument.token === intent.instToken : bareSymbol(o.symbol) === bareSymbol(intent.symbol);
+      // MCX M1 — the same contract is exchange + token (MCX shares 117 tokens with NSE / NFO).
+      const same = o.instrument && intent.instToken
+        ? o.instrument.token === intent.instToken && (intent.instExchange === null || o.instrument.exchange === intent.instExchange)
+        : bareSymbol(o.symbol) === bareSymbol(intent.symbol);
       if (!same || o.qty !== intent.qty) return false;
       if (intent.role === "S") {
         if (o.triggerPrice === undefined || intent.triggerPrice === null || Math.abs(o.triggerPrice - intent.triggerPrice) > tick) return false;

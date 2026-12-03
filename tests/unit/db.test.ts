@@ -34,6 +34,8 @@ const EXPECTED_TABLES = [
   "notify_state",
   "notify_sent",
   "health_probe",
+  // MCX M1 — a lane's segment halted for the IST day (a close of unknown P&L, missing MCX point value).
+  "segment_halt",
 ];
 
 describe("openDb", () => {

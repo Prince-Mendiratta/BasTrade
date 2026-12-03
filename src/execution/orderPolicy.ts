@@ -32,8 +32,9 @@
 // tick rounding byte-for-byte; moving it to the same convention would be a policy edit here).
 
 import type { OrderSpec, TickRounding } from "../broker/types.ts";
-import type { ContractKind, PositionSide, Product } from "../engine/types.ts";
+import type { ContractKind, InstrumentExchange, PositionSide, Product } from "../engine/types.ts";
 import { entryOrderSide, exitOrderSide } from "../engine/side.ts";
+import { segmentOf, type Segment } from "../market/segment.ts";
 
 interface OrderRequestBase {
   symbol: string;
@@ -45,6 +46,12 @@ interface OrderRequestBase {
    * kindAwarePolicy routes on it; the equity policy ignores it.
    */
   kind?: ContractKind;
+  /**
+   * MCX M1 — the exchange of the contract traded, when the caller knows it (the order manager passes
+   * it for every futures contract). Absent = an NSE contract. kindAwarePolicy routes on the SEGMENT
+   * (kind + exchange); no policy copies it onto the spec.
+   */
+  exchange?: InstrumentExchange;
   /**
    * The routing lane, copied verbatim onto the spec for RoutingBroker. Entry: the gauntlet's lane
    * (K.3). Stop / target / flatten: the POSITION's persisted mode (never a fresh lookup).
@@ -358,12 +365,19 @@ export function futuresOrderPolicy(
 }
 
 /**
- * Wave 2 F3 — route each request by its instrument kind: FUT → `fut`, anything else (absent = EQ) →
- * `eq`, called with the request unchanged so equity specs stay byte-identical. Roll legs are futures
- * only.
+ * Wave 2 F3 — route each request by its instrument; MCX M1 — by its SEGMENT (src/market/segment.ts):
+ * NSE_FUT (kind FUT, or an NFO contract) → `fut`, NSE_EQ (absent = EQ) → `eq`, each called with the
+ * request unchanged so equity and NFO specs stay byte-identical. MCX_FUT is REFUSED (throws): MCX's
+ * order rules (price protection, SL-L gap, accepted types) are unconfirmed, and its policy is MCX M6's.
+ * Roll legs are futures only.
  */
 export function kindAwarePolicy(eq: OrderTypePolicy, fut: OrderTypePolicy): OrderTypePolicy {
-  const isFut = (r: OrderRequestBase) => r.kind === "FUT";
+  const segOf = (r: OrderRequestBase): Segment => {
+    const seg = segmentOf({ kind: r.kind ?? null, exchange: r.exchange ?? null });
+    if (seg === "MCX_FUT") throw new Error(`order policy: no MCX order policy yet (MCX M6) — refused ${r.symbol}`);
+    return seg;
+  };
+  const isFut = (r: OrderRequestBase) => segOf(r) === "NSE_FUT";
   const roll = (leg: "rollExit" | "rollEntry") => (req: RollOrderRequest): OrderSpec => {
     if (!isFut(req)) throw new Error(`${leg}: a rollover leg is for futures only (got ${req.kind ?? "EQ"} ${req.symbol})`);
     const f = fut[leg];
