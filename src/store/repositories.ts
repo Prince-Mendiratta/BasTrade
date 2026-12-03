@@ -110,6 +110,8 @@ interface PositionRow {
   exit_signal?: string | null;
   /** v3 — getActive's LEFT JOIN: the bar time of the alert that opened the row. */
   signal_bar_time?: string | null;
+  /** v3 — getActive's LEFT JOIN: the firedAt ({{timenow}}) of the alert that opened the row. */
+  signal_fired_at?: string | null;
   order_policy?: string | null;
 }
 
@@ -884,7 +886,7 @@ function toOpenPosition(row: PositionRow): OpenPosition {
 
 /** Trading rules v3 — what an EXIT / a reversal checks on an active row (id, strategy, bar time). */
 function v3Fields(row: PositionRow): Partial<OpenPosition> {
-  return { id: row.id, strategyId: row.strategy_id, signalBarTime: row.signal_bar_time ?? null };
+  return { id: row.id, strategyId: row.strategy_id, signalBarTime: row.signal_bar_time ?? null, signalFiredAt: row.signal_fired_at ?? null };
 }
 
 /**
@@ -1286,10 +1288,11 @@ export const positionsRepo = {
    * guard only and is never persisted back.
    */
   getActive(db: Database): OpenPosition[] {
-    // v3 — the opening alert's bar time comes along (an EXIT never closes a row from a LATER bar).
+    // v3 — the opening alert's bar time comes along (an EXIT never closes a row from a LATER bar), and
+    // its firedAt (the same-bar EXIT tie-break).
     return db
       .query<PositionRow, []>(
-        `SELECT p.*, i.bar_time AS signal_bar_time FROM positions p LEFT JOIN alert_inbox i ON i.id = p.inbox_id
+        `SELECT p.*, i.bar_time AS signal_bar_time, i.fired_at AS signal_fired_at FROM positions p LEFT JOIN alert_inbox i ON i.id = p.inbox_id
           WHERE p.status IN ('open', 'pending') ORDER BY p.id`,
       )
       .all()

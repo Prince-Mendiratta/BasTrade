@@ -82,6 +82,23 @@ describe("v3 store", () => {
     expect(open.pending).toBeUndefined();
   });
 
+  it("getActive carries the opening alert's firedAt ({{timenow}}) for the same-bar EXIT tie-break; none → null", () => {
+    const inbox = inboxRepo.insert(db, {
+      traceId: null, idemKey: "RELIANCE:BUY:b2", receivedAt: new Date(), receivedUs: null, sourceIp: null, body: null,
+      symbol: "RELIANCE", action: "BUY", barTime: "2026-05-23T04:25:00Z", price: 2500, strategyId: "s2", firedAt: "2026-05-23T04:25:01Z", exchange: "NSE",
+    });
+    const withAlert = positionsRepo.insertPending(db, {
+      symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2, strategyId: "s2", side: "LONG",
+      inboxId: inbox.id, exit: { mode: "points", sl: 30, target: 0, noTarget: true },
+    });
+    const noAlert = positionsRepo.insertPending(db, { symbol: "TCS", qty: 1, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2 });
+    const active = positionsRepo.getActive(db);
+    expect(active.find((p) => p.id === withAlert)).toMatchObject({ signalBarTime: "2026-05-23T04:25:00Z", signalFiredAt: "2026-05-23T04:25:01Z" });
+    expect(active.find((p) => p.id === noAlert)).toMatchObject({ signalBarTime: null, signalFiredAt: null });
+    positionsRepo.promoteToOpen(db, withAlert, { qty: 10, entryPrice: 2500, slPrice: 2470, targetPrice: null, slOrderId: "S1", targetOrderId: null, openedAt: new Date("2026-05-23T04:30:00Z") });
+    expect(positionsRepo.getActive(db).find((p) => p.id === withAlert)).toMatchObject({ signalFiredAt: "2026-05-23T04:25:01Z" });
+  });
+
   it("an open row with a NULL target that is NOT a no-target row is still refused as corrupt", () => {
     const id = positionsRepo.insertPending(db, { symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2 });
     positionsRepo.promoteToOpen(db, id, { qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: null, slOrderId: "S1", targetOrderId: null, openedAt: new Date() });

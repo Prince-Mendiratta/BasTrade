@@ -356,6 +356,22 @@ describe("v3 signals — MockBroker", () => {
     expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(1);
   });
 
+  it("a strategy's same-bar EXIT (intrabar stop, fired minutes after the entry's alert) closes the position", async () => {
+    clock = ist("10:05:00");
+    const r0 = await alert({ action: "BUY", barTime: bar("10:05"), firedAt: ist("10:05:00").toISOString() });
+    expect(r0.decision).toBe("PLACE");
+    await broker.markFilled(r0.entryOrderId!, 2500);
+    // The EXIT carries the entry's {{time}} but fired 3 minutes later (the indicator's same-bar pair,
+    // ~1 s apart, stays refused: the engine unit tests).
+    clock = ist("10:08:00");
+    const exit = await alert({ action: "EXIT", barTime: bar("10:05"), firedAt: ist("10:08:00").toISOString() });
+    expect(exit).toMatchObject({ decision: "EXIT", inbox: "done" });
+    const q = flattens();
+    expect(q).toHaveLength(1);
+    await broker.markFilled(q[0]!.id, 2470);
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "signal_exit" });
+  });
+
   it("a late EXIT never closes a position opened by a later bar (exit_older_than_position)", async () => {
     clock = ist("10:20:00");
     const r0 = await alert({ action: "BUY", barTime: bar("10:15") });
