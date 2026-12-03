@@ -641,7 +641,7 @@ After the one-time [first migration](../runbooks/first-migration.md) (run by the
 
 | Task | Runbook |
 |---|---|
-| Deploy, emergency deploy (08:40–15:40 IST guard), rollback, Caddy allowlist | [`docs/runbooks/deploy.md`](../runbooks/deploy.md) |
+| Deploy, emergency deploy (the quiet-window guard: 08:40–15:40 IST NSE default, configurable for MCX), rollback, Caddy allowlist | [`docs/runbooks/deploy.md`](../runbooks/deploy.md) |
 | The one-time move off the dev checkout + worktree (step-by-step, a rollback per step) | [`docs/runbooks/first-migration.md`](../runbooks/first-migration.md) |
 | Encrypted backups to Azure Blob, the restore drill, a real restore | [`docs/runbooks/backups.md`](../runbooks/backups.md) |
 

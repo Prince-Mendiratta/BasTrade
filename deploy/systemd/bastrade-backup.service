@@ -1,7 +1,8 @@
 # BasTrade — encrypted backup of the core DB + the dashboard auth DB (Wave 2 R5). TEMPLATE ONLY.
 # Snapshot (VACUUM INTO, read-only on the source) → integrity_check → gzip → encrypt to Prince's
-# PUBLIC key → shared/backups/store + Azure Blob. Outside market hours it runs; inside 08:40–15:40 IST
-# on a trading day it logs "skipped" and exits 0 (the next run catches up). Failures raise P1
+# PUBLIC key → shared/backups/store + Azure Blob. Inside a quiet window of the ops schedule
+# (deploy/ops-schedule.json; default 08:40–15:40 IST on NSE trading days) it logs "skipped" and exits 0
+# (the next run catches up). Failures raise P1
 # backup_failed (an alert:P1 audit row → R4's Notifier). Config: /home/prince/bastrade/shared/ops.env.
 # Runbook: docs/runbooks/backups.md.
 

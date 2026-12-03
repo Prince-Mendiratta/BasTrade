@@ -35,25 +35,42 @@ itself (not `~/.bun`, not `fnm`'s Node, not a worktree), and its files cannot be
 `rm -rf` running as `prince`. The disk-check timer also raises **P1 `release_damaged`** within 10 min
 if `current` ever loses `node_modules`, its runtime, its build or a shared link.
 
-## 2. The no-deploy window (Prince's decision)
+## 2. The quiet windows (Prince's decision; configurable for MCX)
 
-**No deploys 08:40–15:40 IST on trading days.** The guard uses the core's NSE calendar
+**Default: no deploys 08:40–15:40 IST on NSE trading days.** The guard uses the core's NSE calendar
 (`src/util/calendar.ts`) plus `NSE_HOLIDAYS` from `shared/.env`:
 
-| Day | Window |
+| Day | Default window |
 |---|---|
 | Mon–Fri, not an NSE holiday | blocked 08:40–15:40 |
 | NSE holiday, ordinary weekend | open all day |
 | Weekend special session (budget day, muhurat) | blocked from 35 min before its open to 10 min after its close (muhurat 2026-11-08: 13:45–15:40) |
 | A weekday past the calendar's coverage (2027 list not published yet) | treated as a trading day |
 
+**The windows are config, not code** (`scripts/ops/lib/schedule.ts`), because MCX trades until
+23:30 / 23:55 IST (`docs/research/2026-12-03-mcx/03-mcx-code-impact.md` §3.6):
+
+- **The file:** `deploy/ops-schedule.json` in the release. It holds `quietWindows` (each with
+  `days`: `nse-trading` | `weekdays` | `daily`, and `from`–`to` in IST, `24:00` allowed),
+  `specialSessions` (block, lead, trail), `backupTimes` and `restoreDrill`.
+- **Overrides:** `OPS_QUIET_WINDOWS`, `OPS_BACKUP_TIMES` and `OPS_RESTORE_DRILL` in `shared/ops.env`
+  win over the file. Example: `OPS_QUIET_WINDOWS=nse-trading@08:40-15:40,weekdays@08:40-24:00`.
+- **Check it:** `bun scripts/ops/schedule.ts` prints the effective schedule and whether deploys are
+  blocked right now.
+- **With MCX** the windows grow to about **08:40–23:59 on weekdays**, NSE holidays included (MCX opens
+  an evening session on many of them). That leaves deploys only 00:00–08:40. The MCX audit proposes a
+  narrower rule: keep the NSE window as the hard block, and in MCX hours allow a deploy only when MCX
+  is flat. **That is Prince's call, and it is not built.**
+- **The same windows** also gate `rollback.ts` and the nightly backup's skip.
+
 The deploy checks the window twice: before building and again just before the switch. Override:
 `--emergency --reason "<why>"`, logged in `logs/deploy.log` (`emergency_override`) and in
 `logs/history.jsonl`. The same rule applies to `rollback.ts`.
 
-> **Flag for Prince:** after 7 Dec 2026, F&O trades until 15:45 (`nfoCloseTime`). The window still
-> ends at 15:40, as decided. Index futures are intraday-only and square off at `fut_square_off_time`
-> (15:10 default), so nothing BasTrade holds should be open then. Say if you want 15:50.
+> **Flag for Prince:** after 7 Dec 2026, F&O trades until 15:45 (`nfoCloseTime`). The default window
+> still ends at 15:40, as decided. Index futures are intraday-only and square off at
+> `fut_square_off_time` (15:10 default), so nothing BasTrade holds should be open then. If you want
+> 15:50, set `OPS_QUIET_WINDOWS=nse-trading@08:40-15:50`.
 
 ## 3. A normal deploy
 
@@ -74,7 +91,7 @@ not matter, only that it has no tracked changes. Never edit files in `$R/src`.
 What happens (each line is a `deploy.log` event):
 
 1. `deploy_start`. Takes `/home/prince/bastrade/.deploy.lock` (one deploy or rollback at a time).
-2. Window check (refused 08:40–15:40 on trading days).
+2. Window check (the ops schedule: 08:40–15:40 on NSE trading days by default).
 3. **Source.** `--ref` must be a tag on origin (pointing at the same commit there), or a commit
    contained in an `origin/*` branch. Tracked changes in the checkout are refused; untracked files only
    warn. The release is the commit's tree (`git archive`), never a copy of the working directory.

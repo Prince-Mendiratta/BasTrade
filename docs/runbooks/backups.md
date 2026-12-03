@@ -14,7 +14,7 @@ server only ever has the PUBLIC key, so the server can make backups but cannot r
 | **What** | The core DB (`shared/data/bastrade.db`: positions, orders, lockouts, P&L, settings, symbols, the inbox) and the dashboard login DB (`shared/web-data/auth.db`). **Not backed up:** recordings (large; re-recordable), the scrip-master cache (re-downloaded daily), the `.env` files (keep the secrets in Prince's password manager). |
 | **How** | `VACUUM INTO` a private work dir. This is a read transaction: in WAL mode it never blocks the core's writer. Then `PRAGMA integrity_check` (a corrupt snapshot is never shipped), gzip, and encryption to Prince's public key. The plaintext snapshot is deleted. |
 | **Encryption** | Built-in envelope (`.btbk`): a fresh AES-256-GCM key per file, wrapped with RSA-OAEP-SHA256 (≥ 3072-bit key). The header (with the key id) is authenticated. `age` is used instead if Prince prefers an `age1…` key **and** installs `age` on the VM (not installed today). |
-| **Nightly** | `bastrade-backup.timer`: 16:10 IST (after the close) and 08:15 IST (before the no-deploy window). Inside 08:40–15:40 IST on a trading day it logs `skipped` and exits 0. |
+| **Nightly** | `bastrade-backup.timer`: **00:30 IST** (after every session, MCX's 23:30/23:55 close included) and 08:15 IST (before the 08:40 window). Inside a quiet window (default 08:40–15:40 on NSE trading days) it logs `skipped` and exits 0. The times are config: `deploy/ops-schedule.json` `backupTimes` or `OPS_BACKUP_TIMES`, applied with `bun scripts/ops/schedule.ts --render-timers <dir>` + the drop-in. |
 | **On change** | `bastrade-backup-onchange.timer`, every 2 min. It reads a fingerprint of `settings`, `symbols` and the last 3 days' capital confirm. A change that stays stable for 60 s (max wait 10 min) is backed up to the `onchange/` tier. This runs during market hours too (the capital confirm is ~09:00); the snapshot is read-only. |
 | **Where** | Azure Blob container `bastrade-backups`, as `<tier>/<label>/<label>-<UTC stamp>.sqlite.gz.btbk`. A local copy of every file sits in `shared/backups/store/`, and `shared/backups/ledger.jsonl` records each file's tiers, sha256, size, key id and upload result. |
 | **Alerts** | `alert:P1:backup_failed` (snapshot, integrity, encryption or upload) and `alert:P1:restore_drill_failed`. Both are audit rows paged by R4's Notifier, plus a journald line. |
@@ -117,12 +117,14 @@ Then do the first **full** drill from Prince's machine (§4).
   the core's event loop for up to `busy_timeout` while another connection holds the write lock. Never
   leave a `sqlite3` shell open on the live DB. For a copy, use
   `scripts/ops/snapshot-db.ts <live.db> <new-file.db>`.
-- The nightly run skips 08:40–15:40 IST on trading days. `backup.ts --allow-market-hours` takes a
+- The nightly run skips the ops schedule's quiet windows (default 08:40–15:40 IST on NSE trading days;
+  wider with MCX, see `docs/runbooks/deploy.md` §2). `backup.ts --allow-market-hours` takes a
   read-only snapshot during the session; the on-change timer always passes it.
 
 ## 4. The restore drill
 
-**Monthly, automatic (structural).** `bastrade-restore-drill.timer` runs on the 1st at 17:00 IST. The
+**Monthly, automatic (structural).** `bastrade-restore-drill.timer` runs on the 1st at 07:30 IST:
+after the 00:30 backup, before 08:40, and outside MCX hours too (`restoreDrill` in the schedule). The
 server has no private key, so for each DB it checks:
 - the newest backup's age (< 36 h);
 - its sha256 against the ledger (the copy in storage is the one uploaded);

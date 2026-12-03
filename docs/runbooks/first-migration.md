@@ -70,7 +70,7 @@ The deploy SOURCE is a clean, dedicated worktree at `$R/src`. Its `origin` is th
 "pushed to origin" check is real.
 
 `--build-only` builds, runs the tests and finalizes the release. It does not touch the DB, the units
-or the running services. It is refused 08:40–15:40 IST on trading days, because the test run loads
+or the running services. It is refused inside the quiet windows (default 08:40–15:40 IST on NSE trading days), because the test run loads
 the shared VM.
 
 ```bash
@@ -290,6 +290,10 @@ $R/current/runtime/bun $R/current/scripts/ops/restore-drill.ts --root $R # struc
 for u in bastrade-backup bastrade-backup-onchange bastrade-restore-drill bastrade-disk-check; do
   sudo install -m 0644 $R/current/deploy/systemd/$u.service $R/current/deploy/systemd/$u.timer /etc/systemd/system/
 done
+# timer times = deploy/ops-schedule.json (backup 00:30 + 08:15, drill 1st 07:30). Changed them
+# (schedule file / OPS_* in ops.env)? Render and install the drop-ins too:
+#   $R/current/runtime/bun $R/current/scripts/ops/schedule.ts --root $R --render-timers /tmp/bt-timers
+#   sudo cp -r /tmp/bt-timers/bastrade-*.timer.d /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bastrade-backup.timer bastrade-backup-onchange.timer bastrade-restore-drill.timer bastrade-disk-check.timer
 systemctl list-timers 'bastrade*'
