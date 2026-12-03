@@ -104,6 +104,16 @@ describe("waitHealthy", () => {
     expect((await waitHealthy({ coreUrl: core, webUrl: loop }, { timeoutMs: 300, intervalMs: 20 })).ok).toBe(false);
   });
 
+  test("an optional liveness probe fails the gate AT ONCE when a service process has exited (no deadline wait)", async () => {
+    const core = serve(() => json({}, 404));
+    const url = core.replace(/:\d+$/, ":1");
+    const t0 = performance.now();
+    const r = await waitHealthy({ coreUrl: url, webUrl: null }, { timeoutMs: 20_000, intervalMs: 50, alive: () => false });
+    expect(r.ok).toBe(false);
+    expect(r.core.detail).toContain("exited");
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+
   test("an optional instance check refuses a core reporting another instance", async () => {
     const core = serve(() => json({ service: "bastrade", ready: true, instance: "prod" }));
     const r = await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 300, intervalMs: 20, expectInstance: "test" });

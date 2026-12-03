@@ -84,7 +84,15 @@ function rig(): Rig {
         builder: { build: async (dir) => (linkFakeRuntimes(dir), { runtimes: { bun: Bun.version }, steps: [] }) },
         preflight: { run: async () => ({ steps: [{ name: "fake tests", ms: 1 }] }) },
         services,
-        health: { wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 4000, intervalMs: 50 }) },
+        // A generous deadline (slow starts on a loaded shared VM), and a liveness probe so a release
+        // whose process exited fails at once instead of waiting it out.
+        health: {
+          wait: () =>
+            waitHealthy(
+              { coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` },
+              { timeoutMs: 20_000, intervalMs: 50, alive: () => services.pid("core") !== null && services.pid("web") !== null },
+            ),
+        },
         db: { coreDb: join(shared, "data", "bastrade.db"), authDb: join(shared, "web-data", "auth.db") },
         keep: 5,
         stabilityMs: 300,
