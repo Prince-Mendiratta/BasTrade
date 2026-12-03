@@ -1,4 +1,4 @@
-// R5 × R4 — the maintenance flag file (/home/prince/bastrade/shared/MAINTENANCE, or
+// R5 × R4 — the maintenance flag file (<root>/shared/MAINTENANCE, or
 // BASTRADE_MAINTENANCE_FILE): while it exists R4's watchdog neither restarts nor pages.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -18,7 +18,7 @@ const tmp = (): string => {
 };
 
 test("the path: <root>/shared/MAINTENANCE, or BASTRADE_MAINTENANCE_FILE", () => {
-  expect(maintenancePath("/home/prince/bastrade", {})).toBe("/home/prince/bastrade/shared/MAINTENANCE");
+  expect(maintenancePath("/srv/btfix/bastrade", {})).toBe("/srv/btfix/bastrade/shared/MAINTENANCE");
   expect(maintenancePath("/x", { BASTRADE_MAINTENANCE_FILE: "/run/bt/maint" })).toBe("/run/bt/maint");
 });
 

@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS settings (
   eq_exit_buffer_pct          REAL,
   eq_stop_limit_gap_pct       REAL,
   xw_eq_entry_ttl_s           REAL,
+  -- MCX M6 — the MCX order-policy buffers / SL-L gap (mcxOrderPolicy) and the exit watchdog's MCX
+  -- LIMIT-entry TTL. ALL NULLABLE: NULL = the code default (DEFAULT_MCX_ORDER_SETTINGS, 30 s). THE
+  -- TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them to an older database.)
+  mcx_entry_limit_buffer_pct  REAL,
+  mcx_exit_limit_buffer_pct   REAL,
+  mcx_stop_limit_gap_pct      REAL,
+  xw_mcx_entry_ttl_s          REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).

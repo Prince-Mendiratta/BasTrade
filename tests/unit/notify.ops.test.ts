@@ -116,7 +116,7 @@ describe("decideWatchdog", () => {
   });
 
   it("the maintenance flag format (key=value lines; a bare reason line from `echo reason > MAINTENANCE` too)", () => {
-    const f = parseMaintenanceFlag("reason=deploy 20261203T1300-abc (v2.1)\npid=12345\nstarted=2026-12-03T13:00:00.000Z\nhost=vm1\nuser=prince\ntoken=xyz\n", 0);
+    const f = parseMaintenanceFlag("reason=deploy 20261203T1300-abc (v2.1)\npid=12345\nstarted=2026-12-03T13:00:00.000Z\nhost=vm1\nuser=btfix\ntoken=xyz\n", 0);
     expect(f).toEqual({ reason: "deploy 20261203T1300-abc (v2.1)", pid: 12345, startedMs: Date.parse("2026-12-03T13:00:00.000Z"), host: "vm1" });
     const manual = parseMaintenanceFlag("restore drill by hand\n", 1_000);
     expect(manual).toEqual({ reason: "restore drill by hand", pid: null, startedMs: 1_000, host: null });

@@ -9,7 +9,10 @@
 //   • the web's node_modules: `npm ci` run BY the pinned node (npm-cli.js beside it), then a load
 //     check of better-sqlite3's native addon with that same node (the prebuilt binary must match its
 //     ABI), then `npm run build` → web/dist;
-//   • versions, the node ABI and the lockfile hashes go into RELEASE.json.
+//   • versions, the node ABI and the lockfile hashes go into RELEASE.json;
+//   • the systemd units, rendered from the release's OWN deploy/systemd templates for the deploy's
+//     root and user, into <release>/units/ (units.ts) — FIRST, so a bad user or root fails in a
+//     second, before any install. RELEASE.json records the user and root they were rendered for.
 // Pre-flight runs in the release BEFORE any shared state is linked in (no .env, no data/), with a
 // minimal env: the core's `bun test` + typecheck, optionally both sim days and the web unit tests.
 
@@ -18,6 +21,7 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { BuildInfo, Log } from "./deployer.ts";
 import { START } from "./services.ts";
+import { renderReleaseUnits } from "./units.ts";
 
 export interface RunOptions {
   cwd: string;
@@ -61,6 +65,8 @@ export interface BuilderOptions {
   /** npm's CLI script (default: ../lib/node_modules/npm/bin/npm-cli.js beside the node binary). */
   npmCli?: string;
   timeoutMs?: number;
+  /** Render the release's systemd units for this release root and Linux user (into <release>/units/). */
+  units: { user: string; root: string };
 }
 
 export function defaultNpmCli(nodeBin: string): string {
@@ -98,6 +104,7 @@ export function realBuilder(o: BuilderOptions): { build(releaseDir: string, log:
     async build(releaseDir, log) {
       const timeoutMs = o.timeoutMs ?? 20 * 60_000;
       const steps: { name: string; ms: number }[] = [];
+      const units = renderReleaseUnits(releaseDir, o.units, log);
       const rt = join(releaseDir, "runtime");
       mkdirSync(rt, { recursive: true });
       const bunSrc = realpathSync(o.bunBin);
@@ -140,6 +147,7 @@ export function realBuilder(o: BuilderOptions): { build(releaseDir: string, log:
           "bun.lock": sha256File(join(releaseDir, "bun.lock")) ?? "missing",
           "web/package-lock.json": sha256File(join(web, "package-lock.json")) ?? "missing",
         },
+        units,
         steps,
       };
     },

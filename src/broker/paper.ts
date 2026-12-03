@@ -107,7 +107,8 @@ import { assertMcxOrder, assertNfoOrder, assertWellFormedSpec, needsLimit, needs
 import { BrokerError } from "./smartApiRest.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { istDate, istHHMM } from "../util/calendar.ts";
-import { isDerivativeExchange, isInstrumentExchange, segmentOf } from "../market/segment.ts";
+import { isDerivativeExchange, isInstrumentExchange, segmentOf, type Segment } from "../market/segment.ts";
+import { getLogger } from "../observability/logger.ts";
 import { DAY_ORDER_SEGMENTS, segmentProfile } from "../market/segmentProfile.ts";
 
 /** The feed label of a futures contract ("NFO:58875", MCX M6 — "MCX:576264"; src/broker/feedPlan.ts). */
@@ -141,6 +142,12 @@ export interface PaperBrokerDeps {
    * NFO ENTRY then fails closed (freeze unknown), exactly as on the live adapter.
    */
   contractFacts?: (key: InstrumentKey) => PaperContractFacts | undefined;
+  /**
+   * MCX M6 review — when a segment's working DAY orders lapse on an IST date (HH:MM, or null = unknown).
+   * Default: the segment profile's dayOrderLapse (NFO: nfoCloseTime; MCX: that date's MCX close). Tests
+   * inject a failing one.
+   */
+  dayOrderLapseOf?: (seg: Segment, date: string) => string | null;
 }
 
 export class PaperBroker implements Broker {
@@ -150,6 +157,9 @@ export class PaperBroker implements Broker {
   private readonly tickSizeFor: (symbol: string) => number;
   private readonly now: () => Date;
   private readonly contractFacts: ((key: InstrumentKey) => PaperContractFacts | undefined) | undefined;
+  private readonly dayOrderLapseOf: (seg: Segment, date: string) => string | null;
+  /** MCX M6 review — the IST date the MCX lapse-time failure was last paged (P2 once a day per process). */
+  private mcxLapseFailedOn: string | null = null;
   private readonly orderUpdateHandlers: OrderUpdateHandler[] = [];
   private unsubscribeTick: () => void;
 
@@ -160,6 +170,7 @@ export class PaperBroker implements Broker {
     this.tickSizeFor = deps.tickSizeFor;
     this.now = deps.now ?? (() => new Date());
     this.contractFacts = deps.contractFacts;
+    this.dayOrderLapseOf = deps.dayOrderLapseOf ?? ((seg, date) => segmentProfile(seg).dayOrderLapse(date));
 
     // Subscribe to ticks. The handler is async (it awaits each order-update fan-out so
     // tests can await a single tick → fill chain deterministically), but onTick callers
@@ -319,17 +330,34 @@ export class PaperBroker implements Broker {
     let n = 0;
     for (const seg of DAY_ORDER_SEGMENTS) {
       const profile = segmentProfile(seg);
-      // MCX M6 — MCX's close comes from its calendar (M2). Should that ever throw, today's MCX orders
-      // are not lapsed (they lapse before the next day's first tick) — never the NFO lapse with them.
-      let close: string | null;
-      try {
-        close = profile.dayOrderLapse(today);
-      } catch {
-        close = null;
-      }
+      const close = seg === "MCX_FUT" ? this.mcxLapseTime(today) : this.dayOrderLapseOf(seg, today); // NFO: a throw propagates, as before
       for (const exchange of profile.exchanges) n += this.lapseExpired(today, close !== null && hhmm >= close, exchange);
     }
     return n;
+  }
+
+  /**
+   * MCX M6 — MCX's close comes from its calendar (M2). Should that throw, today's MCX orders are not
+   * lapsed (they lapse before the next day's first tick: an earlier trade date needs no close) and a P2
+   * paper_mcx_lapse_failed is paged once per IST day — the NFO lapse never fails with it. Only MCX's
+   * failure is caught here; NFO's propagates exactly as before M6.
+   */
+  private mcxLapseTime(today: string): string | null {
+    try {
+      return this.dayOrderLapseOf("MCX_FUT", today);
+    } catch (e) {
+      if (this.mcxLapseFailedOn !== today) {
+        this.mcxLapseFailedOn = today;
+        const message = e instanceof Error ? e.message : String(e);
+        getLogger().warn("paper_mcx_lapse_failed", { date: today, message });
+        try {
+          auditRepo.append(this.db, "error", JSON.stringify({ date: today, message, effect: "today's paper MCX DAY orders are not lapsed at the close; they lapse before the next day's first tick" }), "P2", "alert:P2:paper_mcx_lapse_failed");
+        } catch {
+          /* the log line stands */
+        }
+      }
+      return null;
+    }
   }
 
   private lapseExpired(today: string, closed: boolean, exchange: string): number {

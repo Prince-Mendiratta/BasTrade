@@ -2,7 +2,7 @@
 // R5 — show the effective quiet windows (deploy/ops-schedule.json, overridden by OPS_QUIET_WINDOWS in
 // shared/ops.env or the env; scripts/ops/lib/schedule.ts) and whether a deploy would be refused now.
 //
-//   bun scripts/ops/schedule.ts [--root /home/prince/bastrade]
+//   bun scripts/ops/schedule.ts [--root <root>]          # default $BASTRADE_ROOT, else ~/bastrade
 // Exit: 0 · 1 invalid schedule · 2 usage.
 
 import { calendarFromEnv, deployWindow } from "./lib/marketGuard.ts";

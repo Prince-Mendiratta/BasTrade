@@ -191,3 +191,31 @@ This was needed for MCX order books in tests. The sims are unchanged (no MCX row
 2. `exchange` on the margins health rows.
 
 **Not changed:** `feed.ts` still defaults a subscription with no `exchangeType` to 1. Every planned subscription carries its type; the feed plan is where an unknown exchange is caught.
+
+## Review round (APPROVED_WITH_NITS)
+
+Commits: `899d546` (tests, failing) → `0284c68` (fix) → `a28e4ce` (merge `feat/v2` `2b27869`, with
+ops-render) → `ea64e74` (trader labels for the two new alert kinds; the alert catalogue test requires them).
+
+1. **`OpenPosition.exchange` coverage** (`tests/integration/mcx.m6.orders.test.ts`):
+   - MCX, NFO and NSE equity rows report their exchange.
+   - A legacy FUT row with a NULL `inst_exchange` has no `exchange`.
+   - At engine level (M4's `futuresRiskGate`): an MCX row's charge never reduces NFO headroom, and an NFO row's never reduces MCX's. A NULL-exchange row's charge reduces both.
+2. **`lapseDayOrders` scope** (`src/broker/paper.ts`):
+   - Only MCX's lapse time is caught. On a failure, today's MCX orders are kept, and they lapse before the next day's first tick.
+   - The failure pages **P2 `paper_mcx_lapse_failed`** once per IST day.
+   - NSE_FUT's lapse time throws as it did before M6.
+   - The lapse-time source is injectable (`dayOrderLapseOf`; default: the segment profile).
+3. **Schema:** `src/store/schema.sql` now declares `mcx_entry_limit_buffer_pct`, `mcx_exit_limit_buffer_pct`, `mcx_stop_limit_gap_pct` and `xw_mcx_entry_ttl_s`. The `db.ts` migrations stay.
+4. **The MCX SL-L clamp:**
+   - The problem: the adapters round the trigger toward the fill and the limit away from it, which can push the gap past 2%. For example, a CRUDEOIL 1.99% setting gave 5826 against a 5945 trigger, 2.0017%, which the adapter refused.
+   - The fix: the MCX policy now pulls the limit to the widest on-tick price within `MCX_SL_LIMIT_GAP_MAX_PCT` of the rounded trigger (5827 in that example).
+   - The order manager now passes the tick to futures stop requests. NFO's stop never reads it, so its spec is unchanged.
+   - Pinned for every in-scope MCX tick, both sides, gaps up to the 2% setting bound and prices from 20 ticks up.
+
+Results on the merged tree (`ea64e74`):
+- `test:core` PASS: 290 files, 3947 pass, 0 fail, 1 skip; typecheck clean; latency lane 10 pass.
+- `tests/unit/mcx.m6.review.test.ts` alone ×5: 35 pass, 0 fail.
+- Targeted suites (exit watchdog, futures order manager, paper futures, equity order types, Angel NFO, MCX gates / segment / readers, feed plan, M4 decide, testInfra): 304 pass, 0 fail.
+- `test:sims` was not re-run (targeted tests only, as asked).
+- `test:web` was not run: `web/node_modules` is missing. The only `web/` change is two entries in the label map (`web/app/lib/trader-labels.ts`).

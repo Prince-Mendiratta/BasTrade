@@ -49,6 +49,7 @@ import type { OrderSpec, TickRounding } from "../broker/types.ts";
 import type { ContractKind, InstrumentExchange, PositionSide, Product } from "../engine/types.ts";
 import { entryOrderSide, exitOrderSide } from "../engine/side.ts";
 import { segmentOf, type Segment } from "../market/segment.ts";
+import { roundToTickDirected } from "../broker/tick.ts";
 
 interface OrderRequestBase {
   symbol: string;
@@ -360,17 +361,30 @@ function exitLimitSpec(req: OrderRequestBase, purpose: "flatten" | "roll_exit", 
  * An SL-L stop at `level`: the limit `gapPct` beyond the trigger, rounded AWAY from the trigger (the
  * widest fillable limit inside the gap); the trigger rounds per `triggerRounding`.
  */
-function stopLimitSpec(req: ProtectiveOrderRequest, gapPct: number, triggerRounding: TickRounding): OrderSpec {
+function stopLimitSpec(req: ProtectiveOrderRequest, gapPct: number, triggerRounding: TickRounding, capPct?: number): OrderSpec {
   const gap = gapPct / 100;
   const short = req.positionSide === "SHORT";
+  const limitRounding: TickRounding = short ? "up" : "down";
+  let limitPrice = short ? req.level * (1 + gap) : req.level * (1 - gap);
+  // MCX M6 review — with an exchange gap cap and a known tick: the adapter rounds the trigger toward the
+  // fill and the limit AWAY from it, which can widen the gap by up to two ticks past the setting (CRUDEOIL
+  // 1.99% → 2.0017%, refused). Then the limit is pulled in to the widest ON-TICK price within the cap of
+  // the rounded trigger (an on-tick limit rounds to itself). Only a policy that passes `capPct` (MCX).
+  const tick = req.tickSize;
+  if (capPct !== undefined && tick !== undefined && tick > 0) {
+    const t = roundToTickDirected(req.level, tick, triggerRounding);
+    const l = roundToTickDirected(limitPrice, tick, limitRounding);
+    const maxTicks = Math.floor((t * capPct) / 100 / tick + 1e-9);
+    if (Math.abs(l - t) / tick > maxTicks + 1e-9) limitPrice = short ? t + maxTicks * tick : t - maxTicks * tick;
+  }
   return withMode(
     {
       ...specBase(req, "stop", exitOrderSide(req.positionSide)),
       kind: "STOPLOSS_LIMIT",
       triggerPrice: req.level,
       triggerRounding,
-      limitPrice: short ? req.level * (1 + gap) : req.level * (1 - gap),
-      limitRounding: short ? "up" : "down",
+      limitPrice,
+      limitRounding,
     },
     req,
   );
@@ -413,7 +427,14 @@ export function futuresOrderPolicy(
  * The LIMIT / SL-L / LIMIT / LIMIT futures shapes (the table above), over a settings reader. NFO
  * (futuresOrderPolicy) and MCX (mcxOrderPolicy) differ only in their settings and bounds.
  */
-function limitSllFuturesPolicy(name: string, what: string, forEntry: () => FuturesOrderSettings, forExit: () => FuturesOrderSettings): OrderTypePolicy {
+function limitSllFuturesPolicy(
+  name: string,
+  what: string,
+  forEntry: () => FuturesOrderSettings,
+  forExit: () => FuturesOrderSettings,
+  /** MCX M6 review — the exchange's SL-L gap cap to clamp the tick-rounded stop to (MCX only; NFO: none, unchanged). */
+  stopGapCapPct?: number,
+): OrderTypePolicy {
   return {
     name,
 
@@ -423,7 +444,7 @@ function limitSllFuturesPolicy(name: string, what: string, forEntry: () => Futur
     },
 
     // Toward the fill: a LONG's stop trigger (below) rounds up, a SHORT's (above) rounds down.
-    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "up"),
+    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "up", stopGapCapPct),
 
     target(req) {
       return withMode(
@@ -510,7 +531,7 @@ export function mcxOrderPolicy(settings: McxOrderSettings | (() => McxOrderSetti
   }
   const read = typeof settings === "function" ? settings : () => settings;
   const { forEntry, forExit } = settingsReader(read, validateMcxOrderSettings, DEFAULT_MCX_ORDER_SETTINGS, "MCX");
-  return limitSllFuturesPolicy("mcx-limit-sll-limit", "MCX", forEntry, forExit);
+  return limitSllFuturesPolicy("mcx-limit-sll-limit", "MCX", forEntry, forExit, MCX_STOP_LIMIT_GAP_MAX_PCT);
 }
 
 // ── EQUITY — marketable LIMIT entry + SL-L stop (Prince's decision, Dec 2026) ──────────────────

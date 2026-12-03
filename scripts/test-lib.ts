@@ -44,8 +44,11 @@ export const SPAWNED_ENTRIES: Readonly<Record<string, readonly string[]>> = {
   "tests/integration/ops.deploy.test.ts": ["src/store/db.ts", "tests/helpers/fakeRelease.ts"],
   "tests/unit/ops.build.test.ts": ["tests/helpers/fakeRelease.ts"],
   "tests/unit/ops.maintenance.test.ts": ["scripts/ops/lib/maintenance.ts"],
-  "tests/unit/ops.maintenance.contract.test.ts": ["scripts/ops/lib/maintenance.ts"],
-  "tests/unit/ops.templates.test.ts": ["deploy/systemd/bastrade.service"],
+  // ops render: the watchdog asked which flag it obeys; the units CLI; the disk check on BASTRADE_ROOT
+  "tests/unit/ops.maintenance.contract.test.ts": ["scripts/ops/lib/maintenance.ts", "scripts/health-watchdog.ts"],
+  "tests/unit/ops.templates.test.ts": ["deploy/systemd/bastrade.service.in"],
+  "tests/unit/ops.units.test.ts": ["scripts/ops/render-units.ts", "scripts/ops/deploy.ts"],
+  "tests/unit/ops.root.test.ts": ["scripts/ops/disk-check.ts"],
   "tests/unit/ops.snapshotCli.test.ts": ["scripts/ops/snapshot-db.ts"],
   "tests/integration/ops.cli.test.ts": ["backup.ts", "decrypt.ts", "deploy.ts", "disk-check.ts", "restore-drill.ts", "rollback.ts", "schedule.ts"].map((f) => `scripts/ops/${f}`),
   "tests/integration/inbox.capital.review.test.ts": ["tests/helpers/lockHolder.ts"],
@@ -68,6 +71,7 @@ export const SPAWNS_SYSTEM_ONLY: readonly string[] = [
   "scripts/ops/lib/crypto.ts", // age (backup encryption)
   "scripts/ops/lib/targets.ts", // the az CLI (off-site backup target)
   "scripts/ops/lib/git.ts", // git / tar (the release source)
+  "scripts/ops/lib/units.ts", // getent (the unit user's home)
   "tests/integration/ops.gitSource.test.ts", // git (a throwaway repo)
   "tests/unit/ops.crypto.test.ts", // age-keygen
 ];
