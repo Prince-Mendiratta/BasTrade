@@ -72,6 +72,23 @@ describe("waitHealthy", () => {
     expect((await waitHealthy({ coreUrl: core, webUrl: notHtml }, { timeoutMs: 300, intervalMs: 20 })).ok).toBe(false);
   });
 
+  test("follows the dashboard's same-origin redirect (/login → 307 /login?redirect=%2F → 200), found by the dry run", async () => {
+    const core = serve(() => json({ service: "bastrade", ready: true }));
+    const web = serve((p) =>
+      p === "/login" ? new Response(null, { status: 307, headers: { location: "/login?redirect=%2F" } }) : html(LOGIN),
+    );
+    const r = await waitHealthy({ coreUrl: core, webUrl: web }, { timeoutMs: 1000, intervalMs: 20 });
+    expect(r.ok).toBe(true);
+  });
+
+  test("a redirect to another origin, or a redirect loop, does not pass", async () => {
+    const core = serve(() => json({ service: "bastrade", ready: true }));
+    const away = serve(() => new Response(null, { status: 302, headers: { location: "https://example.com/login" } }));
+    expect((await waitHealthy({ coreUrl: core, webUrl: away }, { timeoutMs: 300, intervalMs: 20 })).ok).toBe(false);
+    const loop = serve(() => new Response(null, { status: 307, headers: { location: "/login" } }));
+    expect((await waitHealthy({ coreUrl: core, webUrl: loop }, { timeoutMs: 300, intervalMs: 20 })).ok).toBe(false);
+  });
+
   test("an optional instance check refuses a core reporting another instance", async () => {
     const core = serve(() => json({ service: "bastrade", ready: true, instance: "prod" }));
     const r = await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 300, intervalMs: 20, expectInstance: "test" });
