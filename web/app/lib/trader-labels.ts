@@ -100,6 +100,10 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   margin_refresh_failed: L("Margin figures not updating", "Angel's margin per lot could not be fetched for a futures contract.", "Futures may skip with 'No margin figure'. " + TELL_DEV, "warn"),
   feed_handshake_rejected: L("Price feed refused", "Angel refused the live price connection for a reason other than the login.", TELL_DEV, "urgent"),
   feed_subscription_problem: L("Price not subscribed", "A contract or reference price could not be added to the live feed.", TELL_DEV, "warn"),
+  // MCX M1 — fail-safe pages (MCX cannot trade yet; these mean a row exists that should not).
+  feed_held_unsubscribed: L("Open position has no price", "A position we hold is on an exchange the live feed cannot subscribe: no price, so no software stop and no exit repricing.", ACT_BY_HAND, "urgent"),
+  squareoff_segment_unwired: L("No automatic square-off (MCX)", "An open intraday position is on a segment our end-of-day square-off does not handle yet (MCX): it will not be squared off automatically.", ACT_BY_HAND, "urgent"),
+  mcx_point_value_missing: L("MCX contract value unknown", "An MCX position has no ₹-per-point figure, so its profit/loss, risk and exposure are not counted and new futures entries are blocked.", "Book its profit/loss by hand from the Angel app, then tell Prince.", "urgent"),
   ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
   ltp_symbol_stale: L("Price stale for a symbol", "One symbol has had no price for a while.", "Check Home → System health.", "warn"),
   order_updates_down: L("Order updates down", "The connection that reports fills is down.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
