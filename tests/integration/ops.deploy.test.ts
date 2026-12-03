@@ -250,6 +250,67 @@ describe("deploy", () => {
   });
 });
 
+describe("the maintenance flag (R4's watchdog leaves a core alone while it exists)", () => {
+  const flag = (r: Rig): string => join(r.root, "shared", "MAINTENANCE");
+
+  test("a deploy holds shared/MAINTENANCE across the restart and the health gate, then removes it", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const seen: boolean[] = [];
+    const base = r.deps({ sha: A });
+    const out = await deploy(
+      { ...base, health: { wait: async () => (seen.push(existsSync(flag(r))), base.health.wait()) } },
+      { emergency: false },
+    );
+    expect(out.status).toBe("deployed");
+    expect(seen).toEqual([true]);
+    expect(existsSync(flag(r))).toBe(false);
+  });
+
+  test("it is held through an automatic rollback too, and removed afterwards", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    await deploy(r.deps({ sha: A }), { emergency: false });
+    const seen: boolean[] = [];
+    const base = r.deps({ sha: B });
+    const out = await deploy({ ...base, health: { wait: async () => (seen.push(existsSync(flag(r))), base.health.wait()) } }, { emergency: false });
+    expect(out.status).toBe("rolled_back");
+    expect(seen).toEqual([true, true]);
+    expect(existsSync(flag(r))).toBe(false);
+  });
+
+  test("a build-only or refused deploy never creates it", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    expect((await deploy(r.deps({ sha: A }), { emergency: false, buildOnly: true })).status).toBe("built");
+    expect((await deploy(r.deps({ sha: A, now: () => ist("2026-12-03", "11:00:00") }), { emergency: false })).status).toBe("refused");
+    expect(existsSync(flag(r))).toBe(false);
+  });
+
+  test("a flag someone else set is left exactly as it was", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    writeFileSync(flag(r), "operator: disk swap\n");
+    expect((await deploy(r.deps({ sha: A }), { emergency: false })).status).toBe("deployed");
+    expect(readFileSync(flag(r), "utf8")).toBe("operator: disk swap\n");
+  });
+
+  test("a rollback holds it while it stops / restarts, then removes it", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    await deploy(r.deps({ sha: A }), { emergency: false });
+    await deploy(r.deps({ sha: B }), { emergency: false });
+    const seen: boolean[] = [];
+    const base = r.deps();
+    const out = await rollback({ ...base, health: { wait: async () => (seen.push(existsSync(flag(r))), base.health.wait()) } }, { emergency: false, restoreDb: false, confirm: async () => true });
+    expect(out.status).toBe("rolled_back");
+    expect(seen).toEqual([true]);
+    expect(existsSync(flag(r))).toBe(false);
+  });
+});
+
 describe("rollback", () => {
   test("flips to the previous release after confirmation, marks the old one ROLLED_BACK, health passes", async () => {
     const r = rig();
