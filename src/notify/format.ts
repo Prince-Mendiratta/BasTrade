@@ -154,7 +154,7 @@ export function shortTrace(traceId: string | null | undefined): string | null {
 const DETAIL_KEYS = [
   "why", "fix", "reason", "ms", "firedAgeS", "consecutive", "daysLeft", "completeUntil", "attempts", "reprices", "rearmed",
   "oldestReceivedS", "oldestProcessingS", "received", "processing", "since", "lastError", "message", "expiry", "qty",
-  "deadline", "cause", "step", "sinceLastSuccessS", "ageS", "date",
+  "deadline", "cause", "step", "sinceLastSuccessS", "ageS", "runningS", "date",
 ];
 const MAX_DETAIL_LEN = 160;
 

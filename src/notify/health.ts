@@ -91,6 +91,7 @@ const istDate = (d: Date): string => new Date(d.getTime() + IST_OFFSET_MS).toISO
 export class HealthModel {
   private draining: () => boolean = () => false;
   private scripMaster: () => { asOf: string | null; ageH?: number | null; stale?: boolean } | null = () => null;
+  private supervisorRunningSince: () => number | null = () => null;
   private lastWriteOk: boolean | null = null;
   private lastWriteAt: string | null = null;
   private readonly createdAt: number;
@@ -108,13 +109,27 @@ export class HealthModel {
     return safe(() => this.deps.session().validToday, false);
   }
 
-  /** How old the last good supervisor pass is, and whether that is past the threshold. */
-  supervisorStale(): { stale: boolean; ageS: number | null; lastOkAt: string | null } {
-    if (!this.deps.supervisorLastOkAt) return { stale: false, ageS: null, lastOkAt: null };
+  /** index.ts: when the in-flight supervisor pass started (null while idle). */
+  setSupervisorRunningSince(fn: () => number | null): void {
+    this.supervisorRunningSince = fn;
+  }
+
+  /**
+   * How old the last good supervisor pass is, and whether the supervisor is stale: no good pass for
+   * longer than the threshold AND no pass in flight that started within it. A slow pass that is still
+   * progressing is not stale; one running past the threshold is hung; idle with no good pass is
+   * failing or stopped (supervisor_failing pages the failures too).
+   */
+  supervisorStale(): { stale: boolean; ageS: number | null; lastOkAt: string | null; runningS: number | null } {
+    if (!this.deps.supervisorLastOkAt) return { stale: false, ageS: null, lastOkAt: null, runningS: null };
+    const nowMs = this.deps.now().getTime();
+    const staleMs = this.deps.thresholds.supervisorStaleMs ?? 60_000;
     const last = safe<number | null>(() => this.deps.supervisorLastOkAt!(), null);
-    const base = last ?? this.createdAt;
-    const ageMs = this.deps.now().getTime() - base;
-    return { stale: ageMs > (this.deps.thresholds.supervisorStaleMs ?? 60_000), ageS: Math.round(ageMs / 1000), lastOkAt: last === null ? null : new Date(last).toISOString() };
+    const ageMs = nowMs - (last ?? this.createdAt);
+    const running = safe<number | null>(() => this.supervisorRunningSince(), null);
+    const runningMs = running === null ? null : nowMs - running;
+    const stale = ageMs > staleMs && (runningMs === null || runningMs > staleMs);
+    return { stale, ageS: Math.round(ageMs / 1000), lastOkAt: last === null ? null : new Date(last).toISOString(), runningS: runningMs === null ? null : Math.round(runningMs / 1000) };
   }
 
   /** index.ts: the drain flag (set the moment SIGTERM / a fatal boot begins the drain). */
@@ -230,7 +245,7 @@ export class HealthModel {
       session,
       feeds: feeds ? { ...feeds, newestTickAgeS: feeds.newestTickAgeMs === null ? null : Math.round(feeds.newestTickAgeMs / 1000), freshS: Math.round(t.feedFreshMs / 1000) } : null,
       db: { read: live.dbRead, write: live.dbWrite, lastWriteAt: this.lastWriteAt },
-      supervisor: this.deps.supervisorLastOkAt ? { lastOkAt: supervisor.lastOkAt, ageS: supervisor.ageS, staleAfterS: Math.round((t.supervisorStaleMs ?? 60_000) / 1000) } : null,
+      supervisor: this.deps.supervisorLastOkAt ? { lastOkAt: supervisor.lastOkAt, ageS: supervisor.ageS, runningS: supervisor.runningS, staleAfterS: Math.round((t.supervisorStaleMs ?? 60_000) / 1000) } : null,
       scripMaster: scrip,
       calendar: cal,
       ...(this.deps.margins ? { margins: safe(() => this.deps.margins!(), null) } : {}),

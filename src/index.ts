@@ -135,15 +135,22 @@ const supervisorPager = failurePager({
   alert: (kind, payload) => p1(kind, payload),
   active: () => wired.health.marketHoursNow(),
 });
+/** R4 review round 2 — when the in-flight supervisor pass started (a slow pass is not a hung one). */
+let supervisorPassSince: number | null = null;
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
+    supervisorPassSince = Date.now();
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
     // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
     // pages P1 squareoff_no_session instead of placing orders).
     // R3b review H2 — supervisorTick runs the square-off even when the supervisor pass throws.
-    const outcome = await wired.supervisorTick();
-    supervisorPager.onSuccess();
-    return outcome;
+    try {
+      const outcome = await wired.supervisorTick();
+      supervisorPager.onSuccess();
+      return outcome;
+    } finally {
+      supervisorPassSince = null;
+    }
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
   ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
@@ -172,6 +179,7 @@ let shuttingDown = false;
 // HEALTHCHECKS_* configured nothing is sent (the monitor still writes its P1 rows for the dashboard).
 let scripStale = false;
 wired.health.setDraining(() => shuttingDown);
+wired.health.setSupervisorRunningSince(() => supervisorPassSince);
 // R4 review MED-1 — the webhook's intake failure goes DIRECT to the notifier (bound below).
 wired.setDirectAlert((kind, payload) => alerting.notifyDirect({ level: "P1", kind, payload }));
 wired.health.setScripMaster(() => {

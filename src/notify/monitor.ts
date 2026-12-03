@@ -137,7 +137,7 @@ export class HealthMonitor {
       if (first) this.supStaleSince = nowMs;
       if (first || nowMs - this.supLastPage >= this.realertMs) {
         this.supLastPage = nowMs;
-        this.deps.alert("supervisor_stale", { ageS: s.ageS, lastOkAt: s.lastOkAt });
+        this.deps.alert("supervisor_stale", { ageS: s.ageS, lastOkAt: s.lastOkAt, runningS: s.runningS });
       }
     } else if (this.supStaleSince !== null && !s.stale) {
       this.supStaleSince = null;

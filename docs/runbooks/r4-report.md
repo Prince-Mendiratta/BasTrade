@@ -395,3 +395,7 @@ Also:
 R5 agreed the maintenance flag path, `/home/prince/bastrade/shared/MAINTENANCE`
 (`BASTRADE_MAINTENANCE_FILE` overrides it). R5's deploy and rollback scripts create it and remove it
 in a `finally`.
+- **`supervisor_stale` refined.** A pass still in flight that started less than the threshold ago is
+  progressing, not stale. A pass running past the threshold (hung), or no good pass while idle
+  (failing or stopped), is stale. The first golden-day run of this round paged it falsely: at 100×
+  warp, 60 s of sim time is 600 ms of wall time, and a slow pass took that long.
