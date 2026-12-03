@@ -6,18 +6,21 @@ Branch `feat/v2-mcx-m4`, from M1's final `5437c79`. Not pushed. Scope: `docs/res
 
 ## 1. Results
 
-Interim (before the v3 merge; the final full-suite run is added after it).
+`feat/v2` 53c6d5e (with v3) is merged in at `21fea05`. The two conflicts were the `SkipReason` list (v3's reasons, then M4's) and the `decide.ts` header (both blocks); the body auto-merged. The v3-on-MCX tests came next (`79ffe96`, red: 8 of 13 failed), then the close-window fix (`61bb95d`).
 
 | Check | Result |
 |---|---|
-| `tests/unit/decide.mcx.test.ts` (new) | **132 pass, 0 fail** |
-| Engine, MCX, side and backtest tests (`tests/unit/decide*`, `side*`, `mcx*`, `backtest.mcx*`, `backtest.futures*`), every existing test **unmodified** | **977 pass, 0 fail** |
+| `bun run test:core` (after the merge and the fix) | **PASS**: batch 283 files, **3835 pass, 0 fail**, 1 skip; typecheck clean; latency lane 10 pass. `feat/v2` 53c6d5e's gate was 3690; the +145 are M4's 132 + 13 new tests |
+| `tests/unit/decide.mcx.test.ts` | 132 pass |
+| `tests/unit/decide.mcx.v3.test.ts` | 13 pass (8 failed before the fix) |
+| Every existing engine test (`decide.*`, `side*`, v3's `decide.v3`, M1's `mcx.*`) | pass, **unmodified** |
 | The F2 golden (`decide.futures.golden.test.ts`: EQ byte-identical to the frozen pre-F2 engine) | pass, unmodified |
 | NFO byte-identical with every MCX setting and an MCX day present (11-case grid, JSON-compared) | pass |
 | M1's gate-2 test (`mcx.gates.test.ts`: an MCX snapshot on an exchange-less symbol → `contract_unresolved`) | pass, unmodified |
-| `bunx tsc --noEmit` | clean |
 
-Review (`review-mcx-m4`): **APPROVED_WITH_NITS** at `18fc39d`, no wrong-trade bug. The review fixes are in one commit after it: the close window ends at M2's `latestSquareOff`, the `contractResolved` spec cross-check, the `covered` gate, the shared `istMinutesOfDay`, and this report.
+Golden days were not run: the change is the pure engine only, and `test:core` covers it.
+
+Review (`review-mcx-m4`): **APPROVED_WITH_NITS** at `18fc39d`, no wrong-trade bug. The review fixes are in `8d577c7`: the close window ends at M2's `latestSquareOff`, the `contractResolved` spec cross-check, the `covered` gate, the shared `istMinutesOfDay`, and this report.
 
 ## 2. What the engine does with an MCX symbol
 
@@ -97,14 +100,15 @@ A second test sweeps every date from 3 Dec 2026 to 31 Jan 2027 and checks the wi
 
 ### 2.4 v3 on MCX
 
-v3 (`signalMode: "v3_long_short_exit"`, merged from `feat/v2`) works on MCX symbols too. Tests: `tests/unit/decide.mcx.v3.test.ts`.
+v3 (`signalMode: "v3_long_short_exit"`, merged from `feat/v2` 53c6d5e) works on MCX symbols too. Tests: `tests/unit/decide.mcx.v3.test.ts`. The gate order after the merge is: the symbol gate, the v3 close path (4v), v3's entry-side checks (delayed chart, `enabled`, `bar_time_invalid`), then M4's `segment_disabled` and the rest. M5's own resolution (`feat/v2-mcx-m5` 6f1ded8) has the same order.
 
 - **A close** is an EXIT, or the close half of a REVERSE. It reduces risk, so no entry gate applies: not `mcxEnabled`, not the MCX settings, not the kill switch, the daily-loss halt or the day's coverage. On MCX it needs the MCX **session, up to M2's `latestSquareOff`** (`mcxCloseWindowOpen`). That is Angel's cut-off minus the 60 s square-off margin, rounded down: 09:00 – 23:38 on a winter day, 09:00 – 23:08 on a winter devolvement day, nothing on a closed day. From the cut-off Angel accepts no fresh intraday order and its RMS owns the position (00-facts A8); review: never AT the cut-off.
   - Before this fix, v3's close path used NSE's `tradingStart..tradingEnd`, which would have refused an MCX EXIT at 20:00.
   - NSE / NFO symbols keep `tradingStart..tradingEnd`.
 - **An entry** (and a reversal's new side, decided again once flat) runs every MCX gate: `segment_disabled`, the MCX hours, the margin budget, the roll window.
 - **v3's points stop** (default 30) is × `pointValue` at the stop: CRUDEOIL 100 × 30 × 1 = ₹3,000; GOLDM 100 × 30 × 0.1 = ₹300. **The trader should set `slPoints` per commodity.** 30 points is ₹3,000 on a CRUDEOIL lot but ₹300 on GOLDM, where 30 points is about 0.02% of the price.
-- A delayed MCX chart (`{{exchange}}` `MCX_DLY`) is refused (`delayed_data_alert`), like any other.
+- A delayed MCX chart (`{{exchange}}` `MCX_DLY`) opens nothing (`delayed_data_alert`), like any other. Its EXIT still closes (v3's rule).
+- The supervisor's trading window (`src/execution/supervisor.ts`) is not engine code. It is left for M7.
 
 ## 3. New types and exports (`src/engine/*`)
 
