@@ -188,6 +188,28 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
      - **either refused, or the SL-L not tested by 14:30** → the new core trades **`market_slm`**
        (the legacy MARKET / SL-M types, as production today). It is set in M4, on the new core,
        **before Monday's open**. The old v2 core has no such setting, so it cannot be set earlier.
+8. **The alert templates (pre-live gate). [prince] with the trader, in TradingView, before Saturday.**
+   The new code reads the alert's `exchange`, the chart's `{{exchange}}`.
+   - **With MCX M5 (`feat/v2-mcx-m5`; it ships if it is in the freeze):**
+     - an `exchange` that is not NSE, BSE or MCX (optionally ending `_DL` / `_DLY`) gets
+       **400 `invalid_exchange`**;
+     - an ENTRY from a delayed chart (`*_DL`, `*_DLY`) is refused as **`delayed_data_alert`** (P1).
+   - **Without M5** (`feat/v2` 835bde3), only `*_DLY` is refused, and any other value passes.
+
+   Production's DB has no alert history to check (0 inbox rows), so the check is on TradingView
+   itself. For **every live alert**, open its message template and check:
+   1. **Does it send `"exchange": "{{exchange}}"` at all?** Without it, the alert carries no exchange,
+      and nothing above applies. `docs/specs/tradingview-alert-setup.md` has the template.
+   2. **If it does, is the chart on REAL-TIME NSE data?** That needs a paid plan, or the NSE
+      real-time add-on.
+      - On a free plan the chart shows NSE **delayed**, and `{{exchange}}` reads `NSE_DLY`. Every
+        entry would then be refused.
+      - TradingView marks a delayed chart next to the symbol's name. If in doubt, fire a test alert
+        and read the `exchange` it sends.
+
+   Record each alert in `$MOVE/canary-gate.txt`: its name, whether it sends the exchange, and its
+   data feed. Any alert on delayed data: fix the plan or the chart before Monday, or remove
+   `exchange` from that template. That last choice is a trading decision: ask Prince.
 
 ## M1. Friday after 15:40 IST: build the first release (no impact; a failed build costs nothing)
 
@@ -203,7 +225,7 @@ git -C $R/src fetch --tags && git -C $R/src checkout --detach $TAG
 cd $R/src && bun install && (cd web && npm ci)
 
 # THE PRE-LIVE GATE, on the tag. Every line must PASS; any failure: STOP and tell the lead
-# (never tag another SHA on your own).
+# (never tag another SHA on your own). M0.7 (the canary) and M0.8 (the alert templates) belong to it too.
 bun run test:core                                  # the whole core suite + typecheck
 bun run test:sims                                  # both golden days (equity + futures)
 bun run test:web                                   # web typecheck + Vitest
@@ -646,6 +668,13 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
 4. **The position records the policy it opened with:** `limit_sll`, or `market_slm` if M4 switched it.
    - The dashboard does not show the policy.
    - The order book shows it in the order types: LIMIT / SL-L, or MARKET / SL-M.
+5. **Every alert gets through (M0.8).**
+   - In **TradingView's alert log**, the Webhook status column must show no **400**. A 400
+     `invalid_exchange` means the template's `exchange` is not NSE, BSE or MCX.
+   - On the **dashboard** (the inbox and the audit), there must be no **`delayed_data_alert`** (a P1
+     in Telegram too) and no **`invalid_exchange`**.
+   - Either one means that alert's entries are refused. Fix the template or the chart's data feed
+     (M0.8). It is not a lever on the order types.
 
 **The first lever: `market_slm`.** Use it if any of these goes wrong:
 - a stop is rejected (the position is flattened at once, `protect_failed`);
