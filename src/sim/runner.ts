@@ -58,6 +58,11 @@ export interface RunOptions {
   log?: (line: string) => void;
   /** Wave 2 F4 — which day to run. Default the equity golden day. */
   day?: SimDay;
+  /**
+   * The sim clock: "skip" jumps over idle time (only to the next pending timer of either process,
+   * src/sim/skipClock.ts); "warp" is the plain fast-forward. Default "warp" here; sim-run defaults to skip.
+   */
+  clock?: "warp" | "skip";
 }
 
 export interface Check {
@@ -173,6 +178,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     orderUpdateShape: o.orderUpdateShape,
     ...(o.coreEnv ? { coreEnv: o.coreEnv } : {}),
     ...(o.keepDir ? { keepDir: true } : {}),
+    ...(o.clock === "skip" ? { clock: "skip" as const } : {}),
   });
   const results: ScenarioResult[] = [];
   const morning: Check[] = [];
@@ -180,6 +186,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     day: day.name,
     date: day.date,
     clock: w.clock.spec,
+    clockMode: o.clock ?? "warp",
     speed: o.speed,
     warpSpeed: o.warpSpeed,
     seed: o.seed,
@@ -293,7 +300,9 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       }
     }
     latencies = {
-      note: "trace stage durations converted to wall ms (sim µs ÷ the clock speed in force); toFill includes angel-sim's exchange latency",
+      note:
+        "trace stage durations converted to wall ms (sim µs ÷ the clock speed in force); toFill includes angel-sim's exchange latency" +
+        (o.clock === "skip" ? "; skip clock: an idle wait inside a stage (the exchange latency) is jumped over but still counted at the spec speed" : ""),
       stages: keys.map((k) => stats(k, per[k]!)),
       webhookClientMs: stats("webhook POST → 200 (tv-emulate, wall)", w.alerts.flatMap((a) => a.sends.map((s) => s.latencyMs))),
     };
@@ -334,6 +343,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     logins: w.sim.logins,
     coreStarts: w.core?.starts ?? 0,
   };
+  if (w.skip) (config as Record<string, unknown>).skip = w.skip.stats();
   await w.shutdown().catch((e) => crashes.push(`teardown: ${e instanceof Error ? e.message : String(e)}`));
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
   const verdict = p1Verdict(p1Rows, scenarios);
@@ -353,7 +363,10 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   const L: string[] = [];
   L.push("");
   L.push(`══ BasTrade practice session (angel-sim) — ${r.ok ? "PASS" : "FAIL"} ══`);
-  L.push(`config: date ${String(r.config.date)} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`);
+  L.push(
+    `config: date ${String(r.config.date)} · clock ${String(r.config.clockMode ?? "warp")} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`,
+  );
+  if (r.config.skip) L.push(`skip-idle clock: ${JSON.stringify(r.config.skip)} (jumps only to the next pending timer of either process, when nothing is in flight)`);
   L.push(`fill model: ${JSON.stringify(r.config.fillModel)} · exchange latency ${String(r.config.exchangeLatencyMs)} ms (sim)`);
   L.push(`settings (seeded): ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
   L.push(`settings (in force, from the DB): ${JSON.stringify(r.config.effectiveSettings ?? null)}`);

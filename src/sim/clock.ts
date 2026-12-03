@@ -15,6 +15,11 @@
 // supervisor cadence, alert age) keeps working; a timer armed in one segment that fires in another
 // is placed exactly by inverting the mapping.
 //
+// SKIP-IDLE MODE (src/sim/skipClock.ts, `sim-run --clock skip`): an optional shared OFFSET is added
+// to the wall clock before the mapping (sim = simAt(wall + offset)). The driver JUMPS it forward,
+// only when both processes are idle and only up to the earliest pending timer, then every pending
+// timer is re-armed (rearmAll). Without a skip source the offset is 0 and nothing above changes.
+//
 // installSimClock() makes the CURRENT PROCESS live in sim time — Date, performance.now/timeOrigin,
 // setTimeout/setInterval (+ clear*), Bun.sleep and AbortSignal.timeout — so the production core runs
 // UNMODIFIED. It is only ever called by the preload, after src/sim/guard.ts has proven the process
@@ -38,6 +43,15 @@ export interface RealTime {
   now: () => number;
   setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout: (h: ReturnType<typeof setTimeout>) => void;
+  /** Skip mode only: fire a timer that is already due on the next turn (setTimeout(0) costs ~1 ms in Bun). */
+  setImmediate?: (fn: () => void) => unknown;
+  clearImmediate?: (h: unknown) => void;
+}
+
+/** Skip-idle mode: where the shared virtual-wall offset comes from (src/sim/skipClock.ts). */
+export interface SkipSource {
+  /** Wall ms added before the mapping; never decreases. */
+  offset: () => number;
 }
 
 const MAX_TIMER_MS = 2_147_483_647;
@@ -73,10 +87,14 @@ const defaultReal = (): RealTime => {
   const now = perf.now.bind(perf);
   const st = globalThis.setTimeout;
   const ct = globalThis.clearTimeout;
+  const si = globalThis.setImmediate;
+  const ci = globalThis.clearImmediate;
   return {
     now: () => origin + now(),
     setTimeout: (fn, ms) => st(fn, ms),
     clearTimeout: (h) => ct(h),
+    setImmediate: (fn) => si(fn),
+    clearImmediate: (h) => ci(h as ReturnType<typeof setImmediate>),
   };
 };
 
@@ -87,19 +105,32 @@ const defaultReal = (): RealTime => {
  */
 export class SimTimer {
   inner: ReturnType<typeof setTimeout> | null = null;
+  /** Skip mode: the inner handle is an Immediate (an already-due timer), not a timeout. */
+  private immediate = false;
   cleared = false;
   private refed = true;
   /** Re-arm (refresh()); set by the clock. */
   rearm: (() => void) | null = null;
-  constructor(private readonly clearInner: (h: ReturnType<typeof setTimeout>) => void) {}
-  setInner(h: ReturnType<typeof setTimeout>): void {
+  constructor(
+    private readonly clearInner: (h: ReturnType<typeof setTimeout>) => void,
+    private readonly clearImmediateInner?: (h: unknown) => void,
+  ) {}
+  setInner(h: ReturnType<typeof setTimeout>, immediate = false): void {
     this.inner = h;
+    this.immediate = immediate;
     if (!this.refed) (h as { unref?: () => void }).unref?.();
+  }
+  /** Cancel the pending OS timer only (the sim timer stays live: the clock re-arms it). */
+  dropInner(): void {
+    if (this.inner !== null) {
+      if (this.immediate) this.clearImmediateInner?.(this.inner);
+      else this.clearInner(this.inner);
+    }
+    this.inner = null;
   }
   clear(): void {
     this.cleared = true;
-    if (this.inner !== null) this.clearInner(this.inner);
-    this.inner = null;
+    this.dropInner();
   }
   unref(): this {
     this.refed = false;
@@ -116,7 +147,7 @@ export class SimTimer {
   }
   refresh(): this {
     if (!this.cleared && this.rearm) {
-      if (this.inner !== null) this.clearInner(this.inner);
+      this.dropInner();
       this.rearm();
     }
     return this;
@@ -138,10 +169,16 @@ export class SimClock {
   readonly spec: ClockSpec;
   private readonly wallStarts: number[] = [];
   private readonly real: RealTime;
+  private readonly skip: SkipSource | null;
+  /** Every pending sim timer, by handle, with its due time and how to (re-)arm it. */
+  private readonly live = new Map<SimTimer, { due: () => number; arm: () => void }>();
+  /** Called just before any sim timer's callback runs (skip mode: activity accounting). */
+  onFire: (() => void) | null = null;
 
-  constructor(spec: ClockSpec, real?: RealTime) {
+  constructor(spec: ClockSpec, real?: RealTime, skip?: SkipSource) {
     this.spec = parseClockSpec(JSON.stringify(spec));
     this.real = real ?? defaultReal();
+    this.skip = skip ?? null;
     let w = 0;
     this.spec.segments.forEach((s, i) => {
       this.wallStarts.push(w);
@@ -150,10 +187,20 @@ export class SimClock {
     });
   }
 
-  static fromEnv(env: Record<string, string | undefined>, real?: RealTime): SimClock {
+  static fromEnv(env: Record<string, string | undefined>, real?: RealTime, skip?: SkipSource): SimClock {
     const raw = env.SIM_CLOCK;
     if (!raw) throw new Error("SIM_CLOCK is not set");
-    return new SimClock(parseClockSpec(raw), real);
+    return new SimClock(parseClockSpec(raw), real, skip);
+  }
+
+  /** True in skip-idle mode. */
+  get skipping(): boolean {
+    return this.skip !== null;
+  }
+
+  /** The skip-idle offset (wall ms added before the mapping); 0 without a skip source. */
+  offset(): number {
+    return this.skip ? this.skip.offset() : 0;
   }
 
   toEnv(): string {
@@ -175,12 +222,17 @@ export class SimClock {
     return segs[i]!.at + (w - this.wallStarts[i]!) * segs[i]!.speed;
   }
 
-  /** Wall epoch ms at which the sim time reaches `sim`. */
-  wallAt(sim: number): number {
+  /** The pure spec mapping's wall epoch ms for sim time `sim` (no skip offset). */
+  specWallAt(sim: number): number {
     const segs = this.spec.segments;
     let i = 0;
     while (i + 1 < segs.length && segs[i + 1]!.at <= sim) i++;
     return this.spec.wallEpochMs + this.wallStarts[i]! + (sim - segs[i]!.at) / segs[i]!.speed;
+  }
+
+  /** Wall epoch ms at which the sim time reaches `sim` (at the current skip offset). */
+  wallAt(sim: number): number {
+    return this.specWallAt(sim) - this.offset();
   }
 
   /** The speed in force at sim time `sim`. */
@@ -193,7 +245,7 @@ export class SimClock {
 
   /** Current sim epoch ms (fractional). */
   now(): number {
-    return this.simAt(this.real.now());
+    return this.simAt(this.real.now() + this.offset());
   }
 
   /** Current sim time as a Date (constructed from the REAL Date, safe inside a patched process). */
@@ -209,20 +261,64 @@ export class SimClock {
   /** Arm `handle` to call `onDue` at sim time `due()` — never early (re-arms on an early wake). */
   private armAt(handle: SimTimer, due: () => number, onDue: () => void): void {
     const wake = (): void => {
-      if (handle.cleared) return;
+      if (handle.cleared) {
+        this.live.delete(handle);
+        return;
+      }
       if (this.now() < due()) {
         handle.setInner(this.real.setTimeout(wake, Math.max(1, this.wallDelayUntil(due()))));
         return;
       }
+      this.live.delete(handle);
+      this.onFire?.();
       onDue();
     };
-    handle.setInner(this.real.setTimeout(wake, this.wallDelayUntil(due())));
+    const arm = (): void => {
+      const ms = this.wallDelayUntil(due());
+      if (ms === 0 && this.skip && this.real.setImmediate) handle.setInner(this.real.setImmediate(wake) as ReturnType<typeof setTimeout>, true);
+      else handle.setInner(this.real.setTimeout(wake, ms));
+    };
+    this.live.set(handle, { due, arm });
+    arm();
+  }
+
+  /** Sim ms of the earliest pending timer (Infinity if none). */
+  nextDue(): number {
+    let min = Infinity;
+    for (const [h, t] of this.live) {
+      if (h.cleared) {
+        this.live.delete(h);
+        continue;
+      }
+      const d = t.due();
+      if (d < min) min = d;
+    }
+    return min;
+  }
+
+  /** Re-arm every pending timer against the current mapping (after a skip-offset jump). */
+  rearmAll(): void {
+    for (const [h, t] of [...this.live]) {
+      if (h.cleared) {
+        this.live.delete(h);
+        continue;
+      }
+      h.dropInner();
+      t.arm();
+    }
+  }
+
+  private newHandle(): SimTimer {
+    return new SimTimer(
+      (h) => this.real.clearTimeout(h),
+      (h) => this.real.clearImmediate?.(h),
+    );
   }
 
   /** Run `fn` after `ms` of SIM time. */
   setTimeout(fn: () => void, ms: number): SimTimer {
     const d = Number.isFinite(ms) && ms > 0 ? ms : 0;
-    const handle = new SimTimer((h) => this.real.clearTimeout(h));
+    const handle = this.newHandle();
     let due = this.now() + d;
     const arm = (): void =>
       this.armAt(handle, () => due, () => {
@@ -248,7 +344,7 @@ export class SimClock {
   /** Run `fn` every `ms` of SIM time (re-armed from sim time; a late wake does not burst). */
   setInterval(fn: () => void, ms: number): SimTimer {
     const period = Number.isFinite(ms) && ms > 0 ? ms : 1;
-    const handle = new SimTimer((h) => this.real.clearTimeout(h));
+    const handle = this.newHandle();
     let due = this.now() + period;
     const arm = (): void =>
       this.armAt(handle, () => due, () => {
@@ -275,7 +371,7 @@ export class SimClock {
 
   sleepUntil(sim: number): Promise<void> {
     return new Promise((r) => {
-      const handle = new SimTimer((h) => this.real.clearTimeout(h));
+      const handle = this.newHandle();
       this.armAt(handle, () => sim, () => r());
     });
   }

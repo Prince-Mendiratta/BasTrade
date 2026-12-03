@@ -8,14 +8,20 @@
 //    every module (trace.ts captures performance.timeOrigin at import) sees sim time.
 // Production never loads this file (systemd runs `bun run src/index.ts`).
 
+// 3. Skip-idle mode ($SIM_CLOCK_SKIP_SHM, src/sim/skipClock.ts): the clock also reads the driver's
+//    shared offset, and the skip agent tracks the core's in-flight work for the driver.
+
 import { assertSimSafe } from "./guard.ts";
 import { SimClock, installSimClock } from "./clock.ts";
+import { SkipShm, installSkipAgent } from "./skipClock.ts";
 
 try {
   assertSimSafe(process.env);
-  const clock = SimClock.fromEnv(process.env);
+  const shm = process.env.SIM_CLOCK_SKIP_SHM ? new SkipShm(process.env.SIM_CLOCK_SKIP_SHM, false) : null;
+  const clock = SimClock.fromEnv(process.env, undefined, shm ? { offset: () => shm.offset() } : undefined);
   installSimClock(clock);
-  process.stderr.write(`[sim-clock] installed: ${clock.date().toISOString()} at ${clock.speedAt(clock.now())}x\n`);
+  if (shm) installSkipAgent(clock, shm);
+  process.stderr.write(`[sim-clock] installed: ${clock.date().toISOString()} at ${clock.speedAt(clock.now())}x${shm ? " (skip-idle)" : ""}\n`);
 } catch (e) {
   process.stderr.write(`[sim-clock] ${e instanceof Error ? e.message : String(e)}\n`);
   if (!(e instanceof Error) || !e.message.startsWith("sim clock refused")) process.stderr.write("[sim-clock] sim clock refused\n");

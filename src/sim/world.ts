@@ -17,6 +17,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { AngelSim } from "./angelSim.ts";
 import { SimClock, buildDaySchedule } from "./clock.ts";
+import { SkipCoordinator, SkipShm } from "./skipClock.ts";
 import { CoreProcess } from "./coreProcess.ts";
 import { ScriptedPaths, CompositeSource, type PriceSource, type Waypoint } from "./replay.ts";
 import type { FillModel } from "./matching.ts";
@@ -74,6 +75,11 @@ export interface WorldOptions {
   epochDelayMs?: number;
   /** Wave 2 F4 — the stored futures settings to seed (futuresSettingsRepo). */
   futuresSettings?: FuturesSettingsUpdate;
+  /**
+   * "skip" (src/sim/skipClock.ts): jump over idle time, only up to the next pending timer of either
+   * process. "warp" (default here): the plain piecewise fast-forward.
+   */
+  clock?: "warp" | "skip";
 }
 
 export interface AlertOptions {
@@ -115,6 +121,19 @@ export async function shutdownAllWorlds(): Promise<void> {
   await Promise.all([...liveWorlds].map((w) => w.shutdown().catch(() => {})));
 }
 
+/** CoreProcess hooks for the skip-idle clock: no jumps while the core boots or drains. */
+function skipHooks(skip: SkipCoordinator): NonNullable<ConstructorParameters<typeof CoreProcess>[0]["hooks"]> {
+  return {
+    starting: () => skip.coreStarting(),
+    ready: () => skip.coreReady(),
+    stopping: () => skip.hold("core-stop"),
+    exited: () => {
+      skip.coreExited();
+      skip.release("core-stop");
+    },
+  };
+}
+
 export const IST_DATE = (ms: number): string => new Date(ms + 5.5 * 3_600_000).toISOString().slice(0, 10);
 
 /** An OS-picked free loopback port. */
@@ -134,6 +153,8 @@ export class SimWorld {
   readonly dir: string;
   readonly dbPath: string;
   readonly clock: SimClock;
+  /** The skip-idle coordinator (clock "skip"), else null. */
+  readonly skip: SkipCoordinator | null = null;
   readonly paths: ScriptedPaths;
   readonly sim: AngelSim;
   readonly secret = `sim-${randomBytes(12).toString("hex")}`;
@@ -153,9 +174,13 @@ export class SimWorld {
     );
     liveWorlds.add(this);
     this.dbPath = join(this.dir, "bastrade.db");
-    this.clock = new SimClock(
-      buildDaySchedule({ date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) }),
-    );
+    const spec = buildDaySchedule({ date: opts.date, start: opts.start, speed: opts.speed, warpSpeed: opts.warpSpeed, focus: opts.focus, wallEpochMs: Date.now() + (opts.epochDelayMs ?? 300) });
+    if (opts.clock === "skip") {
+      const shm = new SkipShm(join(this.dir, "simclock.shm"), true);
+      this.clock = new SimClock(spec, undefined, { offset: () => shm.offset() });
+      this.skip = new SkipCoordinator(shm, this.clock);
+      this.skip.hold("boot");
+    } else this.clock = new SimClock(spec);
     const scripted: Record<string, { tick: number; points: readonly Waypoint[] }> = {};
     for (const s of opts.symbols) scripted[s.symbol] = { tick: s.tick ?? 0.05, points: s.path ?? [["09:00:00", s.price]] };
     this.paths = new ScriptedPaths(scripted, opts.date);
@@ -216,7 +241,22 @@ export class SimWorld {
       date: opts.date,
       fill: { seed: opts.seed, ...(opts.fill ?? {}) },
       orderUpdateShape: opts.orderUpdateShape ?? "nested",
+      ...(this.skip ? { tickOnSimClock: true, wsCounters: this.skip.ws } : {}),
     });
+  }
+
+  /** fetch for the driver's own requests (skip clock: tracked, body read inside). */
+  private get http(): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
+    return this.skip ? this.skip.fetch : fetch;
+  }
+
+  /**
+   * Pause a poll loop for `wallMs` of the old mode's wall time. Skip clock: the same SIM time at the
+   * speed in force, as a sim timer — so the clock cannot jump past the next poll.
+   */
+  pollPause(wallMs = 50): Promise<void> {
+    if (!this.skip) return new Promise((r) => setTimeout(r, wallMs));
+    return this.clock.sleep(wallMs * this.clock.speedAt(this.clock.now()));
   }
 
   /** Sim epoch ms of IST "HH:MM[:SS]" on the sim date. */
@@ -239,6 +279,7 @@ export class SimWorld {
 
   /** Start angel-sim, seed the temp DB (settings + symbols), wait for the epoch, boot the core. */
   async boot(): Promise<void> {
+    this.skip?.start();
     const urls = await this.sim.serve();
     const db = openDb(this.dbPath);
     settingsRepo.ensureDefault(db);
@@ -309,11 +350,14 @@ export class SimWorld {
         AUTO_MINT_SESSION: "1",
         RECORDER_ENABLED: "0",
         SIM_CLOCK: this.clock.toEnv(),
+        ...(this.skip ? { SIM_CLOCK_SKIP_SHM: this.skip.shm.path } : {}),
         ...(this.opts.coreEnv ?? {}),
       },
+      ...(this.skip ? { hooks: skipHooks(this.skip) } : {}),
     });
     await this.clock.sleepUntil(this.clock.spec.segments[0]!.at);
     await this.core.start();
+    this.skip?.release("boot");
   }
 
   /**
@@ -322,6 +366,7 @@ export class SimWorld {
    */
   async shutdown(): Promise<void> {
     liveWorlds.delete(this);
+    this.skip?.hold("shutdown");
     let failure: unknown = null;
     try {
       if (this.core?.running) await this.core.stop(15_000);
@@ -333,6 +378,7 @@ export class SimWorld {
     } catch (e) {
       failure ??= e;
     }
+    this.skip?.stop();
     if (!this.opts.keepDir) rmSync(this.dir, { recursive: true, force: true });
     if (failure !== null) throw failure;
   }
@@ -341,12 +387,12 @@ export class SimWorld {
 
   async api(path: string, init: RequestInit = {}): Promise<Response> {
     if (!this.cookie) {
-      const r = await fetch(`${this.core.url}/api/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: this.password }), redirect: "manual" });
+      const r = await this.http(`${this.core.url}/api/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: this.password }), redirect: "manual" });
       const set = r.headers.get("set-cookie");
       if (r.status !== 200 || !set) throw new Error(`dashboard login failed: HTTP ${r.status}`);
       this.cookie = set.split(";")[0]!;
     }
-    const res = await fetch(`${this.core.url}${path}`, { ...init, headers: { ...(init.headers ?? {}), cookie: this.cookie }, redirect: "manual" });
+    const res = await this.http(`${this.core.url}${path}`, { ...init, headers: { ...(init.headers ?? {}), cookie: this.cookie }, redirect: "manual" });
     if (res.status === 401) {
       this.cookie = null; // a restarted core: log in again once
       return this.api(path, init);
@@ -391,6 +437,7 @@ export class SimWorld {
       env: { TV_EMULATE_SECRET: this.secret, CORE_DASHBOARD_PASSWORD: this.password },
       now: () => new Date(this.now() - (o.firedAgoMs ?? 0)),
       log: (l) => lines.push(l),
+      ...(this.skip ? { fetch: this.http as typeof fetch, sleep: (ms: number) => this.pollPause(ms) } : {}),
     });
     const last = report.sends[report.sends.length - 1];
     const res: AlertResult = {
@@ -421,7 +468,7 @@ export class SimWorld {
         return a.decision;
       }
       if (this.now() > untilSimMs) return a.decision;
-      await new Promise((r) => setTimeout(r, 50));
+      await this.pollPause();
     }
   }
 

@@ -3,8 +3,12 @@
 // against angel-sim, driven by tv-emulate, asserting the golden scenarios through the trace API.
 // Runbook: docs/runbooks/practice-session.md.
 //
-//   bun scripts/sim-run.ts                      # the golden day: 10× in the action, 100× between
+//   bun scripts/sim-run.ts                      # the golden day: 10× in the action, 100× between, and
+//                                               # idle time SKIPPED (--clock skip, the default: jumps only
+//                                               # to the next pending timer, only when nothing is in flight)
 //                                               # (100× keeps the core's 5 s REST read timeout ≥ 50 wall ms)
+//   bun scripts/sim-run.ts --clock warp         # the old mode: fast-forward only, no skipping
+//   bun scripts/sim-run.ts --days equity,futures   # both days CONCURRENTLY (one process tree each)
 //   bun scripts/sim-run.ts --speed 20 --warp 400 --seed 7
 //   bun scripts/sim-run.ts --only S01,S02 --keep           # a subset; keep the temp dir (DB, core.log)
 //   bun scripts/sim-run.ts --flat                           # flat order-update messages, not nested
@@ -16,6 +20,7 @@
 // instance, DB, cache or port is a production one (src/sim/guard.ts). Exit: 0 pass · 1 fail · 2 usage.
 
 import { writeFileSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
 import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type SimDay } from "../src/sim/runner.ts";
 import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
 import { shutdownAllWorlds } from "../src/sim/world.ts";
@@ -25,8 +30,8 @@ const DAYS: Record<string, SimDay> = { equity: EQUITY_GOLDEN_DAY, futures: FUTUR
 
 class UsageError extends Error {}
 
-export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string; list?: boolean } {
-  const o: RunOptions & { report?: string; list?: boolean } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested" };
+export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?: string; list?: boolean; days?: string[] } {
+  const o: RunOptions & { report?: string; list?: boolean; days?: string[] } = { speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested", clock: "skip" };
   const val = (i: number, f: string): string => {
     const v = argv[i + 1];
     if (v === undefined || v.startsWith("--")) throw new UsageError(`${f} needs a value`);
@@ -58,6 +63,19 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
         o.day = d;
         break;
       }
+      case "--days": {
+        const ds = val(i++, a).split(",").map((s) => s.trim()).filter(Boolean);
+        for (const d of ds) if (!DAYS[d]) throw new UsageError(`--days: each must be one of ${Object.keys(DAYS).join(", ")}`);
+        if (ds.length === 0) throw new UsageError("--days needs at least one day");
+        o.days = [...new Set(ds)];
+        break;
+      }
+      case "--clock": {
+        const c = val(i++, a);
+        if (c !== "skip" && c !== "warp") throw new UsageError("--clock must be skip or warp");
+        o.clock = c;
+        break;
+      }
       case "--flat":
         o.orderUpdateShape = "flat";
         break;
@@ -84,6 +102,8 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
         throw new UsageError(`unknown flag ${a}`);
     }
   }
+  if (o.days && o.day) throw new UsageError("--day and --days are exclusive");
+  if (o.days && o.only) throw new UsageError("--only applies to one day (use --day)");
   // --only is checked against the chosen day's scenarios (after every flag, so --day may come later).
   if (o.only) {
     const known = new Set((o.day ?? EQUITY_GOLDEN_DAY).scenarios().map((x) => x.id));
@@ -92,10 +112,63 @@ export function parseSimRunArgs(argv: readonly string[]): RunOptions & { report?
   return o;
 }
 
+/** `--report /x/r.json` for day `d` of a --days run → /x/r.d.json. */
+export function dayReportPath(report: string, day: string): string {
+  const ext = extname(report) || ".json";
+  return join(dirname(report), `${basename(report, extname(report))}.${day}${ext}`);
+}
+
+/** --days: one sim-run child per day, concurrently; their output prefixed; exit 0 iff all passed. */
+async function runDays(argv: readonly string[], days: readonly string[], report: string | undefined): Promise<number> {
+  const rest: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--days" || argv[i] === "--report") i++;
+    else rest.push(argv[i]!);
+  }
+  const t0 = performance.now();
+  const runs = days.map(async (day) => {
+    const args = [process.execPath, import.meta.path, "--day", day, ...rest, ...(report ? ["--report", dayReportPath(report, day)] : [])];
+    const p = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+    children.add(p);
+    let verdict = "?";
+    let wall = "?";
+    const pump = async (s: ReadableStream<Uint8Array>, out: NodeJS.WriteStream): Promise<void> => {
+      const dec = new TextDecoder();
+      let buf = "";
+      const reader = s.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        buf += done ? "" : dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = done ? "" : lines.pop()!;
+        for (const l of done ? lines.filter((x) => x !== "") : lines) {
+          const m = /══ BasTrade practice session .* — (PASS|FAIL) ══/.exec(l);
+          if (m) verdict = m[1]!;
+          const w = /^wall time: ([\d.]+ s)/.exec(l);
+          if (w) wall = w[1]!;
+          out.write(`[${day}] ${l}\n`);
+        }
+        if (done) return;
+      }
+    };
+    await Promise.all([pump(p.stdout, process.stdout), pump(p.stderr, process.stderr), p.exited]);
+    children.delete(p);
+    return { day, code: p.exitCode ?? 1, verdict, wall };
+  });
+  const results = await Promise.all(runs);
+  console.log(`\n══ sim-run --days ${days.join(",")} ══`);
+  for (const r of results) console.log(`  ${r.code === 0 ? "PASS" : "FAIL"}  ${r.day.padEnd(8)} ${r.wall.padStart(8)}  (exit ${r.code}${r.verdict !== "?" ? `, report ${r.verdict}` : ""})`);
+  console.log(`  wall ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  return results.every((r) => r.code === 0) ? 0 : 1;
+}
+
+const children = new Set<ReturnType<typeof Bun.spawn>>();
+
 if (import.meta.main) {
   // Ctrl-C / kill: stop the core child and angel-sim and remove the temp dir (unless --keep).
   const onSignal = (sig: string): void => {
     console.error(`sim-run: ${sig} — tearing down`);
+    for (const c of children) c.kill(sig as NodeJS.Signals);
     void shutdownAllWorlds().finally(() => process.exit(130));
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
@@ -103,6 +176,7 @@ if (import.meta.main) {
   process.on("SIGHUP", () => onSignal("SIGHUP"));
   try {
     const o = parseSimRunArgs(process.argv.slice(2));
+    if (o.days) process.exit(await runDays(process.argv.slice(2), o.days, o.report));
     const day = o.day ?? EQUITY_GOLDEN_DAY;
     if (o.list) {
       for (const s of day.scenarios()) console.log(`${s.id}  [golden ${s.golden}]  ${s.title}`);
