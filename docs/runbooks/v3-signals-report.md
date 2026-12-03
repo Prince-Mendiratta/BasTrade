@@ -59,7 +59,8 @@ closing a NEWER position. Both orders are tested (integration) and the rule is u
 | `exit_no_position` | SKIP | an EXIT with nothing to close (e.g. the 30-point stop filled first — no double exit) |
 | `exit_strategy_mismatch` | SKIP | the EXIT / reversal's `strategyId` is not the position's (another indicator) |
 | `exit_older_than_position` | SKIP | the position came from the same or a later bar (or the order cannot be proven) |
-| `position_pending` | HOLD → SKIP | an EXIT / reversal while the entry has not filled; held up to `MAX_ALERT_AGE_S` |
+| `entry_cancelled` | EXIT reason | (after OT) the EXIT came while the entry LIMIT still worked: the entry was cancelled (proven), closed `unfilled` |
+| `position_pending` | HOLD → SKIP | the position's entry is not known at the broker yet (no order id); held up to `MAX_ALERT_AGE_S` |
 | `reverse_closing` | HOLD | a reversal waiting for its close to be booked |
 | `reverse_close_failed` | SKIP + **P1** | the reversal's close failed / ended unfilled: no new side, the stop kept or re-armed |
 | `exit_close_failed` | failed + **P1** | an EXIT's close failed, or the exchange acked then rejected / cancelled it (stop re-armed at once) |
@@ -106,16 +107,27 @@ Data: `symbols.signal_mode / target_mode`, `positions.target_mode / exit_signal`
 - **L7** (documented only) — an EXIT followed at once by a GO LONG while the EXIT's close still works:
   the GO LONG is skipped `position_exists` and not retried.
 
+## After the order-types (OT) merge
+
+- `insertPending` writes BOTH `order_policy` (OT) and `target_mode` (v3), 31 columns / placeholders; v3's
+  `signal` parameter and `noTarget` guards kept where OT switched to `policyOf(pos)` (protect, re-arm,
+  the square-off probe and flatten). The paper reversal test now moves the price inside the
+  marketable-LIMIT buffer (equity exits are `limit_sll`).
+- **New:** an EXIT / reversal against a PENDING (still-working LIMIT) entry cancels it under the lock
+  (`cancelPendingEntryUnlocked`) instead of waiting: nothing filled → closed `unfilled` (EXIT
+  `entry_cancelled`; a reversal decides its new side at once); part-filled → the filled part is protected
+  and then closed by the round; an unproven cancel → P1 `exit_close_failed` / `reverse_close_failed`.
+  The engine no longer skips `position_pending` for a pending row (its guards still apply).
+
 ## Tests and results (final HEAD)
 
 | Run | Result |
 |---|---|
-| `bun test --parallel=4` (whole core suite) | 3521 pass, 0 fail, 1 skip (274 files) |
-| `tsc --noEmit` (core) | 0 errors |
-| web `tsc` + vitest | clean; 47 files, 400 tests |
-| v3 tests alone ×5 (`v3Signals`, `dashboard.v3`, `decide.v3`) | 77/77 each time |
-| v3 day `bun scripts/sim-run.ts --day v3` | **PASS** — V01–V07, I1–I7 + I3 hold, P1s exactly as required |
-| equity golden day `bun scripts/sim-run.ts --keep` | **PASS** — 17/17, I1–I7 + I3 hold, no unexplained P1 |
+| `bun run test:core` (batch, typecheck, latency lane) | 3624 pass, 0 fail, 1 skip (276 files); tsc clean; latency lane 10/10 |
+| web `tsc` + vitest | clean; 47 files, 400 tests (before the OT merge); `v3-symbols` 7/7 after |
+| `v3Signals` alone ×5 | 33/33 each time |
+| v3 day `bun scripts/sim-run.ts --day v3` | **PASS** — V01–V07, I1–I8 + I3 hold, P1s exactly as required |
+| equity golden day `bun scripts/sim-run.ts` | **PASS** — 19/19, I1–I8 + I3 hold, no unexplained P1 |
 
 New tests: `tests/unit/decide.v3.test.ts`, `tests/unit/side.v3.test.ts`, `tests/unit/store.v3.test.ts`,
 `tests/integration/v3Signals.test.ts` (MockBroker + PaperBroker, 31 cases), `tests/integration/dashboard.v3.test.ts`,
@@ -166,9 +178,6 @@ edfc023 · a97e678 (docs).
 6. The "strictly earlier bar" rule above.
 7. `"action":"EXIT"` (no EXIT_LONG / EXIT_SHORT); a delayed chart's EXIT is acted on.
 
-**Engineering, later:** when `feat/v2-ot` merges — an EXIT / reversal against a PENDING LIMIT entry should
-cancel it (`cancelPendingEntryUnlocked`) instead of waiting; keep both `target_mode` and `order_policy` in
-`insertPending`, and v3's `signal` parameter and `noTarget` guards where OT switched to `policyOf(pos)`.
-Backtests report v3 EXIT / REVERSE as skips (not replayed). The "already tried" record of a reversal is
+**Engineering, later:** backtests report v3 EXIT / REVERSE as skips (not replayed). The "already tried" record of a reversal is
 in memory: after a crash, a failed reversal close may be retried once within `MAX_ALERT_AGE_S`.
 `pine/scripts/s1-alerts.md` still says EXIT is not acted on — update it when v3 is live.
