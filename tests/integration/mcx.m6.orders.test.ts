@@ -20,15 +20,17 @@ import { SquareOffWatchdog } from "../../src/execution/squareOff.ts";
 import { ExitWatchdog } from "../../src/execution/exitWatchdog.ts";
 import { dayStateRepo, eodRunRepo, futuresSettingsRepo, ordersRepo, paperOrdersRepo, positionsRepo, settingsRepo } from "../../src/store/repositories.ts";
 import { exitWatchdogSettingsOf, mcxOrderSettingsOf, parseFuturesSettings } from "../../src/server/futuresSettings.ts";
-import { DEFAULT_MCX_ORDER_SETTINGS } from "../../src/execution/orderPolicy.ts";
+import { DEFAULT_MCX_ORDER_SETTINGS, buildOrderPolicy, type OrderTypePolicy } from "../../src/execution/orderPolicy.ts";
 import type { ContractSnapshot, OrderIntent } from "../../src/engine/types.ts";
 import type { OrderSpec } from "../../src/broker/types.ts";
 import { MockSmartApi } from "../helpers/mockSmartApi.ts";
 import { enabledSymbolLabels, feedSubscriptions, futuresContractsToday } from "../../src/bootstrap.ts";
 import { symbolsRepo } from "../../src/store/repositories.ts";
 import { Ticks, audits, pushLive } from "../helpers/futCore.ts";
-import { NFO_ROWS, NIFTY_DEC, refOf } from "../helpers/nfo.ts";
-import { loadMcxExcerpt, mcxTestCalendar } from "../helpers/mcx.ts";
+import { BANKNIFTY_DEC, FINNIFTY_DEC, NFO_ROWS, NIFTY_DEC, refOf } from "../helpers/nfo.ts";
+import { GOLDM_JAN, insertMcxRow, loadMcxExcerpt, mcxTestCalendar } from "../helpers/mcx.ts";
+import { reason, runFut } from "../helpers/futures.ts";
+import { runMcx } from "../helpers/mcxEngine.ts";
 
 const DATE = "2026-12-07";
 const ist = (hhmm: string, date = DATE): number => Date.parse(`${date}T${hhmm}:00.000+05:30`);
@@ -56,7 +58,7 @@ interface Core {
 /** The resolver as M7 will build it (MCX loaded) — the production one stays NSE + NFO (gate 1). */
 const mcxResolver = (): FullInstrumentResolver => buildResolver([...NFO_ROWS, ...(loadMcxExcerpt() as ScripMasterRow[])], ["NSE", "NFO", "MCX"]);
 
-function buildCore(): Core {
+function buildCore(policy?: OrderTypePolicy): Core {
   const clock = { t: ist("10:00") };
   const db = openDb(":memory:");
   settingsRepo.ensureDefault(db);
@@ -84,7 +86,7 @@ function buildCore(): Core {
     },
   });
   const broker = new RoutingBroker({ db, paper, live: angel });
-  const mgr = new OrderManager(broker, db, () => new Date(clock.t), undefined, undefined, {
+  const mgr = new OrderManager(broker, db, () => new Date(clock.t), policy, undefined, {
     instruments: resolver,
     unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
     cancelConfirm: { sleep: async () => {}, delaysMs: [0, 0] },
@@ -388,13 +390,59 @@ describe("the MCX order settings (stored with the futures settings) and the MCX 
 });
 
 describe("OpenPosition.exchange — toOpenPosition maps inst_exchange (per-segment margin budgets, M4)", () => {
-  it("MCX, NFO and equity rows report their exchange", async () => {
-    core.ticks.px.set(CRUDE, 6000);
-    const { entryOrderId: e1 } = await core.mgr.placeEntry(mcxIntent("CRUDEOIL"));
-    api.fill(e1, 6005);
-    await pushLive(core, api, e1);
+  const EQ_SNAP: ContractSnapshot = { kind: "EQ", underlying: "RELIANCE", exchange: "NSE", token: "2885", tradingsymbol: "RELIANCE-EQ", lotSize: 1, tickSize: 0.05 };
+  /** One open row per kind of exchange: MCX, NFO, NSE equity, and a legacy FUT row with NULL inst_exchange. */
+  const seed = () => {
+    insertMcxRow(core.db, { snapshot: GOLDM_JAN, capitalCharge: 90_000 }); // MCX:GOLDM1!
+    insertMcxRow(core.db, { snapshot: FINNIFTY_DEC, symbol: "FINNIFTY1!", entryOrderId: "N-E", slOrderId: "N-S", targetOrderId: "N-T", capitalCharge: 90_000 });
+    insertMcxRow(core.db, { snapshot: EQ_SNAP, symbol: "RELIANCE", qty: 10, entryOrderId: "Q-E", slOrderId: "Q-S", targetOrderId: "Q-T", capitalCharge: 25_000 });
+    const legacy = insertMcxRow(core.db, { snapshot: BANKNIFTY_DEC, symbol: "BANKNIFTY1!", entryOrderId: "L-E", slOrderId: "L-S", targetOrderId: "L-T", capitalCharge: 90_000 });
+    core.db.query("UPDATE positions SET inst_exchange = NULL WHERE id = ?").run(legacy);
     const open = positionsRepo.getOpen(core.db);
-    expect(open.map((p) => [p.symbol, p.exchange])).toEqual([["MCX:CRUDEOIL1!", "MCX"]]);
+    const by = (sym: string) => open.find((p) => p.symbol === sym)!;
+    return { open, mcx: by("MCX:GOLDM1!"), nfo: by("FINNIFTY1!"), eq: by("RELIANCE"), legacy: by("BANKNIFTY1!") };
+  };
+
+  it("MCX → MCX, NFO → NFO, equity → NSE; a legacy FUT row with NULL inst_exchange has NO exchange (unknown)", () => {
+    const { open, mcx, nfo, eq, legacy } = seed();
+    expect(open).toHaveLength(4);
+    expect(mcx.exchange).toBe("MCX");
+    expect(nfo.exchange).toBe("NFO");
+    expect(eq.exchange).toBe("NSE");
+    expect(legacy.kind).toBe("FUT");
+    expect("exchange" in legacy).toBe(false);
+  });
+
+  it("engine: an MCX row's charge never reduces NFO headroom (nor an NFO row's MCX headroom); a NULL-exchange row's reduces BOTH", () => {
+    const { mcx, nfo, legacy } = seed();
+    const roomy = { futLeverageCap: 1000, totalCapital: 1e9, maxDailyLoss: 1e8, riskBudgetMode: "off" as const };
+    // NFO entry (NIFTY1!): a budget with ₹1,000 of room above this entry's charge.
+    const base = runFut({ settings: { ...roomy, futMarginBudget: 1e9 } });
+    if (base.type !== "PLACE") throw new Error(reason(base));
+    const nfoBudget = base.order.capitalCharge! + 1_000;
+    expect(reason(runFut({ settings: { ...roomy, futMarginBudget: nfoBudget }, open: [mcx] }))).toBe("PLACE");
+    expect(reason(runFut({ settings: { ...roomy, futMarginBudget: nfoBudget }, open: [nfo] }))).toBe("insufficient_margin");
+    expect(reason(runFut({ settings: { ...roomy, futMarginBudget: nfoBudget }, open: [legacy] }))).toBe("insufficient_margin");
+    // MCX entry (MCX:CRUDEOIL1!): the same with mcxMarginBudget.
+    const mbase = runMcx({ settings: { ...roomy, mcxMarginBudget: 1e9 } });
+    if (mbase.type !== "PLACE") throw new Error(reason(mbase));
+    const mcxBudget = mbase.order.capitalCharge! + 1_000;
+    expect(reason(runMcx({ settings: { ...roomy, mcxMarginBudget: mcxBudget }, open: [nfo] }))).toBe("PLACE");
+    expect(reason(runMcx({ settings: { ...roomy, mcxMarginBudget: mcxBudget }, open: [mcx] }))).toBe("insufficient_margin");
+    expect(reason(runMcx({ settings: { ...roomy, mcxMarginBudget: mcxBudget }, open: [legacy] }))).toBe("insufficient_margin");
+  });
+});
+
+describe("review 4 — the MCX SL-L gap after tick rounding never exceeds the 2% cap (the stop is never refused for it)", () => {
+  it("a 1.99% gap setting on CRUDEOIL (fill 6005, ₹1 tick): the stop goes out at limit 5827 (≤ 2% of 5945), not 5826 (refused)", async () => {
+    core = buildCore(buildOrderPolicy({ mcxSettings: () => ({ ...DEFAULT_MCX_ORDER_SETTINGS, stopLimitGapPct: 1.99 }) }));
+    core.ticks.px.set(CRUDE, 6000);
+    const { positionId, entryOrderId } = await core.mgr.placeEntry(mcxIntent("CRUDEOIL"));
+    api.fill(entryOrderId, 6005);
+    await pushLive(core, api, entryOrderId);
+    const stop = places().find((b) => b.ordertype === "STOPLOSS_LIMIT")!;
+    expect(stop).toMatchObject({ triggerprice: "5945", price: "5827" });
+    expect(positionsRepo.getById(core.db, positionId)).toMatchObject({ status: "open", slPrice: 5945 });
   });
 });
 
