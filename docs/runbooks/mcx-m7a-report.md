@@ -4,7 +4,10 @@ Branch `feat/v2-mcx-m7a`, from M1's final `5437c79`, with the latest `feat/v2` m
 These are the parts of M7 that need no MCX order. They come from the M3a, M1 and M2 review carry-overs
 in `docs/research/2026-12-03-mcx/03-mcx-code-impact.md` §4 "M7", plus R4/R5's MAINTENANCE follow-up.
 
-Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `feat/v2`, no conflicts).
+Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `feat/v2`, no conflicts) →
+`4fea5bf` (this report). Review (APPROVED_WITH_NITS) follow-up: `68db917` (tests, failing) → the fix
+commit after it (one level per kind, the configIssues split, `mcx_checks_error` P2 only, the M7
+hand-offs below).
 
 ## Results
 
@@ -13,6 +16,7 @@ Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `fe
 | `bun test --parallel=4` (once, at the end) | **3224 pass, 0 fail** (246 files) |
 | `bun run typecheck` | clean |
 | Futures golden day (`bun scripts/sim-run.ts --day futures`, once) | **F01–F07 PASS**; invariants I1–I7 hold; no unexplained P1 |
+| Review follow-up (touched tests only, as asked) | `tests/integration/mcx.m7a.checks.test.ts`, `tests/unit/notify.catalogue.test.ts`, `tests/unit/mcx.m7a.review.test.ts`, `tests/integration/squareOff.wiring.test.ts`: all pass; typecheck clean |
 | New tests | `tests/unit/mcx.m7a.review.test.ts`, `tests/integration/mcx.m7a.checks.test.ts`, `tests/integration/mcx.m7a.supervision.test.ts`, `tests/unit/watchdog.maintenance.test.ts`; `tests/unit/mcx.segment.test.ts` updated (the MCX window is now wired) |
 
 ## What was built
@@ -44,8 +48,9 @@ Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `fe
     MCX, which is shut today;
   - with MCX enabled but no MCX master supplied, sends a P2 `mcx_review_check_failed` instead of
     skipping silently.
-- **Wired** in `src/bootstrap.ts` `supervisorTick`, after the exit watchdog. A throw there sends
-  `tickAlert("mcx_checks_error")`.
+- **Wired** in `src/bootstrap.ts` `supervisorTick`, after the exit watchdog. `tick()` never throws: a
+  failing check, or a failure before the checks run, pages **P2 `mcx_checks_error`** from inside the
+  class, once a day per step. Bootstrap no longer re-pages it as a P1 through `tickAlert` (review nit 2).
 
 ### 2. The unreadable MAINTENANCE flag (R4/R5 follow-up)
 
@@ -81,10 +86,13 @@ Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `fe
     `expected` set without a discontinued series, or re-run the scrip refresh.
   - It is sent once per day and is silent while MCX is disabled.
   - The refresh hook `setMcxDevolvementFromMaster` is M3b's; this check reads whatever it last set.
-- **(c) `mcxCalendar().configIssues`.**
-  - Sent as **P1 `mcx_calendar_config_issue` while MCX is enabled**, and as **P2 while it is not**, so the
-    `.env` can be fixed before MCX is enabled.
-  - Covers boot (the first tick) and every day after; the payload lists every issue.
+- **(c) `mcxCalendar().configIssues`** (split by the review, nit 1).
+  - An **ignored** entry while MCX is enabled → **P1 `mcx_calendar_config_ignored`**: MCX trades on the
+    built-in calendar for those dates, not on what was configured.
+  - An entry **applied with a warning** ("applied, check it": a deliberate override), and every issue
+    while MCX is disabled → **P2 `mcx_calendar_config_issue`**. A standing override never pages P1
+    every day.
+  - Covers boot (the first tick) and every day after; each payload lists its issues.
 
 ### 4. M1 carry-over: the supervisor's `afterClose` per segment
 
@@ -107,14 +115,18 @@ Commits: `cc2ab3b` (tests, failing) → `5065d36` (fix) → `c69ff92` (merge `fe
 
 ### 5. Trader labels
 
-New labels in `web/app/lib/trader-labels.ts`; the alert-catalogue test passes:
+New labels in `web/app/lib/trader-labels.ts`; the alert-catalogue test passes. Each kind has **one
+level**, and its label's tone matches it (review nit 2; a test checks every emit site in the class):
 
-- `mcx_review_expiring`
-- `mcx_review_expired`
-- `mcx_review_check_failed`
-- `mcx_devolvement_expected_missing`
-- `mcx_calendar_config_issue`
-- `mcx_checks_error`
+| Kind | Level | Tone |
+|---|---|---|
+| `mcx_review_expired` | P1 | urgent |
+| `mcx_devolvement_expected_missing` | P1 | urgent |
+| `mcx_calendar_config_ignored` | P1 | urgent |
+| `mcx_review_expiring` | P2 | warn |
+| `mcx_review_check_failed` | P2 | warn |
+| `mcx_calendar_config_issue` | P2 | warn |
+| `mcx_checks_error` | P2 | warn |
 
 `maintenance_stale` already had a label.
 
@@ -125,9 +137,10 @@ New labels in `web/app/lib/trader-labels.ts`; the alert-catalogue test passes:
 - **Pages repeat once per IST day.** P1 `mcx_review_expired` is sent again every day the commodity
   stays stopped, and P2 `mcx_review_expiring` every day of the 10-day lead. The check is daily by
   design.
-- **The P1/P2 split for configIssues follows enablement.** It is P1 while MCX is enabled (the calendar
-  MCX trades on differs from what was configured) and P2 while it is not. Devolvement-missing is silent
-  while MCX is disabled, because only the MCX square-off reads that data.
+- **The P1/P2 split for configIssues** follows what the entry did and whether MCX is enabled: ignored
+  while enabled is P1 (`mcx_calendar_config_ignored`); applied-with-a-warning, or anything while MCX is
+  disabled, is P2 (`mcx_calendar_config_issue`). Devolvement-missing is silent while MCX is disabled,
+  because only the MCX square-off reads that data.
 - **A real-calendar subtlety.** MCX's 2027 holiday list is not published, so `completeUntil` is
   31 Dec 2026, and M3a adds a buffer day to 2027 contracts' windows. On the real calendar NICKEL's
   stop day is therefore 8 Apr 2027, one trading day earlier than on a complete calendar. The warning
@@ -143,6 +156,17 @@ New labels in `web/app/lib/trader-labels.ts`; the alert-catalogue test passes:
 - **M7 (gates / square-off):**
   - when MCX joins `SQUARE_OFF_SEGMENTS`, the per-segment trading day, the wired window and the retry
     deadline are already in place;
+  - **a null MCX window must not throw** (review). In `src/execution/squareOff.ts` `runSegment`
+    (lines ~155–167), `windowOf()` throws when the segment's window is null, and it is called for
+    every open/pending MIS row BEFORE the `tradingDay &&` check. The MCX window is null on a day MCX
+    does not trade (an MCX holiday such as 25 Dec, or past the calendar's data). Once MCX_FUT is
+    swept, an MCX row on such a day would make `runSegment` throw on every tick: P1 `squareoff_error`
+    each tick, and the segment's other MCX rows skipped. M7 must treat null as "no window today" (skip
+    the row, never sweep it at a guessed time) and page once per row per day;
+  - **`afterClose` uses the default MCX offsets**, not the trader's: the supervisor calls
+    `profile.squareOffWindow(today, { settings })` with no `mcx` input, so the MCX square-off time it
+    compares against is `DEFAULT_MCX_EOD_OFFSETS`' (23:00 in winter). Pass the stored offsets there
+    (and in the exit watchdog) when they become settings;
   - the square-off's `coverage()` still reads the NSE calendar only. MCX's `coverageWarning`
     (holidays, verified closes, devolvement days) is not paged yet;
   - pass the trader's MCX offsets (`input.mcx`) once they are stored settings;

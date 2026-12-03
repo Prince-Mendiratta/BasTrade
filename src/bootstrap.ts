@@ -780,11 +780,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
         tickAlert("exit_watchdog_error", e);
       }
-      try {
-        mcxChecks.tick();
-      } catch (e) {
-        tickAlert("mcx_checks_error", e);
-      }
+      // Never throws: a failing check pages P2 mcx_checks_error itself (one level per kind).
+      mcxChecks.tick();
       if (failure !== null) throw failure;
       return outcome;
     },
