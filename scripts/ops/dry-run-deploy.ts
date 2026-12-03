@@ -7,8 +7,6 @@
 //   bun scripts/ops/dry-run-deploy.ts                 # pre-flight tests on the good release
 //   bun scripts/ops/dry-run-deploy.ts --skip-tests    # faster: no pre-flight (logged as skipped)
 //   bun scripts/ops/dry-run-deploy.ts --keep          # keep /tmp/bastrade-dryrun-*/ for inspection
-//   bun scripts/ops/dry-run-deploy.ts --skip-sim-e2e  # pre-flight with BASTRADE_SKIP_SIM_E2E=1 (only the
-//                                                     # slow sim-run e2e test is skipped; logged)
 //
 // SAFETY: the root, the git "origin", the shared dir and every DB are fresh dirs under the OS temp dir;
 // the services are child processes (never systemctl); the core runs as BASTRADE_INSTANCE=test with
@@ -67,7 +65,7 @@ function cwdOf(pid: number | null): string {
 }
 
 async function main(): Promise<number> {
-  const a = parseArgs(process.argv.slice(2), ["keep", "skip-tests", "with-sims", "skip-sim-e2e"]);
+  const a = parseArgs(process.argv.slice(2), ["keep", "skip-tests", "with-sims"]);
   const t0 = performance.now();
   const tmp = mkdtempSync(join(tmpdir(), "bastrade-dryrun-"));
   if (!realpathSync(tmp).startsWith(realpathSync(tmpdir()))) throw new Error("refusing: the dry-run root is not under the temp dir");
@@ -166,9 +164,7 @@ async function main(): Promise<number> {
   try {
     // 1. A good release: built, pre-flighted, switched, healthy from the release folder.
     let t = performance.now();
-    const pre = bool(a, "skip-tests")
-      ? null
-      : realPreflight({ withSims: bool(a, "with-sims"), withWebTests: false, npmCli, ...(bool(a, "skip-sim-e2e") ? { extraEnv: { BASTRADE_SKIP_SIM_E2E: "1" } } : {}) });
+    const pre = bool(a, "skip-tests") ? null : realPreflight({ withSims: bool(a, "with-sims"), withWebTests: false, npmCli });
     const one = await deploy(deps("dryrun-good", pre), bool(a, "skip-tests") ? { emergency: false, skipTestsReason: "dry run --skip-tests" } : { emergency: false });
     results.push({ scenario: "1. deploy the current commit", out: one, ms: Math.round(performance.now() - t), coreCwd: cwdOf(services.pid("core")), webCwd: cwdOf(services.pid("web")) });
     ok &&= one.status === "deployed";
@@ -184,7 +180,7 @@ async function main(): Promise<number> {
     ok &&= final.ok;
 
     console.log("\n================ DRY-RUN DEPLOY REPORT ================");
-    console.log(`pre-flight: ${bool(a, "skip-tests") ? "SKIPPED (--skip-tests)" : `bun test + typecheck${bool(a, "with-sims") ? " + both sim days" : ""}${bool(a, "skip-sim-e2e") ? " (BASTRADE_SKIP_SIM_E2E=1: the slow sim-run e2e skipped)" : ""}`}`);
+    console.log(`pre-flight: ${bool(a, "skip-tests") ? "SKIPPED (--skip-tests)" : `bun test + typecheck${bool(a, "with-sims") ? " + both sim days" : ""}`}`);
     for (const r of results) {
       console.log(`${r.scenario}: ${r.out.status.toUpperCase()} in ${(r.ms / 1000).toFixed(1)} s`);
       console.log(`   ${r.out.message}`);

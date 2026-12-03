@@ -146,16 +146,13 @@ export interface PreflightOptions {
   withWebTests: boolean;
   npmCli?: string;
   timeoutMs?: number;
-  /** Extra env for the test run (the dry run's BASTRADE_SKIP_SIM_E2E=1; logged by the caller). */
-  extraEnv?: Record<string, string>;
 }
 
 export function realPreflight(o: PreflightOptions): { run(releaseDir: string, log: Log): Promise<{ steps: { name: string; ms: number }[] }> } {
   return {
     async run(releaseDir, log) {
       const timeoutMs = o.timeoutMs ?? 30 * 60_000;
-      const env = releaseEnv(releaseDir, o.extraEnv ?? {});
-      if (o.extraEnv && Object.keys(o.extraEnv).length) log("preflight_env", { extra: o.extraEnv });
+      const env = releaseEnv(releaseDir);
       const bun = join(releaseDir, START.core.exec);
       const node = join(releaseDir, START.web.exec);
       const steps: { name: string; ms: number }[] = [];
