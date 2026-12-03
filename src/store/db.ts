@@ -199,6 +199,12 @@ const INDEX_MIGRATIONS: string[] = [
 ];
 
 function migrate(db: Database): void {
+  // Equity order-type swap (review) — was positions.order_policy missing before this run? Then every
+  // existing equity row was opened under the legacy MARKET / SL-M types: record that once, below.
+  const hadOrderPolicy = db
+    .query<{ name: string }, []>("PRAGMA table_info(positions)")
+    .all()
+    .some((r) => r.name === "order_policy");
   for (const { table, column, def } of COLUMN_MIGRATIONS) {
     const cols = db
       .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
@@ -221,6 +227,14 @@ function migrate(db: Database): void {
   if (["capital_charge", "qty", "entry_price", "status"].every((c) => posCols.has(c))) {
     db.exec(
       "UPDATE positions SET capital_charge = qty * entry_price WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL",
+    );
+  }
+  // Equity order-type swap (review) — the column was just added: backfill 'market_slm' on every
+  // existing EQUITY row (FUT / NFO rows always trade LIMIT / SL-L and keep NULL). Only on the run that
+  // adds the column: afterwards a NULL means "no recorded policy" and uses the CURRENT setting.
+  if (!hadOrderPolicy && ["order_policy", "inst_kind", "inst_exchange"].every((c) => posCols.has(c))) {
+    db.exec(
+      "UPDATE positions SET order_policy = 'market_slm' WHERE order_policy IS NULL AND COALESCE(inst_kind, '') <> 'FUT' AND COALESCE(inst_exchange, '') <> 'NFO'",
     );
   }
   // F4 review low 3 — a futures UNDERLYING's lockout is keyed "FUT:<underlying>" now. A bare row a

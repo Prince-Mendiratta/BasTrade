@@ -23,6 +23,7 @@ import type { OrderUpdate } from "../../src/broker/types.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
 import { parseOrdertag } from "../../src/execution/ordertag.ts";
+import { buildOrderPolicy, type OrderTypePolicy } from "../../src/execution/orderPolicy.ts";
 import { checkInvariants } from "../helpers/invariants.ts";
 
 const TODAY = "2026-11-30";
@@ -48,7 +49,7 @@ class Core {
   readonly db: Database;
   readonly angel: AngelBroker;
   readonly mgr: OrderManager;
-  constructor(faultAt: string | null = null, readonly echo = true) {
+  constructor(faultAt: string | null = null, readonly echo = true, policy?: OrderTypePolicy) {
     this.db = openDb(dbPath);
     this.angel = new AngelBroker({
       rest: new SmartApiRest({ baseUrl, apiKey: "k", getJwt: () => "jwt", orderTimeoutMs: 150, readTimeoutMs: 2000, readMinIntervalMs: 0 }),
@@ -57,7 +58,7 @@ class Core {
       db: this.db,
     });
     let fault = faultAt;
-    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), undefined, undefined, {
+    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), policy, undefined, {
       instruments: RESOLVER,
       // The drills run in the post-canary world: Angel's book is known to echo ordertag.
       unknownLookup: { sleep: async () => {}, ordertagEchoVerified: echo },
@@ -211,6 +212,26 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     expect(positionsRepo.getById(c2.db, positionId)!.status).toBe("open");
     expect(workingStops()).toHaveLength(1);
     expect(workingTargets()).toHaveLength(1);
+    invariants(c2);
+    c2.kill();
+  });
+
+  it("K6 under the ROLLBACK policy (market_slm): MARKET entry fills while down → the boot supervisor places an SL-M + LIMIT target; I1–I8 hold", async () => {
+    // Equity order-type swap (review) — e2e coverage of the rollback: the legacy order types still
+    // survive a restart exactly as before.
+    const legacy = buildOrderPolicy({ equityPolicy: () => "market_slm" });
+    const c1 = new Core(null, true, legacy);
+    const { entryOrderId, positionId } = await c1.mgr.placeEntry(INTENT);
+    expect(api.get(entryOrderId).ordertype).toBe("MARKET");
+    c1.kill();
+    api.fill(entryOrderId, 2500);
+    clock += 60_000;
+    const c2 = new Core(null, true, legacy);
+    const report = await c2.supervise();
+    expect(report.promoted).toBe(1);
+    expect(positionsRepo.getById(c2.db, positionId)).toMatchObject({ status: "open", orderPolicy: "market_slm" });
+    expect(workingStops().map((o) => o.ordertype)).toEqual(["STOPLOSS_MARKET"]);
+    expect(workingTargets().map((o) => o.ordertype)).toEqual(["LIMIT"]);
     invariants(c2);
     c2.kill();
   });

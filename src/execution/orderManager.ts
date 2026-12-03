@@ -2070,6 +2070,8 @@ export class OrderManager {
       side: o.side,
       traceId: null,
       instrument: this.equitySnapshotFor(o.symbol),
+      // Review — an adopted orphan is protected with the CURRENT equity policy, recorded like an entry's.
+      ...(this.currentEquityPolicy() !== undefined ? { orderPolicy: this.currentEquityPolicy()! } : {}),
     });
     auditRepo.append(this.db, "order", JSON.stringify({ ...o, positionId: id, ltp }), "ADOPT", "orphan_position_protected");
     await this.processEntryFill(id, ltp, o.qty);
@@ -3312,7 +3314,9 @@ export class OrderManager {
    * FUT rows route to the futures policy regardless.
    */
   private policyOf(pos: { instrument: ContractSnapshot | null; orderPolicy?: EquityOrderPolicyName | null }): OrderTypePolicy {
-    return this.policyFor(pos.instrument, pos.orderPolicy ?? LEGACY_EQUITY_ORDER_POLICY);
+    // Review — a row with NO recorded policy uses the CURRENT setting (fail toward the order types NSE
+    // accepts). Rows from before the swap were backfilled 'market_slm' by the column migration.
+    return this.policyFor(pos.instrument, pos.orderPolicy ?? undefined);
   }
 
   /** The equity policy a NEW entry uses now (a switchable policy), else undefined (a plain test policy). */
@@ -3332,33 +3336,39 @@ export class OrderManager {
    * = the current setting), and a flatten is quoted off the symbol's own feed label.
    */
   private policyFor(
-    instrument: { exchange: string; token: string; kind?: ContractKind } | null | undefined,
+    instrument: { exchange: string; token: string; kind?: ContractKind; tickSize?: number } | null | undefined,
     orderPolicy?: EquityOrderPolicyName,
   ): OrderTypePolicy {
     const p = this.policy;
+    // Review — the tick, so a marketable LIMIT is at least one tick through the quote (the snapshot's,
+    // else the instrument source's for an equity symbol; unknown → the % buffer alone).
+    const tickOf = (r: { symbol: string }): { tickSize?: number } => {
+      const t = instrument?.tickSize ?? (isFutKey(instrument) ? undefined : this.tickOf(r.symbol));
+      return t !== undefined && t > 0 ? { tickSize: t } : {};
+    };
     if (!isFutKey(instrument)) {
       const op = orderPolicy !== undefined ? { orderPolicy } : {};
       return {
         name: p.name,
-        entry: (r) => p.entry({ ...r, ...op }),
+        entry: (r) => p.entry({ ...r, ...op, ...tickOf(r) }),
         stop: (r) => p.stop({ ...r, ...op }),
         target: (r) => p.target({ ...r, ...op }),
         // A LIMIT flatten (limit_sll) is priced off the symbol's LIVE quote, then its LAST one (paged);
         // a MARKET flatten never reads it.
-        flatten: (r) => p.flatten({ ...r, ...op, quote: r.quote ?? this.exitQuote(r.symbol, r) }),
+        flatten: (r) => p.flatten({ ...r, ...op, ...tickOf(r), quote: r.quote ?? this.exitQuote(r.symbol, r) }),
       };
     }
     const label = `${instrument!.exchange}:${instrument!.token}`;
     const quote = (): number => this.broker.getLtp(label);
     const view: OrderTypePolicy = {
       name: p.name,
-      entry: (r) => p.entry({ ...r, kind: "FUT", quote }),
+      entry: (r) => p.entry({ ...r, kind: "FUT", ...tickOf(r), quote }),
       stop: (r) => p.stop({ ...r, kind: "FUT" }),
       target: (r) => p.target({ ...r, kind: "FUT" }),
-      flatten: (r) => p.flatten({ ...r, kind: "FUT", quote: this.exitQuote(label, r) }),
+      flatten: (r) => p.flatten({ ...r, kind: "FUT", ...tickOf(r), quote: this.exitQuote(label, r) }),
     };
-    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", quote: r.quote ?? this.exitQuote(label, r) });
-    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", quote: r.quote ?? quote });
+    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", ...tickOf(r), quote: r.quote ?? this.exitQuote(label, r) });
+    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", ...tickOf(r), quote: r.quote ?? quote });
     return view;
   }
 
@@ -3444,9 +3454,6 @@ function specAttrs(spec: OrderSpec): Record<string, unknown> {
 function isFutKey(instrument: { exchange: string; kind?: ContractKind } | null | undefined): boolean {
   return !!instrument && (instrument.kind === "FUT" || instrument.exchange === "NFO");
 }
-
-/** A row with no recorded equity policy predates the order-type swap: it was opened MARKET / SL-M. */
-const LEGACY_EQUITY_ORDER_POLICY: EquityOrderPolicyName = "market_slm";
 
 /**
  * F1 — stamp the contract key on a policy-built spec (the policy chooses order TYPES only; the

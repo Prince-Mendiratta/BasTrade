@@ -213,3 +213,24 @@ SL-L).
   settings are API-only.
 - **Paper modify:** paper does not re-evaluate "marketable" on a MODIFY. A repriced exit keeps the
   flag it had when placed, which for a marketable exit is already true.
+
+## Review round (review-ot at 0fd313a): the fixes
+
+This round made one fix commit after merging `feat/v2` at 8639e5c (merge `9cb3955`). All fixes were
+test-first.
+
+| # | Finding | Fix | Tests |
+|---|---|---|---|
+| 1 HIGH | S18 was racy. Matching on arrival reads angel-sim's last replayed price, so the runaway could land after the LIMIT arrived and it filled. | Already fixed in 7132c4c: the scenario calls `AngelSim.setPriceNow` at placement, and no waypoint at the old price is added after placement. | Equity day run 3 times (below) |
+| 2 MED | A NULL `order_policy` meant `market_slm`. `protectOrphan` inserted without a policy, so an adopted orphan got an SL-M stop and a MARKET flatten even under `limit_sll`. | (a) The column migration backfills `market_slm` on existing equity rows once, on the run that adds the column; FUT / NFO rows keep NULL. (b) `policyOf` maps NULL to the CURRENT setting, failing toward the types NSE accepts. (c) `protectOrphan` records `currentEquityPolicy()`. | `orderSettings` (migration backfill: once, EQ only); `eqOrderTypes` (NULL follows the setting; a backfilled row stays legacy; an orphan records `limit_sll` and gets an SL-L) |
+| 3 MED | Watchdog timing. On the 15 s loop, a gapped SL-L was repriced 15–30 s after the gap and flattened about 60–75 s after. | `ExitWatchdog.tickStops()` runs the stop step alone on its own 2 s timer (`startFastStops` / `stopFastStops` / `idleFastStops`). The timer starts with the reconciler loop and stops and drains with R4's timers. It reads the in-memory LTP and calls REST only when it acts; rows mid-escalation are left to the 15 s tick. The runbooks now give the real timings: reprice about 5–7 s after the gap, flatten about 20–28 s after, entry TTL acts within TTL + 15 s. | `tests/integration/exitWatchdog.fast.test.ts` (7): 2 s cadence → reprice at 6 s; TTL and exit reprice not run by the fast pass; flattening rows skipped with no REST; a quiet book makes no REST call; no overlapping passes; stop is final; idle waits; errors contained |
+| 4 LOW | No end-to-end rollback coverage; no invariant for MARKET under `limit_sll`. | (a) Restart drill K6 under `market_slm`. (b) A square-off drill under `market_slm` (MARKET Q). (c) Sim invariant **I8**: no tagged NSE MARKET or STOPLOSS_MARKET reaches the broker unless its row's `order_policy` is `market_slm`. It is checked in every drill and both golden days. | `restartDrills`, `squareOffDrills`, `eqOrderTypes` (I8 negative and positive) |
+| 5 | Floors and `hasOwn`. | `eqEntryBufferPct` / `eqExitBufferPct` ≥ 0.05 %; `eqEntryTtlS` ≥ 5 s. `Object.hasOwn` for the unknown-key check in `orderSettings.ts` and `futuresSettings.ts` (`{"hasOwnProperty":null}` was a 500, now a 400). | `orderPolicy.equity`, `orderSettings` (both endpoints) |
+| 5a | A paper target placed after the price passed it filled at market, better than its limit. | Cap: a target is never marketable in paper (equity and NFO), so it fills AT its limit and the "never better" header rule holds. | `paperEqLimit` |
+| 5b | Below about ₹5, 0.2 % is under one tick, so the BUY limit rounds onto the LTP. | A marketable LIMIT (entry, flatten, roll legs) is at least ONE tick through the quote when the tick is known (`OrderRequestBase.tickSize`, passed by the order manager from the snapshot or the resolver). The 1-tick floor wins over the 0.5 % cap only where the cap cannot hold one tick. | `orderPolicy.equity` (₹4 BUY → 4.01, SELL → 3.99, flattens, ₹1 → 1.01); `eqOrderTypes` (end to end: ₹4, tick ₹0.01 → LIMIT 4.01) |
+
+One existing test changed in this round: `tests/integration/squareOff.wiring.test.ts`. Its two tests
+insert rows protected by SL-M legs and expect a MARKET square-off. Those rows are now marked
+`market_slm`, which is what the migration does to a pre-swap row; with NULL they would follow the
+current setting.
+

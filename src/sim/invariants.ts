@@ -12,6 +12,9 @@
 //   I5  ≤ 1 entry order per position; ≤ 1 working stop and ≤ 1 working target per position
 //   I6  every stop-loss exit has its lockout row
 //   I7  (R1 review 2) no working exit-side order can close more than its position still holds
+//   I8  (equity order-type swap) no NSE MARKET / STOPLOSS_MARKET of ours ever reached the broker unless
+//       its position recorded the legacy policy ('market_slm'): under limit_sll every equity order is
+//       a LIMIT / SL-L (NSE refuses algo MARKET orders)
 
 import type { Database } from "bun:sqlite";
 import { parseOrdertag } from "../execution/ordertag.ts";
@@ -128,6 +131,16 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
     const held = r.status === "open" ? r.qty - ordersRepo.exitedQty(db, r.id) : 0;
     const left = o.quantity - o.filled;
     if (left > held) v.push(`I7: ${o.orderid} (${o.ordertype}) can close ${left}, position ${r.id} holds ${held}`);
+  }
+
+  // I8 — every tagged NSE MARKET / SL-M the broker ever saw belongs to a 'market_slm' row
+  const policy = new Map(db.query<{ id: number; p: string | null }, []>("SELECT id, order_policy AS p FROM positions").all().map((r) => [r.id, r.p]));
+  for (const o of api.orders) {
+    if (o.exchange === "NFO" || (o.ordertype !== "MARKET" && o.ordertype !== "STOPLOSS_MARKET")) continue;
+    const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
+    if (!t) continue; // not ours (a manual order, a canary)
+    const p = policy.get(t.seq) ?? null;
+    if (p !== "market_slm") v.push(`I8: ${o.ordertype} ${o.orderid} (${o.symbolname}) reached the broker for position ${t.seq}, whose order policy is ${p ?? "NULL"}`);
   }
 
   // I6

@@ -1,6 +1,14 @@
 # Runbook: the exit watchdog's alerts (stop gap-through, exit reprice, entry TTL)
 
 `src/execution/exitWatchdog.ts` runs on every supervisor-loop tick (15 s in market hours), both lanes.
+The stop gap-through check also runs on its own **2 s** timer (since the equity order-type swap, an
+SL-L gap is exited by this watchdog, not by the exchange). That pass reads only the in-memory price
+and calls the broker only when it acts. Rows already mid-escalation, the entry TTL and the exit
+reprice stay on the 15 s tick. So a gapped stop is:
+
+- repriced about 5–7 s after the gap;
+- flattened about 20–28 s after it;
+- and an entry TTL acts within 15 s after it expires.
 The live lane needs a usable Angel session. It never sends or modifies a live order in SmartAPI's
 15:15–15:20 entry block, and never reprices a square-off within 60 s of its deadline.
 

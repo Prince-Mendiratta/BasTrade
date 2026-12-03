@@ -30,8 +30,9 @@
 // Equity order-type swap (Dec 2026): a LIMIT crossed when placed — the limit_sll entry, flatten or
 // square-off — is MARKETABLE: it fills on the next tick that reaches it at the market ± slippage,
 // CAPPED at its limit; a tick beyond the limit leaves it working (the entry TTL / exit reprice take
-// over). A LIMIT not crossed when placed (a target), or placed on a cold feed, rests and fills AT its
-// limit. Same optimism caveat as NFO (LOW-8 below): no spread, no depth.
+// over). A TARGET is never marketable (review): even one placed after the price already passed it
+// fills AT its limit — the "never better than its limit" rule above holds for every target. A LIMIT
+// placed on a cold feed rests too. Same optimism caveat as NFO (LOW-8 below): no spread, no depth.
 // STOPLOSS_LIMIT (the limit_sll stop, and every futures stop): trigger first, then a LIMIT; a tick
 // that gaps THROUGH the limit leaves the order triggered and working, re-evaluated on every later
 // tick (the exit watchdog reprices it). Equity prices are simulated at the raw level as in v1 —
@@ -56,7 +57,7 @@
 // to the SNAPSHOT's tick with the spec's rounding, so paper holds the prices live would. It is
 // filled only by ticks on its contract (the feed labels a contract "NFO:<token>"), and slips by the
 // snapshot's tick. A LIMIT crossed when placed (marketable — an entry, flatten or square-off) fills
-// at the next tick ± slippage, capped by its limit; a resting LIMIT (a target) fills AT its limit.
+// at the next tick ± slippage, capped by its limit; a target (never marketable) fills AT its limit.
 // F3 review LOW-8 — that marketable fill is OPTIMISTIC: it assumes the LTP ± the symbol's
 // paper_slippage_ticks is available (no spread, no depth). Raise paper_slippage_ticks per symbol to
 // be more conservative. (The futures backtest report states its own, stricter caveat: no slippage.)
@@ -180,7 +181,7 @@ export class PaperBroker implements Broker {
     // Equity order-type swap — a LIMIT crossed when placed (an equity limit_sll entry, flatten or
     // square-off) is MARKETABLE: it takes the market (± slippage, capped at its limit) on the next
     // tick, as on NFO. Anything else (a target above the market; a cold feed) rests AT its limit.
-    const marketable = spec.kind === "LIMIT" ? this.crossedNow(spec.side, spec.limitPrice!, spec.symbol) : null;
+    const marketable = spec.kind === "LIMIT" ? spec.purpose !== "target" && this.crossedNow(spec.side, spec.limitPrice!, spec.symbol) : null;
     const id = this.allocateId();
     paperOrdersRepo.insert(this.db, {
       id,
@@ -207,7 +208,7 @@ export class PaperBroker implements Broker {
   /** Wave 2 F3 — check, round to the snapshot tick and store an NFO order (see the header). */
   private placeNfo(spec: OrderSpec): PlacedOrder {
     const { tick, lotSize, trigger, limit } = this.checkNfo(spec);
-    const marketable = spec.kind === "LIMIT" ? this.crossedNow(spec.side, limit!, `NFO:${spec.instrument!.token}`) : null;
+    const marketable = spec.kind === "LIMIT" ? spec.purpose !== "target" && this.crossedNow(spec.side, limit!, `NFO:${spec.instrument!.token}`) : null;
     const id = this.allocateId();
     const now = this.now();
     paperOrdersRepo.insert(this.db, {

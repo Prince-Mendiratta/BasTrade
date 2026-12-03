@@ -40,6 +40,9 @@ describe("square-off wiring", () => {
       symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS",
       openedAt: new Date(Date.parse("2026-11-30T11:00:00.000+05:30")), entryOrderId: "paper-e", ...legs, mode: "paper",
     });
+    // Equity order-type swap (review) — an SL-M-protected row is a legacy one: the migration backfills
+    // such rows 'market_slm' (a row with no recorded policy now uses the CURRENT setting, limit_sll).
+    db.query("UPDATE positions SET order_policy = 'market_slm' WHERE id = ?").run(Number(id));
     const report = await w.squareOffOnce();
     expect(report.placed).toBe(1);
     const all = db.query<{ id: string; status: string; ordertag: string | null; side: string; qty: number; type: string }, []>("SELECT id, status, ordertag, side, qty, type FROM paper_orders").all();
@@ -88,6 +91,8 @@ describe("square-off wiring", () => {
     const base = { symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2475, targetPrice: 2550, product: "MIS" as const, openedAt: new Date(at - 3 * 3600_000) };
     positionsRepo.insertOpen(db, { ...base, entryOrderId: "paper-e", ...(await paperLegs(w)), mode: "paper" });
     const live = positionsRepo.insertOpen(db, { ...base, entryOrderId: "L1", slOrderId: "L2", targetOrderId: "L3", mode: "live" });
+    // Equity order-type swap (review) — SL-M-protected rows are legacy ones (backfilled 'market_slm').
+    db.query("UPDATE positions SET order_policy = 'market_slm'").run();
     await expect(w.supervisorTick()).rejects.toThrow(); // the supervisor pass failed …
     // … and the square-off still ran: the paper row has its exit, the live row is held (no blind exit) with a P1.
     const paperQ = db.query<{ ordertag: string | null }, []>("SELECT ordertag FROM paper_orders WHERE ordertag IS NOT NULL").all();

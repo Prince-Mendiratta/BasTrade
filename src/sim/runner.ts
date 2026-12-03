@@ -1,6 +1,6 @@
 // Wave 2 T1 — run the golden day and build the pass/fail report (scripts/sim-run.ts is the CLI).
 //
-// Pass criteria: every scenario's checks, the §6 invariants I1–I7 (+ the inbox I3) on the final state,
+// Pass criteria: every scenario's checks, the §6 invariants I1–I8 (+ the inbox I3) on the final state,
 // and a core that never crashed on its own (only S14's deliberate SIGKILL). P1 alerts and core error
 // log lines are REPORTED (several are the expected consequence of an injected fault), not failed on.
 
@@ -369,7 +369,7 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
     if (s.error) L.push(`          ✗ error: ${s.error}`);
   }
   L.push("");
-  L.push(`invariants I1–I7 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
+  L.push(`invariants I1–I8 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
   for (const v of r.invariants) L.push(`  ✗ ${v}`);
   if (r.crashes.length) for (const c of r.crashes) L.push(`  ✗ ${c}`);
   L.push("");

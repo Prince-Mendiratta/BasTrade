@@ -20,6 +20,15 @@
 //   LIVE never modifies or sends inside SmartAPI's 15:15–15:20 order-entry block, and never reprices a
 //   square-off within deadlineMarginS of its segment's deadline (Angel's RMS owns it then).
 //
+// CADENCE (review, the equity order-type swap). tick() runs all three on the supervisor loop (15 s in
+// market hours). Step 2 ALSO runs alone on a fast timer (startFastStops, DEFAULT_FAST_STOPS_MS = 2 s):
+// under SL-M a gapped stop exited at once; under SL-L this watchdog is the exit, so it must notice in
+// seconds — a gap is seen within 2 s, repriced once it is stopGapThroughS old (~5–7 s), each further
+// reprice ~5–7 s later, the flatten after the last (~20–28 s). The fast pass reads the in-memory LTP and
+// calls REST only when it acts; a row mid-escalation ('flattening' — settling it reads the book every
+// pass) is left to the 15 s tick, as are the entry TTL (effectively TTL + up to 15 s) and the exit
+// reprice (up to afterS + 15 s).
+//
 // THE SETTINGS ARE THE TRADER'S DECISION (defaults are proposals): the gap-through seconds, the
 // reprice attempts and the entry TTL.
 
@@ -33,6 +42,8 @@ import type { SupervisorAlert } from "./supervisor.ts";
 
 /** Proposed default — THE TRADER DECIDES: an equity LIMIT entry still working after 30 s is cancelled. */
 export const DEFAULT_EQ_ENTRY_TTL_S = 30;
+/** Review — the stop gap-through step's own timer (ms): a gapped SL-L is seen within 2 s. */
+export const DEFAULT_FAST_STOPS_MS = 2_000;
 
 export interface ExitWatchdogSettings {
   /** The LTP must stay beyond an SL-L's trigger this long before its limit is repriced. */
@@ -127,6 +138,58 @@ export class ExitWatchdog {
     return report;
   }
 
+  /**
+   * Review — step 2 (stop gap-through) ALONE, both lanes: the fast timer's pass. Rows mid-escalation
+   * are skipped (the 15 s tick settles them). Throws only a drill's SimulatedCrash.
+   */
+  async tickStops(): Promise<ExitWatchdogReport> {
+    const report: ExitWatchdogReport = { entriesExpired: 0, stopsRepriced: 0, stopsFlattened: 0, exitsRepriced: 0 };
+    const s = this.settingsOf();
+    for (const lane of this.lanes) {
+      if (lane === "live" && !this.safeLiveReady()) continue;
+      const blocked = lane === "live" && inSmartApiEntryBlock(this.now());
+      try {
+        await this.stops(lane, s, blocked, report, true);
+      } catch (e) {
+        if (e instanceof Error && e.name === "SimulatedCrash") throw e;
+        this.alertOnce(`exit_watchdog_fast_error:${lane}:${istDate(this.now())}`, "P1", "exit_watchdog_error", { lane, fast: true, message: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    return report;
+  }
+
+  private fastTimer: ReturnType<typeof setInterval> | null = null;
+  private fastPass: Promise<void> | null = null;
+  private fastRetired = false;
+
+  /** Review — run tickStops every `intervalMs` (no overlapping passes). Idempotent; never after stopFastStops. */
+  startFastStops(intervalMs: number = DEFAULT_FAST_STOPS_MS): void {
+    if (this.fastTimer || this.fastRetired) return;
+    this.fastTimer = setInterval(() => {
+      if (this.fastPass) return; // the previous pass is still running
+      this.fastPass = this.tickStops()
+        .then(() => undefined)
+        .catch((e) => {
+          this.alertOnce(`exit_watchdog_fast_error:${istDate(this.now())}`, "P1", "exit_watchdog_error", { fast: true, message: e instanceof Error ? e.message : String(e) });
+        })
+        .finally(() => {
+          this.fastPass = null;
+        });
+    }, intervalMs);
+  }
+
+  /** Stop the fast timer for good (the drain). A pass in flight runs to completion (idleFastStops). */
+  stopFastStops(): void {
+    this.fastRetired = true;
+    if (this.fastTimer) clearInterval(this.fastTimer);
+    this.fastTimer = null;
+  }
+
+  /** Resolves once no fast pass is in flight. */
+  async idleFastStops(): Promise<void> {
+    while (this.fastPass) await this.fastPass;
+  }
+
   /** 1. LIMIT entries past their TTL (pending rows, and open rows with a working remainder); FUT and equity. */
   private async entries(lane: PositionMode, s: ExitWatchdogSettings, report: ExitWatchdogReport): Promise<void> {
     const rows = this.db
@@ -146,12 +209,18 @@ export class ExitWatchdog {
     }
   }
 
-  /** 2. Open rows whose current stop is an SL-L — and every row mid-escalation (it may have no stop at all). */
-  private async stops(lane: PositionMode, s: ExitWatchdogSettings, blocked: boolean, report: ExitWatchdogReport): Promise<void> {
+  /**
+   * 2. Open rows whose current stop is an SL-L — and every row mid-escalation (it may have no stop at
+   * all). `fast` (the 2 s timer): the SL-L rows only, never a row mid-escalation.
+   */
+  private async stops(lane: PositionMode, s: ExitWatchdogSettings, blocked: boolean, report: ExitWatchdogReport, fast = false): Promise<void> {
     const rows = this.db
       .query<{ id: number }, [string]>(
-        `SELECT p.id FROM positions p LEFT JOIN orders o ON o.broker_order_id = p.sl_order_id
-          WHERE p.status = 'open' AND p.mode = ? AND (o.kind = 'STOPLOSS_LIMIT' OR p.stop_gap_state = 'flattening') ORDER BY p.id`,
+        fast
+          ? `SELECT p.id FROM positions p JOIN orders o ON o.broker_order_id = p.sl_order_id
+              WHERE p.status = 'open' AND p.mode = ? AND o.kind = 'STOPLOSS_LIMIT' AND COALESCE(p.stop_gap_state, '') <> 'flattening' ORDER BY p.id`
+          : `SELECT p.id FROM positions p LEFT JOIN orders o ON o.broker_order_id = p.sl_order_id
+              WHERE p.status = 'open' AND p.mode = ? AND (o.kind = 'STOPLOSS_LIMIT' OR p.stop_gap_state = 'flattening') ORDER BY p.id`,
       )
       .all(lane);
     for (const { id } of rows) {

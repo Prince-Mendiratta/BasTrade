@@ -8,7 +8,8 @@
 //   • flatten / square-off: a marketable LIMIT off the LIVE quote, then the LAST quote (paged), never
 //     the entry fill; no price at all → nothing is cancelled, the stop stays.
 //   • THE SWITCH never affects a position already open: every later order of a row is built with the
-//     policy its entry used; a pre-swap row (order_policy NULL) keeps the legacy orders.
+//     policy its entry used; a row with NO recorded policy uses the CURRENT setting (review: fail
+//     toward the types NSE accepts — pre-swap rows are backfilled 'market_slm' by the migration).
 //   • the exit watchdog is kind-agnostic: the equity entry TTL (eqEntryTtlS), the SL-L gap-through
 //     (reprice → cancel-proven + LIMIT flatten), the exit reprice.
 
@@ -141,12 +142,72 @@ describe("THE SWITCH never affects a position already open", () => {
     expect(q.map((o) => o.ordertype)).toEqual(["MARKET"]);
   });
 
-  it("a pre-swap row (order_policy NULL) keeps the legacy orders (it was opened MARKET / SL-M)", async () => {
+  it("a row with NO recorded policy (NULL) uses the CURRENT setting — never silently the legacy MARKET / SL-M", async () => {
     const { id, sl } = await openLong();
     core.db.query("UPDATE positions SET order_policy = NULL WHERE id = ?").run(id);
     await core.angel.cancelOrder(sl, { variety: "STOPLOSS" });
     await core.mgr.rearm(id, { stop: true, target: false });
+    expect(api.get(row(id).slOrderId!).ordertype).toBe("STOPLOSS_LIMIT"); // the setting is limit_sll
+    sw.name = "market_slm";
+    const sl2 = row(id).slOrderId!;
+    await core.angel.cancelOrder(sl2, { variety: "STOPLOSS" });
+    await core.mgr.rearm(id, { stop: true, target: false });
+    expect(api.get(row(id).slOrderId!).ordertype).toBe("STOPLOSS_MARKET"); // …and follows it
+  });
+
+  it("a pre-swap row (backfilled 'market_slm' by the migration) keeps the legacy orders under limit_sll", async () => {
+    const { id, sl } = await openLong();
+    core.db.query("UPDATE positions SET order_policy = 'market_slm' WHERE id = ?").run(id);
+    await core.angel.cancelOrder(sl, { variety: "STOPLOSS" });
+    await core.mgr.rearm(id, { stop: true, target: false });
     expect(api.get(row(id).slOrderId!).ordertype).toBe("STOPLOSS_MARKET");
+  });
+
+  it("an adopted orphan (protectOrphan) records the CURRENT policy and is protected with it", async () => {
+    core.ticks.px.set(S, 2500);
+    const id = await core.mgr.protectOrphan({ symbol: S, side: "LONG", qty: 10, product: "MIS", mode: "live" }, 2500, { slPct: 1, targetPct: 2 });
+    expect(row(id).orderPolicy).toBe("limit_sll");
+    expect(api.get(row(id).slOrderId!)).toMatchObject({ ordertype: "STOPLOSS_LIMIT", triggerprice: 2475 });
+  });
+});
+
+describe("review — sim invariant I8: no NSE MARKET / SL-M of ours reaches the broker unless its row is market_slm", () => {
+  it("a tagged MARKET for a limit_sll row is a violation; the same order for a market_slm row is not", async () => {
+    const { buildOrdertag } = await import("../../src/execution/ordertag.ts");
+    const { id } = await openLong();
+    expect(inv()).toEqual([]);
+    const tag = buildOrdertag({ at: new Date(core.clock.t), role: "F", seq: id, attempt: 5 });
+    await core.angel.placeOrder({ purpose: "flatten", positionSide: "LONG", symbol: S, qty: 1, product: "MIS", side: "SELL", kind: "MARKET", ordertag: tag });
+    expect(inv().some((x) => x.startsWith("I8:") && x.includes(`position ${id}`) && x.includes("limit_sll"))).toBe(true);
+    core.db.query("UPDATE positions SET order_policy = 'market_slm' WHERE id = ?").run(id);
+    expect(inv().filter((x) => x.startsWith("I8:"))).toEqual([]);
+  });
+  it("a whole legacy (market_slm) lifecycle satisfies I8", async () => {
+    sw.name = "market_slm";
+    const { id, sl } = await openLong();
+    api.fill(sl, 2475);
+    await pushLive(core, api, sl);
+    expect(row(id).status).toBe("closed");
+    expect(inv()).toEqual([]);
+  });
+});
+
+describe("review — a low-priced stock's marketable LIMIT is at least one tick through the LTP", () => {
+  it("the order manager passes the snapshot's tick: BUY at ₹4.00 (tick ₹0.01) → LIMIT ₹4.01, not the LTP", async () => {
+    const { buildResolver } = await import("../../src/broker/instruments.ts");
+    const { MockBroker } = await import("../../src/broker/mock.ts");
+    const { OrderManager } = await import("../../src/execution/orderManager.ts");
+    const { openDb } = await import("../../src/store/db.ts");
+    const { settingsRepo } = await import("../../src/store/repositories.ts");
+    const db = openDb(":memory:");
+    settingsRepo.ensureDefault(db);
+    const resolver = buildResolver([{ token: "9001", symbol: "PENNY-EQ", name: "PENNY", exch_seg: "NSE", tick_size: "1.000000", lotsize: "1", instrumenttype: "", expiry: "", strike: "-1.000000" }]);
+    const broker = new MockBroker();
+    broker.setLtp("PENNY", 4);
+    const mgr = new OrderManager(broker, db, () => new Date(at("10:00")), undefined, undefined, { instruments: resolver });
+    const { entryOrderId } = await mgr.placeEntry({ symbol: "PENNY", side: "BUY", qty: 100, product: "MIS", slPct: 1, targetPct: 2, mode: "live" });
+    expect(broker.getOrders().find((o) => o.id === entryOrderId)!.limitPrice).toBeCloseTo(4.01, 9);
+    db.close();
   });
 });
 

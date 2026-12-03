@@ -289,3 +289,33 @@ describe("CURRENT_ORDER_POLICY — the default an un-injected OrderManager uses"
     expect(CURRENT_ORDER_POLICY.stop({ ...eq, positionSide: "LONG", level: 2475 }).kind).toBe("STOPLOSS_LIMIT");
   });
 });
+
+describe("review — a marketable LIMIT is at least ONE TICK through the quote (low-priced stocks)", () => {
+  const p = equityLimitSllPolicy();
+  it("BUY at ₹4.00 (tick ₹0.01): 0.2% is under a tick (4.008 → rounds down to 4.00 = the LTP) → floored at LTP + 1 tick", () => {
+    const s = p.entry({ ...eq, positionSide: "LONG", tickSize: 0.01, quote: () => 4 });
+    expect(s.limitPrice).toBeCloseTo(4.01, 9);
+    expect(s.limitRounding).toBe("down");
+  });
+  it("SELL at ₹4.00 → LTP − 1 tick; the flatten too (both sides)", () => {
+    expect(p.entry({ ...eq, positionSide: "SHORT", tickSize: 0.01, quote: () => 4 }).limitPrice).toBeCloseTo(3.99, 9);
+    expect(p.flatten({ ...eq, positionSide: "LONG", tickSize: 0.01, quote: () => 4 }).limitPrice).toBeCloseTo(3.99, 9);
+    expect(p.flatten({ ...eq, positionSide: "SHORT", tickSize: 0.01, quote: () => 4 }).limitPrice).toBeCloseTo(4.01, 9);
+  });
+  it("a buffer already wider than a tick is unchanged; an unknown tick leaves the buffer as is", () => {
+    expect(p.entry({ ...eq, positionSide: "LONG", tickSize: 0.05, quote: () => 2500 }).limitPrice).toBeCloseTo(2505, 9);
+    expect(p.entry({ ...eq, positionSide: "LONG", quote: () => 4 }).limitPrice).toBeCloseTo(4.008, 9);
+  });
+  it("the floor wins over the 0.5% cap only where the cap cannot hold a tick (₹1.00, tick ₹0.01 = 1%)", () => {
+    expect(p.entry({ ...eq, positionSide: "LONG", tickSize: 0.01, quote: () => 1 }).limitPrice).toBeCloseTo(1.01, 9);
+  });
+});
+
+describe("review — settings floors", () => {
+  const ok: EquityOrderSettings = { entryBufferPct: 0.2, exitBufferPct: 0.2, stopLimitGapPct: 0.5 };
+  it("buffers below 0.05% are refused (entry and exit)", () => {
+    expect(validateEquityOrderSettings({ ...ok, entryBufferPct: 0.04 })).toMatch(/entryBufferPct/);
+    expect(validateEquityOrderSettings({ ...ok, exitBufferPct: 0.04 })).toMatch(/exitBufferPct/);
+    expect(validateEquityOrderSettings({ ...ok, entryBufferPct: 0.05, exitBufferPct: 0.05 })).toBeNull();
+  });
+});

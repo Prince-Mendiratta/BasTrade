@@ -89,6 +89,14 @@ describe("paper equity LIMIT — marketable vs resting", () => {
     expect(fillOf(orderId)).toBe(2550);
   });
 
+  it("review — a TARGET is never marketable: placed after the price already passed it, it still fills AT its limit (never better)", async () => {
+    ticks.px.set(S, 2500);
+    const { orderId } = await paper.placeOrder(spec({ purpose: "target", side: "SELL", limitPrice: 2450 }));
+    expect(paperOrdersRepo.getById(db, orderId)!.marketable).toBe(false);
+    await ticks.emit(S, 2499);
+    expect(fillOf(orderId)).toBe(2450);
+  });
+
   it("placed on a cold feed → treated as resting (fills AT its limit: the pessimistic case)", async () => {
     const { orderId } = await paper.placeOrder(spec({}));
     expect(paperOrdersRepo.getById(db, orderId)!.marketable).toBe(false);

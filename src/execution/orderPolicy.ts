@@ -68,6 +68,12 @@ interface OrderRequestBase {
    * the current setting (a new entry, an orphan). switchableEquityPolicy routes on it; FUT ignores it.
    */
   orderPolicy?: EquityOrderPolicyName;
+  /**
+   * The traded instrument's tick (₹), when known. A marketable LIMIT (entry, flatten, roll legs) is
+   * then at least ONE tick through the quote: on a low-priced stock a % buffer can be under a tick
+   * and round back onto the LTP (review — it might never fill).
+   */
+  tickSize?: number;
 }
 
 /** Copy the request's lane onto a spec (only when given — absent stays absent). */
@@ -299,6 +305,18 @@ function specBase(req: OrderRequestBase, purpose: OrderSpec["purpose"], side: Or
   return { purpose, positionSide: req.positionSide, symbol: req.symbol, qty: req.qty, product: req.product, side };
 }
 
+/**
+ * A marketable limit `pct` through quote `q` (BUY above, SELL below) and — when the tick is known — at
+ * least ONE tick through it. The tick floor wins over the % (and so over the 0.5 % equity cap) only
+ * where the % is under a tick: a ₹1 stock with a ₹0.01 tick gets 1 %, not a limit on the LTP.
+ */
+function throughQuote(buy: boolean, q: number, pct: number, tick: number | undefined): number {
+  const raw = buy ? q * (1 + pct / 100) : q * (1 - pct / 100);
+  if (tick === undefined || !(tick > 0)) return raw;
+  if (buy) return Math.max(raw, q + tick);
+  return q - tick > 0 ? Math.min(raw, q - tick) : raw;
+}
+
 /** A marketable LIMIT on the ENTRY side: BUY above the quote (rounded down), SELL below (up). */
 function entryLimitSpec(req: OrderRequestBase, purpose: "entry" | "roll_entry", q: number, pct: number): OrderSpec {
   const side = entryOrderSide(req.positionSide);
@@ -307,7 +325,7 @@ function entryLimitSpec(req: OrderRequestBase, purpose: "entry" | "roll_entry", 
     {
       ...specBase(req, purpose, side),
       kind: "LIMIT",
-      limitPrice: buy ? q * (1 + pct / 100) : q * (1 - pct / 100),
+      limitPrice: throughQuote(buy, q, pct, req.tickSize),
       limitRounding: buy ? "down" : "up",
     },
     req,
@@ -322,7 +340,7 @@ function exitLimitSpec(req: OrderRequestBase, purpose: "flatten" | "roll_exit", 
     {
       ...specBase(req, purpose, side),
       kind: "LIMIT",
-      limitPrice: sell ? q * (1 - pct / 100) : q * (1 + pct / 100),
+      limitPrice: throughQuote(!sell, q, pct, req.tickSize),
       limitRounding: sell ? "up" : "down",
     },
     req,
@@ -433,7 +451,9 @@ export function futuresOrderPolicy(
 //   stock trades within the buffer of its circuit — then the exchange rejects the order (an entry
 //   simply fails; an exit fails and the watchdog / supervisor take over; runbook order-types.md).
 // • The entry rounds so it never pays more than its buffer; at 0.2% the buffer is several ticks at
-//   every NSE tick slab, so the rounded limit is still beyond the LTP (marketable).
+//   every NSE tick slab above ~₹5. Below that a % buffer can be under one tick (it would round back
+//   onto the LTP and might never fill), so every marketable LIMIT is also at least ONE tick through
+//   the quote when the order manager knows the tick (OrderRequestBase.tickSize).
 // • The stop keeps the legacy TRIGGER and its rounding, so the stop LEVEL the trader sees is the
 //   same under both policies — only the order type changes. The limit sits `gap` beyond it.
 //   No exchange cap on the equity SL-L gap is known (NFO: 2%, error 16448); we cap the setting < 2%.
@@ -462,17 +482,20 @@ export const DEFAULT_EQUITY_ORDER_SETTINGS: Readonly<EquityOrderSettings> = Obje
 
 /** Angel's cash-market MPP band (~0.5%): an equity marketable-LIMIT buffer above it is refused. */
 export const EQ_LIMIT_BUFFER_MAX_PCT = 0.5;
+/** Review — a buffer under 0.05% is no buffer at all (and the tick floor would do all the work). */
+export const EQ_LIMIT_BUFFER_MIN_PCT = 0.05;
 /** No exchange cap on an equity SL-L gap is known; the setting stays below NFO's 2% for sanity. */
 export const EQ_STOP_LIMIT_GAP_MAX_PCT = 2;
 
 /** An error message for out-of-range equity order settings, or null when they are fine. */
 export function validateEquityOrderSettings(s: EquityOrderSettings): string | null {
   const ok = (v: number, max: number, inclusive: boolean) => Number.isFinite(v) && v > 0 && (inclusive ? v <= max : v < max);
-  if (!ok(s.entryBufferPct, EQ_LIMIT_BUFFER_MAX_PCT, true)) {
-    return `entryBufferPct must be > 0 and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.entryBufferPct})`;
+  const buffer = (v: number) => ok(v, EQ_LIMIT_BUFFER_MAX_PCT, true) && v >= EQ_LIMIT_BUFFER_MIN_PCT;
+  if (!buffer(s.entryBufferPct)) {
+    return `entryBufferPct must be ≥ ${EQ_LIMIT_BUFFER_MIN_PCT}% and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.entryBufferPct})`;
   }
-  if (!ok(s.exitBufferPct, EQ_LIMIT_BUFFER_MAX_PCT, true)) {
-    return `exitBufferPct must be > 0 and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.exitBufferPct})`;
+  if (!buffer(s.exitBufferPct)) {
+    return `exitBufferPct must be ≥ ${EQ_LIMIT_BUFFER_MIN_PCT}% and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.exitBufferPct})`;
   }
   if (!ok(s.stopLimitGapPct, EQ_STOP_LIMIT_GAP_MAX_PCT, false)) {
     return `stopLimitGapPct must be > 0 and < ${EQ_STOP_LIMIT_GAP_MAX_PCT}% (got ${s.stopLimitGapPct})`;

@@ -3,6 +3,9 @@
 // validates, and an audit row per change. Written BEFORE the code (TDD).
 
 import { describe, it, expect } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
@@ -48,6 +51,34 @@ describe("order settings — stored, NULL = the code default", () => {
   });
 });
 
+describe("review — the column migration backfills 'market_slm' on existing equity rows, once", () => {
+  it("an old DB (no positions.order_policy): equity rows → market_slm, FUT / NFO rows stay NULL; later NULL inserts are not touched", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bastrade-ot-mig-"));
+    try {
+      const path = join(dir, "old.db");
+      const d = openDb(path);
+      settingsRepo.ensureDefault(d);
+      const eq = positionsRepo.insertPending(d, { symbol: "RELIANCE", qty: 10, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2 });
+      const fut = positionsRepo.insertPending(d, {
+        symbol: "NIFTY1!", qty: 65, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2,
+        instrument: { kind: "FUT", underlying: "NIFTY", exchange: "NFO", token: "58875", tradingsymbol: "NIFTY29DEC26FUT", expiry: "2026-12-29", lotSize: 65, tickSize: 0.1 },
+      });
+      d.exec("ALTER TABLE positions DROP COLUMN order_policy"); // the pre-swap schema
+      d.close();
+      const d2 = openDb(path);
+      expect(positionsRepo.getById(d2, eq)!.orderPolicy).toBe("market_slm");
+      expect(positionsRepo.getById(d2, fut)!.orderPolicy).toBeNull();
+      const fresh = positionsRepo.insertPending(d2, { symbol: "TCS", qty: 1, product: "MIS", entryOrderId: null, slPct: 1, targetPct: 2 });
+      d2.close();
+      const d3 = openDb(path); // a later boot: the column exists — nothing is backfilled again
+      expect(positionsRepo.getById(d3, fresh)!.orderPolicy).toBeNull();
+      d3.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("order settings — validation (parseOrderSettings)", () => {
   it("accepts the switch values, the bounds, and null (clear)", () => {
     expect(parseOrderSettings({ orderPolicy: "market_slm" }, {})).toEqual({ partial: { orderPolicy: "market_slm" } });
@@ -68,6 +99,10 @@ describe("order settings — validation (parseOrderSettings)", () => {
       [{ eqExitBufferPct: "0.2" }, /eqExitBufferPct/],
       [{ eqStopLimitGapPct: 2 }, /stopLimitGapPct/],
       [{ eqEntryTtlS: 0 }, /eqEntryTtlS/],
+      [{ eqEntryTtlS: 4 }, /eqEntryTtlS/], // review floor: ≥ 5 s
+      [{ eqEntryBufferPct: 0.04 }, /entryBufferPct/], // review floor: ≥ 0.05%
+      [{ hasOwnProperty: null }, /unknown order setting: hasOwnProperty/], // review: an inherited key is unknown, not a 500
+      [{ constructor: 1 }, /unknown order setting: constructor/],
       [{ eqEntryTtlS: 601 }, /eqEntryTtlS/],
     ] as [Record<string, unknown>, RegExp][]) {
       const r = parseOrderSettings(raw, {});
@@ -112,6 +147,8 @@ describe("order settings — GET / PUT /api/order-settings", () => {
     expect(bad.status).toBe(400);
     expect(JSON.stringify(await bad.json())).toMatch(/orderPolicy/);
     expect((await call("/api/order-settings", "PUT", "nope")).status).toBe(400);
+    expect((await call("/api/order-settings", "PUT", { hasOwnProperty: null })).status).toBe(400); // review: was a 500
+    expect((await call("/api/futures-settings", "PUT", { hasOwnProperty: null })).status).toBe(400); // same fix in futuresSettings.ts
     expect((await call("/api/order-settings", "PUT", { orderPolicy: null })).status).toBe(200);
     expect(orderSettingsRepo.get(d).orderPolicy).toBeUndefined();
     await a.worker.stop(1000);

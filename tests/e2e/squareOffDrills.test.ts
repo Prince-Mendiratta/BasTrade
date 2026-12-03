@@ -20,6 +20,7 @@ import { buildResolver } from "../../src/broker/instruments.ts";
 import { PaperBroker } from "../../src/broker/paper.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { OrderManager, SimulatedCrash } from "../../src/execution/orderManager.ts";
+import { buildOrderPolicy, type OrderTypePolicy } from "../../src/execution/orderPolicy.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 import { SquareOffWatchdog } from "../../src/execution/squareOff.ts";
 import { squareOffWindow } from "../../src/execution/eodTimes.ts";
@@ -70,6 +71,8 @@ class Core {
       liveReady?: (maxWaitMs?: number) => boolean | Promise<boolean>;
       /** N1 — SQUAREOFF_DEADLINE_MARGIN_S as ms (default 60 s). */
       deadlineMarginMs?: number;
+      /** Equity order-type swap (review) — the order-type policy (default CURRENT_ORDER_POLICY). */
+      policy?: OrderTypePolicy;
     } = {},
   ) {
     this.db = openDb(dbPath);
@@ -80,7 +83,7 @@ class Core {
       db: this.db,
     });
     let fault = faultAt;
-    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), undefined, undefined, {
+    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), opts.policy, undefined, {
       instruments: RESOLVER,
       unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
       ...(opts.awaitSessionUsable ? { awaitSessionUsable: opts.awaitSessionUsable } : {}),
@@ -190,6 +193,22 @@ describe("square-off windows (pure)", () => {
 });
 
 describe("live square-off — at the time", () => {
+  it("under the ROLLBACK policy (market_slm): legs cancelled, ONE tagged MARKET SELL (role Q), booked eod; I1–I8 hold", async () => {
+    // Equity order-type swap (review) — e2e coverage of the rollback at the square-off.
+    const c = new Core(null, { policy: buildOrderPolicy({ equityPolicy: () => "market_slm" }) });
+    const id = await protectedPosition(c);
+    expect(positionsRepo.getById(c.db, id)!.orderPolicy).toBe("market_slm");
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    const q = squareOffs();
+    expect(q).toHaveLength(1);
+    expect(q[0]).toMatchObject({ transactiontype: "SELL", ordertype: "MARKET", price: 0, quantity: 10 });
+    await fillSquareOff(c, 2512);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    invariants(c);
+    c.kill();
+  });
+
   it("MIS LONG at 15:00: target + stop cancelled, ONE tagged marketable LIMIT SELL (role Q) for the held qty, booked eod at the real fill, no lockout", async () => {
     const c = new Core();
     const id = await protectedPosition(c);

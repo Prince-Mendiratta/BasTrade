@@ -12,30 +12,39 @@ rollback. Index futures were already LIMIT / SL-L and are not affected by this s
 
 | Order | `limit_sll` (default) | `market_slm` (legacy) |
 |---|---|---|
-| Entry | **LIMIT** at the live price ± `eqEntryBufferPct` (BUY above, SELL below). It never pays more than the buffer. | MARKET |
+| Entry | **LIMIT** at the live price ± `eqEntryBufferPct` (BUY above, SELL below), and always at least **one tick** through the price (on a stock under about ₹5, 0.2 % is less than a tick). It never pays more than the buffer, except that one-tick floor. | MARKET |
 | Stop | **SL-LIMIT**. The trigger is the stop level (same as before); the limit is `eqStopLimitGapPct` beyond it. | SL-M at the stop level |
 | Target | LIMIT at the target level (unchanged) | LIMIT at the target level |
-| Flatten / square-off | **LIMIT** at the live price ∓ `eqExitBufferPct`. If the feed is stale it uses the last price (P1 `flatten_priced_stale`), never the entry price. | MARKET |
+| Flatten / square-off | **LIMIT** at the live price ∓ `eqExitBufferPct` (also at least one tick through it). If the feed is stale it uses the last price (P1 `flatten_priced_stale`), never the entry price. | MARKET |
 
-The exit watchdog (`docs/runbooks/exit-watchdog.md`) covers what a LIMIT can leave behind:
+The exit watchdog (`docs/runbooks/exit-watchdog.md`) covers what a LIMIT can leave behind. The
+timings below use the defaults:
 
-- **The entry does not fill.** It is cancelled after `eqEntryTtlS` and closed `unfilled`. Nothing
-  was bought, the capital is released, and there is no lockout. If part of it filled, that part is
-  kept and gets its stop and target.
-- **The price jumps past the stop's limit.** The stop has triggered but cannot fill. After 5 s the
-  watchdog moves its limit to the market, up to 3 times. If it still has not filled, the watchdog
-  cancels the stop and target and sends one LIMIT exit. P1 alerts tell you when to act by hand.
-- **A square-off or flatten LIMIT is left behind by the market.** It is repriced up to 3 times.
+- **The price jumps past the stop's limit.** The stop has triggered but cannot fill. Under SL-M the
+  exchange exited at once; under SL-L the watchdog does it. It checks every **2 s** on its own timer:
+  - It sees the gap within 2 s.
+  - Once the price has stayed beyond the trigger for 5 s, it moves the limit to the market (about
+    5–7 s after the gap).
+  - It does this up to 3 times, each about 5–7 s apart.
+  - If the stop still has not filled, it cancels the stop and target and sends one LIMIT exit, about
+    20–28 s after the gap.
+  - P1 alerts tell you when to act by hand.
+- **The entry does not fill.** It is cancelled once `eqEntryTtlS` has passed and closed `unfilled`.
+  Nothing was bought, the capital is released, and there is no lockout. If part of it filled, that
+  part is kept and gets its stop and target. This check runs on the 15 s supervisor loop, so a 30 s
+  TTL acts after 30–45 s.
+- **A square-off or flatten LIMIT is left behind by the market.** It is repriced up to 3 times, also
+  on the 15 s loop (each about 5–20 s apart).
 
 ## The defaults are the trader's decision
 
 | Setting | Default | Allowed | Why this default |
 |---|---|---|---|
 | `orderPolicy` | `limit_sll` | `limit_sll`, `market_slm` | NSE rule above |
-| `eqEntryBufferPct` | 0.2 % | > 0, ≤ 0.5 % | A few ticks at every NSE price; 0.5 % is Angel's cash market-price-protection band |
-| `eqExitBufferPct` | 0.2 % | > 0, ≤ 0.5 % | as above |
+| `eqEntryBufferPct` | 0.2 % | 0.05–0.5 % | A few ticks at every NSE price above about ₹5 (below that, the one-tick floor applies); 0.5 % is Angel's cash market-price-protection band |
+| `eqExitBufferPct` | 0.2 % | 0.05–0.5 % | as above |
 | `eqStopLimitGapPct` | 0.5 % | > 0, < 2 % | Same as futures; no NSE cap is known for equity (NFO's is 2 %) |
-| `eqEntryTtlS` | 30 s | > 0, ≤ 600 s | Same as futures |
+| `eqEntryTtlS` | 30 s | 5–600 s | Same as futures; under 5 s a marketable LIMIT may be cancelled before it can fill |
 
 The API refuses an out-of-range value. If a stored value were ever invalid anyway, new equity entries
 would be refused, while stops and exits use the defaults: a bad setting never blocks protection or an
@@ -71,8 +80,11 @@ stop, target, re-arms, resizes, flatten and square-off. So:
 - Positions opened **after** the switch use the new policy.
 - Positions already open keep the old one. If you want one of them on the new policy, close it by
   hand.
-- Rows from before this change have `order_policy` NULL. They were opened MARKET / SL-M and are
-  handled that way.
+- Rows from before this change were opened MARKET / SL-M. When the column was added, the migration
+  set them to `market_slm` (futures rows excepted), so they are handled that way.
+- A row with **no** recorded policy uses the **current** setting. This fails toward the order types
+  NSE accepts. Every entry and every adopted orphan records its policy, so this only covers a code
+  path that forgets to.
 
 Go back with `{"orderPolicy": "limit_sll"}`, or `{"orderPolicy": null}` for the default.
 
@@ -95,6 +107,17 @@ equity trades should be watched:
 - A LIMIT inside 0.5 % should also be inside the exchange price band. The exception is a stock
   trading within the buffer of its circuit: the exchange then rejects the order. An entry simply
   fails; an exit leaves the stop working and raises a P1.
+
+## Paper
+
+A paper LIMIT entry, flatten or square-off that the price has already crossed when it is placed is
+*marketable*. It fills on the next tick at the market ± the symbol's slippage, never past its limit.
+
+A **target** is never marketable. Even one placed after the price has passed it fills exactly at its
+limit, never better.
+
+A stop-limit triggers first and then behaves as a LIMIT. If the price gaps through its limit, it stays
+working unfilled until the watchdog reprices it.
 
 ## Backtests
 
