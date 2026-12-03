@@ -46,6 +46,9 @@
 // every broker order comes from the injected OrderTypePolicy (src/execution/orderPolicy.ts)
 // and is placed via Broker.placeOrder. This class never names an order type or a transaction
 // side, so swapping MARKET → LIMIT / SL-M → SL-Limit is a policy change with no edits here.
+// (Equity did swap in Dec 2026 — limit_sll by default, market_slm for rollback. The one thing this
+// class adds: each row records the equity policy its entry used and every later order of the row is
+// built with it — policyOf — so a switch never changes how an open position is handled.)
 // Shared by both sides, unchanged: capital (qty × fill deployed on fill, released on exit),
 // the per-lane daily-loss halt, and the per-SYMBOL stop-loss lockout (a stopped-out short
 // locks the symbol for both sides).

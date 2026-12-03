@@ -14,12 +14,18 @@
 //   09:23  S10 session expiry; ITC entry after the re-mint → target            open 4
 //   09:26  S11 LTP feed refused; LT held, then placed → target                 open 4
 //   09:30  S14 core SIGKILLed; KOTAKBANK's stop fills while it is down         open 3
+//   09:31  S19 IOC long (after S14's reboot); 09:32:15 the price GAPS below its SL-L's limit
+//          (triggered, unfilled) → the exit watchdog reprices the limit → it fills → stop-loss + lockout
+//   09:33  S18 BPCL's LIMIT entry: the price runs away above its limit → the entry TTL cancels it,
+//          closed 'unfilled'                                                    open 3 by 09:34
 //   09:34  S7 capital cap (MARUTI ₹4.8 L > what is left)
 //   09:35  S9 NTPC stop → realized < −₹1 500 → BHARTIARTL SKIP daily_loss_halt
 //   14:56  S17 an entry after the 14:55 last-entry cut-off → SKIP outside_hours
 //   14:58  S15 cancel-pending on HDFCBANK (+ a price cross inside the pending window: a flatten sent
 //          before the cancels are PROVEN would double-sell); 15:00 S13 square-off       open 0
-// Realized P&L stays positive until NTPC, so the halt fires exactly where S9 wants it.
+// Realized P&L stays positive until NTPC, so the halt fires exactly where S9 wants it (S19's loss is
+// ~₹25). Since the Dec 2026 equity order-type swap every equity entry is a marketable LIMIT and every
+// stop an SL-L (limit_sll, the default): checks select orders by their ordertag ROLE, not their type.
 
 import type { SimWorld, SimSymbol, AlertResult } from "./world.ts";
 import { IST_DATE } from "./world.ts";
@@ -112,6 +118,12 @@ const PENDING_MS = 8_000;
 const CROSS_AFTER_MS = 3_500;
 
 const flat = (symbol: string, price: number): SimSymbol["path"] => [["09:00:00", price]];
+
+/** An order's role from its ordertag (E entry, S stop, T target, F/Q/X exits) — never its type. */
+const roleOf = (o: { ordertag?: string | undefined }): string | undefined => (o.ordertag ? parseOrdertag(o.ordertag)?.role : undefined);
+
+/** Sim epoch ms of IST HH:MM:SS on the golden day (a Waypoint may be an epoch). */
+const goldenAt = (hms: string): number => Date.parse(`${GOLDEN_DATE}T${hms}+05:30`);
 
 // ── the scenarios ───────────────────────────────────────────────────────────────────────────
 
@@ -213,7 +225,7 @@ export function goldenScenarios(): Scenario[] {
         ctx.expect("S05: the second is SKIP duplicate", sj.reason === "duplicate" || second?.outcome?.reason === "duplicate", second?.outcome ?? sj);
         const first = { ...a, decision: a.sends[0]?.outcome ?? null };
         await decided(ctx, first, "PLACE");
-        ctx.expect("S05: exactly one SBIN entry at the broker", w.sim.orders.filter((o) => o.symbolname === "SBIN" && o.ordertype === "MARKET").length === 1);
+        ctx.expect("S05: exactly one SBIN entry at the broker", w.sim.orders.filter((o) => o.symbolname === "SBIN" && roleOf(o) === "E").length === 1);
         await openProtected(ctx, first); // held to 15:00 → S13
       },
     },
@@ -352,7 +364,7 @@ export function goldenScenarios(): Scenario[] {
         await w.sleepUntil("09:26:12");
         const a = await w.alert("S11 BUY LT (feed down)", { symbol: "LT", action: "BUY" });
         await decided(ctx, a, "PLACE");
-        const entry = w.sim.orders.find((o) => o.symbolname === "LT" && o.ordertype === "MARKET");
+        const entry = w.sim.orders.find((o) => o.symbolname === "LT" && roleOf(o) === "E");
         const placedAt = entry ? w.sim.orderMeta(entry.orderid)?.placedAt ?? 0 : 0;
         ctx.expect("S11: the entry was sent only after the feed was back (≥ 20 s after the drop)", placedAt >= downAt + 20_000, { placedAfterDropS: (placedAt - downAt) / 1000 });
         ctx.expect("S11: the LTP socket re-handshook", w.sim.ltpFeed.handshakes > handshakes, { before: handshakes, after: w.sim.ltpFeed.handshakes });
@@ -376,7 +388,7 @@ export function goldenScenarios(): Scenario[] {
         await w.core.kill();
         ctx.note(`core SIGKILLed at ${w.hhmmss()}`);
         await w.sleepUntil("09:31:00");
-        const p0 = await (async () => w.sim.orders.find((o) => o.symbolname === "KOTAKBANK" && o.ordertype === "STOPLOSS_MARKET"))();
+        const p0 = await (async () => w.sim.orders.find((o) => o.symbolname === "KOTAKBANK" && roleOf(o) === "S"))();
         ctx.expect("S14: the stop filled while the core was down", p0?.status === "complete", p0?.status);
         await w.core.start();
         ctx.note(`core ready again at ${w.hhmmss()}`);
@@ -384,12 +396,76 @@ export function goldenScenarios(): Scenario[] {
         await closedWith(ctx, a, "stop_loss");
         ctx.expect("S14: KOTAKBANK locked out after the reboot", lockedOut(w, "KOTAKBANK"));
         for (const sym of ["RELIANCE", "HDFCBANK", "SBIN"]) {
-          const sl = w.sim.orders.filter((o) => o.symbolname === sym && o.ordertype === "STOPLOSS_MARKET" && o.status === "open");
+          const sl = w.sim.orders.filter((o) => o.symbolname === sym && roleOf(o) === "S" && o.status === "open");
           ctx.expect(`S14: ${sym} still has exactly one working stop after the reboot`, sl.length === 1, sl.length);
         }
         await w.sleepUntil("09:33:30");
         const b = await w.alert("S14 BUY KOTAKBANK (after the reboot)", { symbol: "KOTAKBANK", action: "BUY" });
         await decided(ctx, b, "SKIP", "stopped_out_today");
+      },
+    },
+    {
+      id: "S18",
+      golden: "equity LIMIT entry TTL (order-type swap)",
+      title: "BPCL's marketable LIMIT entry: the price runs away above its limit before it arrives → the entry TTL (30 s) cancels it, closed 'unfilled', nothing filled",
+      symbols: [{ symbol: "BPCL", token: "526", price: 300, path: flat("BPCL", 300) }],
+      focus: [["09:30", "09:35"]],
+      async run(ctx) {
+        const { w } = ctx;
+        await w.sleepUntil("09:33:10"); // after S19 closed (≤ 5 open) and S14's reboot
+        // The moment the entry is PLACED the price jumps 1.2% (above its 300.6 limit) and stays there:
+        // the LIMIT arrives non-marketable and rests unfilled.
+        let jumpedAt: number | null = null;
+        const off = w.sim.onEvent((e) => {
+          if (jumpedAt !== null || e.kind !== "placed") return;
+          const o = w.sim.orders.find((x) => x.orderid === e.orderid);
+          if (o?.symbolname !== "BPCL" || roleOf(o) !== "E") return;
+          jumpedAt = e.at;
+          w.paths.addPoints("BPCL", [[e.at, 300], [e.at + 1, 303.6], [e.at + 600_000, 303.6]]);
+        });
+        const a = await w.alert("S18 BUY BPCL", { symbol: "BPCL", action: "BUY" });
+        await decided(ctx, a, "PLACE");
+        off();
+        const entry = w.sim.orders.find((o) => o.symbolname === "BPCL" && roleOf(o) === "E");
+        ctx.expect("S18: the entry is a LIMIT BUY at LTP × 1.002 (₹300.60), never MARKET", entry?.ordertype === "LIMIT" && entry.price === 300.6, entry && { ordertype: entry.ordertype, price: entry.price });
+        ctx.expect("S18: the price ran away as the entry was placed", jumpedAt !== null);
+        await w.sleepUntil("09:34:10"); // the 30 s entry TTL + one 15 s supervisor tick
+        await closedWith(ctx, a, "unfilled");
+        const e2 = entry ? w.sim.orders.find((o) => o.orderid === entry.orderid) : undefined;
+        ctx.expect("S18: the entry was cancelled at the broker with nothing filled", e2?.status === "cancelled" && e2.filled === 0, e2 && { status: e2.status, filled: e2.filled });
+        const net = [...w.sim.net().values()].find((n) => n.symbol === "BPCL")?.qty ?? 0;
+        ctx.expect("S18: flat at the broker", net === 0, net);
+        ctx.expect("S18: no BPCL stop was ever placed", !w.sim.orders.some((o) => o.symbolname === "BPCL" && roleOf(o) === "S"));
+      },
+    },
+    {
+      id: "S19",
+      golden: "equity SL-L gap-through (order-type swap)",
+      title: "IOC long; the price GAPS below its SL-L's limit (triggered, unfilled) → the exit watchdog reprices the limit → it fills → stop-loss + lockout",
+      // A GAP: two waypoints 1 ms apart — the price never trades between 200 and 196 (through the ~198.05
+      // trigger AND the ~197.05 limit).
+      symbols: [{ symbol: "IOC", token: "1624", price: 200, config: { qty: 5 }, path: [["09:00:00", 200], [goldenAt("09:32:15") - 1, 200], [goldenAt("09:32:15"), 196]] }],
+      focus: [["09:30", "09:35"]],
+      allowsP1: [{ kind: "alert:P1:stop_gapped_through", from: "09:32:15", to: "09:34:00" }],
+      async run(ctx) {
+        const { w } = ctx;
+        await w.sleepUntil("09:31:30"); // S14's core is back at ~09:31:01
+        const a = await w.alert("S19 BUY IOC", { symbol: "IOC", action: "BUY" });
+        await decided(ctx, a, "PLACE");
+        const p = await openProtected(ctx, a);
+        const sl = w.sim.orders.find((o) => o.orderid === p?.sl_order_id);
+        ctx.expect("S19: the stop is an SL-L (limit below the trigger)", sl?.ordertype === "STOPLOSS_LIMIT" && sl.price < sl.triggerprice, sl && { ordertype: sl.ordertype, trigger: sl.triggerprice, price: sl.price });
+        await w.sleepUntil("09:33:00");
+        const c = await closedWith(ctx, a, "stop_loss");
+        ctx.expect("S19: P&L < 0", Number(c?.pnl) < 0, c?.pnl);
+        const like = `%"positionId":${Number(c?.id)},%`;
+        const repriced = w.readDb((db) =>
+          db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM audit_log WHERE reason IN ('stop_repriced', 'stop_gap_flatten_sent') AND payload LIKE ?").get(like)!.n,
+        );
+        ctx.expect("S19: the exit watchdog acted on the gapped equity SL-L (repriced / flattened)", repriced > 0, repriced);
+        ctx.expect("S19: IOC locked out for the day", lockedOut(w, "IOC"));
+        const net = [...w.sim.net().values()].find((n) => n.symbol === "IOC")?.qty ?? 0;
+        ctx.expect("S19: flat at the broker", net === 0, net);
       },
     },
     {

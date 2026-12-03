@@ -32,7 +32,11 @@ Every supervisor-loop tick (15 s in market hours) and once at boot:
       (`squareoff_cancel_unproven`): it keeps protecting and the guard keeps counting it. A leg that
       executed meanwhile is booked as that exit (a stop keeps its lockout) and nothing else is sent.
    3. ONE exit for the **held** quantity (partial exits excluded) is sent through the order policy's
-      `flatten` (MARKET today) as role **Q** (`B<yymmdd>Q…` tag), through the exit-capacity guard.
+      `flatten` as role **Q** (`B<yymmdd>Q…` tag), through the exit-capacity guard: a marketable LIMIT
+      off the live price for equity `limit_sll` (the default since Dec 2026) and futures, a MARKET for a
+      legacy `market_slm` position (`docs/runbooks/order-types.md`). A LIMIT the market leaves behind is
+      repriced by the exit watchdog; with no price at all the round sends nothing and keeps the stop
+      (P1 `squareoff_unpriced`).
    4. Its fill books the row **`eod`**, no lockout, P&L at the real average fill.
 2. When no MIS row is left, the day's `eod_run` row (date, lane, segment) becomes `done`.
 
@@ -107,8 +111,9 @@ the same run. An open row's still-working entry remainder is cancelled before it
 ### Paper
 
 Same watchdog, same times. A paper MIS row from an earlier IST day (the process was down over the
-close) is squared off at once and flagged P2 `eod_late`; its MARKET exit fills on the next tick
-(with the usual adverse slippage). `PaperBroker.runEodSquareOff` (which force-filled the protective
+close) is squared off at once and flagged P2 `eod_late`; its exit (a marketable LIMIT off the live
+price, or MARKET for a legacy position) fills on the next tick that reaches it (with the usual adverse
+slippage). `PaperBroker.runEodSquareOff` (which force-filled the protective
 orders, booking some as stop-losses — R25) is no longer wired.
 
 ### Futures (expiry day)

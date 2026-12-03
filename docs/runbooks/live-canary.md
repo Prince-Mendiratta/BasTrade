@@ -212,6 +212,23 @@ Check these lines:
    - **A cancel inside 15:15–15:20.** SmartAPI refuses order ENTRY then; is a CANCEL accepted? The
      watchdog's FUT entry-TTL cancel (`ExitWatchdog.entries()`) does not skip that window today.
    - **NFO `getPosition` netqty unit** — units (lots × lot size) or lots.
+7. **Equity order types (the Dec 2026 swap to `limit_sll`, `docs/runbooks/order-types.md`) — record
+   before the first live equity trade:**
+   - **Does Angel accept STOPLOSS_LIMIT on NSE equity?** variety `STOPLOSS`, producttype `INTRADAY`
+     (and `DELIVERY`). For acceptance at ₹0, canary-style: a BUY SL-L with its trigger far ABOVE the
+     LTP (it cannot trigger), limit just above the trigger, then cancel. For the trigger and fill
+     behaviour: a 1-share probe (buy 1, place its SELL SL-L, let it trigger or cancel it). If Angel
+     rejects SL-L, every stop is rejected and each position is flattened at once (`protect_failed`).
+     **Roll back to `market_slm` immediately** (`PUT /api/order-settings {"orderPolicy":"market_slm"}`).
+   - **What does Angel report while the SL-L waits for its trigger?** Record the order book's
+     `orderstatus` string, and the order-update push's status and code. We assume "trigger pending" /
+     AB10. Also record what both say once it has triggered: "open" while the limit works unfilled.
+     `listOrders` derives `triggered` from that string; the gap-through watchdog keys on the price,
+     not on this status.
+   - **Modify of a TRIGGERED equity SL-L** (as item 6, on NSE): the gap-through reprice uses it.
+   - **A marketable equity LIMIT** (BUY at LTP + 0.2 %): is it accepted and filled as a LIMIT, or
+     converted or rejected (MPP)? And is a CANCEL of a working equity LIMIT entry accepted (the entry
+     TTL)?
 
 ### Pin the fixture
 
