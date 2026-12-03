@@ -41,8 +41,9 @@ describe("costsMcx reproduces 09's worked round trips (within rounding)", () => 
     const c = flat(7975, 100);
     expect(c.brokerage).toBe(40);
     expect(c.ctt).toBeCloseTo(79.75, 2);
-    expect(c.mcxTxn).toBeCloseTo(33.49, 2);
-    expect(c.sebi).toBeCloseTo(1.59, 2);
+    // 09 prints 33.49 and 1.59: the exact values are 33.495 and 1.595 (its table truncates).
+    expect(c.mcxTxn).toBeCloseTo(33.495, 3);
+    expect(c.sebi).toBeCloseTo(1.595, 3);
     expect(c.stamp).toBeCloseTo(15.95, 2);
     expect(c.gst).toBeCloseTo(13.52, 2);
     expect(c.total).toBeCloseTo(184.31, 2);
