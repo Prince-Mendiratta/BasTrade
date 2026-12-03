@@ -10,6 +10,7 @@ import {
   MCX_CALENDAR_COMPLETE_UNTIL,
   MCX_CLOSE_SWITCHES,
   MCX_DEVOLVEMENT_DAYS,
+  MCX_DEVOLVEMENT_DAY_LIST,
   MCX_DEVOLVEMENT_KNOWN_FROM,
   MCX_DEVOLVEMENT_KNOWN_UNTIL,
   MCX_HOLIDAY_LIST,
@@ -21,8 +22,11 @@ import {
   McxCalendar,
   mcxCalendar,
   parseMcxCloseSwitches,
+  devolvementFromMaster,
   parseMcxHolidayList,
   setMcxCalendarForTests,
+  setMcxDevolvementFromMaster,
+  type McxMasterOptionRow,
 } from "../../src/util/mcxCalendar.ts";
 import { assertSessionsWithinDay, type MarketCalendar } from "../../src/util/marketCalendar.ts";
 import { TradingCalendar } from "../../src/util/calendar.ts";
@@ -35,6 +39,7 @@ afterEach(() => {
     else process.env[k] = savedEnv[k];
   }
   setMcxCalendarForTests(null);
+  setMcxDevolvementFromMaster(null);
 });
 
 const ist = (hhmm: string, date: string) => new Date(`${date}T${hhmm}:00.000+05:30`);
@@ -87,12 +92,13 @@ describe("mcxCalendar — the data (09-mcx.md §2, §3, §5.5)", () => {
     for (const s of MCX_CLOSE_SWITCHES) expect(s.source.length).toBeGreaterThan(0);
   });
 
-  it("option-devolvement days Dec 2026 – Feb 2027 (from the scrip master's OPTFUT expiries)", () => {
+  it("option-devolvement days Dec 2026 – Feb 2027 (the static fallback: the scrip master's MCX OPTFUT + OPTIDX expiries of 3 Dec 2026)", () => {
     expect(MCX_DEVOLVEMENT_DAYS).toEqual([
       "2026-12-16",
       "2026-12-23",
       "2026-12-28",
       "2026-12-29",
+      "2026-12-30",
       "2026-12-31",
       "2027-01-15",
       "2027-01-21",
@@ -102,8 +108,17 @@ describe("mcxCalendar — the data (09-mcx.md §2, §3, §5.5)", () => {
       "2027-02-19",
       "2027-02-26",
     ]);
+    expect(MCX_DEVOLVEMENT_DAY_LIST.map((d) => d.date)).toEqual([...MCX_DEVOLVEMENT_DAYS]);
+    // 30 Dec: only MCXBULLDEX index options expire; whether Angel counts it is unverified (02 §1.9),
+    // so it is counted (the early cut-off is the safe side) and marked unverified.
+    const dec30 = MCX_DEVOLVEMENT_DAY_LIST.find((d) => d.date === "2026-12-30")!;
+    expect(dec30.verified).toBe(false);
+    expect(dec30.underlyings).toEqual(["MCXBULLDEX"]);
+    expect(MCX_DEVOLVEMENT_DAY_LIST.filter((d) => d.date !== "2026-12-30").every((d) => d.verified)).toBe(true);
+    expect(MCX_DEVOLVEMENT_DAY_LIST.find((d) => d.date === "2026-12-16")!.underlyings).toEqual(["CRUDEOIL", "CRUDEOILM"]);
     expect(MCX_DEVOLVEMENT_KNOWN_FROM).toBe("2026-12-03");
-    expect(MCX_DEVOLVEMENT_KNOWN_UNTIL).toBe("2027-02-28");
+    // Complete only to GOLDM's last listed option expiry: its next one is not in the master yet.
+    expect(MCX_DEVOLVEMENT_KNOWN_UNTIL).toBe("2027-01-29");
   });
 
   it("agri sessions are data (no DST shift), out of scope for trading", () => {
@@ -220,9 +235,13 @@ describe("mcxCalendar — option-devolvement days", () => {
   it("listed → yes; inside the known range and unlisted → no; outside it → assumed (the safe, early cut-off)", () => {
     expect(cal.devolvement("2026-12-16")).toBe("yes");
     expect(cal.devolvement("2026-12-07")).toBe("no");
-    expect(cal.devolvement("2027-02-26")).toBe("yes");
-    expect(cal.devolvement("2027-02-25")).toBe("no");
+    expect(cal.devolvement("2026-12-30")).toBe("yes"); // index options only: counted (unverified)
+    expect(cal.devolvement("2027-01-28")).toBe("no");
+    expect(cal.devolvement("2027-02-26")).toBe("yes"); // listed, beyond the complete range
+    expect(cal.devolvement("2027-02-25")).toBe("assumed"); // GOLDM's Feb option expiry is not listed yet
     expect(cal.devolvement("2027-03-01")).toBe("assumed");
+    expect(cal.devolvementDay("2026-12-30")?.verified).toBe(false);
+    expect(cal.devolvementDay("2026-12-07")).toBeNull();
     expect(cal.devolvement("2026-11-24")).toBe("assumed");
   });
 
@@ -237,7 +256,11 @@ describe("mcxCalendar — option-devolvement days", () => {
     expect(c.devolvement("2027-03-17")).toBe("yes");
     expect(c.devolvement("2027-03-16")).toBe("no");
     expect(c.devolvement("2027-04-01")).toBe("assumed");
-    expect(c.devolvementKnownUntil).toBe("2027-03-31");
+    expect(c.devolvement("2027-02-25")).toBe("assumed"); // only March was declared: February stays unknown
+    expect(c.devolvementKnownUntil).toBe("2027-01-29"); // coverage is the CONTIGUOUS known run
+    const c2 = new McxCalendar({ extraDevolvementDays: ["2027-02-24", "2027-03-17"] });
+    expect(c2.devolvement("2027-02-25")).toBe("no");
+    expect(c2.devolvementKnownUntil).toBe("2027-03-31");
   });
 });
 
@@ -246,7 +269,7 @@ describe("mcxCalendar — coverage", () => {
     const cal = new McxCalendar();
     expect(cal.holidaysCompleteUntil).toBe("2026-12-31");
     expect(cal.closeVerifiedUntil).toBe("2027-03-14"); // the day before the first inferred switch
-    expect(cal.devolvementKnownUntil).toBe("2027-02-28");
+    expect(cal.devolvementKnownUntil).toBe("2027-01-29");
     expect(cal.completeUntil).toBe("2026-12-31");
     expect(cal.coverageWarning("2026-11-25")).toBeNull(); // 36 days left
     expect(cal.coverageWarning("2026-12-03")).toEqual({ completeUntil: "2026-12-31", daysLeft: 28, limitedBy: "holidays" });
@@ -254,9 +277,9 @@ describe("mcxCalendar — coverage", () => {
 
   it("with the holidays declared, the next gap is named (devolvement days, then the close)", () => {
     const cal = new McxCalendar({ completeUntil: "2027-12-31" });
-    expect(cal.completeUntil).toBe("2027-02-28");
-    expect(cal.coverageWarning("2027-02-01")).toEqual({ completeUntil: "2027-02-28", daysLeft: 27, limitedBy: "devolvement_days" });
-    const c2 = new McxCalendar({ completeUntil: "2027-12-31", extraDevolvementDays: ["2027-03-17", "2027-04-21"] });
+    expect(cal.completeUntil).toBe("2027-01-29");
+    expect(cal.coverageWarning("2027-01-01")).toEqual({ completeUntil: "2027-01-29", daysLeft: 28, limitedBy: "devolvement_days" });
+    const c2 = new McxCalendar({ completeUntil: "2027-12-31", extraDevolvementDays: ["2027-02-24", "2027-03-17", "2027-04-21"] });
     expect(c2.coverageWarning("2027-03-01")).toEqual({ completeUntil: "2027-03-14", daysLeft: 13, limitedBy: "close_switches" });
   });
 
@@ -349,7 +372,7 @@ describe("mcxCalendar — environment overrides", () => {
   });
 
   it("MCX_DEVOLVEMENT_DAYS merges days (and declares their months known)", () => {
-    process.env.MCX_DEVOLVEMENT_DAYS = "2027-03-17, 2027-03-24, bad";
+    process.env.MCX_DEVOLVEMENT_DAYS = "2027-02-24, 2027-03-17, 2027-03-24, bad";
     setMcxCalendarForTests(null);
     const c = mcxCalendar();
     expect(c.devolvement("2027-03-17")).toBe("yes");
@@ -384,5 +407,79 @@ describe("mcxCalendar — environment overrides", () => {
     const { holidays, issues } = parseMcxHolidayList("2027-01-05:E@08:30");
     expect(holidays).toHaveLength(0);
     expect(issues).toHaveLength(1);
+  });
+});
+
+describe("mcxCalendar — devolvement days derived from the scrip master (static list = fallback)", () => {
+  const row = (exch_seg: string, instrumenttype: string, name: string, expiry: string): McxMasterOptionRow => ({ exch_seg, instrumenttype, name, expiry });
+  // A cut of the real master (3 Dec 2026), plus rows that must be ignored.
+  const rows: McxMasterOptionRow[] = [
+    row("MCX", "OPTFUT", "CRUDEOIL", "16DEC2026"),
+    row("MCX", "OPTFUT", "CRUDEOILM", "16DEC2026"),
+    row("MCX", "OPTFUT", "CRUDEOIL", "15JAN2027"),
+    row("MCX", "OPTFUT", "CRUDEOILM", "15JAN2027"),
+    row("MCX", "OPTFUT", "GOLDM", "29DEC2026"),
+    row("MCX", "OPTFUT", "GOLDM", "29JAN2027"),
+    row("MCX", "OPTIDX", "MCXBULLDEX", "30DEC2026"),
+    row("MCX", "OPTIDX", "MCXBULLDEX", "29JAN2027"),
+    row("MCX", "OPTFUT", "GOLD", "31DEC2026"),
+    row("MCX", "OPTFUT", "GOLD", "26FEB2027"),
+    row("MCX", "OPTFUT", "CRUDEOIL", "02DEC2026"), // before the master's date: gone
+    row("MCX", "FUTCOM", "CRUDEOIL", "18DEC2026"), // a future, not an option
+    row("NCO", "OPTFUT", "CRUDEOIL", "22DEC2026"), // NSE commodity: out of scope (same names as MCX)
+    row("NFO", "OPTIDX", "NIFTY", "29DEC2026"),
+    row("MCX", "OPTFUT", "SILVER", "junk"),
+  ];
+
+  it("every MCX OPTFUT / OPTIDX expiry from the master's date on is a devolvement day; index-only days are unverified", () => {
+    const d = devolvementFromMaster(rows, "2026-12-03");
+    expect(d.days.map((x) => [x.date, x.underlyings, x.verified])).toEqual([
+      ["2026-12-16", ["CRUDEOIL", "CRUDEOILM"], true],
+      ["2026-12-29", ["GOLDM"], true],
+      ["2026-12-30", ["MCXBULLDEX"], false],
+      ["2026-12-31", ["GOLD"], true],
+      ["2027-01-15", ["CRUDEOIL", "CRUDEOILM"], true],
+      ["2027-01-29", ["GOLDM", "MCXBULLDEX"], true],
+      ["2027-02-26", ["GOLD"], true],
+    ]);
+    // Complete up to the EARLIEST last-listed expiry among the underlyings (CRUDEOIL 15 Jan here):
+    // later, some underlying's next option expiry may not be listed yet.
+    expect(d.knownFrom).toBe("2026-12-03");
+    expect(d.knownUntil).toBe("2027-01-15");
+    expect(d.skipped).toBe(1); // the junk expiry
+  });
+
+  it("no MCX option rows → nothing known (every day assumed)", () => {
+    const d = devolvementFromMaster([row("NFO", "OPTIDX", "NIFTY", "29DEC2026")], "2026-12-03");
+    expect(d.days).toEqual([]);
+    expect(new McxCalendar({ devolvementDays: d.days, devolvementKnown: { from: d.knownFrom, until: d.knownUntil } }).devolvement("2026-12-07")).toBe("assumed");
+  });
+
+  it("setMcxDevolvementFromMaster feeds the process calendar: master days ∪ the static list ∪ env, the known range from the master", () => {
+    const more = [row("MCX", "OPTFUT", "CRUDEOIL", "17FEB2027"), row("MCX", "OPTFUT", "CRUDEOILM", "17FEB2027"), row("MCX", "OPTFUT", "GOLDM", "24FEB2027"), row("MCX", "OPTIDX", "MCXBULLDEX", "26FEB2027")];
+    const d = devolvementFromMaster([...rows, ...more], "2026-12-03");
+    expect(d.knownUntil).toBe("2027-02-17");
+    const before = mcxCalendar();
+    setMcxDevolvementFromMaster(d);
+    const c = mcxCalendar();
+    expect(c).not.toBe(before); // rebuilt
+    expect(c.devolvement("2027-02-17")).toBe("yes"); // from the master
+    expect(c.devolvement("2026-12-23")).toBe("yes"); // static list kept (a union is the safe side)
+    expect(c.devolvement("2027-02-10")).toBe("no");
+    expect(c.devolvement("2027-02-18")).toBe("assumed");
+    expect(c.devolvementKnownUntil).toBe("2027-02-17");
+    setMcxDevolvementFromMaster(null);
+    expect(mcxCalendar().devolvementKnownUntil).toBe(MCX_DEVOLVEMENT_KNOWN_UNTIL); // back to the fallback
+  });
+});
+
+describe("mcxCalendar — hooks other modules take as plain functions", () => {
+  it("isTradingDay and sessionsOn work detached from the calendar (M3a's injectable isTradingDay)", () => {
+    const { isTradingDay, sessionsOn } = mcxCalendar();
+    expect(isTradingDay("2026-11-24")).toBe(true);
+    expect(isTradingDay("2026-12-25")).toBe(false);
+    expect(sessionsOn("2026-12-07")).toEqual(regular("23:55"));
+    expect(sessionsOn("2026-11-24", "select_agri")).toEqual([{ open: "17:00", close: "21:00", kind: "evening_only" }]);
+    expect([..."2026-12-21 2026-12-22 2026-12-23 2026-12-24 2026-12-25".split(" ")].filter(isTradingDay)).toHaveLength(4);
   });
 });

@@ -236,7 +236,12 @@ describe("segmentTimes — MCX: Angel's cut-off and our times, per date", () => 
     expect(brokerCutoff("MCX_FUT", "2026-12-16", cals)).toBe("23:10");
   });
 
+  it("Wed 30 Dec 2026 (only MCXBULLDEX index options expire; unverified whether Angel counts it) gets the early cut-off", () => {
+    expect(mcxDayTimes("2026-12-30", undefined, undefined, cals)).toMatchObject({ devolvement: "yes", brokerCutoff: "23:10", squareOffAt: "22:30" });
+  });
+
   it("an unknown devolvement status assumes the early cut-off (the safe side)", () => {
+    expect(mcxDayTimes("2027-02-25", undefined, undefined, cals)).toMatchObject({ devolvement: "assumed", brokerCutoff: "23:10" }); // past the master's complete range
     expect(mcxDayTimes("2027-03-16", undefined, undefined, cals)).toMatchObject({ devolvement: "assumed", brokerCutoff: "22:45" });
     expect(mcxDayTimes("2026-06-15", undefined, undefined, cals)).toMatchObject({ devolvement: "assumed", brokerCutoff: "22:45" });
   });
