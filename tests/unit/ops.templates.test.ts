@@ -82,10 +82,10 @@ describe("systemd units start the release the way the deployer does", () => {
     }
   });
 
-  test("timers: nightly backups outside the session, monthly drill, IST-pinned", () => {
+  test("timers: nightly backups after every session (00:30) and before the window (08:15), the drill in the morning, IST-pinned", () => {
     const backup = unit("bastrade-backup.timer").get("OnCalendar") ?? [];
-    expect(backup).toEqual(["*-*-* 16:10:00 Asia/Kolkata", "*-*-* 08:15:00 Asia/Kolkata"]);
-    expect(one(unit("bastrade-restore-drill.timer"), "OnCalendar")).toBe("*-*-01 17:00:00 Asia/Kolkata");
+    expect(backup).toEqual(["*-*-* 00:30:00 Asia/Kolkata", "*-*-* 08:15:00 Asia/Kolkata"]);
+    expect(one(unit("bastrade-restore-drill.timer"), "OnCalendar")).toBe("*-*-01 07:30:00 Asia/Kolkata");
     expect(one(unit("bastrade-backup-onchange.timer"), "OnUnitActiveSec")).toBe("2min");
     expect(unit("bastrade-backup-onchange.service").get("ExecStart")?.[0]).toContain("--on-change --allow-market-hours");
   });
