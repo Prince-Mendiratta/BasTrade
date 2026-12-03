@@ -59,6 +59,9 @@
 //   8a expiry_cutoff → NFO only (an MCX expiry day is already refused at 4e)
 //   12 basis → MCX reads mcxMaxBasisPct
 //   13 insufficient_margin → MCX against mcxMarginBudget and the MCX rows' charges
+//   4v v3 on MCX: a CLOSE (EXIT / a reversal's close half) needs the MCX session up to M2's
+//      latestSquareOff (mcxCloseWindowOpen), never tradingStart / tradingEnd, and no entry gate
+//      (not mcxEnabled, not the day's coverage); the new side runs every MCX gate above
 
 import type { DecideFn, ExitSpec } from "./types.ts";
 import { barTimeMs, closeGate, isDelayedExchange, isSignalAction, isV3, knownSignalMode, MAX_V3_EQ_STOP_PCT, positionFor, sideOfAction, v3ExitSpec } from "./signals.ts";
@@ -81,7 +84,7 @@ import {
   lockoutKeyFor,
 } from "./futures.ts";
 import { futuresRiskGate } from "./futuresRisk.ts";
-import { mcxEntryWindowOpen } from "./mcx.ts";
+import { mcxCloseWindowOpen, mcxEntryWindowOpen } from "./mcx.ts";
 
 /** Parse "HH:MM" into minutes since midnight. */
 function hhmmToMinutes(hhmm: string): number {
@@ -123,8 +126,12 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     const pos = positionFor(openPositions, symbolConfig);
     const opposite = signal.action !== "EXIT" && pos !== undefined && (pos.side ?? "LONG") !== sideOfAction(signal.action);
     if (signal.action === "EXIT" || opposite) {
+      // MCX M4: the date's MCX session up to M2's latestSquareOff (Angel refuses AT its cut-off), whatever
+      // mcxEnabled or the day's coverage say (closing reduces risk). NSE / NFO: tradingStart..tradingEnd.
       const nowMinutes = istMinutesOfDay(market.now);
-      const windowOpen = nowMinutes >= hhmmToMinutes(settings.tradingStart) && nowMinutes <= hhmmToMinutes(settings.tradingEnd);
+      const windowOpen = isMcx
+        ? mcxCloseWindowOpen(market.now, market.mcxDay)
+        : nowMinutes >= hhmmToMinutes(settings.tradingStart) && nowMinutes <= hhmmToMinutes(settings.tradingEnd);
       const gate = closeGate(signal, pos, windowOpen);
       if ("skip" in gate) return { type: "SKIP", reason: gate.skip };
       return signal.action === "EXIT"
