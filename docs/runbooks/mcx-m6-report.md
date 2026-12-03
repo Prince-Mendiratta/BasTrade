@@ -5,7 +5,13 @@ Branch `feat/v2-mcx-m6`, from `2ea90b9` (`feat/v2` 12e26d5 + M3b 8cf16ac). At th
 `feat/v2-mcx-m3b` was then already contained.
 
 Commits: `f6c2e33` (tests, failing) → `e10dc37` (fix) → `6be0649` (test, failing: unknown exchange → P1)
-→ `ae2db02` (fix) → `e8bbe4b` (merge `feat/v2`) → this report.
+→ `ae2db02` (fix) → `e8bbe4b` (merge `feat/v2`) → `b64728f` (this report) → `dcf3f2f` (merge `feat/v2`
+`c0c0b5b`: M3b's final boot guard `168a47a` and M4; no conflicts — M4's `OpenPosition.exchange` declaration
+is the same text as M6's).
+
+**After the second merge (`dcf3f2f`):** `test:core` PASS — 287 files, 3897 pass, 0 fail, 1 skip; typecheck
+clean; latency lane 10 pass. `test:sims` PASS — equity 66.3 s, futures 61.2 s; I1–I8 + inbox I3 hold; no
+unexplained P1. With M4 in, `toOpenPosition`'s `exchange` now feeds M4's per-segment margin budgets.
 
 ## Results
 
