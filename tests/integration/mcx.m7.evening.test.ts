@@ -9,7 +9,7 @@
 //   • a null MCX window (MCX closed today, or no calendar data for today) is "no window today": the row is
 //     never swept at a guessed time, and it pages squareoff_no_window ONCE per row per day (P1 live, P2
 //     paper) — never a throw, never every tick;
-//   • the MCX calendar's coverage is paged (P1 mcx_calendar_coverage_low, once a day) while MCX is live.
+//   • (the MCX calendar's coverage is McxDailyChecks' P2 mcx_calendar_coverage_low — feat/v2's cal27 batch.)
 // Supervisor (PositionSupervisor):
 //   • canActFor(row): an MCX row is acted on in the MCX SESSION (20:00 re-arm), an NSE row in NSE hours —
 //     unchanged; before the MCX open the MCX row is read-only;
@@ -169,21 +169,6 @@ describe("the live MCX square-off", () => {
     });
   });
 
-  describe("the MCX calendar's coverage", () => {
-    it("MCX live: P1 mcx_calendar_coverage_low once a day while MCX's data runs out within 30 days (4 Dec: holidays to 31 Dec)", async () => {
-      await wd(ist(DAY, "10:00"), { mcxLive: true }).tick();
-      await wd(ist(DAY, "10:01"), { mcxLive: true }).tick();
-      const pages = alerts.filter((a) => a.code === "mcx_calendar_coverage_low");
-      expect(pages).toHaveLength(1);
-      expect(pages[0]).toMatchObject({ level: "P1", payload: { today: DAY, completeUntil: "2026-12-31", limitedBy: "holidays" } });
-      expect(String(pages[0]!.payload.fix)).toMatch(/MCX_HOLIDAYS/);
-    });
-    it("MCX not live: no MCX coverage page (the NSE one is unchanged)", async () => {
-      await wd(ist(DAY, "10:00")).tick();
-      expect(codes()).not.toContain("mcx_calendar_coverage_low");
-      expect(codes()).toContain("calendar_coverage_low");
-    });
-  });
 });
 
 describe("the supervisor acts on an MCX row in the MCX session (canActFor)", () => {

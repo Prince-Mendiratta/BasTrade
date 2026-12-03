@@ -41,7 +41,7 @@
 // switch, or a live MCX row still held), on the MCX calendar, at the TRADER'S offset before Angel's MCX
 // cut-off (`mcxOffsets`), the deadline Angel's cut-off. A row whose MCX window is null (MCX closed today,
 // or no calendar data) is never swept at a guessed time: P1 (live) / P2 (paper) squareoff_no_window once
-// per row per day. While MCX is live the MCX calendar's coverage is paged too (mcx_calendar_coverage_low).
+// per row per day. (The MCX calendar's coverage is paged by McxDailyChecks: P2 mcx_calendar_coverage_low.)
 
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
@@ -52,7 +52,6 @@ import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, po
 import { PAPER_SQUARE_OFF_SEGMENTS, SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import { DEFAULT_MCX_EOD_OFFSETS, isSegmentTradingDay, type McxEodOffsets } from "../util/segmentTimes.ts";
-import { mcxCalendar } from "../util/mcxCalendar.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
 export const DEFAULT_SQUAREOFF_ATTEMPTS = 3;
@@ -180,7 +179,7 @@ export class SquareOffWatchdog {
     const at = this.now();
     const date = istDate(at);
     const mcxLive = this.mcxLive();
-    this.coverage(date, mcxLive);
+    this.coverage(date); // NSE's; the MCX calendar's coverage is McxDailyChecks' (P2 mcx_calendar_coverage_low)
     for (const lane of this.lanes) {
       const segments = this.segmentsFor(lane, mcxLive);
       for (const seg of segments) {
@@ -456,8 +455,7 @@ export class SquareOffWatchdog {
   }
 
   /** P1 once a day while the published holiday calendar runs out within 30 days. */
-  private coverage(date: string, mcxLive = false): void {
-    if (mcxLive) this.mcxCoverage(date);
+  private coverage(date: string): void {
     const w = this.cal.coverageWarning(date);
     if (w) {
       this.alertOnce(`calendar_coverage_low:${date}`, "P1", "calendar_coverage_low", {
@@ -465,29 +463,6 @@ export class SquareOffWatchdog {
         today: date,
         fix: `add the next year's holidays from NSE's circular to NSE_HOLIDAYS (comma-separated YYYY-MM-DD), then declare the coverage with NSE_CALENDAR_COMPLETE_UNTIL=<last covered date, e.g. ${Number(w.completeUntil.slice(0, 4)) + 1}-12-31>, and restart`,
       });
-    }
-  }
-
-  /**
-   * MCX M7 — while MCX is live: P1 once a day while the MCX calendar's data (holidays, verified closes,
-   * devolvement days — whichever ends first) runs out within 30 days. Never throws.
-   */
-  private mcxCoverage(date: string): void {
-    try {
-      const w = mcxCalendar().coverageWarning(date);
-      if (!w) return;
-      this.alertOnce(`mcx_calendar_coverage_low:${date}`, "P1", "mcx_calendar_coverage_low", {
-        ...w,
-        today: date,
-        fix:
-          w.limitedBy === "holidays"
-            ? `add the next year's MCX holidays from MCX's circular to MCX_HOLIDAYS, declare MCX_CALENDAR_COMPLETE_UNTIL=<last covered date>, and restart`
-            : w.limitedBy === "close_switches"
-              ? "add MCX's next close-time circular (the US DST switch) to MCX_CLOSE_SWITCHES and restart"
-              : "check the scrip refresh (it feeds the MCX devolvement days), or set MCX_DEVOLVEMENT_DAYS, and restart",
-      });
-    } catch (e) {
-      this.alertOnce(`mcx_calendar_coverage_low:${date}:error`, "P1", "mcx_calendar_coverage_low", { today: date, message: errMsg(e) });
     }
   }
 
