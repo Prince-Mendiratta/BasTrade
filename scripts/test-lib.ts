@@ -55,6 +55,8 @@ export const SPAWNED_ENTRIES: Readonly<Record<string, readonly string[]>> = {
  */
 export const SPAWNS_SYSTEM_ONLY: readonly string[] = [
   "src/observability/clock.ts", // timedatectl / chronyc (the clock-health check)
+  "scripts/ops/lib/crypto.ts", // age (backup encryption)
+  "scripts/ops/lib/targets.ts", // the az CLI (off-site backup target)
 ];
 
 /** Tests whose import closure holds a repo-code spawner they never call — and why. */

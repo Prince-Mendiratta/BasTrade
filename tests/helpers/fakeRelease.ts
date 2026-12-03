@@ -3,7 +3,7 @@
 // REAL src/store/db.ts + schema.sql (the deployer's migrate-on-a-copy step opens the shared DB copy
 // with them). Runtimes are symlinks to the test's own bun.
 
-import { copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const REPO = resolve(import.meta.dir, "..", "..");
@@ -49,7 +49,9 @@ process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
   if (o.brokenMigration) {
     writeFileSync(join(dest, "src", "store", "db.ts"), `export function openDb(_p: string): never { throw new Error("migration exploded"); }\nexport function closeDb(): void {}\n`);
   } else {
-    copyFileSync(join(REPO, "src", "store", "db.ts"), join(dest, "src", "store", "db.ts"));
+    // The REAL migration code with its whole import closure: db.ts imports other src/ modules (e.g.
+    // src/market/segment.ts since MCX M1), so copy src/ except the entry point, which stays the stub.
+    cpSync(join(REPO, "src"), join(dest, "src"), { recursive: true, filter: (from) => from !== join(REPO, "src", "index.ts") });
   }
   copyFileSync(join(REPO, "src", "store", "schema.sql"), join(dest, "src", "store", "schema.sql"));
 }
