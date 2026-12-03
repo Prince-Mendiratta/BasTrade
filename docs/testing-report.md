@@ -181,11 +181,22 @@ so this week's machine-wide cleanup probably removed the build. To reinstall, ru
 The cache is global to the user, so it was NOT reinstalled here. That is Prince's call. Playwright
 also uses fixed ports 47613–47616, so run one Playwright suite at a time on this VM.
 
+## Fixed after the review: the F-1 test on a fake clock
+
+`r3a.feedManager`'s "F-1 (T1) — no false alarm at the open" asserted 20 ms windows of REAL time. It
+failed once in 46 runs under 6 sims + 8 workers. It now runs on a fake clock: `setSystemTime` freezes
+`Date.now()`, which the watchdog, the feed and the order-update client all read. The watchdog is
+stepped in 5 ms steps of fake time, and a forced reconnect completes while that time stands still.
+
+The meaning is the same: no alarm before the open + window, and an alarm after it. The check is now
+exact, too: `ltp_no_ticks` at the open + 125 ms, `ltp_symbol_stale` at + 165 ms, and
+`order_updates_down` at + 125 ms, counted from the open. Results:
+- alone ×5: 90 / 90 tests passed;
+- ×10 under a 2-pair stress run: 10 / 10. That stress run itself passed: 4 / 4 days, and 0
+  failures in the 5 core-suite runs it used as load.
+
 ## Known, not fixed
 
-- **`r3a.feedManager` "F-1 (T1)".** It asserts 20 ms wall-clock windows with real `Date.now()`. It
-  failed once in 46 runs under extreme artificial load (6 sims + 8 workers); it never failed in a
-  normal `test:core`. The fix is a fake clock in that feature test.
 - **`canary.dryRun` (7.3 s) and `alerting.e2e` (10.5 s)** bound the batch at ~8–11 s. Both wait
   more than they compute.
 - **`inbox.worker`'s 5 s test.** Its unknown-order lookup sleeps for real.
