@@ -28,7 +28,9 @@ import {
   segmentSql,
   type Segment,
 } from "../../src/market/segment.ts";
-import { SQUARE_OFF_SEGMENTS, profileOf, segmentProfile } from "../../src/market/segmentProfile.ts";
+import { DAY_ORDER_SEGMENTS, SQUARE_OFF_SEGMENTS, profileOf, segmentProfile } from "../../src/market/segmentProfile.ts";
+import { MARKET_CLOSE } from "../../src/util/calendar.ts";
+import { SEGMENTS as SEGMENTS_M2, dayOrderLapse as segDayOrderLapse, inOrderBlock as segInOrderBlock, squareOffWindowFor } from "../../src/util/segmentTimes.ts";
 import { inSmartApiEntryBlock, nfoCloseTime, squareOffWindow } from "../../src/execution/eodTimes.ts";
 import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../../src/broker/orderSpec.ts";
 import { EXCHANGE_TYPE } from "../../src/broker/feedPlan.ts";
@@ -171,13 +173,32 @@ describe("MCX M1 — NSE profiles reproduce today's constants byte for byte", ()
     expect(segmentProfile("NSE_FUT").squareOffWindow({}, "2026-12-04")).toEqual({ at: "15:10", deadline: "15:15" });
   });
 
-  it("DAY orders lapse at the F&O close (nfoCloseTime: 15:30, 15:45 from 7 Dec 2026); equity paper orders never lapse", () => {
+  it("DAY orders lapse at the close: F&O at nfoCloseTime (15:30, 15:45 from 7 Dec 2026), cash at 15:30; equity PAPER orders carry no DAY validity", () => {
     for (const d of ["2026-12-04", "2026-12-06", "2026-12-07", "2027-03-01"]) {
       expect(segmentProfile("NSE_FUT").dayOrderLapse(d)).toBe(nfoCloseTime(d));
-      expect(segmentProfile("NSE_EQ").dayOrderLapse(d)).toBeNull();
+      expect(segmentProfile("NSE_EQ").dayOrderLapse(d)).toBe(MARKET_CLOSE);
     }
     expect(segmentProfile("NSE_FUT").dayOrderLapse("2026-12-04")).toBe("15:30");
     expect(segmentProfile("NSE_FUT").dayOrderLapse("2026-12-07")).toBe("15:45");
+    // The paper book lapses only the futures segments' DAY orders (equity: unchanged since v1).
+    expect([...DAY_ORDER_SEGMENTS]).toEqual(["NSE_FUT", "MCX_FUT"]);
+  });
+
+  it("agrees with MCX M2's time model (src/util/segmentTimes.ts) on every NSE answer", () => {
+    const shapes = [{}, { squareOffTime: "14:50", futSquareOffTime: "15:05" }, { squareOffTime: "15:30", futSquareOffTime: "15:20" }];
+    for (const seg of ["NSE_EQ", "NSE_FUT"] as const) {
+      for (const d of DATES) {
+        expect(segmentProfile(seg).dayOrderLapse(d)).toBe(segDayOrderLapse(seg, d));
+        for (const settings of shapes) {
+          for (const expiryToday of [false, true]) {
+            expect(segmentProfile(seg).squareOffWindow(settings, d, expiryToday)).toEqual(squareOffWindowFor(seg, d, { settings, expiryToday }));
+          }
+        }
+      }
+      for (const at of instantsOf("2026-12-07")) expect(segmentProfile(seg).inOrderBlock(at)).toBe(segInOrderBlock(seg, at));
+    }
+    // One canonical Segment: segmentTimes re-exports this module's.
+    expect(SEGMENTS_M2).toBe(SEGMENTS);
   });
 
   it("the SL-L limit-gap cap: NFO's 2% (error 16448); equity has none known", () => {
@@ -215,9 +236,10 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     }
   });
 
-  it("no SmartAPI order block is known for MCX (02 §4): the NSE 15:15–15:20 block never holds an MCX row", () => {
+  it("no SmartAPI order block exists for MCX (02 §4; M2's orderBlocks): the NSE 15:15–15:20 block never holds an MCX row", () => {
     for (const at of instantsOf("2026-12-04")) {
       expect(mcx.inOrderBlock(at)).toBe(false);
+      expect(mcx.inOrderBlock(at)).toBe(segInOrderBlock("MCX_FUT", at));
       expect(mcx.inRearmHold(at)).toBe(false);
     }
   });
