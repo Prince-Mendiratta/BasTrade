@@ -185,6 +185,23 @@ export class SimWorld {
             strike: "-1.000000",
           },
     );
+    // Angel's real master always carries NFO index futures, and the core's daily refresh refuses a
+    // download without any (src/broker/scripMasterRefresh.ts, F4 review low 1). A day with no futures
+    // symbol (the equity golden day) gets one unconfigured, unquoted FUTIDX row so the refresh passes.
+    if (!this.rows.some((r) => r.exch_seg === "NFO" && r.instrumenttype === "FUTIDX")) {
+      this.rows.push({
+        token: "99999901",
+        symbol: "SIMDUMMY29DEC26FUT",
+        name: "SIMDUMMY",
+        exch_seg: "NFO",
+        tick_size: "10",
+        lotsize: "50",
+        instrumenttype: "FUTIDX",
+        expiry: "29DEC2026",
+        strike: "-1.000000",
+        freeze_qty: "1801",
+      });
+    }
     for (const s of opts.symbols) if (s.nfo) for (const a of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) this.priceKeys.set(a, s.symbol);
     const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
     this.sim = new AngelSim({
