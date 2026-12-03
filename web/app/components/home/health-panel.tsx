@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { formatInr, formatTs } from "@/lib/format";
+import { symbolDisplay } from "@/lib/mcx";
 
 type Tone = "ok" | "warn" | "urgent" | "muted";
 
@@ -126,7 +127,14 @@ export function HealthPanel({ health, error }: { health: CoreSystemHealth | unde
               <TableBody>
                 {symbols.map(([sym, h]) => (
                   <TableRow key={sym}>
-                    <TableCell className="font-medium">{sym}</TableCell>
+                    <TableCell className="font-medium">
+                      {symbolDisplay(sym).name}
+                      {symbolDisplay(sym).exchange ? (
+                        <Badge variant="outline" className="ml-2 align-middle text-[10px] font-medium">
+                          MCX
+                        </Badge>
+                      ) : null}
+                    </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">{h.label ?? "—"}</TableCell>
                     <TableCell className="tabular-nums">{ageText(h.tickAgeMs)}</TableCell>
                     <TableCell>
@@ -162,6 +170,11 @@ export function HealthPanel({ health, error }: { health: CoreSystemHealth | unde
               {margins.contracts.map((c) => (
                 <li key={c.contract} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="font-mono text-xs">{c.contract}</span>
+                  {c.exchange === "MCX" ? (
+                    <Badge variant="outline" className="text-[10px] font-medium">
+                      MCX
+                    </Badge>
+                  ) : null}
                   {c.perLot !== null ? <span className="tabular-nums">{formatInr(c.perLot)} per lot</span> : null}
                   {c.perLot === null ? (
                     <Pill tone="warn">No figure from Angel yet</Pill>

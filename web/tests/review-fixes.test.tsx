@@ -33,6 +33,10 @@ vi.mock("@/lib/queries", () => ({
   useSettings: () => useSettings(),
   // F6 — Settings reads the stored last futures entry for the day-end card.
   useFuturesSettings: () => ({ data: {} }),
+  // MCX M8 — Settings also shows the MCX card (GET /api/mcx).
+  useMcxOverview: () => ({ data: null }),
+  // Settings shows the share order types (GET /api/order-settings).
+  useOrderSettings: () => ({ data: null }),
 }));
 vi.mock("@/lib/mutations", () => {
   const idle = () => ({ mutate: vi.fn(), isPending: false, variables: undefined });
@@ -43,6 +47,9 @@ vi.mock("@/lib/mutations", () => {
     useChangeSymbolSides: idle,
     useSaveSettings: () => ({ mutate: settingsMutate, isPending: false, variables: undefined }),
     useToggleKillSwitch: idle,
+    // MCX M8 — the MCX card saves through the futures settings.
+    useSaveFuturesSettings: idle,
+    useSaveOrderSettings: idle,
   };
 });
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));

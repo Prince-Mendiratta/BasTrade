@@ -11,7 +11,13 @@ import type { CoreFuturesSettings, ProtectionState } from "@/server/core-data";
 export const DEFAULT_MARGIN_ESTIMATE_PCT = 15;
 
 export interface HintInput {
+  /** One lot in order quantity (NFO: the lot size; MCX: lots × the master's lotsize when it counts units). */
   lotSize: number;
+  /**
+   * MCX M8 — ₹ per 1-point move per unit of `lotSize` (the contract's pointValue: 1 for NFO, 0.1 for GOLDM,
+   * 1,000 for ZINC). Absent = 1 (NFO, unchanged). Every ₹ figure is points × lotSize × pointValue.
+   */
+  pointValue?: number;
   lots: number;
   /** The contract price used for the sums (the live LTP, or the trader's reference price). */
   price: number;
@@ -31,6 +37,8 @@ export interface HintInput {
 
 export interface FuturesHints {
   units: number;
+  /** MCX M8 — ₹ per 1-point move per lot (lotSize × pointValue; NFO: the lot size). */
+  rupeesPerPointPerLot: number;
   notionalPerLot: number;
   notional: number;
   /** Margin for one lot: Angel's figure, or the estimate. null when neither is possible. */
@@ -52,8 +60,11 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 /** null when an input is missing or not positive (the editor then shows what is missing). */
 export function futuresHints(i: HintInput): FuturesHints | null {
   if (!(i.lotSize > 0) || !Number.isInteger(i.lots) || i.lots <= 0 || !(i.price > 0)) return null;
+  const pv = i.pointValue ?? 1;
+  if (!(Number.isFinite(pv) && pv > 0)) return null; // an unknown ₹ per point: no ₹ figure at all
   const units = i.lots * i.lotSize;
-  const notionalPerLot = r2(i.lotSize * i.price);
+  const perPoint = i.lotSize * pv; // ₹ per point per lot
+  const notionalPerLot = r2(perPoint * i.price);
   const stopPoints = i.exitMode === "points" ? i.slPoints : (i.price * i.slPct) / 100;
   const targetPoints = i.exitMode === "points" ? i.targetPoints : (i.price * i.targetPct) / 100;
   let marginPerLot: number | null = null;
@@ -67,6 +78,7 @@ export function futuresHints(i: HintInput): FuturesHints | null {
   const valid = (n: number) => (Number.isFinite(n) && n >= 0 ? n : 0);
   return {
     units,
+    rupeesPerPointPerLot: r2(perPoint),
     notionalPerLot,
     notional: r2(notionalPerLot * i.lots),
     marginPerLot,
@@ -74,10 +86,10 @@ export function futuresHints(i: HintInput): FuturesHints | null {
     marginIsEstimate,
     stopPoints: r2(valid(stopPoints)),
     targetPoints: r2(valid(targetPoints)),
-    stopPerLot: r2(valid(stopPoints) * i.lotSize),
-    stop: r2(valid(stopPoints) * i.lotSize * i.lots),
-    targetPerLot: r2(valid(targetPoints) * i.lotSize),
-    target: r2(valid(targetPoints) * i.lotSize * i.lots),
+    stopPerLot: r2(valid(stopPoints) * perPoint),
+    stop: r2(valid(stopPoints) * perPoint * i.lots),
+    targetPerLot: r2(valid(targetPoints) * perPoint),
+    target: r2(valid(targetPoints) * perPoint * i.lots),
   };
 }
 
@@ -265,13 +277,22 @@ export const PROTECTION_REASONS: Readonly<Record<string, string>> = {
 
 // ── lockouts ─────────────────────────────────────────────────────────────────────────
 
-/** A day-lockout key → words. Futures lock the whole index ("FUT:NIFTY"). */
-export function lockoutLabel(key: string): { name: string; isFutures: boolean; detail: string } {
+/**
+ * A day-lockout key → words. Futures lock the whole index ("FUT:NIFTY"); MCX M8: an MCX commodity locks as
+ * "FUT:MCX:CRUDEOIL" (and an MCX symbol key is "MCX:CRUDEOIL1!"). An MCX lockout ends at midnight, like
+ * every lockout, which on MCX can be the same evening.
+ */
+export function lockoutLabel(key: string): { name: string; isFutures: boolean; isMcx: boolean; detail: string } {
+  if (key.startsWith("FUT:MCX:")) {
+    const u = key.slice(8);
+    return { name: `${u} (MCX)`, isFutures: true, isMcx: true, detail: `Every MCX ${u} symbol is locked until midnight.` };
+  }
   if (key.startsWith("FUT:")) {
     const u = key.slice(4);
-    return { name: `${u} futures`, isFutures: true, detail: `Every ${u} futures symbol is locked until tomorrow.` };
+    return { name: `${u} futures`, isFutures: true, isMcx: false, detail: `Every ${u} futures symbol is locked until tomorrow.` };
   }
-  return { name: key, isFutures: false, detail: "Locked until tomorrow." };
+  if (key.startsWith("MCX:")) return { name: `${key.slice(4)} · MCX`, isFutures: true, isMcx: true, detail: "Locked until midnight." };
+  return { name: key, isFutures: false, isMcx: false, detail: "Locked until tomorrow." };
 }
 
 /** A stop being put back is normal for a few seconds; past this it needs the trader's eyes. */

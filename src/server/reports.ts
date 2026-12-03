@@ -3,7 +3,7 @@
 // Two read-only endpoints (both gated by the dashboard session middleware in webhook.ts):
 //
 //   GET /api/reports/system?from=&to=&mode=             → operator-health snapshot
-//   GET /api/reports/strategy?from=&to=&mode=&symbol=&strategyId=&side=  → per-group P&L rows
+//   GET /api/reports/strategy?from=&to=&mode=&symbol=&strategyId=&side=&exchange=  → per-group P&L rows (MCX M8: exchange NSE / NFO / MCX)
 //                                                                    (+ bySide long/short/total)
 //
 // Both accept `?format=csv` for spreadsheet export. CSV uses CRLF terminators (Excel-friendly)
@@ -15,7 +15,7 @@
 
 import { futuresBreakdown } from "./futuresView.ts";
 import type { Database } from "bun:sqlite";
-import { positionsRepo, auditRepo } from "../store/repositories.ts";
+import { positionsRepo, auditRepo, REPORT_EXCHANGES, type ReportExchange } from "../store/repositories.ts";
 import type { StrategySummaryRow } from "../store/repositories.ts";
 import { percentile } from "../util/percentile.ts";
 
@@ -28,6 +28,8 @@ interface ParsedFilters {
   strategyId?: string;
   /** Batch B — LONG | SHORT (case-insensitive on the URL); anything else = both. */
   side?: "LONG" | "SHORT";
+  /** MCX M8 — NSE | BSE | NFO | MCX (case-insensitive); anything else = every market. */
+  exchange?: ReportExchange;
   format: "json" | "csv";
 }
 
@@ -60,6 +62,9 @@ function parseFilters(url: URL, now: () => Date): ParsedFilters {
   const side: "LONG" | "SHORT" | undefined =
     sideRaw === "LONG" || sideRaw === "SHORT" ? sideRaw : undefined;
 
+  const exchangeRaw = (params.get("exchange") ?? "").trim().toUpperCase();
+  const exchange = (REPORT_EXCHANGES as readonly string[]).includes(exchangeRaw) ? (exchangeRaw as ReportExchange) : undefined;
+
   return {
     from,
     to,
@@ -67,6 +72,7 @@ function parseFilters(url: URL, now: () => Date): ParsedFilters {
     ...(symbol ? { symbol } : {}),
     ...(strategyId ? { strategyId } : {}),
     ...(side ? { side } : {}),
+    ...(exchange ? { exchange } : {}),
     format,
   };
 }
@@ -270,6 +276,7 @@ function systemReportCsv(report: ReturnType<typeof buildSystemReport>): string {
 function strategyReportCsv(rows: readonly StrategySummaryRow[]): string {
   const header = [
     "symbol",
+    "exchange",
     "strategyId",
     "mode",
     "side",
@@ -287,6 +294,7 @@ function strategyReportCsv(rows: readonly StrategySummaryRow[]): string {
   ] as const;
   const data = rows.map((r) => [
     r.symbol,
+    r.exchange,
     r.strategyId ?? "",
     r.mode,
     r.side,
@@ -380,6 +388,7 @@ export function handleReportsApi(req: Request, deps: ReportsDeps): Response | nu
       ...(filters.symbol ? { symbol: filters.symbol } : {}),
       ...(filters.strategyId ? { strategyId: filters.strategyId } : {}),
       ...(filters.side ? { side: filters.side } : {}),
+      ...(filters.exchange ? { exchange: filters.exchange } : {}),
     });
     if (filters.format === "csv") {
       return new Response(strategyReportCsv(rows), {
@@ -392,7 +401,9 @@ export function handleReportsApi(req: Request, deps: ReportsDeps): Response | nu
 
   // Wave 2 F6 — closed FUT trades by underlying and contract (roll grouping is F8's).
   if (pathname === "/api/reports/futures") {
-    return Response.json(futuresBreakdown(deps.db, { from: filters.from, to: filters.to, ...(filters.mode ? { mode: filters.mode } : {}) }));
+    return Response.json(
+      futuresBreakdown(deps.db, { from: filters.from, to: filters.to, ...(filters.mode ? { mode: filters.mode } : {}), ...(filters.exchange ? { exchange: filters.exchange } : {}) }),
+    );
   }
 
   return new Response("Not found", { status: 404 });

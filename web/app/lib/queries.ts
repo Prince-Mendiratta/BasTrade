@@ -25,6 +25,8 @@ import {
   getCoreHealth,
   getFuturesSettings,
   getFuturesQuote,
+  getMcxOverview,
+  getOrderSettings,
   getFuturesReport,
   getSystemHealth,
 } from "@/server/core-fns";
@@ -202,14 +204,28 @@ export function futuresSettingsQueryOptions() {
   });
 }
 
-/** The contract quote for the symbol editor. Idle until an index is chosen. */
-export function futuresQuoteQueryOptions(underlying: string, rollDays: number) {
+/**
+ * The contract quote for the symbol editor. Idle until an index (or commodity) is chosen. MCX M8: `mcx`
+ * asks for the MCX contract (with the TradingView ticker, which picks the 1st / 2nd / an explicit one).
+ */
+export function futuresQuoteQueryOptions(underlying: string, rollDays: number, mcx?: { ticker?: string }) {
   return queryOptions({
-    queryKey: ["futures-quote", underlying, rollDays] as const,
-    queryFn: () => getFuturesQuote({ data: { underlying, rollDays } }),
+    queryKey: ["futures-quote", underlying, rollDays, mcx ? `MCX:${mcx.ticker ?? ""}` : "NFO"] as const,
+    queryFn: () =>
+      getFuturesQuote({ data: mcx ? { underlying, rollDays, exchange: "MCX", ...(mcx.ticker ? { ticker: mcx.ticker } : {}) } : { underlying, rollDays } }),
     enabled: /^[A-Z0-9&-]{1,32}$/.test(underlying),
     staleTime: 10_000,
     refetchInterval: 15_000,
+  });
+}
+
+/** MCX M8 — the commodity table, defaults, bounds and the MCX times (today, the next US-DST date). */
+export function mcxOverviewQueryOptions() {
+  return queryOptions({
+    queryKey: ["mcx-overview"] as const,
+    queryFn: () => getMcxOverview(),
+    staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
   });
 }
 
@@ -234,8 +250,26 @@ export function useFuturesSettings() {
   return useQuery(futuresSettingsQueryOptions());
 }
 
-export function useFuturesQuote(underlying: string, rollDays: number) {
-  return useQuery(futuresQuoteQueryOptions(underlying, rollDays));
+export function useFuturesQuote(underlying: string, rollDays: number, mcx?: { ticker?: string }) {
+  return useQuery(futuresQuoteQueryOptions(underlying, rollDays, mcx));
+}
+
+/** The equity order types (Settings card, Home line). */
+export function orderSettingsQueryOptions() {
+  return queryOptions({
+    queryKey: ["order-settings"] as const,
+    queryFn: () => getOrderSettings(),
+    staleTime: CONFIG_STALE_MS,
+  });
+}
+
+export function useOrderSettings() {
+  return useQuery(orderSettingsQueryOptions());
+}
+
+/** `enabled` false = idle (e.g. the symbol dialog on shares or an index future). */
+export function useMcxOverview(enabled = true) {
+  return useQuery({ ...mcxOverviewQueryOptions(), enabled });
 }
 
 export function useFuturesReport(filters: ReportFilters) {
