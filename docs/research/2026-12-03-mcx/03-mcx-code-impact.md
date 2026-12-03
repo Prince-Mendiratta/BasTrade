@@ -607,6 +607,11 @@ House rules apply: TDD, separate test and fix commits, hermetic tests, one imple
 
 ### M7 — Live wiring across the evening, sim golden days (after M2, M6; with R4/R5)
 
+**Carried from the M3a review (2026-12-03):**
+- `reviewedThroughExpiry` shuts a commodity down silently once its listed contracts pass the reviewed expiry (NICKEL ~early Apr 2027, GOLDM ~23 Apr 2027). M7: a P2 warning N days ahead, and a P1 on the day.
+- When M3b passes `freezeQty` through, M1 caps orders at `freezeQty − 1` (conservative: CRUDEOIL 99 lots). Revisit after the canary confirms the freeze semantics.
+- Follow-up (from R4/R5): an unreadable MAINTENANCE flag is obeyed silently. Page on its mtime after 30 min, like a readable one.
+
 **Carried from the M1 review (2026-12-03):**
 - The supervisor's `afterClose` for MCX falls back to NSE `tradingEnd`. Once MCX trades, a flat MCX row after 15:30 would be booked 'eod', and `minHHMM(w.at, tradingEnd)` clamps the MCX window to the NSE close. Make it per segment.
 - `expiringCarry` excludes MCX NRML, and `unwired()` checks only MIS rows. MCX NRML in an expiring or tender contract gets no page. Add it when NRML/MCX carry is enabled.
