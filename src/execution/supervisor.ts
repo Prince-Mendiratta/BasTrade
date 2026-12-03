@@ -497,7 +497,8 @@ export class PositionSupervisor {
           if (anyMissing && !firstMissing) positionsRepo.setLegMissing(this.db, id, s.at);
           if (!anyMissing && firstMissing) positionsRepo.setLegMissing(this.db, id, null);
           const needStop = !pos.slOrderId || terminal(sl) || (missing(pos.slOrderId, sl) && confirmed);
-          const needTarget = !pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed);
+          // v3 — a no-target row has its stop only, by design: never a target to re-arm.
+          const needTarget = pos.noTarget !== true && (!pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed));
           // R3 follow-up — a FUTURES re-arm inside SmartAPI's 15:15–15:20 order-entry block would be
           // rejected (and cascade into a flatten that is rejected too): one P1, Angel's 15:20 F&O RMS
           // owns the row; the next pass after 15:20 re-arms as usual.
