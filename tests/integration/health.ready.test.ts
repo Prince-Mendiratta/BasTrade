@@ -145,6 +145,18 @@ describe("HealthModel — supervisor staleness and a feed that never opened (R4 
     expect(model({ supervisorLastOkAt: () => NOW.getTime() - 900_000 }, { market: true, session: false }).h.ready().reasons).toEqual(["no_session"]); // no_session explains it
   });
 
+  it("a SLOW pass still in flight (started < 60 s ago) is progressing, not stale; one running > 60 s is hung", () => {
+    let runningSince: number | null = NOW.getTime() - 20_000;
+    const m = model({ supervisorLastOkAt: () => NOW.getTime() - 90_000 }, { market: true });
+    m.h.setSupervisorRunningSince(() => runningSince);
+    expect(m.h.ready().ready).toBe(true);
+    expect(m.h.supervisorStale()).toMatchObject({ stale: false, runningS: 20 });
+    runningSince = NOW.getTime() - 70_000; // the same pass, now hung
+    expect(m.h.ready().reasons).toEqual(["supervisor_stale"]);
+    runningSince = null; // idle with no good pass for 90 s (failing / stopped)
+    expect(m.h.ready().reasons).toEqual(["supervisor_stale"]);
+  });
+
   it("no good pass since boot counts from the boot (a pass that hangs forever is caught)", () => {
     const db = openDb(":memory:");
     open.push(db);
