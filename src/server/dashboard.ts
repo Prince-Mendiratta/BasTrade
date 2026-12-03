@@ -79,10 +79,10 @@ function isNonNegNumber(v: unknown): v is number {
  * other symbol; null = no clash.
  */
 function mcxUnderlyingTaken(db: Database, cfg: Pick<SymbolConfig, "symbol" | "kind" | "underlying" | "enabled">): string | null {
-  if (!cfg.enabled || cfg.kind !== "FUT" || !cfg.isMcxConfigKey(symbol) || !cfg.underlying) return null;
+  if (!cfg.enabled || cfg.kind !== "FUT" || !isMcxConfigKey(cfg.symbol) || !cfg.underlying) return null;
   const other = symbolsRepo
     .list(db)
-    .find((s) => s.symbol !== cfg.symbol && s.enabled && s.kind === "FUT" && s.isMcxConfigKey(symbol) && s.underlying === cfg.underlying);
+    .find((s) => s.symbol !== cfg.symbol && s.enabled && s.kind === "FUT" && isMcxConfigKey(s.symbol) && s.underlying === cfg.underlying);
   return other ? `mcx_underlying_taken: ${other.symbol} already trades ${cfg.underlying} (one enabled MCX symbol per commodity: switch ${other.symbol} off first)` : null;
 }
 
