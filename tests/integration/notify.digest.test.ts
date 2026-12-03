@@ -80,6 +80,17 @@ describe("buildDigest", () => {
     expect(html).not.toMatch(/Generate Session before 09:10/);
   });
 
+  it("a non-production box is tagged once (the notifier adds the tag, not the digest)", async () => {
+    const db = seed();
+    const sent: string[] = [];
+    const n = new Notifier({ sender: { send: async (m) => (sent.push(m.text), { ok: true as const }) }, minIntervalMs: 1, instance: "dev" });
+    n.notify({ level: "INFO", kind: "daily_digest", html: buildDigest(db, { date: DATE, calendar: cal, autoMint: false, instance: "dev" }) });
+    await n.flush(1_000);
+    n.stop();
+    expect(sent[0]!.startsWith("[dev] <b>Daily digest")).toBe(true);
+    expect(sent[0]!.match(/\[dev\]/g)).toHaveLength(1);
+  });
+
   it("escapes anything from the DB", () => {
     const db = openDb(":memory:");
     dbs.push(db);

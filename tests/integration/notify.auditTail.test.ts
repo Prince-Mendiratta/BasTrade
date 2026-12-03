@@ -144,6 +144,28 @@ describe("AuditTail", () => {
     db.close();
   });
 
+  it("the cursor is not rewritten for every scanned row: only for alert rows, a delivery, or once a minute", () => {
+    const db = openDb(":memory:");
+    let clock = 1_000_000;
+    const n = fakeNotifier();
+    const tail = new AuditTail({ db, notifier: n, pollMs: 60_000, now: () => clock });
+    tail.start();
+    const saved = () => db.query<{ audit_cursor: number }, []>("SELECT audit_cursor FROM notify_state").get()!.audit_cursor;
+    const start = saved();
+    auditRepo.append(db, "webhook", "{}", null, null);
+    auditRepo.append(db, "decision", "{}", "SKIP", "duplicate");
+    tail.poll();
+    expect(saved()).toBe(start); // only non-alert rows: no write
+    clock += 61_000;
+    tail.poll();
+    expect(saved()).toBe(start + 2); // once a minute it catches up
+    p1(db, "no_session");
+    tail.poll();
+    expect(saved()).toBe(start + 3); // an alert row handed over: written at once
+    tail.stop();
+    db.close();
+  });
+
   it("a DB restored to an older copy (cursor past the newest row) re-anchors at the newest row", () => {
     const db = openDb(":memory:");
     db.query("INSERT INTO notify_state (id, audit_cursor, updated_at) VALUES (1, 999999, ?)").run(new Date().toISOString());
