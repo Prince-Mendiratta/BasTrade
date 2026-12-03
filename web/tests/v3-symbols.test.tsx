@@ -91,7 +91,7 @@ describe("trader labels — v3", () => {
   it("every new SKIP / HOLD reason has a label", () => {
     for (const r of [
       "delayed_data_alert", "exit_not_enabled", "exit_no_position", "exit_strategy_mismatch", "exit_older_than_position",
-      "position_pending", "reverse_close_failed", "exit_close_failed", "reverse_closing", "exit_broker_flat", "bar_time_invalid",
+      "position_pending", "reverse_close_failed", "exit_close_failed", "reverse_closing", "exit_broker_flat", "bar_time_invalid", "entry_cancelled",
     ]) expect(REASON_LABELS[r], r).toBeDefined();
   });
 
