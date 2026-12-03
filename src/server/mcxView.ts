@@ -9,8 +9,8 @@
 //   • mcxStatus     — GET /api/status `mcx`: the switch, today's times and where `now` is in the day;
 //   • mcxOverview   — GET /api/mcx: specs, defaults, bounds, today and the next US-DST switch date.
 //
-// The times are M2's for the process calendar (built-in data + the MCX_* overrides) and the DEFAULT offsets
-// (DEFAULT_MCX_EOD_OFFSETS): the square-off is not a trader setting yet. A day M2 does not cover takes no
+// The times are M2's for the process calendar (built-in data + the MCX_* overrides) and the offsets
+// (MCX M7: the trader's stored offsets, mcxEodOffsetsOf; unset = DEFAULT_MCX_EOD_OFFSETS). A day M2 does not cover takes no
 // MCX entry at all (M4), and the view says so (`covered: false`).
 
 import { MCX_SPECS, MCX_UNDERLYINGS, MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER, MCX_DEFAULT_ROLL_DAYS } from "../market/mcx/index.ts";
@@ -22,7 +22,7 @@ import { DEFAULT_EXIT_WATCHDOG_SETTINGS } from "../execution/exitWatchdog.ts";
 import { DEFAULT_MCX_EOD_OFFSETS, mcxDayTimes, segmentCalendars, type McxDayTimes, type SegmentCalendars } from "../util/segmentTimes.ts";
 import { istDate } from "../util/calendar.ts";
 import type { FuturesStoredSettings } from "../store/repositories.ts";
-import { MCX_ENTRY_START_MIN, MCX_LAST_ENTRY_MAX, MCX_MARGIN_BUDGET_MAX, MCX_MAX_BASIS_PCT_MAX } from "./futuresSettings.ts";
+import { MCX_ENTRY_START_MIN, MCX_LAST_ENTRY_MAX, MCX_MARGIN_BUDGET_MAX, MCX_MAX_BASIS_PCT_MAX, mcxEodOffsetsOf } from "./futuresSettings.ts";
 
 // ── the commodity table ──────────────────────────────────────────────────────────────
 
@@ -145,7 +145,8 @@ export function mcxDayViewOf(t: McxDayTimes, trader: { mcxEntryStart?: string; m
 /** One date's view; null when MCX does not trade that day (or the calendar has no data / fails). */
 export function mcxDayView(date: string, stored: FuturesStoredSettings, cals?: SegmentCalendars): McxDayView | null {
   try {
-    const t = mcxDayTimes(date, DEFAULT_MCX_EOD_OFFSETS, undefined, cals ?? segmentCalendars());
+    // MCX M7 — the trader's stored offsets (unset = M2's defaults): the times the core squares off at.
+    const t = mcxDayTimes(date, mcxEodOffsetsOf(stored), undefined, cals ?? segmentCalendars());
     return t ? mcxDayViewOf(t, stored) : null;
   } catch {
     return null;
