@@ -236,7 +236,7 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
     const g1 = guard("start");
     if (g1) return g1;
     if (!deps.preflight && !opts.skipTestsReason?.trim()) {
-      return { status: "refused", message: "refused: skipping the tests needs a reason (--skip-tests --reason-tests \"<why>\")" };
+      return { status: "refused", message: "refused: skipping the tests needs a reason (--skip-tests --tests-reason \"<why>\")" };
     }
 
     const src = await deps.source.resolve();
