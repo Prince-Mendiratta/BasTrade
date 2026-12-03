@@ -64,6 +64,24 @@
 //   (a Candle[] array) → spot index (NSE) + the basis model, labelled APPROXIMATE (spot + basis).
 //   See src/backtest/futuresRun.ts and futuresReplay.ts.
 //
+// ── MCX commodity futures (MCX M9a): --exchange MCX ─────────────────────────────────────
+//   bun run scripts/backtest-run.ts --exchange MCX \
+//     --symbols CRUDEOIL1! --trades ./crude-trades.csv --qty-unit lots|units \   # one CSV per symbol
+//     --from 2026-12-01 --to 2026-12-31 \
+//     --mcx-close 23:55 | --mcx-close-switches 2026-03-09=23:30,2026-11-02=23:55 \   # until M2
+//     --point-value-per-lot CRUDEOIL=100 \   # ₹ per 1.0 move per lot (TradingView pointvalue), until M3a
+//     --fut-config ./fut-risk.json | [--leverage-cap 2 --max-risk-per-trade 20000 --margin-budget 500000 \
+//                                      --risk-budget daily|off --max-basis-pct 2 --margin-max-age-s 600] \
+//     [--lots 1 | --lots 1,2] [--sides both|long|short] [--band 0.5] [--band-ref chart_contract|traded] \
+//     [--exit pct --sl 1 --target 2 | --exit points --sl-points 40 --target-points 80] \
+//     [--entry-start-after-open 15] [--last-entry-before-cutoff 70] [--square-off-before-cutoff 40] \
+//     [--devolvement-days 2026-12-16,...] [--evening-only-days ...] [--holidays 2026-12-25] [--mcx-open 09:00] \
+//     [--roll-days 1] [--margin-pct 11] [--recorded-dir ./data/recorded-candles] [--contracts ./mcx-contracts.json] \
+//     [--max-rows-per-request 8000] [--fetch-delay-ms 1500] [--capital ...] [--max-open 5] [--max-daily-loss 10000]
+//   Intraday (MIS) only. Candles: Angel getCandleData on MCX, the full session per date, chunked under
+//   the 8,000-row ONE_MINUTE cap, paced; expired contracts (no Angel history) → <recorded-dir>/<SYMBOL>/<date>.json.
+//   See src/backtest/mcxRun.ts, mcxReplay.ts, mcxCandles.ts.
+//
 // Required env (same .env the server reads, via src/config.ts): ANGEL_API_KEY,
 // ANGEL_CLIENT_CODE, ANGEL_MPIN, ANGEL_TOTP_SECRET. WEBHOOK_SECRET stamps the signals so the
 // engine's secret gate passes (a backtest is single-tenant; we use the configured secret).
@@ -99,6 +117,10 @@ import { contractsFromMaster, resolveContract, syntheticContracts, type Backtest
 import { makeContractCandleSource, replayFutures } from "../src/backtest/futuresReplay.ts";
 import { buildFuturesReport, renderFuturesReportConsole, renderFuturesReportMarkdown } from "../src/backtest/futuresReport.ts";
 import type { FuturesRiskSettings } from "../src/engine/types.ts";
+import { parseMcxArgs } from "../src/backtest/mcxRun.ts";
+import { parseMcxContractsJson, type McxBacktestContract } from "../src/backtest/mcxContracts.ts";
+import { runMcxBacktest } from "../src/backtest/mcxPipeline.ts";
+import { renderMcxReportConsole, renderMcxReportMarkdown } from "../src/backtest/mcxReport.ts";
 
 /**
  * One day's gross AND net realized P&L from its replay outcomes. Net applies the SAME realistic
@@ -234,6 +256,7 @@ function fail(msg: string): never {
 
 // ── Main ────────────────────────────────────────────────────────────────────────────────
 async function main(): Promise<void> {
+  if ((argMap(Bun.argv.slice(2)).get("exchange") ?? "").toUpperCase() === "MCX") return mainMcx();
   if ((argMap(Bun.argv.slice(2)).get("kind") ?? "eq").toLowerCase() === "fut") return mainFutures();
   const args = parseArgs(Bun.argv.slice(2));
 
@@ -633,6 +656,99 @@ async function mainFutures(): Promise<void> {
   writeFileSync(jsonPath, JSON.stringify({ ...report, trades: report.trades.map(({ decision: _d, ...t }) => t) }, null, 2));
   console.log(`[backtest:fut] wrote ${mdPath}`);
   console.log(`[backtest:fut] wrote ${jsonPath}`);
+}
+
+// ── MCX runner (MCX M9a) ────────────────────────────────────────────────────────────────────
+// READ-ONLY like the other paths: mints a session, reads the scrip master, fetches candles.
+async function mainMcx(): Promise<void> {
+  const m = argMap(Bun.argv.slice(2));
+  let futJson: Partial<FuturesRiskSettings> = {};
+  const futPath = m.get("fut-config");
+  if (futPath) {
+    try {
+      futJson = JSON.parse(readFileSync(futPath, "utf-8")) as Partial<FuturesRiskSettings>;
+    } catch (e) {
+      fail(`could not read --fut-config "${futPath}": ${msgOf(e)}`);
+    }
+  }
+  let c: ReturnType<typeof parseMcxArgs>;
+  try {
+    c = parseMcxArgs(m, futJson);
+  } catch (e) {
+    fail(msgOf(e));
+  }
+  c.settings.webhookSecret = config.webhookSecret;
+  const { apiKey, clientCode, mpin, totpSecret } = config.angel;
+  if (!apiKey || !clientCode || !mpin || !totpSecret) {
+    fail("Angel credentials not configured. Set ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_MPIN, ANGEL_TOTP_SECRET in .env.");
+  }
+  const underlyings = [...new Set(c.symbols.map((s) => s.underlying))];
+  console.log(`[backtest:mcx] ${c.symbols.map((s) => s.symbol).join(",")} (${underlyings.join(",")}) ${c.from}..${c.to} intraday`);
+
+  let jwt = "";
+  const rest = new SmartApiRest({ baseUrl: config.angel.restBaseUrl, apiKey, getJwt: () => jwt });
+  try {
+    jwt = (await generateSession(rest, clientCode, mpin, totp(totpSecret))).jwtToken;
+  } catch (e) {
+    fail(`session login failed: ${msgOf(e)}. Check ANGEL_* creds and that this host's IP is registered in the SmartAPI portal.`);
+  }
+
+  // Master rows: only the MCX ones are kept (the pipeline picks each underlying's FUTCOM rows).
+  let mcxRows: ScripMasterRow[] = [];
+  await loadInstrumentResolver({
+    url: config.angel.instrumentMasterUrl,
+    cachePath: config.angel.instrumentMasterCachePath,
+    onRows: (rows) => {
+      mcxRows = rows.filter((r) => r.exch_seg === "MCX");
+    },
+  }).catch((e) => fail(`could not load instrument master: ${msgOf(e)}`));
+  let extraContracts: McxBacktestContract[] = [];
+  if (c.contractsPath) {
+    try {
+      extraContracts = parseMcxContractsJson(JSON.parse(readFileSync(c.contractsPath, "utf-8")));
+    } catch (e) {
+      fail(`could not read --contracts "${c.contractsPath}": ${msgOf(e)}`);
+    }
+  }
+  const recordedDir = c.recordedDir;
+  let out: Awaited<ReturnType<typeof runMcxBacktest>>;
+  try {
+    out = await runMcxBacktest(c, {
+      masterRows: mcxRows,
+      extraContracts,
+      readTrades: (path) => readFileSync(path, "utf-8"),
+      secret: config.webhookSecret,
+      fetchWindow: (req) => getCandleData(rest, req),
+      ...(recordedDir
+        ? {
+            readRecorded: (k: McxBacktestContract, date: string): DayCandleFetch => {
+              const path = join(recordedDir, k.tradingsymbol, `${date}.json`);
+              if (!existsSync(path)) return { ok: false, error: `no ${path}` };
+              try {
+                return { ok: true, candles: JSON.parse(readFileSync(path, "utf-8")) as Candle[] };
+              } catch (e) {
+                return { ok: false, error: `${path}: ${msgOf(e)}` };
+              }
+            },
+          }
+        : {}),
+      asOf: new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10), // today, IST
+      log: (line) => console.log(line),
+    });
+  } catch (e) {
+    fail(msgOf(e));
+  }
+  const report = out.report;
+  console.log(`[backtest:mcx] contracts: ${out.contracts.map((k) => `${k.tradingsymbol}${k.synthetic ? "(no Angel history)" : ""}`).join(", ")}`);
+  console.log("\n" + renderMcxReportConsole(report) + "\n");
+  mkdirSync(c.out, { recursive: true });
+  const stamp = `mcx_${c.from}_${c.to}_${c.symbols.map((s) => s.symbol.replace(/[^A-Za-z0-9]/g, "")).join("-")}`;
+  const mdPath = join(c.out, `report_${stamp}.md`);
+  const jsonPath = join(c.out, `report_${stamp}.json`);
+  writeFileSync(mdPath, renderMcxReportMarkdown(report));
+  writeFileSync(jsonPath, JSON.stringify({ ...report, trades: report.trades.map(({ decision: _d, ...t }) => t) }, null, 2));
+  console.log(`[backtest:mcx] wrote ${mdPath}`);
+  console.log(`[backtest:mcx] wrote ${jsonPath}`);
 }
 
 function msgOf(e: unknown): string {
