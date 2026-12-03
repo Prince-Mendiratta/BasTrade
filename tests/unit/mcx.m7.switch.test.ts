@@ -134,3 +134,14 @@ describe("the trader's MCX offsets (stored; NULL = M2's defaults)", () => {
     });
   });
 });
+
+describe("the dashboard's MCX day view (MCX M8's mcxView) resolves the times with the TRADER'S offsets", () => {
+  it("a stored 60-min square-off offset: 22:40 on 4 Dec (Angel's 23:40); unset: M2's 23:00", async () => {
+    const { mcxDayView } = await import("../../src/server/mcxView.ts");
+    const { McxCalendar } = await import("../../src/util/mcxCalendar.ts");
+    const { nseCalendar } = await import("../../src/util/calendar.ts");
+    const cals = { nse: nseCalendar(), mcx: new McxCalendar() };
+    expect(mcxDayView("2026-12-04", {}, cals)?.squareOffAt).toBe("23:00");
+    expect(mcxDayView("2026-12-04", { mcxSquareOffBeforeCutoffMin: 60 }, cals)?.squareOffAt).toBe("22:40");
+  });
+});
