@@ -22,12 +22,14 @@ import {
   postCapital,
   postSession,
   saveFuturesSettings,
+  saveOrderSettings,
 } from "@/server/core-fns";
 import type {
   SymbolConfigInput,
   SettingsPatchInput,
   CapitalConfirmInput,
   FuturesSettingsPatch,
+  OrderSettingsPatch,
 } from "@/server/core-mutations";
 
 // ── symbols ──────────────────────────────────────────────────────────────────
@@ -109,6 +111,20 @@ export function useSaveFuturesSettings() {
     mutationFn: (patch: FuturesSettingsPatch) => saveFuturesSettings({ data: patch }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["futures-settings"] });
+      // MCX M8 — the MCX switch / entry window change Home's MCX line and the MCX card's times.
+      void qc.invalidateQueries({ queryKey: ["mcx-overview"] });
+      void qc.invalidateQueries({ queryKey: ["status"] });
+    },
+  });
+}
+
+/** Switch the equity order types / set the equity LIMIT buffers and TTL (docs/runbooks/order-types.md). */
+export function useSaveOrderSettings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (patch: OrderSettingsPatch) => saveOrderSettings({ data: patch }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["order-settings"] });
     },
   });
 }

@@ -94,6 +94,8 @@ These are listed in `docs/runbooks/live-canary.md` §4, item 7. Until they are a
 equity trades should be watched:
 
 - Does Angel accept STOPLOSS_LIMIT (variety STOPLOSS) on NSE equity INTRADAY / DELIVERY?
+  - INTRADAY: the equity canary's SL-L probe answers it at ₹0 (`live-canary.md` §1, the
+    `SL-L probe:` summary line). DELIVERY is not probed: a DELIVERY sell needs holdings.
   - If not, every stop is rejected. The position is then flattened at once with a LIMIT exit
     (`protect_failed`).
   - Roll back to `market_slm` straight away.

@@ -12,6 +12,7 @@
 // Presentational: the route owns the dialog/modal state + mutation hooks and
 // passes these callbacks in.
 
+import { isMcxKey, symbolDisplay } from "@/lib/mcx";
 import { ListChecks, Pencil, Plus } from "lucide-react";
 import type { CoreSymbol } from "@/server/core-data";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -170,13 +171,19 @@ function exitsText(s: CoreSymbol): string {
 
 const BAND_REF_SHORT: Record<string, string> = { spot: "spot", chart_contract: "near-month", traded: "traded" };
 
+/** MCX M8 — an MCX symbol's name cell: its ticker (the key without "MCX:"). */
+function nameOf(s: CoreSymbol): string {
+  return symbolDisplay(s.symbol).name;
+}
+
 /** The name cell's badges: product (EQ), or the index + "Future" (FUT). */
 function KindBadges({ s }: { s: CoreSymbol }) {
   if (s.kind === "FUT") {
+    const mcx = isMcxKey(s.symbol);
     return (
       <>
-        <Badge variant="secondary" title="Index future, intraday">
-          {s.underlying ?? "?"} FUT
+        <Badge variant="secondary" title={mcx ? "Commodity future (MCX), intraday" : "Index future, intraday"}>
+          {s.underlying ?? "?"} {mcx ? "MCX" : "FUT"}
         </Badge>
         {s.bandRef ? (
           <span className="text-xs text-muted-foreground" title="Band reference">
@@ -260,7 +267,7 @@ export function SymbolsTable({
               return (
                 <li key={s.symbol} className="flex flex-col gap-3 rounded-2xl border p-4">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold">{s.symbol}</span>
+                    <span className="font-semibold">{nameOf(s)}</span>
                     <KindBadges s={s} />
                     <StatusPill enabled={s.enabled} />
                     <ModePill paperMode={s.paperMode} />
@@ -319,7 +326,7 @@ export function SymbolsTable({
                       <TableCell>
                         {/* Product sits with the name: it decides whether shorts are possible. */}
                         <div className="flex items-center gap-2">
-                          <span className="font-medium">{s.symbol}</span>
+                          <span className="font-medium">{nameOf(s)}</span>
                           <KindBadges s={s} />
                         </div>
                       </TableCell>

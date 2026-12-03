@@ -16,7 +16,7 @@
 //   • src/server/session.ts   — POST /api/session
 
 import type { CoreClient } from "@/lib/core-client";
-import type { CoreFuturesSettings, CoreSettings } from "./core-data";
+import type { CoreFuturesSettings, CoreOrderStoredSettings, CoreSettings } from "./core-data";
 
 // ── symbols ──────────────────────────────────────────────────────────────────
 
@@ -224,6 +224,17 @@ export const FUTURES_SETTINGS_KEYS: readonly (keyof CoreFuturesSettings)[] = [
   "exitRepriceAfterS",
   "exitRepriceAttempts",
   "futEntryTtlS",
+  // MCX M6 — the MCX order prices and LIMIT-entry TTL.
+  "mcxEntryLimitBufferPct",
+  "mcxExitLimitBufferPct",
+  "mcxStopLimitGapPct",
+  "mcxEntryTtlS",
+  // MCX M8 — the MCX segment: master switch, entry window, basis bound, margin budget.
+  "mcxEnabled",
+  "mcxEntryStart",
+  "mcxLastEntry",
+  "mcxMaxBasisPct",
+  "mcxMarginBudget",
 ];
 
 /** PUT /api/futures-settings — only the known keys are forwarded (the core refuses unknown ones). */
@@ -237,6 +248,23 @@ export async function updateFuturesSettings(
     if (v !== undefined) body[key] = v;
   }
   return client.put("/api/futures-settings", body);
+}
+
+// ── equity order types (PUT /api/order-settings) ─────────────────────────────
+
+/** A value sets a key, null clears it (back to the code default). */
+export type OrderSettingsPatch = { [K in keyof CoreOrderStoredSettings]?: CoreOrderStoredSettings[K] | null };
+
+export const ORDER_SETTINGS_KEYS: readonly (keyof CoreOrderStoredSettings)[] = ["orderPolicy", "eqEntryBufferPct", "eqExitBufferPct", "eqStopLimitGapPct", "eqEntryTtlS"];
+
+/** PUT /api/order-settings — only the known keys are forwarded; the core checks the bounds and audits the change. */
+export async function updateOrderSettings(client: CoreClient, patch: OrderSettingsPatch): Promise<{ ok: boolean; settings: CoreOrderStoredSettings; effective: Required<CoreOrderStoredSettings> }> {
+  const body: Record<string, unknown> = {};
+  for (const key of ORDER_SETTINGS_KEYS) {
+    const v = (patch as Record<string, unknown>)[key];
+    if (v !== undefined) body[key] = v;
+  }
+  return client.put("/api/order-settings", body);
 }
 
 // ── capital ──────────────────────────────────────────────────────────────────
