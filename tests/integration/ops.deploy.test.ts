@@ -1,0 +1,274 @@
+// R5 — the release-folder deployer end to end under /tmp: build → pre-flight → pre-deploy DB backup
+// → migration on a COPY → atomic `current` flip → restart (real child processes started from
+// `current`, as systemd would) → health gate → auto-rollback on failure; plus the guard, pruning and
+// the manual rollback. A stand-in app (tests/helpers/fakeRelease.ts) replaces the real build so this
+// runs in seconds; scripts/ops/dry-run-deploy.ts does the same with the REAL build.
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDb, closeDb } from "../../src/store/db.ts";
+import { TradingCalendar } from "../../src/util/calendar.ts";
+import { deploy, rollback, type DeployDeps, type Source } from "../../scripts/ops/lib/deployer.ts";
+import { ProcessServices } from "../../scripts/ops/lib/services.ts";
+import { waitHealthy } from "../../scripts/ops/lib/health.ts";
+import { listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MARKER } from "../../scripts/ops/lib/releases.ts";
+import { freePort, linkFakeRuntimes, writeFakeApp, type FakeAppOptions } from "../helpers/fakeRelease.ts";
+
+const ist = (date: string, time: string): Date => new Date(`${date}T${time}+05:30`);
+
+interface Rig {
+  root: string;
+  corePort: number;
+  webPort: number;
+  services: ProcessServices;
+  events: { event: string; data?: Record<string, unknown> }[];
+  apps: Map<string, FakeAppOptions>;
+  deps(over?: Partial<DeployDeps> & { sha?: string }): DeployDeps;
+  coreHealth(): Promise<Record<string, unknown>>;
+}
+
+const rigs: Rig[] = [];
+afterEach(async () => {
+  for (const r of rigs.splice(0)) {
+    await r.services.stopAll();
+    makeWritable(r.root);
+    rmSync(r.root, { recursive: true, force: true });
+  }
+});
+
+let clock = ist("2026-12-03", "18:00:00").getTime();
+const tick = (): Date => new Date((clock += 1000));
+
+function rig(): Rig {
+  const root = mkdtempSync(join(tmpdir(), "r5-deploy-"));
+  const corePort = freePort();
+  const webPort = freePort();
+  const shared = join(root, "shared");
+  mkdirSync(join(shared, "data"), { recursive: true });
+  mkdirSync(join(shared, "web-data"), { recursive: true });
+  writeFileSync(join(shared, ".env"), `PORT=${corePort}\nBASTRADE_INSTANCE=test\n`);
+  writeFileSync(join(shared, "web.env"), `PORT=${webPort}\nHOST=127.0.0.1\n`);
+  const db = openDb(join(shared, "data", "bastrade.db"));
+  db.exec("INSERT INTO symbols (symbol, qty) VALUES ('RELIANCE', 5)");
+  closeDb(db);
+  const auth = new Database(join(shared, "web-data", "auth.db"));
+  auth.exec("CREATE TABLE user (id TEXT); INSERT INTO user VALUES ('u1');");
+  auth.close();
+  const services = new ProcessServices({ root, logDir: join(root, "logs") });
+  const events: Rig["events"] = [];
+  const apps = new Map<string, FakeAppOptions>();
+  const r: Rig = {
+    root,
+    corePort,
+    webPort,
+    services,
+    events,
+    apps,
+    deps: (over = {}) => {
+      const sha = over.sha ?? "a".repeat(40);
+      const source: Source = {
+        resolve: async () => ({ sha, ref: sha, kind: "commit", warnings: [] }),
+        export: async (s, dest) => writeFakeApp(dest, apps.get(s) ?? { label: s.slice(0, 4) }),
+      };
+      return {
+        root,
+        now: tick,
+        calendar: new TradingCalendar(),
+        log: (event, data) => events.push({ event, ...(data ? { data } : {}) }),
+        source,
+        builder: { build: async (dir) => (linkFakeRuntimes(dir), { runtimes: { bun: Bun.version }, steps: [] }) },
+        preflight: { run: async () => ({ steps: [{ name: "fake tests", ms: 1 }] }) },
+        services,
+        health: { wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 6000, intervalMs: 50 }) },
+        db: { coreDb: join(shared, "data", "bastrade.db"), authDb: join(shared, "web-data", "auth.db") },
+        keep: 5,
+        ...over,
+      };
+    },
+    coreHealth: async () => (await (await fetch(`http://127.0.0.1:${corePort}/health`)).json()) as Record<string, unknown>,
+  };
+  rigs.push(r);
+  return r;
+}
+
+const A = "a".repeat(40);
+const B = "b".repeat(40);
+const C = "c".repeat(40);
+
+describe("deploy", () => {
+  test("happy path: release built, shared state linked, current flipped, both services healthy from the release", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const out = await deploy(r.deps({ sha: A }), { emergency: false });
+    expect(out.status).toBe("deployed");
+    const cur = readCurrent(r.root)!;
+    expect(cur).toBe(out.release!);
+    expect(cur.endsWith(A.slice(0, 12))).toBe(true);
+    expect((await r.coreHealth()).release).toBe("relA");
+    const rel = join(r.root, "releases", cur);
+    // Shared state is symlinked in (relative links), never copied.
+    expect(readFileSync(join(rel, ".env"), "utf8")).toContain(`PORT=${r.corePort}`);
+    expect(existsSync(join(rel, "data", "bastrade.db"))).toBe(true);
+    expect(existsSync(join(rel, "web", "data", "auth.db"))).toBe(true);
+    // Immutable: the release is read-only.
+    expect(() => writeFileSync(join(rel, "src", "hack.ts"), "x")).toThrow();
+    // The manifest records what was deployed and how to start it.
+    const m = JSON.parse(readFileSync(join(rel, "RELEASE.json"), "utf8"));
+    expect(m.sha).toBe(A);
+    expect(m.start.core).toEqual({ cwd: ".", exec: "runtime/bun", args: ["src/index.ts"] });
+    // A pre-deploy snapshot of both DBs, and the migration ran on a copy.
+    const pre = join(r.root, "shared", "backups", "predeploy", cur);
+    expect(existsSync(join(pre, "core.db"))).toBe(true);
+    expect(existsSync(join(pre, "auth.db"))).toBe(true);
+    expect(r.events.map((e) => e.event)).toContain("migrate_copy_ok");
+    // History.
+    const hist = readFileSync(join(r.root, "logs", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(hist).toHaveLength(1);
+    expect(hist[0]).toMatchObject({ action: "deploy", from: null, to: cur, ok: true });
+  });
+
+  test("a release that fails the health gate is rolled back automatically and marked FAILED", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    const first = await deploy(r.deps({ sha: A }), { emergency: false });
+    const out = await deploy(r.deps({ sha: B }), { emergency: false });
+    expect(out.status).toBe("rolled_back");
+    expect(readCurrent(r.root)).toBe(first.release!);
+    expect((await r.coreHealth()).release).toBe("relA");
+    const relB = listReleases(r.root).find((x) => x.sha === B.slice(0, 12))!;
+    expect(relB.failed).toBe(true);
+    expect(existsSync(join(r.root, "releases", relB.name, FAILED_MARKER))).toBe(true);
+    const hist = readFileSync(join(r.root, "logs", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(hist.map((h) => h.action)).toEqual(["deploy", "deploy", "auto-rollback"]);
+    expect(hist[2]).toMatchObject({ from: relB.name, to: first.release, ok: true });
+  });
+
+  test("the market-hours guard refuses before building; --emergency with a reason proceeds and is logged", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const inHours = () => ist("2026-12-03", "11:00:00");
+    const refused = await deploy(r.deps({ sha: A, now: inHours }), { emergency: false });
+    expect(refused.status).toBe("refused");
+    expect(refused.message).toContain("08:40");
+    expect(existsSync(join(r.root, "releases")) ? readdirSync(join(r.root, "releases")) : []).toEqual([]);
+    const noReason = await deploy(r.deps({ sha: A, now: inHours }), { emergency: true });
+    expect(noReason.status).toBe("refused");
+    const ok = await deploy(r.deps({ sha: A, now: inHours }), { emergency: true, reason: "hotfix: naked stop" });
+    expect(ok.status).toBe("deployed");
+    const override = r.events.find((e) => e.event === "emergency_override");
+    expect(override?.data?.reason).toBe("hotfix: naked stop");
+    const hist = readFileSync(join(r.root, "logs", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(hist[0]).toMatchObject({ emergency: true, reason: "hotfix: naked stop" });
+  });
+
+  test("a pre-flight failure leaves current and the services alone; the build dir is removed", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const first = await deploy(r.deps({ sha: A }), { emergency: false });
+    const out = await deploy(
+      r.deps({ sha: B, preflight: { run: async () => Promise.reject(new Error("3 tests failed")) } }),
+      { emergency: false },
+    );
+    expect(out.status).toBe("failed");
+    expect(out.message).toContain("3 tests failed");
+    expect(readCurrent(r.root)).toBe(first.release!);
+    expect(readdirSync(join(r.root, "releases")).filter((n) => n.startsWith(".build-"))).toEqual([]);
+    expect(listReleases(r.root)).toHaveLength(1);
+    expect((await r.coreHealth()).release).toBe("relA");
+  });
+
+  test("a migration that fails on the COPY stops the deploy before the switch", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenMigration: true });
+    const first = await deploy(r.deps({ sha: A }), { emergency: false });
+    const out = await deploy(r.deps({ sha: B }), { emergency: false });
+    expect(out.status).toBe("failed");
+    expect(out.message).toContain("migration");
+    expect(readCurrent(r.root)).toBe(first.release!);
+    // The live DB was never opened by the new code.
+    const live = new Database(join(r.root, "shared", "data", "bastrade.db"), { readonly: true });
+    expect(live.query<{ n: number }, []>("SELECT count(*) AS n FROM symbols").get()?.n).toBe(1);
+    live.close();
+  });
+
+  test("skipping the tests needs a reason and is logged", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const out = await deploy(r.deps({ sha: A, preflight: null }), { emergency: false });
+    expect(out.status).toBe("refused");
+    const ok = await deploy(r.deps({ sha: A, preflight: null }), { emergency: false, skipTestsReason: "suite flaky under load; ran in CI" });
+    expect(ok.status).toBe("deployed");
+    expect(r.events.find((e) => e.event === "preflight_skipped")?.data?.reason).toBe("suite flaky under load; ran in CI");
+  });
+
+  test("keeps the newest N releases (never current)", async () => {
+    const r = rig();
+    for (const [sha, label] of [[A, "relA"], [B, "relB"], [C, "relC"]] as const) {
+      r.apps.set(sha, { label });
+      expect((await deploy(r.deps({ sha, keep: 2 }), { emergency: false })).status).toBe("deployed");
+    }
+    const names = listReleases(r.root).map((x) => x.sha);
+    expect(names).toEqual([B.slice(0, 12), C.slice(0, 12)]);
+  });
+});
+
+describe("rollback", () => {
+  test("flips to the previous release after confirmation, marks the old one ROLLED_BACK, health passes", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B }), { emergency: false });
+    const declined = await rollback(r.deps(), { emergency: false, restoreDb: false, confirm: async () => false });
+    expect(declined.status).toBe("aborted");
+    expect(readCurrent(r.root)).toBe(b.release!);
+    let summary = "";
+    const out = await rollback(r.deps(), { emergency: false, restoreDb: false, confirm: async (s) => ((summary = s), true) });
+    expect(out.status).toBe("rolled_back");
+    expect(summary).toContain(b.release!);
+    expect(summary).toContain(a.release!);
+    expect(readCurrent(r.root)).toBe(a.release!);
+    expect((await r.coreHealth()).release).toBe("relA");
+    expect(existsSync(join(r.root, "releases", b.release!, ROLLED_BACK_MARKER))).toBe(true);
+  });
+
+  test("--restore-db puts back the pre-deploy snapshot (after a safety snapshot of the live DB)", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    await deploy(r.deps({ sha: A }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B }), { emergency: false });
+    // Something written after deploying B (e.g. a bad migration's side effect).
+    const live = new Database(join(r.root, "shared", "data", "bastrade.db"));
+    live.exec("PRAGMA busy_timeout = 5000; INSERT INTO symbols (symbol, qty) VALUES ('TCS', 1)");
+    live.close();
+    let summary = "";
+    const out = await rollback(r.deps(), { emergency: false, restoreDb: true, confirm: async (s) => ((summary = s), true) });
+    expect(out.status).toBe("rolled_back");
+    expect(summary).toContain("RESTORE");
+    const after = new Database(join(r.root, "shared", "data", "bastrade.db"), { readonly: true });
+    expect(after.query<{ symbol: string }, []>("SELECT symbol FROM symbols ORDER BY symbol").all().map((x) => x.symbol)).toEqual(["RELIANCE"]);
+    after.close();
+    // The live DB as it was just before the restore is kept.
+    const safety = readdirSync(join(r.root, "shared", "backups", "prerestore"));
+    expect(safety).toHaveLength(1);
+    const kept = new Database(join(r.root, "shared", "backups", "prerestore", safety[0]!, "core.db"), { readonly: true });
+    expect(kept.query<{ n: number }, []>("SELECT count(*) AS n FROM symbols").get()?.n).toBe(2);
+    kept.close();
+    expect(out.restoredFrom).toContain(b.release!);
+  });
+
+  test("inside market hours it needs --emergency and a reason", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    await deploy(r.deps({ sha: A }), { emergency: false });
+    await deploy(r.deps({ sha: B }), { emergency: false });
+    const out = await rollback(r.deps({ now: () => ist("2026-12-03", "10:00:00") }), { emergency: false, restoreDb: false, confirm: async () => true });
+    expect(out.status).toBe("refused");
+  });
+});
