@@ -85,10 +85,12 @@ export interface DeployOptions {
   emergency: boolean;
   reason?: string;
   skipTestsReason?: string;
+  /** Build, pre-flight and finalize the release, then stop: no DB step, no switch, no restart. */
+  buildOnly?: boolean;
 }
 
 export interface DeployOutcome {
-  status: "deployed" | "rolled_back" | "refused" | "failed";
+  status: "deployed" | "built" | "rolled_back" | "refused" | "failed";
   release?: string;
   previous?: string | null;
   message: string;
@@ -282,6 +284,7 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
     // Immutable from here: an accidental `rm -rf …/node_modules` by this user now fails (EACCES).
     makeReadOnly(finalDir);
     deps.log("release_built", { release: name });
+    if (opts.buildOnly) return { status: "built", release: name, previous, message: `built ${name} (not switched; build-only)` };
 
     const g2 = guard("switch");
     if (g2) return { ...g2, release: name, previous };

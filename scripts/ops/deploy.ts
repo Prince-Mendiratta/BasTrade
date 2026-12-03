@@ -19,7 +19,9 @@
 //   --bun <path> --node <path> --npm-cli <path>   runtimes to pin (default: this bun, `which node`)
 //   --health-timeout <s>     health gate deadline (default 120)
 //   --no-fetch               do not `git fetch` before checking origin (offline; still checks)
-// Exit: 0 deployed · 1 failed · 2 usage · 3 refused · 4 failed the health gate and rolled back.
+//   --build-only             build + pre-flight + finalize the release, then stop (no DB step, no switch,
+//                            no restart; the first migration uses this before the units exist)
+// Exit: 0 deployed / built · 1 failed · 2 usage · 3 refused · 4 failed the health gate and rolled back.
 
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -31,7 +33,7 @@ import { SystemdServices } from "./lib/services.ts";
 import { waitHealthy } from "./lib/health.ts";
 import { UsageError, bool, fileLog, int, opsAlert, parseArgs, rejectUnknown, rootFrom, sharedEnv, str } from "./lib/cli.ts";
 
-const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "help"];
+const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "help"];
 const VALUES = ["ref", "repo", "root", "reason", "tests-reason", "keep", "bun", "node", "npm-cli", "health-timeout"];
 
 async function gitTop(cwd: string): Promise<string> {
@@ -65,7 +67,7 @@ async function main(): Promise<number> {
   const authDb = env.web.AUTH_DB_PATH?.startsWith("/") ? env.web.AUTH_DB_PATH : join(root, "shared", "web-data", "auth.db");
 
   const services = new SystemdServices();
-  await services.verifyUnitsUse(root); // never restart units that do not run from this root
+  if (!bool(a, "build-only")) await services.verifyUnitsUse(root); // never restart units that do not run from this root
 
   const out = await deploy(
     {
@@ -95,10 +97,11 @@ async function main(): Promise<number> {
       emergency: bool(a, "emergency"),
       ...(str(a, "reason") ? { reason: str(a, "reason")! } : {}),
       ...(bool(a, "skip-tests") ? { skipTestsReason: str(a, "tests-reason")! } : {}),
+      buildOnly: bool(a, "build-only"),
     },
   );
   console.log(`\n${out.status.toUpperCase()}: ${out.message}`);
-  return { deployed: 0, failed: 1, refused: 3, rolled_back: 4 }[out.status];
+  return { deployed: 0, built: 0, failed: 1, refused: 3, rolled_back: 4 }[out.status];
 }
 
 main().then(
