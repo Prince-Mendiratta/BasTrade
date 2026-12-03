@@ -32,6 +32,7 @@ import type { InstrumentResolver, McxFutureRule, ResolveFutureOptions } from "./
 import type { BandRef, InstrumentKey } from "../engine/types.ts";
 import { isDerivativeExchange } from "../market/segment.ts";
 import { ltpDivisor } from "./wsTick.ts";
+import { mcxChartContract } from "./mcxInstruments.ts";
 
 /**
  * SmartAPI WebSocket 2.0 exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm, 5 mcx_fo — MCX M1;
@@ -207,10 +208,15 @@ function planMcx(f: FutFeedConfig, input: FeedPlanInput, addKey: (key: Instrumen
   const ref = f.bandRef ?? "traded";
   if (ref === "spot") {
     problems.push(`${f.symbol}: bandRef spot is refused for MCX (no spot index) — its reference price stays missing`);
-  } else if (ref === "chart_contract") {
+  } else if (ref === "chart_contract" && rule.contract === undefined) {
+    // MCX M7 (F1) — TradingView's chart contract, exactly the one the alert worker prices the band with
+    // (mcxChartContract: the nth UNEXPIRED contract), never our roll pick. An explicit ticker's chart is
+    // the active contract, already subscribed.
     try {
-      const front = r.resolveMcxFuture(f.underlying, input.today, { ...(rule.calendar ? { calendar: rule.calendar } : {}), nth: 1 });
-      addKey({ exchange: front.exchange, token: front.symboltoken }, f.symbol);
+      const master = r.mcxMaster?.() ?? null;
+      const chart = master ? mcxChartContract(master, f.underlying, input.today, rule) : null;
+      if (chart) addKey({ exchange: chart.exchange, token: chart.symboltoken }, f.symbol);
+      else problems.push(`${f.symbol}: no listed contract for its chart (bandRef chart_contract) — its reference price stays missing`);
     } catch (e) {
       problems.push(`${f.symbol}: ${e instanceof Error ? e.message : String(e)}`);
     }
