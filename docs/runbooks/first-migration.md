@@ -29,10 +29,18 @@ has its own **Rollback**. The **Full rollback** at the end undoes everything.
 **Who types what:** commands starting with `sudo` change the system. Prince runs them, or approves
 them one by one. Everything else is ordinary user work.
 
+**Run everything in tmux** (`tmux new -s migrate`), so an SSH drop cannot kill a step midway.
+
 **The maintenance flag.** Step 4 creates `/home/prince/bastrade/shared/MAINTENANCE` before anything
 is stopped, and step 7 removes it once both services pass their checks. While it exists, R4's
-watchdog does not restart or page. **Never leave it behind:** while it exists, a crashed core is not
-restarted. Every rollback below removes it too.
+watchdog does not restart or page. If R4's watchdog timer is already installed, you may instead
+`sudo systemctl stop bastrade-watchdog.timer` for the duration. **Never leave the flag behind:** while
+it exists, a crashed core is not restarted (R4's watchdog pages after 30 min). Every rollback below
+removes it too.
+
+**Moved, not copied.** Step 5 renames the originals (the DBs with their `-wal`/`-shm`, and both
+`.env` files with the live credentials) to `*.pre-r5` after snapshotting them. Nothing can then
+start a second core on the old DB or the old credentials by accident. The rollbacks rename them back.
 
 Conventions:
 
@@ -117,7 +125,7 @@ Each snapshot prints `integrity_check ok` and its row counts. Note the counts.
 ## Step 4 — Raise the maintenance flag, then stop the services (DOWNTIME STARTS)
 
 ```bash
-echo "first migration to the release layout, started $(date -u +%FT%TZ) by $USER" > $FLAG
+printf 'reason=first migration to the release layout\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
 sudo systemctl stop bastrade-web
 sudo systemctl stop bastrade            # the core drains (≤ 20 s), flushes the recorder, checkpoints the WAL
 systemctl is-active bastrade bastrade-web   # → inactive inactive
@@ -149,6 +157,13 @@ cp -p $OLD/data/scripmaster.json $R/shared/data/ 2>/dev/null || true
 
 # recordings (RECORDER_ENABLED=1 today). Same disk, so this is an instant rename, not a copy.
 [ -d $OLD/data/recordings ] && mv $OLD/data/recordings $R/shared/data/recordings
+
+# MOVED, not copied: retire the originals so nothing can start on the old DB / old credentials.
+for f in $OLD/data/bastrade.db $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm \
+         $AUTHDB $AUTHDB-wal $AUTHDB-shm $OLD/.env $WEB/.env; do
+  [ -e "$f" ] && mv "$f" "$f.pre-r5"
+done
+ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*            # only *.pre-r5 (and .env.example) left
 ```
 
 **Edit `$R/shared/.env`** so every path is absolute and points into `shared/`. Add or replace these
@@ -173,9 +188,16 @@ and `NSE_HOLIDAYS` are present, and R4's `TELEGRAM_*` / `HEALTHCHECKS_*` are the
 - **Rollback:**
   ```bash
   [ -d $R/shared/data/recordings ] && mv $R/shared/data/recordings $OLD/data/recordings
-  rm -f $R/shared/.env $R/shared/web.env $R/shared/data/bastrade.db $R/shared/web-data/auth.db
+  for f in $OLD/data/bastrade.db $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm \
+           $AUTHDB $AUTHDB-wal $AUTHDB-shm $OLD/.env $WEB/.env; do
+    [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"
+  done
+  # remove the copies WITH their -wal/-shm: a stray WAL would be replayed onto a retry's fresh copy
+  rm -f $R/shared/.env $R/shared/web.env $R/shared/data/bastrade.db{,-wal,-shm} $R/shared/web-data/auth.db{,-wal,-shm}
+  ls $R/shared/data/bastrade.db* $R/shared/web-data/auth.db* 2>/dev/null && echo "STRAY FILES: remove them before retrying" || echo "clean"
   ```
-  The originals were never modified. Then do step 4's rollback.
+  The originals were renamed, never modified. `snapshot-db.ts` also refuses a destination with a
+  stray `-wal`/`-shm`. Then do step 4's rollback.
 
 ## Step 6 — Install the core unit (new paths only) and start it from the release
 
@@ -209,7 +231,8 @@ readlink /proc/$(systemctl show -p MainPID --value bastrade)/cwd   # → $R/rele
   rm $R/current
   sudo systemctl daemon-reload
   ```
-  Then do step 5's rollback, and step 4's (which starts the old units and removes the flag).
+  Then do step 5's rollback (which renames the originals back), and step 4's (which starts the old
+  units and removes the flag).
 
 ## Step 7 — The dashboard: retire the drop-in, install the unit (new paths only), start it
 
@@ -239,9 +262,10 @@ rm -f $FLAG                                            # the watchdog may act ag
 sudo systemctl enable --now bastrade-watchdog.timer    # only if R4's watchdog was installed in step 6
 ```
 
-- **Rollback:**
+- **Rollback** (the dashboard only; the core stays on the release):
   ```bash
   sudo systemctl stop bastrade-web
+  for f in $AUTHDB $AUTHDB-wal $AUTHDB-shm $WEB/.env; do [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"; done   # its originals back
   sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
   sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
   sudo systemctl daemon-reload && sudo systemctl start bastrade-web      # back on .worktrees/prod/web
@@ -307,21 +331,29 @@ prince ALL=(root) NOPASSWD: /usr/bin/systemctl restart bastrade, /usr/bin/system
   those two worktrees whenever Prince likes; the auth DB now lives in `shared/web-data`.
 - Delete the disabled drop-in once you are sure:
   `sudo rm /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5`.
-- `$OLD/data/bastrade.db`, the old `.env` files and `$PRE` are stale copies. Archive them once you are
-  sure. **Never** copy the old DB back over the shared one: it predates everything since the
-  migration.
+- The `*.pre-r5` originals (the old DBs, both old `.env` files) and `$PRE` are stale. Archive or delete
+  them once you are sure; the old `.env` holds live credentials. **Never** copy the old DB back over
+  the shared one: it predates everything since the migration.
 - Update `docs/deploy/README.md` / HANDOFF: "redeploy" now means `scripts/ops/deploy.ts`.
 
 ## Full rollback (back to the 3 Dec 2026 layout)
 
+In tmux. **The watchdog goes FIRST**, so it cannot restart anything mid-way. Its units point at the
+new layout, so it stays off afterwards.
+
 ```bash
-echo "full rollback of the release-layout migration $(date -u +%FT%TZ)" > $FLAG
+sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true
+printf 'reason=full rollback of the release-layout migration\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
 sudo systemctl stop bastrade-web bastrade
 sudo install -m 0644 $PRE/etc/bastrade.service     /etc/systemd/system/bastrade.service
 sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
 sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
 sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
 [ -d $R/shared/data/recordings ] && mv $R/shared/data/recordings $OLD/data/recordings
+for f in $OLD/data/bastrade.db $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm \
+         $AUTHDB $AUTHDB-wal $AUTHDB-shm $OLD/.env $WEB/.env; do
+  [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"        # the originals back (see the data note below FIRST)
+done
 sudo systemctl daemon-reload
 sudo systemctl start bastrade bastrade-web
 curl -s http://127.0.0.1:8080/health && curl -s -o /dev/null -w '%{http_code}\n' -L http://127.0.0.1:3000/login
@@ -334,8 +366,8 @@ Disable the disk-check timer from step 9 if it was installed.
 `$R/shared/web-data/auth.db`. The old units read `$OLD/data/bastrade.db` and `$AUTHDB` again. If the
 new layout ran for a while (capital confirms, paper trades, a password change), decide before
 starting the old units:
-- copy the shared files back: stop first, use `snapshot-db.ts`, and delete the old `-wal`/`-shm`
-  first; or
+- copy the shared files back over the restored originals: stop first, delete the originals'
+  `-wal`/`-shm`, and use `snapshot-db.ts` (it refuses a stray WAL); or
 - accept the pre-migration state.
 
 Both layouts run the same v2 schema, so either way the DB is compatible.

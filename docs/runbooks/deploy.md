@@ -84,10 +84,15 @@ real remote. The commit must be pushed first:
 
 ```bash
 cd /home/prince/BasTrade && git tag -a v2.0.1 -m "…" && git push origin v2.0.1   # from wherever you develop
+tmux new -s deploy                            # ALWAYS in tmux: an SSH drop must not kill a deploy midway
 sudo -v                                       # the deploy runs `sudo -n systemctl …`
 R=/home/prince/bastrade
 $R/current/runtime/bun $R/current/scripts/ops/deploy.ts --repo $R/src --ref v2.0.1
 ```
+
+Before building, the deploy refuses if a release is already running and the core DB file (`DB_PATH`
+from `shared/.env`) does not exist. A typo there would start the new core on an EMPTY DB, with no
+positions and no lockouts.
 
 The deploy runs `git fetch --tags origin` in the source itself; the source's checked-out commit does
 not matter, only that it has no tracked changes. Never edit files in `$R/src`.
@@ -114,25 +119,31 @@ What happens (each line is a `deploy.log` event):
    read transaction and blocks nothing. Then the NEW release's bun and `openDb` open a **copy** of
    that snapshot (its migrations run there) and integrity-check it. If that fails, the deploy stops
    with nothing switched.
-9. **Switch.** `current` flips; `systemctl restart bastrade`, then `bastrade-web`. Each restart must
-   show a new MainPID and `active`.
+9. **Switch.** The maintenance flag is raised (§7), `current` flips, and `systemctl restart bastrade`
+   runs, then `bastrade-web`. Each restart must show a new MainPID and `active`.
 10. **Health gate** (120 s, `--health-timeout`):
     - the core must be READY: `/health/ready` (R4), or `/health` with `service:"bastrade"` and
       `ready:true` (the alert worker has started, so recovery is done);
     - the dashboard must serve `/login` as 200 HTML (following its same-origin 307 to
-      `/login?redirect=%2F`).
+      `/login?redirect=%2F`);
+    - then the **stability window** (`--stability-s`, 30 s): both services must stay healthy with the
+      SAME MainPID and an unchanged NRestarts. A release that crashes right after the gate, and that
+      systemd restarts, fails here.
 11. **Pass:** `DEPLOYED`. The newest 5 releases are kept (`--keep`), never the current one or its
     rollback target, and the newest 10 pre-deploy snapshots.
 12. **Fail:** the release is marked `FAILED`, P1 `deploy_failed` is raised, `current` flips back to
     the previous release, both services restart, and health is re-checked: `ROLLED_BACK` (exit 4).
-    If THAT also fails: P1 `rollback_failed` and `ACT NOW` (exit 1).
+    If THAT also fails: P1 `rollback_failed` and `ACT NOW` (exit 1). The flag is removed at the end
+    either way.
 
 Exit codes: 0 deployed · 1 failed · 2 usage · 3 refused · 4 rolled back.
 
 **The restart window.** During `systemctl restart bastrade` the core drains (≤ 20 s,
 `SHUTDOWN_DRAIN_MS`). The listener keeps accepting alerts into the inbox while it drains, and the new
-core listens first (~300 ms after start). An alert that hits the ~1–3 s gap gets a 502 from Caddy, and
-TradingView resends it. Deploys are outside market hours anyway; this matters only for `--emergency`.
+core listens first (~300 ms after start). An alert that hits the ~1–3 s gap gets a 502 from Caddy.
+**Treat that alert as possibly LOST:** TradingView's retry behaviour is not reliably documented. That
+is why deploys run only outside the quiet windows, when no alerts are expected. After an
+`--emergency` deploy, check the dashboard's inbox for any alert you expected in that minute.
 
 **Pre-building.** `deploy.ts --repo $R/src --ref v2.0.1 --build-only` builds, tests and finalizes the release and
 stops there: no DB step, no switch, no restart. It is still subject to the window, because the tests
@@ -149,7 +160,9 @@ $R/current/runtime/bun $R/current/scripts/ops/deploy.ts --repo $R/src --ref v2.0
 Before you run it:
 - Look at the dashboard: open positions, and anything `processing` in the inbox. The drain waits for
   in-flight work, but a restart in the middle of a session is still a restart.
-- Expect a ~1–3 s gap on `/webhook`. TradingView resends on a 5xx.
+- Expect a ~1–3 s gap on `/webhook`. An alert in that gap gets a 502 and may be LOST; afterwards,
+  check the inbox for every alert you expected (compare with TradingView's alert log).
+- Run it in tmux.
 - `--skip-tests` is possible, with `--tests-reason`. Avoid it if you can; a broken emergency deploy
   rolls back on its own, but only if it fails health.
 
@@ -158,6 +171,7 @@ Before you run it:
 ```bash
 R=/home/prince/bastrade
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --list     # releases; CURRENT / FAILED / ROLLED_BACK
+tmux new -s rollback                                                  # in tmux, like a deploy
 sudo -v
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts            # → the newest healthy release older than current
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-86da032ab1c2
@@ -175,6 +189,9 @@ $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-
   `shared/backups/prerestore/<stamp>/core.db`. Then the restored file replaces it, after its `-wal`
   and `-shm` are removed (a stale WAL replayed onto the restored file would corrupt it). The
   supervisor reconciles against the broker at boot. The auth DB is not touched.
+- **If `--restore-db` fails after the services were stopped** (for example the snapshot cannot be
+  copied), the services are restarted on the release that was running, with the DB **not** restored,
+  and P1 `rollback_failed` says so. Production is never left stopped silently.
 - Inside the window: `--emergency --reason "…"`.
 
 ## 6. Where to look
@@ -195,15 +212,20 @@ While `/home/prince/bastrade/shared/MAINTENANCE` exists, R4's watchdog (`scripts
 does nothing: it does not restart the core and does not page. `BASTRADE_MAINTENANCE_FILE` overrides
 the path, on both sides.
 
-- `deploy.ts` and `rollback.ts` create the flag just before they stop or restart a service, with the
-  reason, the start time and the user in it.
-- They remove it in a `finally` block once the health gate (or the automatic rollback) is done, and
-  also on exit and on `^C` / SIGTERM, so a crashed run never leaves the watchdog muted.
+- `deploy.ts` and `rollback.ts` create the flag just before they stop or restart a service. Its
+  `key=value` lines are `reason=`, `pid=`, `started=` (ISO), `host=`, `user=` and `token=`.
+- They remove it in a `finally` block once the health gate, the stability window or the automatic
+  rollback is done, and also on exit and on `^C` / SIGTERM / **SIGHUP** (an SSH drop).
+- A `kill -9` or an OOM kill cannot be caught. For that, R4's watchdog applies two rules (requested
+  from R4; see `docs/runbooks/alerts.md` once merged):
+  - **ignore a flag whose `pid=` is dead** on this host;
+  - **page when any flag is older than 30 min** (`BASTRADE_MAINTENANCE_MAX_MIN`).
+- Run deploys and rollbacks in **tmux**, so an SSH drop does not interrupt them at all.
 - A flag that already exists belongs to someone else, for example an operator's planned stop. The
   tools leave it exactly as it is: they never take it over and never delete it.
-- **A planned stop by hand:**
+- **A planned stop by hand** (it has no `pid=`, so only the 30-min page applies to it):
   ```bash
-  echo "planned stop: <why> $(date -u +%FT%TZ)" > /home/prince/bastrade/shared/MAINTENANCE
+  printf 'reason=planned stop: %s\nstarted=%s\nuser=%s\n' "<why>" "$(date -u +%FT%TZ)" "$USER" > /home/prince/bastrade/shared/MAINTENANCE
   ```
   Then stop, work, start, and check `/health`. Then:
   ```bash
@@ -222,8 +244,9 @@ the path, on both sides.
   DB in a `sqlite3` shell and leave a transaction open; use `scripts/ops/snapshot-db.ts` to get a copy
   instead.
 - The SIGTERM drain stops accepting NEW connections and does not wait for requests already in flight
-  on keep-alive connections. One cut off before its inbox commit is a Caddy 502, which TradingView
-  resends. The comment in `src/server/lifecycle.ts` now says so.
+  on keep-alive connections. One cut off before its inbox commit is a Caddy 502. Treat it as possibly
+  LOST (TradingView's retries are not reliably documented). The comment in `src/server/lifecycle.ts`
+  says so.
 - **Restart window.** Today's Caddy config has no retry on `/webhook`. An alert that arrives during the
-  ~1–3 s core restart may get a 502, and TradingView resends it. Deploys are outside market hours
-  anyway.
+  ~1–3 s core restart gets a 502 and may be lost. So deploy only outside the quiet windows, never in
+  alert-heavy times.
