@@ -146,3 +146,69 @@ false; the worker reads the MCX seams only for MCX symbols; NFO's lockout key is
 - **MCX NRML** (`expiringCarry`, `unwired`): carry-forward is hard-disabled; nothing to page.
 - **M8 follow-up:** an editor for the three offset keys on Settings → MCX (the API accepts them).
 - **Part B:** the golden days M01–M12, the K-list drills, DST.
+
+## Part B
+
+The MCX golden days themselves were built in parallel on `feat/v2-sim-mcx` (MCX M7b) and are already on
+`feat/v2` (`6ed5f86`; report `docs/runbooks/mcx-sim-report.md`: eight days, M01–M12 and drills K25–K27).
+M7 had built a second set (four days, all passing) before seeing it; that set was **dropped** (kept on the
+local branch `backup/mcx-m7-partb-sim`, never merged) so `feat/v2` has one. What M7 adds in Part B:
+
+### B.1 F1 fixed: the MCX chart contract (`bandRef chart_contract`)
+
+M7b's finding F1 (HIGH for chart_contract users): the feed plan subscribed `resolveMcxFuture(nth 1)` — OUR
+roll-aware pick — while the alert worker prices the band with TradingView's series, the nth UNEXPIRED
+contract. On a roll day (CRUDEOIL on its expiry day) or inside Angel's pre-tender block (GOLDM from 23 Dec)
+the two differ, the chart contract was never priced, and every chart_contract MCX alert SKIPped
+`band_ref_unavailable`.
+
+Fix: `mcxChartContract(master, underlying, today, rule)` in `src/broker/mcxInstruments.ts` is the one
+definition. `resolveMcxEntry`'s `chart` and the feed plan's chart_contract subscription both use it (an
+explicit-contract ticker's chart is that contract, already subscribed). Test:
+`tests/unit/mcx.m7.chartContract.test.ts`. M7b's `mcx-roll` day now passes M11 6/6.
+
+### B.2 The K-list drills, hermetic (`tests/e2e/mcx.drills.test.ts`, part of `test:core`)
+
+The live stack (AngelBroker, OrderManager, PositionSupervisor, SquareOffWatchdog with MCX live) against the
+mock SmartAPI, on Wed 9 Dec 2026 (Angel's MCX cut-off 23:40):
+- **K-MCX1 — square-off missed at the MCX deadline:** the core is down until 23:39:30 → no order of ours,
+  P1 `squareoff_missed` (deadline 23:40), `eod_run` missed, the stop still working; Angel's RMS flattens at
+  23:40 → the supervisor books it `eod` at the RMS price (P&L × pointValue). Invariants hold.
+- **K-MCX2 — an MCX order rejected for quantity:** 100 lots of CRUDEOIL (= the freeze quantity) is refused
+  before anything is sent; Angel rejecting an MCX entry leaves nothing working and no position.
+- **K-MCX3 — the held contract missing from a refreshed master:** the resolver is swapped for one without
+  CRUDEOIL18DEC26FUT; the 23:00 square-off still exits it by its stored snapshot (MCX 576264, 100 units,
+  ₹1 tick) and books `eod`.
+
+They complement M7b's sim drills (K25–K27, `mcx-missed` / `mcx-winter` / `mcx-restart`).
+
+### B.3 The sim invariants hold an MCX position by its contract
+
+`src/sim/invariants.ts` I1 matched a broker net row to our row by symbol unless the exchange was NFO. Angel
+names an MCX row by its commodity ("CRUDEOIL") and ours is "MCX:CRUDEOIL1!", so any OPEN MCX position read
+as "the broker holds 100 CRUDEOIL, DB has 0 rows" + "open row but the broker is flat". MCX now matches by
+exchange + token, as NFO does (`isDerivativeExchange`). M7b's days end flat, which is why they never saw it;
+K-MCX3 pins it mid-position.
+
+### B.4 Results (on the merged tree: `feat/v2` 6ed5f86 + F1 + B.2 + B.3)
+
+| Check | Result |
+|---|---|
+| `bun run test:core` | **PASS**: 306 files, 4166 pass, 0 fail, 1 skip; typecheck clean; latency lane 10 pass |
+| `bun run test:sims` | **PASS**: equity 64.3 s, futures 62.9 s |
+| The eight MCX days (`sim-run --days mcx-winter,mcx-summer,mcx-nse-holiday,mcx-holiday,mcx-roll,mcx-tender,mcx-restart,mcx-missed`) | **8 PASS**, invariants hold on every day, no unexplained P1 (winter 202 s wall, the rest 46–117 s) |
+| `bun run test:web` | **PASS**: 55 vitest, typecheck clean |
+| New tests alone ×5 | 40 pass, 0 fail |
+
+### B.5 Open (for the lead)
+
+- **F2 (M7b) — P1 noise on a restart past the square-off time:** the boot catch-up's first round runs before
+  the feed's first tick, cannot price the LIMIT flatten, and pages P1 `squareoff_unpriced` +
+  `squareoff_failed` per row; the next round (15 s later) squares off normally. NFO behaves the same, so a fix
+  changes NSE paging — NOT done before the freeze. Recommended later: skip a round quietly while no LTP has
+  arrived since boot, page only within N minutes of the deadline.
+- **F3 (M7b) — Angel's equity feed at 15:30:00:** the core counts the whole 15:30 minute as market hours; if
+  Angel's real equity ticks stop at 15:30:00, production pages `ltp_no_ticks` / `ltp_symbol_stale` at about
+  15:30:15. Worth one look at a live 15:30 (Prince).
+- **The MCX days are not in `test:sims`** (about 3.5 min of wall time concurrently; M7b's decision 5). Run
+  them by hand after MCX changes (`docs/testing.md`).
