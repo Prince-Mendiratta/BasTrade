@@ -185,6 +185,28 @@ export class SimWorld {
             strike: "-1.000000",
           },
     );
+    // Angel's real scrip master ALWAYS carries NFO index futures, and since F4 the core (traded
+    // exchanges NSE+NFO) refuses a refreshed master with none (P1 scrip_master_refresh_failed). An
+    // equity-only day therefore gets one inert FUTIDX row: an unused token, expiring a year after
+    // the sim day, never subscribed or configured.
+    if (!this.rows.some((r) => r.exch_seg === "NFO" && r.instrumenttype === "FUTIDX")) {
+      const exp = new Date(Date.parse(`${opts.date}T00:00:00Z`) + 365 * 86_400_000);
+      const mon = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][exp.getUTCMonth()]!;
+      const dd = String(exp.getUTCDate()).padStart(2, "0");
+      const yyyy = String(exp.getUTCFullYear());
+      this.rows.push({
+        token: "99990001",
+        symbol: `SIMIDX${dd}${mon}${yyyy.slice(2)}FUT`,
+        name: "SIMIDX",
+        exch_seg: "NFO",
+        tick_size: "10.000000",
+        lotsize: "1",
+        instrumenttype: "FUTIDX",
+        expiry: `${dd}${mon}${yyyy}`,
+        strike: "-1.000000",
+        freeze_qty: "1801",
+      });
+    }
     for (const s of opts.symbols) if (s.nfo) for (const a of [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]) this.priceKeys.set(a, s.symbol);
     const source = opts.sources && opts.sources.length > 0 ? new CompositeSource([this.paths, ...opts.sources]) : this.paths;
     this.sim = new AngelSim({
