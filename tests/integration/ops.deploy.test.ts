@@ -87,6 +87,7 @@ function rig(): Rig {
         health: { wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 4000, intervalMs: 50 }) },
         db: { coreDb: join(shared, "data", "bastrade.db"), authDb: join(shared, "web-data", "auth.db") },
         keep: 5,
+        stabilityMs: 300,
         ...over,
       };
     },
@@ -183,6 +184,38 @@ describe("deploy", () => {
     expect((await deploy(r.deps({ sha: A, now: evening }), { emergency: false })).status).toBe("deployed");
     const rb = await rollback(r.deps({ now: evening, schedule: mcx }), { emergency: false, restoreDb: false, confirm: async () => true });
     expect(rb.status).toBe("refused");
+  });
+
+  test("MED-5: a release that passes the first health check but crashes within the stability window is rolled back", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", crashAfterMs: 700 });
+    const first = await deploy(r.deps({ sha: A }), { emergency: false });
+    const out = await deploy(r.deps({ sha: B, stabilityMs: 2500 }), { emergency: false });
+    expect(out.status).toBe("rolled_back");
+    expect(out.message).toMatch(/stab|pid|unreachable/i);
+    expect(readCurrent(r.root)).toBe(first.release!);
+    expect((await r.coreHealth()).release).toBe("relA");
+  });
+
+  test("MED-6: with a previous release, a missing core DB (a DB_PATH typo) refuses the deploy before anything is built", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    const first = await deploy(r.deps({ sha: A }), { emergency: false });
+    const typo = join(r.root, "shared", "data", "bastrade-typo.db");
+    const out = await deploy(r.deps({ sha: B, db: { coreDb: typo, authDb: null } }), { emergency: false });
+    expect(out.status).toBe("refused");
+    expect(out.message).toContain("bastrade-typo.db");
+    expect(readCurrent(r.root)).toBe(first.release!);
+    expect(listReleases(r.root)).toHaveLength(1);
+  });
+
+  test("MED-6: a FIRST deploy (no previous release) may start on a fresh, empty DB", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    rmSync(join(r.root, "shared", "data", "bastrade.db"));
+    expect((await deploy(r.deps({ sha: A }), { emergency: false })).status).toBe("deployed");
   });
 
   test("a pre-flight failure leaves current and the services alone; the build dir is removed", async () => {
@@ -355,6 +388,31 @@ describe("rollback", () => {
     expect(kept.query<{ n: number }, []>("SELECT count(*) AS n FROM symbols").get()?.n).toBe(2);
     kept.close();
     expect(out.restoredFrom).toContain(b.release!);
+  });
+
+  test("HIGH: a --restore-db that fails after stopping the services restarts them in a finally and raises rollback_failed", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    await deploy(r.deps({ sha: A }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B }), { emergency: false });
+    // Sabotage the snapshot to restore: a directory where the file should be (the swap's copy fails).
+    const snap = join(r.root, "shared", "backups", "predeploy", b.release!, "core.db");
+    rmSync(snap);
+    mkdirSync(snap);
+    const alerts: { kind: string; payload: Record<string, unknown> }[] = [];
+    const out = await rollback(r.deps({ alert: async (kind, payload) => void alerts.push({ kind, payload }) }), {
+      emergency: false,
+      restoreDb: true,
+      confirm: async () => true,
+    });
+    expect(out.status).toBe("failed");
+    expect(alerts.map((a) => a.kind)).toContain("rollback_failed");
+    expect(String(alerts.find((a) => a.kind === "rollback_failed")!.payload.why)).toMatch(/restore/i);
+    // Both services run again (from the release that was current), and the flag is gone.
+    expect((await r.coreHealth()).release).toBe("relB");
+    expect(r.services.pid("web")).not.toBeNull();
+    expect(existsSync(join(r.root, "shared", "MAINTENANCE"))).toBe(false);
   });
 
   test("inside market hours it needs --emergency and a reason", async () => {

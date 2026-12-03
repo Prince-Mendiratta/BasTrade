@@ -21,13 +21,15 @@ test("the path: <root>/shared/MAINTENANCE, or BASTRADE_MAINTENANCE_FILE", () => 
   expect(maintenancePath("/x", { BASTRADE_MAINTENANCE_FILE: "/run/bt/maint" })).toBe("/run/bt/maint");
 });
 
-test("hold writes the reason and the start time; release removes only our own flag, once", () => {
+test("hold writes key=value lines R4's watchdog parses (reason, pid, started); release removes only our own flag, once", () => {
   const p = join(tmp(), "MAINTENANCE");
   const h = holdMaintenance(p, "deploy 2026…-abc");
   expect(h.created).toBe(true);
-  const text = readFileSync(p, "utf8");
-  expect(text).toContain("deploy 2026…-abc");
-  expect(text).toMatch(/started \d{4}-\d{2}-\d{2}T/);
+  const kv = Object.fromEntries(readFileSync(p, "utf8").trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  expect(kv.reason).toBe("deploy 2026…-abc");
+  expect(Number(kv.pid)).toBe(process.pid);
+  expect(kv.started).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  expect(kv.token).toMatch(/^[0-9a-f]{16}$/);
   h.release();
   expect(existsSync(p)).toBe(false);
   h.release(); // idempotent
@@ -48,4 +50,28 @@ test("if someone replaced our flag meanwhile, release leaves theirs", () => {
   writeFileSync(p, "operator took over\n");
   h.release();
   expect(readFileSync(p, "utf8")).toBe("operator took over\n");
+});
+
+test("SIGHUP (an SSH drop), SIGINT and SIGTERM release the flag before the CLI exits", async () => {
+  for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
+    const d = tmp();
+    const p = join(d, "MAINTENANCE");
+    const script = join(d, "hold.ts");
+    writeFileSync(
+      script,
+      `import { holdMaintenance, releaseOnSignals } from ${JSON.stringify(join(import.meta.dir, "..", "..", "scripts", "ops", "lib", "maintenance.ts"))};
+releaseOnSignals();
+holdMaintenance(${JSON.stringify(p)}, "test hold");
+console.log("held");
+setInterval(() => {}, 1000);
+`,
+    );
+    const proc = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "pipe" });
+    const reader = proc.stdout.getReader();
+    await reader.read(); // "held"
+    expect(existsSync(p)).toBe(true);
+    proc.kill(sig);
+    await proc.exited;
+    expect(existsSync(p), sig).toBe(false);
+  }
 });

@@ -67,6 +67,16 @@ describe("snapshotSqlite", () => {
     expect(() => snapshotSqlite(src, src)).toThrow();
   });
 
+  test("refuses a destination with a stray -wal / -shm (a retry would replay an old WAL onto the copy)", () => {
+    const d = tmp();
+    const src = join(d, "live.db");
+    liveDb(src);
+    writeFileSync(join(d, "new.db-wal"), "stale");
+    expect(() => snapshotSqlite(src, join(d, "new.db"))).toThrow(/-wal/);
+    writeFileSync(join(d, "other.db-shm"), "stale");
+    expect(() => snapshotSqlite(src, join(d, "other.db"))).toThrow(/-shm/);
+  });
+
   test("integrityCheck reports a corrupt file", () => {
     const d = tmp();
     writeFileSync(join(d, "bad.db"), Buffer.concat([Buffer.from("SQLite format 3\u0000"), Buffer.alloc(4096, 7)]));

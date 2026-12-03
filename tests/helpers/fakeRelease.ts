@@ -15,6 +15,8 @@ export interface FakeAppOptions {
   brokenCore?: boolean;
   /** db.ts throws on open (a release whose migration fails on the copy). */
   brokenMigration?: boolean;
+  /** The core passes its first health checks, then exits 3 after this many ms (an unstable release). */
+  crashAfterMs?: number;
 }
 
 export function writeFakeApp(dest: string, o: FakeAppOptions): void {
@@ -31,7 +33,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port, fetch(req) {
   return new Response("not found", { status: 404 });
 } });
 process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
-`,
+${o.crashAfterMs !== undefined ? `setTimeout(() => { console.error("unstable: crashing"); process.exit(3); }, ${o.crashAfterMs});\n` : ""}`,
   );
   writeFileSync(
     join(dest, "web", "server.mjs"),

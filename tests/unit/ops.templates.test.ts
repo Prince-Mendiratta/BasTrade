@@ -111,3 +111,38 @@ describe("ops alerts reach the phone in plain words", () => {
     for (const k of raised) expect(declared).toContain(k);
   });
 });
+
+describe("the PARKED Caddy template still routes TradingView correctly (review CRITICAL-1)", () => {
+  const caddyBin = Bun.which("caddy");
+  // Caddy SORTS `handle` blocks (path matchers by length), so a bare `handle /webhook* { 403 }` used to
+  // run BEFORE `handle @tradingview` and refuse every alert. The order must hold in the ADAPTED JSON.
+  test.skipIf(!caddyBin)("in the adapted JSON, the TradingView route runs before the /webhook 403, and /health/live before /health/*", () => {
+    const { mkdtempSync, writeFileSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const d = mkdtempSync(join(require("node:os").tmpdir(), "r5-caddy-order-"));
+    try {
+      writeFileSync(join(d, "site.caddy"), readFileSync(join(REPO, "deploy", "parked", "caddy", "bastrade.caddy"), "utf8"));
+      const a = Bun.spawnSync([caddyBin!, "adapt", "--config", join(d, "site.caddy"), "--adapter", "caddyfile"], { stdout: "pipe", stderr: "pipe" });
+      expect(a.exitCode).toBe(0);
+      const json = JSON.parse(a.stdout.toString());
+      // Depth-first, in evaluation order: every route with its matcher and a short description of its handlers.
+      const flat: { match: string; handle: string }[] = [];
+      const walk = (routes: unknown[]): void => {
+        for (const r of routes as { match?: unknown; handle?: { handler: string; routes?: unknown[]; status_code?: number; upstreams?: { dial: string }[] }[] }[]) {
+          flat.push({ match: JSON.stringify(r.match ?? null), handle: JSON.stringify(r.handle ?? []) });
+          for (const h of r.handle ?? []) if (h.routes) walk(h.routes);
+        }
+      };
+      walk(json.apps.http.servers.srv0.routes);
+      const tv = flat.findIndex((x) => x.match.includes("52.89.214.238") && x.match.includes('"/webhook"'));
+      const deny = flat.findIndex((x) => x.match.includes("/webhook") && !x.match.includes("52.89.214.238") && (x.handle.includes('"status_code":403') || flat[flat.indexOf(x) + 1]?.handle.includes('"status_code":403')));
+      expect(tv).toBeGreaterThanOrEqual(0);
+      expect(deny).toBeGreaterThanOrEqual(0);
+      expect(tv).toBeLessThan(deny);
+      const live = flat.findIndex((x) => x.match.includes('"/health/live"'));
+      const other = flat.findIndex((x) => x.match.includes('"/health/*"'));
+      expect(live).toBeLessThan(other);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+});
