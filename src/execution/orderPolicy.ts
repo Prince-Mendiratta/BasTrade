@@ -5,16 +5,28 @@
 // brokers only execute the resulting OrderSpec; the order manager only asks the policy for a
 // spec. Nothing else in the codebase chooses an order type.
 //
-// NSE now bans MARKET orders for algorithmic orders. Prince will decide a swap to LIMIT entries
-// and SL-Limit stops. When that decision lands it MUST be a policy change only — write a new
-// OrderTypePolicy (or edit CURRENT_ORDER_POLICY) and point CURRENT_ORDER_POLICY at it. No edits
-// to the engine (src/engine/*) or the order manager (src/execution/orderManager.ts) are needed:
-// the brokers already execute every OrderKind (MARKET, LIMIT, STOPLOSS_MARKET, STOPLOSS_LIMIT)
-// on both sides. A LIMIT entry can read a reference price from `EntryOrderRequest.quote` (the
-// warm in-memory LTP); a flatten gets `refPrice` (the known fill). See tests/unit/orderPolicy.test.ts
-// for a worked LIMIT + SL-Limit policy driving the unchanged order manager.
+// EQUITY — Prince's decision (Dec 2026): NSE rejects algo MARKET orders (NSE/MSD/67753 §8.1.1.12),
+// Angel's docs contradict themselves on MARKET, and SL-M's status at Angel is undocumented
+// (docs/research/2026-11-28-algo/01-regulation.md §2.3, §4). So equity now uses, by default, a
+// marketable LIMIT entry, an SL-LIMIT stop, the LIMIT target and a marketable LIMIT flatten /
+// square-off (equityLimitSllPolicy), with the exit watchdog repricing a gapped stop / a left-behind
+// exit and expiring an unfilled entry. The v1 MARKET / SL-M / LIMIT / MARKET policy is kept for
+// rollback. ONE setting chooses (settings.eq_order_policy: "limit_sll" default | "market_slm"),
+// read per order by switchableEquityPolicy. A position records the policy its entry used
+// (positions.order_policy) and every later order of that position (stop, target, re-arm, modify,
+// flatten, square-off) is built with THAT policy — a switch only affects positions opened after it
+// and can never change an order already working. docs/runbooks/order-types.md.
 //
-// The CURRENT policy reproduces v1 exactly for LONG positions and mirrors it for SHORTS:
+//   purpose  │ limit_sll (default)                         │ market_slm (legacy, v1)
+//   ─────────┼─────────────────────────────────────────────┼────────────────────────────────────
+//   entry    │ LIMIT, LTP ± eqEntryBufferPct               │ MARKET
+//   stop     │ SL-L, trigger = level, limit ∓ eqStopLimitGapPct │ STOPLOSS_MARKET
+//   target   │ LIMIT at the level (unchanged)              │ LIMIT at the level
+//   flatten  │ LIMIT, LIVE LTP ∓ eqExitBufferPct           │ MARKET
+//
+// FUTURES (F3): always LIMIT / SL-L (futuresOrderPolicy). kindAwarePolicy routes on the instrument.
+//
+// The legacy policy reproduces v1 exactly for LONG positions and mirrors it for SHORTS:
 //
 //   purpose  │ LONG                                  │ SHORT
 //   ─────────┼───────────────────────────────────────┼───────────────────────────────────────
@@ -50,6 +62,12 @@ interface OrderRequestBase {
    * (K.3). Stop / target / flatten: the POSITION's persisted mode (never a fresh lookup).
    */
   mode?: "paper" | "live";
+  /**
+   * EQUITY only — the policy this order must be built with: the POSITION's recorded policy for a
+   * stop / target / flatten (so a switch never changes how an open position is handled). Absent →
+   * the current setting (a new entry, an orphan). switchableEquityPolicy routes on it; FUT ignores it.
+   */
+  orderPolicy?: EquityOrderPolicyName;
 }
 
 /** Copy the request's lane onto a spec (only when given — absent stays absent). */
@@ -72,11 +90,14 @@ export interface ProtectiveOrderRequest extends OrderRequestBase {
 }
 
 export interface FlattenOrderRequest extends OrderRequestBase {
-  /** Best known reference price (the entry fill) — for a policy that flattens with a LIMIT. */
+  /**
+   * The entry fill. NO shipped policy prices off it (it can be hours stale); kept for test policies.
+   */
   refPrice?: number;
   /**
-   * Wave 2 F3 — lazily read the live LTP of the position's OWN contract (throws if cold). A futures
-   * flatten / square-off prices its marketable LIMIT off it; the entry fill can be hours stale.
+   * Wave 2 F3 — lazily read the live LTP of the position's OWN contract (throws if cold). A LIMIT
+   * flatten / square-off (futures, and equity limit_sll) prices its marketable LIMIT off it; the
+   * order manager falls back to the LAST LTP regardless of age (paged), never the entry fill.
    */
   quote?: () => number;
 }
@@ -96,6 +117,21 @@ export interface OrderTypePolicy {
   /** Wave 2 F3 — the rollover legs (futures only; optional so equity-only test policies stay valid). */
   rollExit?(req: RollOrderRequest): OrderSpec;
   rollEntry?(req: RollOrderRequest): OrderSpec;
+  /**
+   * The equity policy a NEW entry would use right now (switchable policies only). The order manager
+   * records it on the position, and builds every later order of that position with it.
+   */
+  equityVariant?(): EquityOrderPolicyName;
+}
+
+/** The two equity order-type policies the ONE setting chooses between. */
+export type EquityOrderPolicyName = "limit_sll" | "market_slm";
+export const EQUITY_ORDER_POLICY_NAMES: readonly EquityOrderPolicyName[] = Object.freeze(["limit_sll", "market_slm"]);
+/** The default (a NULL stored setting): marketable LIMIT entry + SL-L stop. */
+export const DEFAULT_EQUITY_ORDER_POLICY: EquityOrderPolicyName = "limit_sll";
+
+export function isEquityOrderPolicyName(v: unknown): v is EquityOrderPolicyName {
+  return v === "limit_sll" || v === "market_slm";
 }
 
 /** v1 order types: MARKET entry, SL-M stop, LIMIT target, MARKET flatten — side-mirrored. */
@@ -223,10 +259,108 @@ export function validateFuturesOrderSettings(s: FuturesOrderSettings): string | 
 
 /** A finite positive live price from `quote`, or a throw naming what was missing. */
 function liveQuote(quote: (() => number) | undefined, what: string): number {
-  if (!quote) throw new Error(`${what}: a futures order needs a live quote (none given)`);
+  if (!quote) throw new Error(`${what}: a LIMIT order needs a live quote (none given)`);
   const q = quote(); // a cold / stale feed throws here — propagated (fail closed)
   if (!Number.isFinite(q) || q <= 0) throw new Error(`${what}: the live quote must be a positive price, got ${q}`);
   return q;
+}
+
+/**
+ * Read a policy's settings for an order. An ENTRY (or roll entry) with invalid or unreadable
+ * settings throws — no trade on a bad setting. An EXIT-side order (stop, target, flatten, roll exit)
+ * falls back to the defaults: a bad setting must never stop us protecting or closing a position.
+ */
+function settingsReader<S>(
+  read: () => S,
+  validate: (s: S) => string | null,
+  defaults: Readonly<S>,
+  label: string,
+): { forEntry: () => S; forExit: () => S } {
+  return {
+    forEntry: () => {
+      const s = read();
+      const bad = validate(s);
+      if (bad) throw new Error(`${label} entry refused: ${bad}`);
+      return s;
+    },
+    forExit: () => {
+      let s: S;
+      try {
+        s = read();
+      } catch {
+        return defaults;
+      }
+      return validate(s) === null ? s : defaults;
+    },
+  };
+}
+
+function specBase(req: OrderRequestBase, purpose: OrderSpec["purpose"], side: OrderSpec["side"]) {
+  return { purpose, positionSide: req.positionSide, symbol: req.symbol, qty: req.qty, product: req.product, side };
+}
+
+/** A marketable LIMIT on the ENTRY side: BUY above the quote (rounded down), SELL below (up). */
+function entryLimitSpec(req: OrderRequestBase, purpose: "entry" | "roll_entry", q: number, pct: number): OrderSpec {
+  const side = entryOrderSide(req.positionSide);
+  const buy = side === "BUY";
+  return withMode(
+    {
+      ...specBase(req, purpose, side),
+      kind: "LIMIT",
+      limitPrice: buy ? q * (1 + pct / 100) : q * (1 - pct / 100),
+      limitRounding: buy ? "down" : "up",
+    },
+    req,
+  );
+}
+
+/** A marketable LIMIT on the EXIT side: SELL below the quote (rounded up), BUY above (down). */
+function exitLimitSpec(req: OrderRequestBase, purpose: "flatten" | "roll_exit", q: number, pct: number): OrderSpec {
+  const side = exitOrderSide(req.positionSide);
+  const sell = side === "SELL";
+  return withMode(
+    {
+      ...specBase(req, purpose, side),
+      kind: "LIMIT",
+      limitPrice: sell ? q * (1 - pct / 100) : q * (1 + pct / 100),
+      limitRounding: sell ? "up" : "down",
+    },
+    req,
+  );
+}
+
+/**
+ * An SL-L stop at `level`: the limit `gapPct` beyond the trigger, rounded AWAY from the trigger (the
+ * widest fillable limit inside the gap); the trigger rounds per `triggerRounding`.
+ */
+function stopLimitSpec(req: ProtectiveOrderRequest, gapPct: number, triggerRounding: TickRounding): OrderSpec {
+  const gap = gapPct / 100;
+  const short = req.positionSide === "SHORT";
+  return withMode(
+    {
+      ...specBase(req, "stop", exitOrderSide(req.positionSide)),
+      kind: "STOPLOSS_LIMIT",
+      triggerPrice: req.level,
+      triggerRounding,
+      limitPrice: short ? req.level * (1 + gap) : req.level * (1 - gap),
+      limitRounding: short ? "up" : "down",
+    },
+    req,
+  );
+}
+
+/** A flatten priced off the live quote; no price → a throw the order manager handles (it keeps the stop). */
+function flattenLimitSpec(req: FlattenOrderRequest, what: string, pct: number): OrderSpec {
+  // NEVER refPrice (the entry fill can be hours old — a limit off it may sit unfilled, or sit outside
+  // the price band). The order manager's quote already falls back to the last LTP regardless of age
+  // (paging P1 flatten_priced_stale).
+  let q: number;
+  try {
+    q = liveQuote(req.quote, what);
+  } catch (e) {
+    throw new Error(`${what}: no price (${e instanceof Error ? e.message : String(e)})`);
+  }
+  return exitLimitSpec(req, "flatten", q, pct);
 }
 
 /**
@@ -243,88 +377,23 @@ export function futuresOrderPolicy(
     if (bad) throw new Error(`futuresOrderPolicy: ${bad}`);
   }
   const read = typeof settings === "function" ? settings : () => settings;
-  const forEntry = (): FuturesOrderSettings => {
-    const s = read();
-    const bad = validateFuturesOrderSettings(s);
-    if (bad) throw new Error(`futures entry refused: ${bad}`);
-    return s;
-  };
-  const forExit = (): FuturesOrderSettings => {
-    let s: FuturesOrderSettings;
-    try {
-      s = read();
-    } catch {
-      return DEFAULT_FUTURES_ORDER_SETTINGS;
-    }
-    return validateFuturesOrderSettings(s) === null ? s : DEFAULT_FUTURES_ORDER_SETTINGS;
-  };
-  const base = (req: OrderRequestBase, purpose: OrderSpec["purpose"], side: OrderSpec["side"]) => ({
-    purpose,
-    positionSide: req.positionSide,
-    symbol: req.symbol,
-    qty: req.qty,
-    product: req.product,
-    side,
-  });
-  /** A marketable LIMIT on the ENTRY side: BUY above the quote (rounded down), SELL below (up). */
-  const entryLimit = (req: OrderRequestBase, purpose: "entry" | "roll_entry", q: number, pct: number): OrderSpec => {
-    const side = entryOrderSide(req.positionSide);
-    const buy = side === "BUY";
-    return withMode(
-      {
-        ...base(req, purpose, side),
-        kind: "LIMIT",
-        limitPrice: buy ? q * (1 + pct / 100) : q * (1 - pct / 100),
-        limitRounding: buy ? "down" : "up",
-      },
-      req,
-    );
-  };
-  /** A marketable LIMIT on the EXIT side: SELL below the quote (rounded up), BUY above (down). */
-  const exitLimit = (req: OrderRequestBase, purpose: "flatten" | "roll_exit", q: number, pct: number): OrderSpec => {
-    const side = exitOrderSide(req.positionSide);
-    const sell = side === "SELL";
-    return withMode(
-      {
-        ...base(req, purpose, side),
-        kind: "LIMIT",
-        limitPrice: sell ? q * (1 - pct / 100) : q * (1 + pct / 100),
-        limitRounding: sell ? "up" : "down",
-      },
-      req,
-    );
-  };
+  const { forEntry, forExit } = settingsReader(read, validateFuturesOrderSettings, DEFAULT_FUTURES_ORDER_SETTINGS, "futures");
 
   return {
     name: "fut-limit-sll-limit",
 
     entry(req) {
       const s = forEntry();
-      return entryLimit(req, "entry", liveQuote(req.quote, "futures entry"), s.entryLimitBufferPct);
+      return entryLimitSpec(req, "entry", liveQuote(req.quote, "futures entry"), s.entryLimitBufferPct);
     },
 
-    stop(req) {
-      const gap = forExit().stopLimitGapPct / 100;
-      const short = req.positionSide === "SHORT";
-      return withMode(
-        {
-          ...base(req, "stop", exitOrderSide(req.positionSide)),
-          kind: "STOPLOSS_LIMIT",
-          triggerPrice: req.level,
-          // Toward the fill: a LONG's stop (below) rounds up, a SHORT's (above) rounds down.
-          triggerRounding: short ? "down" : "up",
-          limitPrice: short ? req.level * (1 + gap) : req.level * (1 - gap),
-          // Away from the trigger: the widest fillable limit inside the gap.
-          limitRounding: short ? "up" : "down",
-        },
-        req,
-      );
-    },
+    // Toward the fill: a LONG's stop trigger (below) rounds up, a SHORT's (above) rounds down.
+    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "up"),
 
     target(req) {
       return withMode(
         {
-          ...base(req, "target", exitOrderSide(req.positionSide)),
+          ...specBase(req, "target", exitOrderSide(req.positionSide)),
           kind: "LIMIT",
           limitPrice: req.level,
           limitRounding: req.positionSide === "SHORT" ? "up" : "down",
@@ -333,27 +402,136 @@ export function futuresOrderPolicy(
       );
     },
 
-    flatten(req) {
-      // The quote of the position's own contract. Review MEDIUM-4: NEVER refPrice (the entry fill can
-      // be hours old — a limit off it may sit unfilled, or sit outside LPP). The order manager's quote
-      // already falls back to the last LTP regardless of age (paging P1 flatten_priced_stale).
-      let q: number;
-      try {
-        q = liveQuote(req.quote, "futures flatten");
-      } catch (e) {
-        throw new Error(`futures flatten: no price (${e instanceof Error ? e.message : String(e)})`);
-      }
-      return exitLimit(req, "flatten", q, forExit().exitLimitBufferPct);
-    },
+    // Review MEDIUM-4 — the quote of the position's own contract, never refPrice.
+    flatten: (req) => flattenLimitSpec(req, "futures flatten", forExit().exitLimitBufferPct),
 
     rollExit(req) {
-      return exitLimit(req, "roll_exit", liveQuote(req.quote, "futures roll exit"), forExit().exitLimitBufferPct);
+      return exitLimitSpec(req, "roll_exit", liveQuote(req.quote, "futures roll exit"), forExit().exitLimitBufferPct);
     },
 
     rollEntry(req) {
       const s = forEntry();
-      return entryLimit(req, "roll_entry", liveQuote(req.quote, "futures roll entry"), s.entryLimitBufferPct);
+      return entryLimitSpec(req, "roll_entry", liveQuote(req.quote, "futures roll entry"), s.entryLimitBufferPct);
     },
+  };
+}
+
+// ── EQUITY — marketable LIMIT entry + SL-L stop (Prince's decision, Dec 2026) ──────────────────
+//
+//   purpose  │ LONG                                         │ SHORT
+//   ─────────┼──────────────────────────────────────────────┼─────────────────────────────────────
+//   entry    │ LIMIT BUY  @ LTP × (1 + entryBuffer), ↓      │ LIMIT SELL @ LTP × (1 − entryBuffer), ↑
+//   stop     │ SL-L SELL trigger = level (nearest, as v1),  │ SL-L BUY trigger = level ↓ (as v1),
+//            │   limit = level × (1 − gap) ↓                │   limit = level × (1 + gap) ↑
+//   target   │ LIMIT SELL, nearest (byte-identical to v1)   │ LIMIT BUY, ↑ (as v1)
+//   flatten  │ LIMIT SELL @ LIVE LTP × (1 − exitBuffer), ↑  │ LIMIT BUY  @ LIVE LTP × (1 + exitBuffer), ↓
+//   (↑ / ↓ = the tick-rounding direction the live adapter applies)
+//
+// • The buffers are capped at 0.5% — Angel's cash market-price-protection band (MPP article [S17]):
+//   a limit further than Angel itself would price a protected market order buys nothing and risks a
+//   price-band reject. 0.5% is also inside every NSE price band (the narrowest is 2%), except when the
+//   stock trades within the buffer of its circuit — then the exchange rejects the order (an entry
+//   simply fails; an exit fails and the watchdog / supervisor take over; runbook order-types.md).
+// • The entry rounds so it never pays more than its buffer; at 0.2% the buffer is several ticks at
+//   every NSE tick slab, so the rounded limit is still beyond the LTP (marketable).
+// • The stop keeps the legacy TRIGGER and its rounding, so the stop LEVEL the trader sees is the
+//   same under both policies — only the order type changes. The limit sits `gap` beyond it.
+//   No exchange cap on the equity SL-L gap is known (NFO: 2%, error 16448); we cap the setting < 2%.
+// • A gap through the limit leaves the SL-L triggered and unfilled: the exit watchdog reprices it,
+//   then cancels and flattens (docs/runbooks/exit-watchdog.md). An unfilled entry is cancelled after
+//   eqEntryTtlS (closed 'unfilled'; a part-fill is kept and protected).
+//
+// THE SETTINGS ARE THE TRADER'S DECISION (defaults below are a proposal, mirroring futures).
+
+/** The equity LIMIT / SL-L order settings (all in % of a price). */
+export interface EquityOrderSettings {
+  /** Marketable LIMIT entry: % beyond the LTP (BUY above, SELL below). */
+  entryBufferPct: number;
+  /** Marketable LIMIT exit (flatten, square-off, gap flatten, exit reprice): % beyond the LTP. */
+  exitBufferPct: number;
+  /** SL-L: the limit's distance beyond the trigger, % of the trigger. */
+  stopLimitGapPct: number;
+}
+
+/** Proposed defaults (0.2% buffers, 0.5% SL-L gap — as futures). THE TRADER DECIDES. */
+export const DEFAULT_EQUITY_ORDER_SETTINGS: Readonly<EquityOrderSettings> = Object.freeze({
+  entryBufferPct: 0.2,
+  exitBufferPct: 0.2,
+  stopLimitGapPct: 0.5,
+});
+
+/** Angel's cash-market MPP band (~0.5%): an equity marketable-LIMIT buffer above it is refused. */
+export const EQ_LIMIT_BUFFER_MAX_PCT = 0.5;
+/** No exchange cap on an equity SL-L gap is known; the setting stays below NFO's 2% for sanity. */
+export const EQ_STOP_LIMIT_GAP_MAX_PCT = 2;
+
+/** An error message for out-of-range equity order settings, or null when they are fine. */
+export function validateEquityOrderSettings(s: EquityOrderSettings): string | null {
+  const ok = (v: number, max: number, inclusive: boolean) => Number.isFinite(v) && v > 0 && (inclusive ? v <= max : v < max);
+  if (!ok(s.entryBufferPct, EQ_LIMIT_BUFFER_MAX_PCT, true)) {
+    return `entryBufferPct must be > 0 and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.entryBufferPct})`;
+  }
+  if (!ok(s.exitBufferPct, EQ_LIMIT_BUFFER_MAX_PCT, true)) {
+    return `exitBufferPct must be > 0 and ≤ ${EQ_LIMIT_BUFFER_MAX_PCT}% (got ${s.exitBufferPct})`;
+  }
+  if (!ok(s.stopLimitGapPct, EQ_STOP_LIMIT_GAP_MAX_PCT, false)) {
+    return `stopLimitGapPct must be > 0 and < ${EQ_STOP_LIMIT_GAP_MAX_PCT}% (got ${s.stopLimitGapPct})`;
+  }
+  return null;
+}
+
+/**
+ * The equity LIMIT / SL-L policy ("limit_sll"). `settings` may be a getter (re-read on every order);
+ * invalid settings refuse an ENTRY but never a stop / target / flatten (defaults instead). A static
+ * invalid object throws at construction.
+ */
+export function equityLimitSllPolicy(
+  settings: EquityOrderSettings | (() => EquityOrderSettings) = DEFAULT_EQUITY_ORDER_SETTINGS,
+): OrderTypePolicy {
+  if (typeof settings !== "function") {
+    const bad = validateEquityOrderSettings(settings);
+    if (bad) throw new Error(`equityLimitSllPolicy: ${bad}`);
+  }
+  const read = typeof settings === "function" ? settings : () => settings;
+  const { forEntry, forExit } = settingsReader(read, validateEquityOrderSettings, DEFAULT_EQUITY_ORDER_SETTINGS, "equity");
+  return {
+    name: "eq-limit-sll-limit",
+    entry(req) {
+      const s = forEntry();
+      return entryLimitSpec(req, "entry", liveQuote(req.quote, "equity entry"), s.entryBufferPct);
+    },
+    // The legacy trigger rounding (LONG nearest, SHORT down): the stop LEVEL is unchanged by the swap.
+    stop: (req) => stopLimitSpec(req, forExit().stopLimitGapPct, req.positionSide === "SHORT" ? "down" : "nearest"),
+    target: (req) => MARKET_SLM_LIMIT_POLICY.target(req),
+    flatten: (req) => flattenLimitSpec(req, "equity flatten", forExit().exitBufferPct),
+  };
+}
+
+/**
+ * THE ONE SWITCH — route each EQUITY request to `variants[req.orderPolicy]` (a position's recorded
+ * policy), else to the current setting (re-read per order: a NEW entry, an orphan). An unreadable or
+ * unknown setting falls back to DEFAULT_EQUITY_ORDER_POLICY — never to MARKET by accident.
+ */
+export function switchableEquityPolicy(
+  variants: Readonly<Record<EquityOrderPolicyName, OrderTypePolicy>>,
+  current: () => EquityOrderPolicyName,
+): OrderTypePolicy {
+  const now = (): EquityOrderPolicyName => {
+    try {
+      const v = current();
+      return isEquityOrderPolicyName(v) ? v : DEFAULT_EQUITY_ORDER_POLICY;
+    } catch {
+      return DEFAULT_EQUITY_ORDER_POLICY;
+    }
+  };
+  const pick = (r: OrderRequestBase): OrderTypePolicy => variants[isEquityOrderPolicyName(r.orderPolicy) ? r.orderPolicy : now()];
+  return {
+    name: `eq-switch(${EQUITY_ORDER_POLICY_NAMES.map((n) => variants[n].name).join("|")})`,
+    entry: (req) => pick(req).entry(req),
+    stop: (req) => pick(req).stop(req),
+    target: (req) => pick(req).target(req),
+    flatten: (req) => pick(req).flatten(req),
+    equityVariant: now,
   };
 }
 
@@ -378,11 +556,35 @@ export function kindAwarePolicy(eq: OrderTypePolicy, fut: OrderTypePolicy): Orde
     flatten: (req) => (isFut(req) ? fut.flatten(req) : eq.flatten(req)),
     rollExit: roll("rollExit"),
     rollEntry: roll("rollEntry"),
+    ...(eq.equityVariant ? { equityVariant: () => eq.equityVariant!() } : {}),
   };
 }
 
+/** Where the running system reads its order-type settings (each re-read on every order). */
+export interface OrderPolicySources {
+  /** The ONE equity switch (settings.eq_order_policy; NULL → DEFAULT_EQUITY_ORDER_POLICY). */
+  equityPolicy?: () => EquityOrderPolicyName;
+  /** The equity LIMIT / SL-L buffers and gap (NULL keys → DEFAULT_EQUITY_ORDER_SETTINGS). */
+  equitySettings?: () => EquityOrderSettings;
+  /** The futures buffers and gap (F4; NULL keys → DEFAULT_FUTURES_ORDER_SETTINGS). */
+  futuresSettings?: () => FuturesOrderSettings;
+}
+
 /**
- * The policy the running system uses. Swapping order types = pointing this elsewhere. Equity: the v1
- * MARKET / SL-M / LIMIT policy (the swap is pending Prince's decision). Futures (F3): LIMIT / SL-L.
+ * The production policy: equity through the ONE switch (limit_sll | market_slm), futures through the
+ * futures policy. The webhook wires it to the stored settings; absent sources → the code defaults.
  */
-export const CURRENT_ORDER_POLICY: OrderTypePolicy = kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, futuresOrderPolicy());
+export function buildOrderPolicy(src: OrderPolicySources = {}): OrderTypePolicy {
+  const eq = switchableEquityPolicy(
+    { limit_sll: equityLimitSllPolicy(src.equitySettings ?? DEFAULT_EQUITY_ORDER_SETTINGS), market_slm: MARKET_SLM_LIMIT_POLICY },
+    src.equityPolicy ?? (() => DEFAULT_EQUITY_ORDER_POLICY),
+  );
+  return kindAwarePolicy(eq, futuresOrderPolicy(src.futuresSettings ?? DEFAULT_FUTURES_ORDER_SETTINGS));
+}
+
+/**
+ * The policy an OrderManager uses when none is injected. Swapping order types = pointing this
+ * elsewhere. (Still the legacy equity policy here; the default flips to limit_sll once the order
+ * manager records each position's policy.)
+ */
+export const CURRENT_ORDER_POLICY: OrderTypePolicy = buildOrderPolicy({ equityPolicy: () => "market_slm" });

@@ -2,9 +2,11 @@
 // Written BEFORE implementation (TDD: red → green).
 //
 // Every broker order the system places (entry, stop, target, flatten / square-off) is built by
-// ONE policy object keyed by (purpose, position side). The CURRENT policy must reproduce v1
-// exactly for longs — MARKET entry, STOPLOSS_MARKET (SL-M) stop, LIMIT target, MARKET flatten,
-// nearest-tick rounding — and mirror it for shorts (SELL entry, BUY protective orders).
+// ONE policy object keyed by (purpose, position side). The LEGACY policy (MARKET_SLM_LIMIT_POLICY —
+// the current policy until the Dec 2026 equity order-type swap, and the "market_slm" rollback since)
+// must reproduce v1 exactly for longs — MARKET entry, STOPLOSS_MARKET (SL-M) stop, LIMIT target,
+// MARKET flatten, nearest-tick rounding — and mirror it for shorts (SELL entry, BUY protective
+// orders). The new default (limit_sll) is pinned in tests/unit/orderPolicy.equity.test.ts.
 //
 // The second half proves the seam is real: a DIFFERENT policy (LIMIT entry + SL-Limit stop) is
 // injected into the UNCHANGED OrderManager and drives different broker orders. That is the
@@ -13,6 +15,7 @@
 import { describe, it, expect } from "bun:test";
 import {
   CURRENT_ORDER_POLICY,
+  MARKET_SLM_LIMIT_POLICY,
   type OrderTypePolicy,
 } from "../../src/execution/orderPolicy.ts";
 import type { OrderSpec } from "../../src/broker/types.ts";
@@ -23,8 +26,8 @@ import { dayStateRepo, settingsRepo } from "../../src/store/repositories.ts";
 
 const base = { symbol: "RELIANCE", qty: 10, product: "MIS" as const };
 
-describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
-  const p = CURRENT_ORDER_POLICY;
+describe("MARKET_SLM_LIMIT_POLICY (legacy) — LONG reproduces v1 exactly", () => {
+  const p = MARKET_SLM_LIMIT_POLICY;
 
   it("entry = MARKET BUY, no prices, carries the gauntlet lane", () => {
     expect(p.entry({ ...base, positionSide: "LONG", mode: "live" })).toEqual({
@@ -86,8 +89,8 @@ describe("CURRENT_ORDER_POLICY — LONG reproduces v1 exactly", () => {
   });
 });
 
-describe("CURRENT_ORDER_POLICY — SHORT mirrors it", () => {
-  const p = CURRENT_ORDER_POLICY;
+describe("MARKET_SLM_LIMIT_POLICY (legacy) — SHORT mirrors it", () => {
+  const p = MARKET_SLM_LIMIT_POLICY;
 
   it("entry = MARKET SELL", () => {
     const s = p.entry({ ...base, positionSide: "SHORT", mode: "paper" });
@@ -126,18 +129,18 @@ describe("the seam — a swapped policy changes broker orders with NO OrderManag
       const ref = r.quote!();
       const limit = r.positionSide === "LONG" ? ref * 1.005 : ref * 0.995;
       return {
-        ...CURRENT_ORDER_POLICY.entry(r),
+        ...MARKET_SLM_LIMIT_POLICY.entry(r),
         kind: "LIMIT",
         limitPrice: limit,
       };
     },
     stop: (r) => {
-      const s = CURRENT_ORDER_POLICY.stop(r);
+      const s = MARKET_SLM_LIMIT_POLICY.stop(r);
       const lim = r.positionSide === "LONG" ? r.level * 0.995 : r.level * 1.005;
       return { ...s, kind: "STOPLOSS_LIMIT", limitPrice: lim };
     },
-    target: CURRENT_ORDER_POLICY.target,
-    flatten: CURRENT_ORDER_POLICY.flatten,
+    target: MARKET_SLM_LIMIT_POLICY.target,
+    flatten: MARKET_SLM_LIMIT_POLICY.flatten,
   };
 
   it("OrderManager places a LIMIT entry and an SL-Limit stop when handed the swapped policy", async () => {
@@ -175,10 +178,13 @@ describe("the seam — a swapped policy changes broker orders with NO OrderManag
   it("every spec the current policy emits is a well-formed OrderSpec (prices where the kind needs them)", () => {
     const specs: OrderSpec[] = [];
     for (const positionSide of ["LONG", "SHORT"] as const) {
-      specs.push(CURRENT_ORDER_POLICY.entry({ ...base, positionSide }));
-      specs.push(CURRENT_ORDER_POLICY.stop({ ...base, positionSide, level: 100 }));
-      specs.push(CURRENT_ORDER_POLICY.target({ ...base, positionSide, level: 100 }));
-      specs.push(CURRENT_ORDER_POLICY.flatten({ ...base, positionSide }));
+      // Both equity policies the switch offers (the limit_sll default needs a live quote).
+      for (const orderPolicy of ["limit_sll", "market_slm"] as const) {
+        specs.push(CURRENT_ORDER_POLICY.entry({ ...base, positionSide, orderPolicy, quote: () => 100 }));
+        specs.push(CURRENT_ORDER_POLICY.stop({ ...base, positionSide, orderPolicy, level: 100 }));
+        specs.push(CURRENT_ORDER_POLICY.target({ ...base, positionSide, orderPolicy, level: 100 }));
+        specs.push(CURRENT_ORDER_POLICY.flatten({ ...base, positionSide, orderPolicy, quote: () => 100 }));
+      }
     }
     for (const s of specs) {
       const needsTrigger = s.kind === "STOPLOSS_MARKET" || s.kind === "STOPLOSS_LIMIT";
