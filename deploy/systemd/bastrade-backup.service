@@ -9,7 +9,7 @@
 Description=BasTrade encrypted backup (core DB + dashboard auth DB)
 After=network-online.target
 Wants=network-online.target
-#OnFailure=bastrade-alert@%n.service
+# No OnFailure: a failure already raises its own P1 (backup_failed / restore_drill_failed).
 
 [Service]
 Type=oneshot

@@ -13,6 +13,7 @@ After=network-online.target bastrade.service
 Wants=network-online.target bastrade.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
+# R4 — install deploy/systemd/bastrade-web.service.d/r4-alerting.conf, or uncomment (one of the two).
 #OnFailure=bastrade-alert@%n.service
 
 [Service]

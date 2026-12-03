@@ -18,7 +18,9 @@ Wants=network-online.target
 #   sudo systemctl reset-failed bastrade && sudo systemctl start bastrade
 StartLimitIntervalSec=300
 StartLimitBurst=10
-# R4 — page on entering `failed`. Uncomment once R4's alert unit (bastrade-alert@.service) is installed.
+# R4 — page on entering `failed`: install R4's drop-in deploy/systemd/bastrade.service.d/r4-alerting.conf
+# (OnFailure=bastrade-alert@%n.service) with its bastrade-alert@.service — OR uncomment this line. One
+# of the two, not both. OnFailure fires once the start limit above trips.
 #OnFailure=bastrade-alert@%n.service
 
 [Service]
@@ -37,8 +39,9 @@ RestartSec=2
 TimeoutStopSec=30
 KillMode=mixed
 KillSignal=SIGTERM
-# R4 — optional systemd watchdog (the core would need to ping sd_notify). Leave off unless R4 ships it.
-#WatchdogSec=30
+# R4 — the optional sd_notify watchdog (Type=notify / NotifyAccess=all / WatchdogSec=60) lives,
+# commented out, in R4's drop-in. With Type=notify the core sends READY=1 when it starts LISTENING, so
+# `systemctl restart` returns before recovery ends; the deploy's /health/ready poll still gates.
 
 # ── priority on the SHARED VM: trading wins ─────────────────────────────────────────────────
 OOMScoreAdjust=-800
