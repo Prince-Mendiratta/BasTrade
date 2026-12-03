@@ -334,6 +334,15 @@ export class AngelSim extends MockSmartApi {
     return this.ltpNow.get(symbol) ?? this.opts.source.priceAt(symbol, this.opts.clock.now());
   }
 
+  /**
+   * Scenario control — move the exchange's CURRENT price for `symbol` at once, without waiting for
+   * the next price-loop pass (which runs on a wall-clock interval and can lag under load). Pair it
+   * with a path waypoint at the same price so later passes keep it. Matching on arrival reads this.
+   */
+  setPriceNow(symbol: string, price: number): void {
+    this.ltpNow.set(symbol, price);
+  }
+
   /** Lost pushes (sent while no order-update socket was connected). */
   get lostPushes(): number {
     return this.pushes.filter((p) => p.delivered === 0).length;

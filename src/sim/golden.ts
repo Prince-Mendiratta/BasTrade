@@ -421,7 +421,11 @@ export function goldenScenarios(): Scenario[] {
           const o = w.sim.orders.find((x) => x.orderid === e.orderid);
           if (o?.symbolname !== "BPCL" || roleOf(o) !== "E") return;
           jumpedAt = e.at;
-          w.paths.addPoints("BPCL", [[e.at, 300], [e.at + 1, 303.6], [e.at + 600_000, 303.6]]);
+          // Deterministic under load: the exchange's price moves NOW (the order is matched on arrival
+          // 150 sim ms later, possibly before the next price-loop pass), and the path keeps it there
+          // — no waypoint at the old price after placement, so no pass can replay 300 into it.
+          w.sim.setPriceNow("BPCL", 303.6);
+          w.paths.addPoints("BPCL", [[e.at + 1, 303.6], [e.at + 600_000, 303.6]]);
         });
         const a = await w.alert("S18 BUY BPCL", { symbol: "BPCL", action: "BUY" });
         await decided(ctx, a, "PLACE");
