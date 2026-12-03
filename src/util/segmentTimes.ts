@@ -50,8 +50,9 @@ import { hhmmToMinutes, inSessions, istInstant, minutesToHhmm, type CalendarExch
 // ── Segments ─────────────────────────────────────────────────────────────────────────────────
 
 /**
- * The segment of a position or symbol. Kept minimal so M1 can adopt it (M1 adds
- * `segmentOf(instrument)`: FUT on MCX → MCX_FUT, FUT on NFO → NSE_FUT, everything else → NSE_EQ).
+ * The segment of a position or symbol. M1 owns the CANONICAL type in src/market/segment.ts (with
+ * `segmentOf` and `segmentProfile`); this local copy is identical in shape and order, and at merge
+ * becomes `export type { Segment } from "../market/segment.ts"` (SEGMENTS likewise).
  */
 export type Segment = "NSE_EQ" | "NSE_FUT" | "MCX_FUT";
 

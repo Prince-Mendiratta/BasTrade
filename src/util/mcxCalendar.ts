@@ -25,11 +25,22 @@
 // the EVENING (morning only, to 17:00). The 2027 list is NOT published (MCX issues it mid-
 // December), so the list is complete only through MCX_CALENDAR_COMPLETE_UNTIL.
 //
-// ── Option-devolvement days (09 §5.5) ────────────────────────────────────────────────────────
-// On a day any MCX option devolves into futures, Angel squares off ALL commodity intraday
-// positions 45 minutes before the close instead of 15 (segmentTimes.ts brokerCutoff). The days
-// come from the scrip master's OPTFUT expiries (Dec 2026 – Feb 2027 here). A date outside the
-// known range is "assumed" a devolvement day: the early cut-off is the safe side.
+// ── Option-devolvement days (09 §5.5, 02 §1.9) ───────────────────────────────────────────────
+// On a day any MCX option expires (devolves into futures), Angel squares off ALL commodity
+// intraday positions 45 minutes before the close instead of 15 (segmentTimes.ts brokerCutoff).
+// The days are the scrip master's MCX OPTFUT and OPTIDX expiry dates:
+//   • devolvementFromMaster(rows, asOf) derives them from master rows (a later batch calls it after
+//     each scrip refresh and hands the result to setMcxDevolvementFromMaster);
+//   • MCX_DEVOLVEMENT_DAY_LIST is the static FALLBACK, derived the same way from the 3 Dec 2026
+//     master. It includes Wed 30 Dec 2026, when only MCXBULLDEX INDEX options expire: whether Angel
+//     counts that is UNVERIFIED, so it is counted (the early cut-off is the safe side) and marked.
+// The list is complete only up to the EARLIEST last-listed option expiry among the underlyings
+// (GOLDM, 29 Jan 2027, in the static list): past it, an underlying's next expiry may not be listed
+// yet. A date outside the known range is "assumed" a devolvement day (the early cut-off).
+//
+// ── Scope ────────────────────────────────────────────────────────────────────────────────────
+// MCX only. NSE's commodity segment (NCO in the master, with 18 underlyings named like MCX's) is
+// out of scope: every master filter here requires exch_seg === "MCX".
 //
 // ── Environment (merged ON TOP of the built-in data; read once, lazily, by mcxCalendar()) ────
 //   MCX_HOLIDAYS                comma list of DATE (closed all day) | DATE:E (evening only: morning
@@ -165,24 +176,40 @@ export const MCX_AGRI_SESSIONS = {
   other_agri: { open: "09:00", close: "17:00", underlyings: ["MENTHAOIL", "CARDAMOM", "SUNOIL"], source: "MCX/TRD/550/2026, MCX/TRD/068/2026 [09 M10, M11]; mentha spec [09 M17]" },
 } as const;
 
-/** MCX option-devolvement days (Angel's 45-minute-early square-off), from OPTFUT expiries [09 §5.5, M1]. */
-export const MCX_DEVOLVEMENT_DAYS: readonly string[] = [
-  "2026-12-16", // CRUDEOIL / CRUDEOILM options
-  "2026-12-23", // COPPER, NATURALGAS / NATGASMINI, ZINC
-  "2026-12-28", // SILVER / SILVERM
-  "2026-12-29", // GOLDM
-  "2026-12-31", // GOLD
-  "2027-01-15",
-  "2027-01-21",
-  "2027-01-25",
-  "2027-01-29",
-  "2027-02-17",
-  "2027-02-19",
-  "2027-02-26",
+export interface McxDevolvementDay {
+  date: string;
+  /** The underlyings whose options expire that day (empty when added by hand). */
+  underlyings: readonly string[];
+  /** False when only INDEX options (OPTIDX) expire: whether Angel counts the day is unverified. */
+  verified: boolean;
+  source: string;
+}
+
+const MASTER_SRC = "Angel scrip master of 3 Dec 2026, MCX OPTFUT/OPTIDX expiries [02 §1.9, 09 §5.5]";
+const INDEX_ONLY_SRC = `${MASTER_SRC}; index options only: whether Angel counts the day is UNVERIFIED (02 §1.9, 09 U5); counted, the safe side`;
+const dv = (date: string, ...underlyings: string[]): McxDevolvementDay => ({ date, underlyings, verified: true, source: MASTER_SRC });
+
+/** The static FALLBACK list of MCX option-devolvement days (Angel's 45-minute-early square-off). */
+export const MCX_DEVOLVEMENT_DAY_LIST: readonly McxDevolvementDay[] = [
+  dv("2026-12-16", "CRUDEOIL", "CRUDEOILM"),
+  dv("2026-12-23", "COPPER", "NATGASMINI", "NATURALGAS", "ZINC"),
+  dv("2026-12-28", "SILVER", "SILVERM"),
+  dv("2026-12-29", "GOLDM"),
+  { date: "2026-12-30", underlyings: ["MCXBULLDEX"], verified: false, source: INDEX_ONLY_SRC },
+  dv("2026-12-31", "GOLD"),
+  dv("2027-01-15", "CRUDEOIL", "CRUDEOILM"),
+  dv("2027-01-21", "COPPER", "NATGASMINI", "NATURALGAS", "ZINC"),
+  dv("2027-01-25", "SILVER", "SILVERM"),
+  dv("2027-01-29", "GOLD", "GOLDM", "MCXBULLDEX"),
+  dv("2027-02-17", "CRUDEOIL", "CRUDEOILM"),
+  dv("2027-02-19", "COPPER", "NATGASMINI", "NATURALGAS", "SILVERM", "ZINC"),
+  dv("2027-02-26", "GOLD", "MCXBULLDEX", "SILVER"),
 ];
-/** The built-in list is complete over this range (the scrip master read on 3 Dec 2026 lists live contracts only). */
+/** The dates of MCX_DEVOLVEMENT_DAY_LIST. */
+export const MCX_DEVOLVEMENT_DAYS: readonly string[] = MCX_DEVOLVEMENT_DAY_LIST.map((d) => d.date);
+/** The static list is complete over this range: from the master's date to GOLDM's last listed option expiry. */
 export const MCX_DEVOLVEMENT_KNOWN_FROM = "2026-12-03";
-export const MCX_DEVOLVEMENT_KNOWN_UNTIL = "2027-02-28";
+export const MCX_DEVOLVEMENT_KNOWN_UNTIL = "2027-01-29";
 
 /** Weekend live sessions on MCX (read-only by default, as NSE's). */
 export const MCX_SPECIAL_SESSIONS: readonly SpecialSession[] = [
@@ -197,7 +224,7 @@ export const MCX_CALENDAR_SOURCE = {
     "MCX Trading Holidays https://www.mcxindia.com/market-operations/trading-surveillance/trading-holidays (MCX/TRD/636/2025)",
     "MCX/TRD/068/2026 (summer close from 9 Mar 2026); MCX/TRD/550/2026 (winter close 2 Nov 2026 – 12 Mar 2027)",
     "Angel One Risk Management Policy https://www.angelone.in/riskpolicy (devolvement-day square-off)",
-    "Angel OpenAPIScripMaster.json OPTFUT expiries, 3 Dec 2026 (devolvement days)",
+    "Angel OpenAPIScripMaster.json MCX OPTFUT/OPTIDX expiries, 3 Dec 2026 (devolvement days; 02 §1.9)",
   ],
   facts: "docs/research/2026-12-03-mcx/00-facts.md",
 } as const;
@@ -220,11 +247,14 @@ export interface McxCalendarOptions {
   closeSwitches?: readonly McxCloseSwitch[];
   /** Merged on top (same `from` → replaced). */
   extraCloseSwitches?: readonly McxCloseSwitch[];
-  /** Replace the built-in devolvement days. */
-  devolvementDays?: readonly string[];
-  /** Merged on top; each declares its month known. */
+  /** Replace the static devolvement list (e.g. with devolvementFromMaster's days). */
+  devolvementDays?: readonly (string | McxDevolvementDay)[];
+  /** Merged on top; each declares its whole month known. */
   extraDevolvementDays?: readonly string[];
-  /** The range over which the devolvement list is complete (overrides the derived range). */
+  /**
+   * The range over which `devolvementDays` is complete. Default: the static range for the static
+   * list; the months spanned by a replacing list.
+   */
   devolvementKnown?: { from: string; until: string };
   specialSessions?: readonly SpecialSession[];
   /** Trade special (weekend) sessions. Default false: they are read-only. */
@@ -250,7 +280,8 @@ export class McxCalendar implements MarketCalendar {
 
   private readonly holidayMap: ReadonlyMap<string, McxHoliday>;
   private readonly switches: readonly McxCloseSwitch[];
-  private readonly devolvementSet: ReadonlySet<string>;
+  private readonly devolvementMap: ReadonlyMap<string, McxDevolvementDay>;
+  private readonly devolvementRanges: readonly { from: string; until: string }[];
   private readonly specials: ReadonlyMap<string, SpecialSession>;
   private readonly tradeSpecials: boolean;
 
@@ -270,19 +301,31 @@ export class McxCalendar implements MarketCalendar {
     this.dataUntil = last ? `${last.from.slice(0, 4)}-12-31` : "0000-01-01";
     this.closeVerifiedUntil = verifiedRunEnd(this.switches, this.dataUntil);
 
-    const days = [...(opts.devolvementDays ?? MCX_DEVOLVEMENT_DAYS), ...(opts.extraDevolvementDays ?? [])].sort();
-    this.devolvementSet = new Set(days);
-    if (opts.devolvementKnown) {
-      this.devolvementKnownFrom = opts.devolvementKnown.from;
-      this.devolvementKnownUntil = opts.devolvementKnown.until;
-    } else {
-      const extra = [...(opts.extraDevolvementDays ?? [])].sort();
-      const baseFrom = opts.devolvementDays ? (days[0] ? monthStart(days[0]) : "9999-12-31") : MCX_DEVOLVEMENT_KNOWN_FROM;
-      const baseUntil = opts.devolvementDays ? (days.length ? monthEnd(days[days.length - 1]!) : "0000-01-01") : MCX_DEVOLVEMENT_KNOWN_UNTIL;
-      this.devolvementKnownFrom = extra[0] && monthStart(extra[0]) < baseFrom ? monthStart(extra[0]) : baseFrom;
-      const lastExtra = extra[extra.length - 1];
-      this.devolvementKnownUntil = lastExtra && monthEnd(lastExtra) > baseUntil ? monthEnd(lastExtra) : baseUntil;
-    }
+    // Devolvement days: the base list (static, or a replacement such as the master's) with its
+    // known range, plus extra days that each declare their month known. A date in any known range
+    // and not listed is a normal day; outside every range it is "assumed" (the early cut-off).
+    const base = (opts.devolvementDays ?? MCX_DEVOLVEMENT_DAY_LIST).map((d) =>
+      typeof d === "string" ? { date: d, underlyings: [], verified: true, source: "devolvementDays option" } : d,
+    );
+    const map = new Map<string, McxDevolvementDay>();
+    for (const d of base) map.set(d.date, d);
+    const extra = [...(opts.extraDevolvementDays ?? [])].sort();
+    for (const d of extra) if (!map.has(d)) map.set(d, { date: d, underlyings: [], verified: true, source: "added (env MCX_DEVOLVEMENT_DAYS or option)" });
+    this.devolvementMap = map;
+    const sortedBase = base.map((d) => d.date).sort();
+    const baseRange =
+      opts.devolvementKnown ??
+      (opts.devolvementDays
+        ? sortedBase.length
+          ? { from: monthStart(sortedBase[0]!), until: monthEnd(sortedBase[sortedBase.length - 1]!) }
+          : { from: "9999-12-31", until: "0000-01-01" }
+        : { from: MCX_DEVOLVEMENT_KNOWN_FROM, until: MCX_DEVOLVEMENT_KNOWN_UNTIL });
+    this.devolvementRanges = [baseRange, ...extra.map((d) => ({ from: monthStart(d), until: monthEnd(d) }))].filter((r) => r.from <= r.until);
+    // Coverage = the CONTIGUOUS known run that starts with the base range (a declared later month
+    // does not make the months between it and the base range known). A gap with no MCX trading day
+    // in it (a weekend) does not break the run.
+    this.devolvementKnownFrom = baseRange.from;
+    this.devolvementKnownUntil = contiguousEnd(baseRange, this.devolvementRanges, (d) => this.sessions(d) !== null);
 
     this.holidaysCompleteUntil = opts.completeUntil ?? MCX_CALENDAR_COMPLETE_UNTIL;
     this.completeUntil = [this.holidaysCompleteUntil, this.closeVerifiedUntil, this.devolvementKnownUntil].sort()[0]!;
@@ -323,10 +366,15 @@ export class McxCalendar implements MarketCalendar {
     return found;
   }
 
-  /** Is `date` an option-devolvement day? "assumed" outside the known range (the safe answer). */
+  /** Is `date` an option-devolvement day? "assumed" outside every known range (the safe answer). */
   devolvement(date: string): DevolvementStatus {
-    if (this.devolvementSet.has(date)) return "yes";
-    return date >= this.devolvementKnownFrom && date <= this.devolvementKnownUntil ? "no" : "assumed";
+    if (this.devolvementMap.has(date)) return "yes";
+    return this.devolvementRanges.some((r) => date >= r.from && date <= r.until) ? "no" : "assumed";
+  }
+
+  /** The listed devolvement day on `date` (its underlyings, verified flag and source), if any. */
+  devolvementDay(date: string): McxDevolvementDay | null {
+    return this.devolvementMap.get(date) ?? null;
   }
 
   /**
@@ -357,10 +405,14 @@ export class McxCalendar implements MarketCalendar {
     return s ? [s] : null;
   }
 
-  /** A day with a non-agri session. */
-  isTradingDay(date: string): boolean {
-    return this.sessions(date) !== null;
-  }
+  /**
+   * A day with a non-agri session. An arrow property, so it can be passed on its own (M3a's
+   * injectable `isTradingDay` hook): `const { isTradingDay } = mcxCalendar()`.
+   */
+  readonly isTradingDay = (date: string): boolean => this.sessions(date) !== null;
+
+  /** `sessions(date, group)` as a free-standing function (same reason as isTradingDay). */
+  readonly sessionsOn = (date: string, group: McxSessionGroup = "non_agri"): readonly DaySession[] | null => this.sessions(date, group);
 
   inSession(at: Date, group: McxSessionGroup = "non_agri"): boolean {
     return inSessions(istHHMM(at), this.sessions(istDate(at), group));
@@ -437,6 +489,28 @@ function verifiedRunEnd(switches: readonly McxCloseSwitch[], dataUntil: string):
   return dataUntil;
 }
 
+/**
+ * The end of the merged run of `ranges` that contains `base.from` (the day before it when none
+ * does). Two ranges join when the days between them hold no trading day.
+ */
+function contiguousEnd(base: { from: string; until: string }, ranges: readonly { from: string; until: string }[], isTradingDay: (d: string) => boolean): string {
+  const sorted = [...ranges].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const joins = (until: string, from: string): boolean => {
+    for (let d = addDays(until, 1), i = 0; d < from; d = addDays(d, 1), i++) if (i > 31 || isTradingDay(d)) return false;
+    return true;
+  };
+  let run: { from: string; until: string } | null = null;
+  for (const r of sorted) {
+    if (run && (r.from <= run.until || joins(run.until, r.from))) {
+      if (r.until > run.until) run = { from: run.from, until: r.until };
+      continue;
+    }
+    if (run && run.from <= base.from && base.from <= run.until) break;
+    run = { ...r };
+  }
+  return run && run.from <= base.from && base.from <= run.until ? run.until : addDays(base.from, -1);
+}
+
 function monthStart(date: string): string {
   return `${date.slice(0, 7)}-01`;
 }
@@ -496,9 +570,89 @@ function validHhmm(v: string): boolean {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
 }
 
+// ── devolvement days from the scrip master ───────────────────────────────────────────────────
+
+/** The scrip-master fields the derivation reads (Angel's OpenAPIScripMaster.json row shape). */
+export interface McxMasterOptionRow {
+  exch_seg: string;
+  instrumenttype: string;
+  name: string;
+  /** "DDMMMYYYY", e.g. "16DEC2026". */
+  expiry: string;
+}
+
+export interface McxDevolvementData {
+  days: McxDevolvementDay[];
+  /** The master's IST date (expiries before it are gone from the master). */
+  knownFrom: string;
+  /** The earliest last-listed option expiry among the underlyings (the day before knownFrom when none). */
+  knownUntil: string;
+  /** MCX option rows whose expiry could not be read. */
+  skipped: number;
+  source: string;
+}
+
+const MONTHS: Readonly<Record<string, string>> = { JAN: "01", FEB: "02", MAR: "03", APR: "04", MAY: "05", JUN: "06", JUL: "07", AUG: "08", SEP: "09", OCT: "10", NOV: "11", DEC: "12" };
+
+function masterExpiry(raw: string): string | null {
+  const m = /^(\d{2})([A-Z]{3})(\d{4})$/.exec(raw);
+  const mm = m ? MONTHS[m[2]!] : undefined;
+  if (!m || !mm) return null;
+  const iso = `${m[3]}-${mm}-${m[1]}`;
+  return realDate(iso) ? iso : null;
+}
+
+/**
+ * Angel's devolvement days from scrip-master rows (pure): every MCX OPTFUT / OPTIDX expiry on or
+ * after `asOf` (the master's IST date). A day where only index options expire is `verified: false`
+ * (02 §1.9). NCO, NFO and every other segment are ignored, as are futures rows.
+ */
+export function devolvementFromMaster(rows: Iterable<McxMasterOptionRow>, asOf: string): McxDevolvementData {
+  const byDate = new Map<string, { underlyings: Set<string>; optfut: boolean }>();
+  const latest = new Map<string, string>();
+  let skipped = 0;
+  for (const r of rows) {
+    if (r.exch_seg !== "MCX" || (r.instrumenttype !== "OPTFUT" && r.instrumenttype !== "OPTIDX")) continue;
+    const date = masterExpiry(r.expiry);
+    if (!date) {
+      skipped += 1;
+      continue;
+    }
+    if (date < asOf) continue;
+    const e = byDate.get(date) ?? { underlyings: new Set<string>(), optfut: false };
+    e.underlyings.add(r.name);
+    if (r.instrumenttype === "OPTFUT") e.optfut = true;
+    byDate.set(date, e);
+    if ((latest.get(r.name) ?? "") < date) latest.set(r.name, date);
+  }
+  const source = `scrip master of ${asOf}, MCX OPTFUT/OPTIDX expiries`;
+  const days = [...byDate.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([date, e]) => ({
+      date,
+      underlyings: [...e.underlyings].sort(),
+      verified: e.optfut,
+      source: e.optfut ? source : `${source}; index options only: whether Angel counts the day is UNVERIFIED; counted, the safe side`,
+    }));
+  const knownUntil = latest.size ? [...latest.values()].sort()[0]! : addDays(asOf, -1);
+  return { days, knownFrom: asOf, knownUntil, skipped, source };
+}
+
 // ── the process-wide calendar ────────────────────────────────────────────────────────────────
 
 let shared: McxCalendar | null = null;
+let fromMaster: McxDevolvementData | null = null;
+
+/**
+ * Feed the process calendar the devolvement days derived from the latest scrip master (call after
+ * each refresh; null goes back to the static list alone). The next mcxCalendar() uses the master's
+ * days ∪ the static list ∪ MCX_DEVOLVEMENT_DAYS (a union is the safe side) and the MASTER's known
+ * range.
+ */
+export function setMcxDevolvementFromMaster(d: McxDevolvementData | null): void {
+  fromMaster = d;
+  shared = null;
+}
 
 /**
  * The MCX calendar the running system uses: the built-in data + the MCX_* environment overrides
@@ -539,11 +693,16 @@ export function mcxCalendar(): McxCalendar {
       extraHolidays: holidays,
       extraCloseSwitches: switches,
       extraDevolvementDays: dev,
+      ...(fromMaster
+        ? { devolvementDays: [...MCX_DEVOLVEMENT_DAY_LIST, ...fromMaster.days], devolvementKnown: { from: fromMaster.knownFrom, until: fromMaster.knownUntil } }
+        : {}),
       ...(declared !== undefined && declared > MCX_CALENDAR_COMPLETE_UNTIL ? { completeUntil: declared } : {}),
       configIssues: issues,
     };
     const why = fits(opts);
-    shared = why ? new McxCalendar({ configIssues: [...issues, `MCX env overrides refused together (${why}); using the built-in MCX calendar`] }) : new McxCalendar(opts);
+    shared = why
+      ? new McxCalendar({ configIssues: [...issues, `MCX env overrides refused together (${why}); using the built-in MCX calendar`] })
+      : new McxCalendar(opts);
   }
   return shared;
 }
