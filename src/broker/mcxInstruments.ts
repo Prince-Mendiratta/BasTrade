@@ -16,6 +16,7 @@
 import type { SymbolConfig } from "../engine/types.ts";
 import {
   MCX_HELD_INSTRUMENT_TYPE,
+  mcxContractStatus,
   parseMcxTvTicker,
   type McxFutureContract,
   type McxMaster,
@@ -31,7 +32,7 @@ import {
   type McxDevolvementData,
   type McxMasterOptionRow,
 } from "../util/mcxCalendar.ts";
-import type { Contract, ScripMasterRow } from "./instruments.ts";
+import type { Contract, InstrumentResolver, ScripMasterRow } from "./instruments.ts";
 
 /** How an MCX contract is picked (M3a's ResolveMcxOptions without the master). */
 export interface McxFutureRule {
@@ -175,17 +176,84 @@ export interface RequiredMcxFuture {
 export function enabledMcxFutures(symbols: readonly SymbolConfig[]): RequiredMcxFuture[] {
   const out: RequiredMcxFuture[] = [];
   for (const s of symbols) {
-    if (s.kind !== "FUT" || !s.symbol.startsWith("MCX:")) continue;
-    let t;
-    try {
-      t = parseMcxTvTicker(s.symbol);
-    } catch {
-      continue; // not an MCX ticker we can resolve: nothing to keep resolvable
-    }
-    const rule: McxFutureRule = t.form === "continuous" ? { nth: t.nth } : { contract: t.ticker };
-    const roll = s.rollDaysBeforeExpiry;
-    if (typeof roll === "number" && Number.isInteger(roll) && roll > 0) rule.rollDays = roll;
-    out.push({ symbol: s.symbol, underlying: t.underlying, rule });
+    const r = mcxFutureOf(s);
+    if (r) out.push(r);
   }
   return out;
+}
+
+/**
+ * What one MCX symbol trades: its config key's TradingView ticker (`MCX:CRUDEOIL1!` → CRUDEOIL, nth 1;
+ * `MCX:GOLDMF2027` → GOLDM, that contract) and the symbol's roll days. null for a non-FUT row, a key
+ * without the `MCX:` prefix (M5: the prefix IS the exchange) or a ticker M3a cannot parse.
+ */
+export function mcxFutureOf(s: Pick<SymbolConfig, "symbol" | "kind" | "rollDaysBeforeExpiry">): RequiredMcxFuture | null {
+  if (s.kind !== "FUT" || !s.symbol.startsWith("MCX:")) return null;
+  let t;
+  try {
+    t = parseMcxTvTicker(s.symbol);
+  } catch {
+    return null; // not an MCX ticker we can resolve: nothing to keep resolvable
+  }
+  const rule: McxFutureRule = t.form === "continuous" ? { nth: t.nth } : { contract: t.ticker };
+  const roll = s.rollDaysBeforeExpiry;
+  if (typeof roll === "number" && Number.isInteger(roll) && roll > 0) rule.rollDays = roll;
+  return { symbol: s.symbol, underlying: t.underlying, rule };
+}
+
+/** MCX M5 — the contract a new entry of an MCX symbol trades today (resolveMcxEntry). */
+export interface McxEntryContract {
+  /** M3a's pick (Angel's pre-tender block, the roll days, nth / explicit contract) as the broker's Contract. */
+  contract: Contract;
+  /**
+   * M4's InstrumentContext.noEntryFrom: the first IST date on which no NEW entry may open in it —
+   * `firstRollDay ?? firstBlockedDay ?? expiry` of M3a's mcxContractStatus (same calendar, same rule).
+   */
+  noEntryFrom: string;
+  /**
+   * The contract the alert's chart shows (bandRef chart_contract, 03 §3.8): for `<ROOT>1!` / `2!` the
+   * 1st / 2nd UNEXPIRED contract (TradingView's continuous series, not our roll); for an explicit
+   * contract ticker, that contract. null when the master has none.
+   */
+  chart: Contract | null;
+}
+
+/**
+ * MCX M5 — resolve what a NEW entry of the MCX symbol `cfg` trades on `today` (IST), on `calendar`
+ * (M3b's mcxResolverCalendar of M2's McxCalendar). THROWS (McxError / Error) when it cannot be
+ * resolved — the resolver has no MCX (production until M7), the ticker is not an MCX one, the row's
+ * `underlying` is not the ticker's root, no tradable contract: the worker then leaves the snapshot
+ * absent and decide() SKIPs contract_unresolved. Memory only (the master is loaded at boot).
+ */
+export function resolveMcxEntry(
+  resolver: Pick<InstrumentResolver, "resolveMcxFuture" | "mcxMaster">,
+  cfg: Pick<SymbolConfig, "symbol" | "kind" | "underlying" | "rollDaysBeforeExpiry">,
+  today: string,
+  calendar: McxTradingCalendar,
+): McxEntryContract {
+  const req = mcxFutureOf(cfg);
+  if (req === null) throw new Error(`MCX: "${cfg.symbol}" is not an MCX futures symbol (an MCX: key with a TradingView MCX ticker, kind FUT)`);
+  if (cfg.underlying !== undefined && cfg.underlying !== req.underlying) {
+    throw new Error(`MCX: "${cfg.symbol}" names ${req.underlying} but its row's underlying is ${cfg.underlying}`);
+  }
+  if (!resolver.resolveMcxFuture) throw new Error("InstrumentResolver: MCX futures are not loaded (MCX is not a traded exchange)");
+  const master = resolver.mcxMaster?.() ?? null;
+  if (master === null) throw new Error("InstrumentResolver: MCX futures are not loaded (MCX is not a traded exchange)");
+  const contract = resolver.resolveMcxFuture(req.underlying, today, { ...req.rule, calendar });
+  const picked = master.byToken(contract.symboltoken);
+  if (picked === undefined) throw new Error(`MCX: ${contract.tradingsymbol} (${contract.symboltoken}) is not in the validated MCX master`);
+  const st = mcxContractStatus(picked, today, {
+    calendar,
+    ...(req.rule.rollDays !== undefined ? { rollDays: req.rule.rollDays } : {}),
+    ...(req.rule.blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender: req.rule.blockDaysBeforeTender } : {}),
+  });
+  const noEntryFrom = st.firstRollDay ?? st.firstBlockedDay ?? picked.expiry;
+  let chart: Contract | null = null;
+  if (req.rule.contract !== undefined) chart = contract;
+  else {
+    const live = master.contracts(req.underlying).filter((c) => c.expiry >= today);
+    const c = live[(req.rule.nth ?? 1) - 1];
+    chart = c ? mcxContractOf(c) : null;
+  }
+  return { contract, noEntryFrom, chart };
 }

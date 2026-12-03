@@ -80,7 +80,13 @@ export function v3ExitSpec(cfg: SymbolConfig): ExitSpec | null {
 export function positionFor(open: readonly OpenPosition[], cfg: SymbolConfig): OpenPosition | undefined {
   const isFut = cfg.kind === "FUT";
   const underlying = cfg.underlying ?? cfg.symbol;
-  return open.find((p) => p.symbol === cfg.symbol || (isFut && (p.underlying ?? p.symbol) === underlying));
+  // MCX M5 — the underlying match never crosses MCX ↔ non-MCX: a close is routed by exchange (a bare
+  // CRUDEOIL row's EXIT must never close the MCX CRUDEOIL position, nor the reverse). A row whose
+  // exchange is unknown (a legacy snapshot-less row) is a non-MCX one, as it was before MCX existed.
+  const mcx = cfg.exchange === "MCX";
+  return open.find(
+    (p) => p.symbol === cfg.symbol || (isFut && (p.exchange === "MCX") === mcx && (p.underlying ?? p.symbol) === underlying),
+  );
 }
 
 /** The position side an entry action opens. */

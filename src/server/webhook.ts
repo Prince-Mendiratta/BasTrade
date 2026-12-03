@@ -22,7 +22,7 @@ import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { FeedSubscription, LtpFeed } from "../broker/feed.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { OrderManager } from "../execution/orderManager.ts";
-import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
+import { AlertWorker, type LiveReadiness, type McxWorkerDeps } from "../execution/alertWorker.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 import { buildOrderPolicy } from "../execution/orderPolicy.ts";
 import { orderSettingsOf } from "./futuresSettings.ts";
@@ -71,6 +71,11 @@ export interface AppDeps {
    * The futures resolver is `instruments` (resolveFuture).
    */
   futures?: { margins?: MarginCache };
+  /**
+   * MCX M5 — the alert worker's MCX inputs (calendar, offsets, the MCX segment settings). Absent = the
+   * process MCX calendar, M2's default offsets and MCX OFF (every MCX entry SKIPs segment_disabled).
+   */
+  mcx?: McxWorkerDeps;
   broker: Broker;
   db: Database;
   /**
@@ -372,6 +377,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
     ...(deps.isTradingDay ? { isTradingDay: deps.isTradingDay } : {}),
+    ...(deps.mcx ? { mcx: deps.mcx } : {}),
     ...(deps.instruments || deps.futures?.margins
       ? { futures: { ...(deps.instruments ? { resolver: deps.instruments } : {}), ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}) } }
       : {}),

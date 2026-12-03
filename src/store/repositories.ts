@@ -24,6 +24,7 @@ import type {
 } from "../engine/types.ts";
 import { isEquityOrderPolicyName, type EquityOrderPolicyName } from "../execution/orderPolicy.ts";
 import { isInstrumentExchange, pointValueOf, pointValueSql, storedPointValue, storedValuePair } from "../market/segment.ts";
+import { symbolExchangeOfKey } from "../market/alertExchange.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
 
@@ -160,6 +161,10 @@ function toSymbolConfig(row: SymbolRow): SymbolConfig {
     allowShort: row.allow_short === 1,
     ...futSymbolFields(row),
     ...v3SymbolFields(row),
+    // MCX M5 — an "MCX:" config key IS an MCX symbol (src/market/alertExchange.ts): the symbols table
+    // has no exchange column, so the key alone decides it and the two can never disagree. Every other
+    // row gets no `exchange` key (today's meaning, read back exactly as before).
+    ...(symbolExchangeOfKey(row.symbol) === "MCX" ? { exchange: "MCX" as const } : {}),
   };
 }
 
@@ -783,6 +788,10 @@ export type ExitReason =
 function f2Fields(row: PositionRow): Partial<OpenPosition> {
   const out: Partial<OpenPosition> = {};
   if (row.inst_kind === "FUT" || row.inst_kind === "EQ") out.kind = row.inst_kind;
+  // MCX M5 (M4's carry-over) — the snapshot's exchange: the margin budget a FUT row charges (MCX vs
+  // NFO) and the v3 close's position match (an MCX position is never closed by a non-MCX symbol).
+  // Absent on a legacy row with no snapshot (unknown: both budgets, as before).
+  if (isInstrumentExchange(row.inst_exchange)) out.exchange = row.inst_exchange;
   if (row.inst_underlying) out.underlying = row.inst_underlying;
   if (typeof row.inst_lot_size === "number") out.lotSize = row.inst_lot_size;
   // Only a STORED charge (every R2 entry writes one; the migration backfills open rows).

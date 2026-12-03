@@ -40,13 +40,29 @@
 //              reserved only from a decision that saw the symbol FLAT.
 // A crash mid-close leaves the row 'received': re-decided on boot, the close round first settles the
 // earlier close by its tag (never a second exit).
+//
+// MCX M5 (docs/research/2026-12-03-mcx/03 §3.7–§3.8) — the row's symbol is its CONFIG KEY ("MCX:<ticker>"
+// for an MCX alert, else the bare ticker; src/market/alertExchange.ts). Before anything else:
+//   • no fall-back: a key and the alert's exchange must agree on "MCX or not" (keyMatchesAlert), else
+//     SKIP symbol_not_allowed — a non-MCX alert never reaches an MCX row;
+//   • the calendar gate is the SYMBOL's segment, after its config lookup: NSE / NFO the NSE calendar
+//     (as before), MCX M2's MCX day (an evening-only day trades; an MCX holiday SKIPs outside_hours).
+// An MCX symbol is then decided with its own inputs: the contract M3b's MCX resolver picks (roll window,
+// Angel's pre-tender block) priced by its label "MCX:<token>", M4's noEntryFrom, market.mcxDay (M2's
+// times of the date), and the MCX settings (the `mcx.settings` seam; absent = MCX OFF → every MCX entry
+// SKIPs segment_disabled). A live entry's readiness is asked on the contract's label, as for NFO.
 
 import type { Database } from "bun:sqlite";
 import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
-import type { CloseTarget, DayState, EngineSettings, InstrumentContext, MarketContext, OrderIntent, PositionSide, Signal, SymbolConfig } from "../engine/types.ts";
+import type { CloseTarget, DayState, EngineSettings, InstrumentContext, MarketContext, McxSettings, OrderIntent, PositionSide, Signal, SymbolConfig } from "../engine/types.ts";
 import { snapshotOf, type InstrumentResolver } from "../broker/instruments.ts";
 import { isDelayedExchange } from "../engine/signals.ts";
+import { symbolSegment } from "../engine/futures.ts";
+import { isMcxConfigKey, keyMatchesAlert } from "../market/alertExchange.ts";
+import { mcxResolverCalendar, resolveMcxEntry, type McxEntryContract } from "../broker/mcxInstruments.ts";
+import { mcxCalendar, type McxCalendar } from "../util/mcxCalendar.ts";
+import { DEFAULT_MCX_EOD_OFFSETS, mcxDayTimes, type McxDayTimes, type McxEodOffsets } from "../util/segmentTimes.ts";
 import { feedLabel, SPOT_INDEX_TOKENS } from "../broker/feedPlan.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 import {
@@ -71,7 +87,7 @@ import {
 } from "../store/repositories.ts";
 import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { getLogger } from "../observability/logger.ts";
-import { istDate } from "../util/calendar.ts";
+import { istDate, nseCalendar } from "../util/calendar.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
@@ -155,8 +171,29 @@ export interface AlertWorkerDeps {
    * trades) and the margin-per-lot cache (a MEMORY read — refreshed off the hot path). Absent → a FUT
    * symbol has no snapshot and decide() SKIPs contract_unresolved (the safe state).
    */
-  futures?: { resolver?: Pick<InstrumentResolver, "resolveFuture">; margins?: MarginCache };
+  futures?: { resolver?: Pick<InstrumentResolver, "resolveFuture" | "resolveMcxFuture" | "mcxMaster">; margins?: MarginCache };
+  /** MCX M5 — the MCX segment's inputs (see McxWorkerDeps). Absent = the process MCX calendar, M2's
+   *  default offsets, and MCX OFF. */
+  mcx?: McxWorkerDeps;
 }
+
+/**
+ * MCX M5 — what the worker reads for an MCX symbol. Every member is optional and re-read per alert.
+ */
+export interface McxWorkerDeps {
+  /** M2's MCX calendar. Default: the process one, mcxCalendar() (built-in data + the MCX_* overrides). */
+  calendar?: () => McxCalendar;
+  /** The trader's MCX offsets (a day's entry window, M2). Default DEFAULT_MCX_EOD_OFFSETS. */
+  offsets?: () => Readonly<McxEodOffsets>;
+  /**
+   * The MCX segment settings decide() reads (M4's McxSettings: mcxEnabled, mcxMarginBudget, …). Absent
+   * (or throwing) = none = MCX OFF: every MCX entry SKIPs segment_disabled. M7 wires the stored ones.
+   */
+  settings?: () => McxSettings;
+}
+
+/** MCX M5 — the McxSettings keys taken from the seam (nothing else can leak into the engine settings). */
+const MCX_SETTING_KEYS = ["mcxEnabled", "mcxEntryStart", "mcxLastEntry", "mcxMarginBudget", "mcxMaxBasisPct"] as const;
 
 /** Wave 2 F4 — the stored futures RISK settings decide() reads (the policy / watchdog ones are not its). */
 const FUT_RISK_KEYS = [
@@ -350,6 +387,89 @@ export class AlertWorker {
     const budget = dayStateRepo.futMarginBudget(this.deps.db, today);
     if (budget !== null) out.futMarginBudget = budget;
     return out as Partial<EngineSettings>;
+  }
+
+  /** MCX M5 — the process (or injected) MCX calendar. */
+  private mcxCal(): McxCalendar {
+    return this.deps.mcx?.calendar?.() ?? mcxCalendar();
+  }
+
+  /**
+   * MCX M5 — M2's MCX times of IST `date` (mcxDayTimes with the trader's offsets): the calendar gate of an
+   * MCX symbol and decide()'s market.mcxDay (M4's McxDayContext is a structural subset). null = MCX does
+   * not trade that day — or the calendar failed (fail closed: outside_hours). Memory only.
+   */
+  private mcxDay(date: string): McxDayTimes | null {
+    try {
+      const mcx = this.mcxCal();
+      return mcxDayTimes(date, this.deps.mcx?.offsets?.() ?? DEFAULT_MCX_EOD_OFFSETS, undefined, {
+        get nse() {
+          return nseCalendar();
+        },
+        mcx,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /** MCX M5 — the MCX segment settings from the seam, McxSettings keys only; absent / throwing = {} (MCX OFF). */
+  private mcxSettings(): Partial<EngineSettings> {
+    let stored: McxSettings | undefined;
+    try {
+      stored = this.deps.mcx?.settings?.();
+    } catch {
+      return {};
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of MCX_SETTING_KEYS) if (stored?.[k] !== undefined) out[k] = stored[k];
+    return out as Partial<EngineSettings>;
+  }
+
+  /**
+   * MCX M5 — the futures inputs of an MCX symbol, from MEMORY only (the hot path): the contract a new
+   * entry trades (M3b's resolveMcxFuture on M2's calendar: roll days, Angel's pre-tender block, nth /
+   * explicit contract from the key's TradingView ticker) with M4's noEntryFrom, its LTP by "MCX:<token>",
+   * the chart contract's LTP (bandRef chart_contract; "spot" is refused by decide() for MCX) and the
+   * margin per lot (the cache). Anything missing stays absent: decide() fails closed on it. Production's
+   * resolver has no MCX until M7 (TRADED_EXCHANGES): no snapshot → contract_unresolved, after the
+   * segment_disabled gate.
+   */
+  private mcxFuturesSnapshot(
+    cfg: SymbolConfig,
+    lane: PositionMode,
+    today: string,
+  ): { ltp: number; label: string | null; instrument?: InstrumentContext; marginSource?: "angel" | "fallback" } {
+    const resolver = this.deps.futures?.resolver;
+    let entry: McxEntryContract;
+    try {
+      if (!resolver?.resolveMcxFuture) return { ltp: NaN, label: null };
+      entry = resolveMcxEntry(resolver, cfg, today, mcxResolverCalendar(this.mcxCal()));
+    } catch {
+      return { ltp: NaN, label: null };
+    }
+    const contract = snapshotOf(entry.contract);
+    const label = feedLabel(contract);
+    const read = (l: string): number | undefined => {
+      try {
+        const v = this.deps.broker.getLtp(l);
+        return Number.isFinite(v) && v > 0 ? v : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const ltp = read(label) ?? NaN;
+    const instrument: InstrumentContext = { ...contract, noEntryFrom: entry.noEntryFrom };
+    if (cfg.bandRef === "chart_contract" && entry.chart) {
+      const v = read(feedLabel({ exchange: entry.chart.exchange, token: entry.chart.symboltoken }));
+      if (v !== undefined) instrument.chartContractLtp = v;
+    }
+    const q = this.deps.futures?.margins?.quoteFor(contract, lane, ltp);
+    if (q) {
+      instrument.marginPerLot = q.perLot;
+      instrument.marginAsOf = q.asOf;
+    }
+    return { ltp, label, instrument, ...(q ? { marginSource: q.source } : {}) };
   }
 
   async idle(): Promise<void> {
@@ -633,8 +753,25 @@ export class AlertWorker {
       return "held";
     };
 
-    // ── R3b: the exchange calendar (before the session gate: no no_session P1 on a holiday) ──
-    if (this.deps.isTradingDay && !this.deps.isTradingDay(istDate(nowDate))) {
+    // ── MCX M5: no fall-back across exchanges. The webhook keys an MCX alert "MCX:<ticker>" and every
+    // other alert by its bare ticker; a non-MCX alert whose ticker is literally "MCX:…" (or a row keyed
+    // before M5) would otherwise reach the other exchange's row: refused, never re-keyed. ──
+    if (!keyMatchesAlert(row.symbol, row.exchange)) {
+      trace.mark("exchange.gate", { ok: false, exchange: row.exchange });
+      return skip("symbol_not_allowed");
+    }
+
+    // ── R3b + MCX M5: the calendar of the SYMBOL's segment, after its config lookup (before the session
+    // gate: no no_session P1 on a holiday). NSE / NFO: the NSE calendar, exactly as before. MCX: M2's MCX
+    // day — an evening-only day (an NSE holiday) trades; an MCX holiday SKIPs outside_hours. ──
+    const calCfg = symbolsRepo.get(db, row.symbol);
+    const mcxSymbol = calCfg !== undefined ? symbolSegment(calCfg) === "MCX_FUT" : isMcxConfigKey(row.symbol);
+    if (mcxSymbol) {
+      if (this.mcxDay(istDate(nowDate)) === null) {
+        trace.mark("calendar.gate", { ok: false, date: istDate(nowDate), segment: "MCX_FUT" });
+        return skip("outside_hours");
+      }
+    } else if (this.deps.isTradingDay && !this.deps.isTradingDay(istDate(nowDate))) {
       trace.mark("calendar.gate", { ok: false, date: istDate(nowDate) });
       return skip("outside_hours");
     }
@@ -658,8 +795,11 @@ export class AlertWorker {
       const at = now();
       const today = istDate(at); // R24 — the IST trading date
       const isFut = symbolConfig?.kind === "FUT";
+      // MCX M5 — an MCX symbol (its config key's exchange): its own contract, day and settings.
+      const isMcx = symbolConfig !== undefined && symbolSegment(symbolConfig) === "MCX_FUT";
       // F4 — a future is priced by its CONTRACT's feed label (the alert symbol is not a contract).
-      const fut = isFut ? this.futuresSnapshot(symbolConfig!, settings.globalPaperMode || symbolConfig!.paperMode === true ? "paper" : "live", today) : null;
+      const futLane: PositionMode = settings.globalPaperMode || symbolConfig?.paperMode === true ? "paper" : "live";
+      const fut = isFut ? (isMcx ? this.mcxFuturesSnapshot(symbolConfig!, futLane, today) : this.futuresSnapshot(symbolConfig!, futLane, today)) : null;
       let ltp: number;
       if (fut) {
         ltp = fut.ltp;
@@ -672,6 +812,8 @@ export class AlertWorker {
         }
       }
       const market: MarketContext = fut?.instrument ? { ltp, now: at, instrument: fut.instrument } : { ltp, now: at };
+      // MCX M5 — M4 reads the date's MCX times for an MCX symbol only (null = MCX closed: outside_hours).
+      if (isMcx) market.mcxDay = this.mcxDay(today);
       // A read on the hot path; the INSERT only on the day's first alert (no extra commit per alert).
       const persistedDay = dayStateRepo.get(db, today) ?? dayStateRepo.ensureToday(db, today);
       // J.2 — per-mode isolation, resolved from the same settings + symbolConfig snapshot the engine sees.
@@ -694,7 +836,12 @@ export class AlertWorker {
       const laneSettings = mode === "paper" ? { ...settings, totalCapital: settings.paperTotalCapital } : settings;
       // F4 — a FUT symbol also reads the stored futures risk settings and TODAY's confirmed margin
       // budget (absent → futures_not_configured). Equity reads exactly what it read before.
-      const effectiveSettings: EngineSettings = isFut ? { ...laneSettings, ...this.futuresRiskSettings(today) } : laneSettings;
+      // MCX M5 — an MCX symbol also reads the MCX segment settings (absent = MCX OFF: segment_disabled).
+      const effectiveSettings: EngineSettings = isMcx
+        ? { ...laneSettings, ...this.futuresRiskSettings(today), ...this.mcxSettings() }
+        : isFut
+          ? { ...laneSettings, ...this.futuresRiskSettings(today) }
+          : laneSettings;
       // The secret was verified (constant time) at intake, before the row existed; the stored body
       // is redacted, so the verified secret is supplied here.
       const signal: Signal = {
@@ -710,7 +857,7 @@ export class AlertWorker {
       // Active positions (open AND pending, incl. entries reserved by earlier rows of this worker).
       const openPositions = positionsRepo.getActive(db);
       const ltpAgeUs = broker.getLtpAgeUs?.(fut?.label ?? row.symbol);
-      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed, ...(fut ? { contract: fut.label, margin: fut.instrument?.marginPerLot ?? null, marginSource: fut.marginSource ?? null } : {}) });
+      trace.mark("engine.inputs", { mode, ltp: Number.isFinite(ltp) ? ltp : null, ltpAgeUs: ltpAgeUs ?? null, deployed, ...(fut ? { contract: fut.label, margin: fut.instrument?.marginPerLot ?? null, marginSource: fut.marginSource ?? null } : {}), ...(isMcx ? { segment: "MCX_FUT", mcxDay: market.mcxDay ? market.mcxDay.date : null } : {}) });
       if (ltpAgeUs !== undefined) trace.measure("ltp.tick_age", ltpAgeUs, { symbol: row.symbol });
       trace.mark("decide.start");
       const decision = decide(signal, market, symbolConfig, effectiveSettings, openPositions, day);

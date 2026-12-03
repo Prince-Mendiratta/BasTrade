@@ -32,7 +32,7 @@ import { insertMcxRow, loadMcxExcerpt } from "../helpers/mcx.ts";
 
 const SECRET = "m5-worker";
 const DATE = "2026-12-09"; // Wed: an NSE trading day; MCX US-winter (close 23:55, Angel's cut-off 23:40)
-const EVENING_ONLY = "2026-12-17"; // Thu: an NSE holiday (test), MCX evening only from 17:00
+const EVENING_ONLY = "2026-12-18"; // Fri: an NSE holiday (test), MCX evening only from 17:00; CRUDEOIL Dec's expiry
 const MCX_CLOSED = "2026-12-16"; // Wed: an NSE trading day, MCX closed all day (test)
 const at = (date: string, hhmm: string) => new Date(`${date}T${hhmm}:00+05:30`);
 const bar = (date: string, hhmm: string) => at(date, hhmm).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -52,7 +52,7 @@ const nseTradingDay = (d: string) => {
 
 const ROWS = [...NFO_ROWS, ...(loadMcxExcerpt() as unknown as ScripMasterRow[])];
 const RESOLVER = buildResolver(ROWS, ["NSE", "NFO", "MCX"]);
-const CRUDE_DEC = "MCX:576264"; // CRUDEOIL18DEC26FUT (roll window from 17 Dec)
+const CRUDE_DEC = "MCX:576264"; // CRUDEOIL18DEC26FUT (M3a's roll: from its expiry day, 18 Dec, the next month)
 const CRUDE_JAN = "MCX:580377"; // CRUDEOIL19JAN27FUT
 
 const MCX_SYM: SymbolConfig = {
@@ -232,7 +232,7 @@ describe("MCX M5 — with the gate opened (the worker's MCX settings seam), the 
     expect(entries()).toHaveLength(0);
   });
 
-  it("17 Dec (CRUDEOIL Dec in its roll window; an evening-only day): the entry trades CRUDEOIL Jan (MCX:580377)", async () => {
+  it("18 Dec (CRUDEOIL Dec's expiry day = its roll window; an evening-only day): the entry trades CRUDEOIL Jan (MCX:580377)", async () => {
     clock = at(EVENING_ONLY, "18:00");
     dayStateRepo.ensureToday(db, EVENING_ONLY);
     dayStateRepo.update(db, EVENING_ONLY, { capitalConfirmed: true });
@@ -262,14 +262,14 @@ describe("MCX M5 — with the gate opened (the worker's MCX settings seam), the 
 
 describe("MCX M5 — v3 EXIT / reversal on an MCX symbol is routed by exchange", () => {
   const V3 = { signalMode: "v3_long_short_exit" as const, targetMode: "none" as const };
-  /** An open MCX CRUDEOIL Dec long (1 lot = 100 bbl), opened by the 19:00 bar of kk-v9. */
+  /** An open MCX CRUDEOIL Dec long (1 lot = 100 bbl) of kk-v9, filled at 19:01 (no inbox row: its fill time is its bar). */
   function openMcxLong(): number {
     const id = insertMcxRow(db, {
       symbol: "MCX:CRUDEOIL1!",
       snapshot: { kind: "FUT", underlying: "CRUDEOIL", exchange: "MCX", token: "576264", tradingsymbol: "CRUDEOIL18DEC26FUT", expiry: "2026-12-18", lotSize: 100, tickSize: 1, qtyUnit: "units", pointValue: 1 },
       qty: 100, entryPrice: 5_480, slPrice: 5_450, targetPrice: 5_600, capitalCharge: 80_000, riskAtStop: 3_000, openedAt: at(DATE, "19:01").toISOString(),
     });
-    db.query("UPDATE positions SET strategy_id = 'kk-v9', signal_bar_time = ? WHERE id = ?").run(bar(DATE, "19:00"), id);
+    db.query("UPDATE positions SET strategy_id = 'kk-v9' WHERE id = ?").run(id);
     return id;
   }
   const closeStarts = () => auditRepo.getAll(db).filter((x) => x.reason === "exit_close_start" || x.reason === "reverse_close_start").map((x) => ({ reason: x.reason, positionId: (JSON.parse(x.payload ?? "{}") as { positionId?: number }).positionId }));
@@ -282,7 +282,9 @@ describe("MCX M5 — v3 EXIT / reversal on an MCX symbol is routed by exchange",
     const id = openMcxLong();
     const { fetch } = app();
     const r = await alert(fetch, { symbol: "CRUDEOIL1!", exchange: "MCX", action: "EXIT", barTime: bar(DATE, "19:55") });
-    expect(r.decision).not.toBe("SKIP");
+    // Routed: decided EXIT for the MCX row. (The close ORDER itself is M6's MCX order policy: until it
+    // lands the round refuses it — P1 exit_close_failed, the position keeps its stop. Fail safe.)
+    expect(r.decision).toBe("EXIT");
     expect(closeStarts()).toEqual([{ reason: "exit_close_start", positionId: id }]);
   });
 
