@@ -32,6 +32,7 @@ import {
   fetchCoreHealth,
   fetchFuturesSettings,
   fetchFuturesQuote,
+  fetchMcxOverview,
   fetchFuturesReport,
   fetchSystemHealth,
   parseTraceId,
@@ -49,6 +50,7 @@ import {
   type CoreHealth,
   type CoreFuturesSettings,
   type CoreFuturesQuote,
+  type CoreMcxOverview,
   type CoreFuturesReport,
   type CoreSystemHealth,
   type ReportFilters,
@@ -127,6 +129,8 @@ function asReportFilters(input: unknown): ReportFilters {
   const symbol = str(o.symbol);
   const strategyId = str(o.strategyId);
   const side = o.side === "LONG" || o.side === "SHORT" ? o.side : undefined;
+  const exchange = o.exchange === "NSE" || o.exchange === "BSE" || o.exchange === "NFO" || o.exchange === "MCX" ? o.exchange : undefined;
+  if (exchange) filters.exchange = exchange;
   if (from) filters.from = from;
   if (to) filters.to = to;
   if (mode) filters.mode = mode;
@@ -451,7 +455,9 @@ export const saveFuturesSettings = createServerFn({ method: "POST" })
       }
       if (key === "riskBudgetMode") {
         if (v !== "daily" && v !== "off") throw new Error("riskBudgetMode must be daily or off");
-      } else if (key === "futLastEntry" || key === "futExpiryCutoff") {
+      } else if (key === "mcxEnabled") {
+        if (typeof v !== "boolean") throw new Error("mcxEnabled must be true or false");
+      } else if (key === "futLastEntry" || key === "futExpiryCutoff" || key === "mcxEntryStart" || key === "mcxLastEntry") {
         if (typeof v !== "string" || !HHMM_RE.test(v)) throw new Error(`${key} must be HH:MM (24h)`);
       } else if (!isFiniteNumber(v)) {
         throw new Error(`${key} must be a number`);
@@ -466,19 +472,30 @@ export const saveFuturesSettings = createServerFn({ method: "POST" })
     return updateFuturesSettings(getCoreClient(), data);
   });
 
-/** The contract a new entry on an index would trade, with its lot size, LTP and margin per lot. */
+/**
+ * The contract a new entry on an index (or, MCX M8, an MCX commodity) would trade, with its lot size, LTP,
+ * margin per lot and ₹ per point.
+ */
 export const getFuturesQuote = createServerFn({ method: "GET" })
-  .validator((input: unknown): { underlying: string; rollDays: number } => {
+  .validator((input: unknown): { underlying: string; rollDays: number; exchange?: "MCX"; ticker?: string } => {
     const o = (input ?? {}) as Record<string, unknown>;
     const underlying = typeof o.underlying === "string" ? o.underlying.trim().toUpperCase() : "";
     if (!/^[A-Z0-9&-]{1,32}$/.test(underlying)) throw new Error("underlying required");
     const rollDays = typeof o.rollDays === "number" && Number.isInteger(o.rollDays) && o.rollDays >= 0 && o.rollDays <= 20 ? o.rollDays : 0;
-    return { underlying, rollDays };
+    if (o.exchange !== "MCX") return { underlying, rollDays };
+    const ticker = typeof o.ticker === "string" && /^[A-Z0-9]{1,32}!?$/.test(o.ticker) ? o.ticker : undefined;
+    return { underlying, rollDays, exchange: "MCX", ...(ticker ? { ticker } : {}) };
   })
   .handler(async ({ data }): Promise<CoreFuturesQuote> => {
     await requireOperatorSession();
-    return fetchFuturesQuote(getCoreClient(), data.underlying, data.rollDays);
+    return fetchFuturesQuote(getCoreClient(), data.underlying, data.rollDays, data.exchange === "MCX" ? { exchange: "MCX", ...(data.ticker ? { ticker: data.ticker } : {}) } : {});
   });
+
+/** MCX M8 — the MCX commodity table, defaults / bounds, today's MCX times and the next US-DST date's. */
+export const getMcxOverview = createServerFn({ method: "GET" }).handler(async (): Promise<CoreMcxOverview | null> => {
+  await requireOperatorSession();
+  return fetchMcxOverview(getCoreClient());
+});
 
 /** Closed futures trades by index and contract. */
 export const getFuturesReport = createServerFn({ method: "GET" })

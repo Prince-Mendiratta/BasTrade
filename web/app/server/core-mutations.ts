@@ -224,6 +224,17 @@ export const FUTURES_SETTINGS_KEYS: readonly (keyof CoreFuturesSettings)[] = [
   "exitRepriceAfterS",
   "exitRepriceAttempts",
   "futEntryTtlS",
+  // MCX M6 — the MCX order prices and LIMIT-entry TTL.
+  "mcxEntryLimitBufferPct",
+  "mcxExitLimitBufferPct",
+  "mcxStopLimitGapPct",
+  "mcxEntryTtlS",
+  // MCX M8 — the MCX segment: master switch, entry window, basis bound, margin budget.
+  "mcxEnabled",
+  "mcxEntryStart",
+  "mcxLastEntry",
+  "mcxMaxBasisPct",
+  "mcxMarginBudget",
 ];
 
 /** PUT /api/futures-settings — only the known keys are forwarded (the core refuses unknown ones). */

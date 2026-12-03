@@ -4,11 +4,13 @@ import { toast } from "sonner";
 import { SettingsView } from "@/components/settings/settings-view";
 import { ConfirmModal } from "@/components/confirm-modal";
 import { ScreenError, ScreenSkeleton } from "@/components/screen-state";
-import { useFuturesSettings, useSettings, useSymbols } from "@/lib/queries";
+import { useFuturesSettings, useMcxOverview, useSettings, useSymbols } from "@/lib/queries";
 import { DayEndCard, friendlyEodError } from "@/components/settings/day-end-card";
+import { McxSettingsCard } from "@/components/settings/mcx-settings-card";
 import { shortsLiveLine } from "@/components/symbols/mode-change-modal";
-import { useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
-import type { SettingsPatchInput } from "@/server/core-mutations";
+import { useSaveFuturesSettings, useSaveSettings, useToggleKillSwitch } from "@/lib/mutations";
+import { friendlyMcxError, isMcxKey } from "@/lib/mcx";
+import type { FuturesSettingsPatch, SettingsPatchInput } from "@/server/core-mutations";
 
 export const Route = createFileRoute("/_authed/settings")({
   component: SettingsPage,
@@ -33,6 +35,12 @@ function SettingsPage() {
   const [eodError, setEodError] = useState<string | null>(null);
   // F6 — the futures square-off must not be before the stored last futures entry.
   const futures = useFuturesSettings();
+  // MCX M8 — the MCX card (its settings live with the futures settings).
+  const mcxOverview = useMcxOverview();
+  const saveMcx = useSaveFuturesSettings();
+  const [mcxError, setMcxError] = useState<string | null>(null);
+  const [confirmMcxOn, setConfirmMcxOn] = useState(false);
+  const mcxLive = (symbols.data ?? []).filter((s) => isMcxKey(s.symbol) && s.enabled && !s.paperMode).map((s) => s.symbol);
 
   // A pending dangerous toggle awaiting confirmation. `kind` selects the copy +
   // which mutation to fire on confirm. Only the dangerous DIRECTION is confirmed
@@ -53,6 +61,23 @@ function SettingsPage() {
       onSuccess: () => toast.success("Settings saved."),
       onError: (e) => setRulesError(msg(e, "Could not save settings.")),
     });
+  }
+
+  function handleSaveMcx(patch: FuturesSettingsPatch, done?: string) {
+    setMcxError(null);
+    saveMcx.mutate(patch, {
+      onSuccess: () => {
+        toast.success(done ?? "MCX settings saved.");
+        setConfirmMcxOn(false);
+      },
+      onError: (e) => setMcxError(friendlyMcxError(msg(e, "Could not save the MCX settings."))),
+    });
+  }
+
+  // Turning MCX ON lets MCX alerts trade → confirm; turning it off (safe) applies at once.
+  function handleToggleMcx(next: boolean) {
+    if (next) setConfirmMcxOn(true);
+    else handleSaveMcx({ mcxEnabled: false }, "MCX trading switched off.");
   }
 
   function handleSaveEod(patch: SettingsPatchInput) {
@@ -152,8 +177,40 @@ function SettingsPage() {
             error={eodError}
             onSave={handleSaveEod}
           />
+          {futures.data ? (
+            <McxSettingsCard
+              settings={futures.data}
+              overview={mcxOverview.data ?? null}
+              maxDailyLoss={settings.data.maxDailyLoss}
+              saving={saveMcx.isPending}
+              toggling={saveMcx.isPending}
+              error={mcxError}
+              onSave={(p) => handleSaveMcx(p)}
+              onToggleEnabled={handleToggleMcx}
+            />
+          ) : null}
         </div>
       ) : null}
+
+      <ConfirmModal
+        open={confirmMcxOn}
+        title="Turn MCX trading on?"
+        message={
+          <>
+            MCX alerts will open trades, in the evening too (until the MCX square-off). Each MCX symbol trades on paper or live as set on Symbols.
+            {mcxLive.length > 0 ? (
+              <span className="mt-2 block font-medium text-foreground">{`Live with real money: ${mcxLive.join(", ")}.`}</span>
+            ) : null}
+          </>
+        }
+        confirmLabel="Turn MCX on"
+        destructive
+        pending={saveMcx.isPending}
+        onConfirm={() => handleSaveMcx({ mcxEnabled: true }, "MCX trading switched on.")}
+        onOpenChange={(open) => {
+          if (!open) setConfirmMcxOn(false);
+        }}
+      />
 
       <ConfirmModal
         open={confirm !== null}

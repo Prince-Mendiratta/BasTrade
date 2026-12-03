@@ -109,6 +109,9 @@ export function useSaveFuturesSettings() {
     mutationFn: (patch: FuturesSettingsPatch) => saveFuturesSettings({ data: patch }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["futures-settings"] });
+      // MCX M8 — the MCX switch / entry window change Home's MCX line and the MCX card's times.
+      void qc.invalidateQueries({ queryKey: ["mcx-overview"] });
+      void qc.invalidateQueries({ queryKey: ["status"] });
     },
   });
 }
