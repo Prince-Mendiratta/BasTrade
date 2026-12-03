@@ -975,8 +975,8 @@ export class AlertWorker {
       this.reverseTried.set(row.id, { posId, startedAt, settledAt: performance.now() });
       this.reverseWaits.set(posId, row.id);
     }
-    // Review L4 — the broker was already flat (closed by hand): nothing was sent, nothing re-armed (P2
-    // from the order manager); the alert ends here (a reversal opens no new side on its own).
+    // Review L4 — the broker was already flat (closed by hand): nothing was sent and no leg touched (P1
+    // from the order manager; the supervisor settles the row); the alert ends here (no new side).
     if (out.kind === "broker_flat") {
       try {
         db.transaction(() => {
