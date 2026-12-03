@@ -465,9 +465,11 @@ The summary block, from a dry run:
   `lotsize` of 1 cannot). The canary **refuses bullion** unless you pass `--allow-bullion`. The
   probe allows it, because it places no order, but warns.
 - **Window: 09:15–22:30 IST, Monday to Friday.** Angel squares MCX intraday positions off at
-  23:40, or at **23:10 on MCX option-expiry ("devolvement") days**. CRUDEOILM's next one is
-  **Wed 16 Dec 2026**. In US summer time these become 23:15 and 22:45. The 22:30 end keeps the
-  canary clear of all four. MCX holidays are not modelled: on one, Angel rejects the order (exit 4).
+  23:40, or at **23:10 on MCX option-expiry ("devolvement") days**. The next devolvement day is
+  **Wed 16 Dec 2026** (CRUDEOIL and CRUDEOILM options). In US summer time these become 23:15 and
+  22:45. The devolvement-day time is itself unconfirmed: it could be 22:55 (7.9). The 22:30 end
+  keeps the canary clear of every reading. MCX holidays are not modelled: on one, Angel rejects
+  the order (exit 4).
 - **The evening run: 20:00–20:45 IST is best.** Avoid these times in US winter time (research
   `../research/2026-11-28-algo/09-mcx.md` §9.3):
   - **19:00 ± 15 min:** US data releases (08:30 New York). The US jobs report (NFP) is on the
@@ -535,3 +537,32 @@ mkdir -p tests/fixtures/mcx && cp data/canary/<day>/mcx-margin-probe-<hhmmss>.js
 Both files are redacted: session tokens, API key, client code, MPIN and TOTP secret are replaced
 with `***`. Still, look through them before committing: `positionRows` holds whatever MCX
 positions the account had that day.
+
+### 7.9 Still open: what the canary cannot test
+
+**Angel's MCX intraday square-off time on an option-devolvement day.**
+
+- **The conflict:** Angel's risk-policy page (research 02 [M21]) disagrees with itself.
+  - Its live row says "45 minutes before the close on MCX option-expiry days": **23:10 IST** in US
+    winter time (close 23:55).
+  - An older row, commented out in the page's HTML, could be read as **22:55 IST**.
+- **Why the canary cannot settle it:**
+  - The canary holds no position, so there is nothing for Angel to square off.
+  - Its window ends at 22:30.
+- **Why it matters:**
+  - BasTrade's MCX end-of-day exit must run before Angel's square-off.
+  - No fresh intraday orders are accepted after it.
+- **Until it is confirmed:** plan for the earlier reading, **22:55**.
+
+Settle it two ways:
+
+1. **Ask Angel support** (add it to the open questions in research 02 §12): "On an MCX option
+   devolvement day, at what time are MCX intraday positions squared off: 23:10 (45 minutes before
+   the 23:55 close) or 22:55? Does the time apply to all MCX intraday positions, or only to the
+   contract whose options expire?"
+2. **Observe it on the next devolvement day, Wed 16 Dec 2026** (CRUDEOIL and CRUDEOILM options).
+   Only if an MCX intraday position is open that evening anyway (do not open one for this):
+   - record the IST time at which Angel's square-off order appears in the order book;
+   - note any SMS or app notice Angel sends.
+
+   Write the answer, its source and the date into research 02 §4.1, and tell the lead.
