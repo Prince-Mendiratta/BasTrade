@@ -14,7 +14,7 @@ import { Database } from "bun:sqlite";
 import type { App, AppDeps } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
-import { futuresSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
+import { futuresSettingsRepo, orderSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
 import { marginHealth } from "./server/futuresView.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
@@ -48,6 +48,7 @@ import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
+import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
 import { snapshotOf } from "./broker/instruments.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
@@ -670,7 +671,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     orderManager: coreApp.orderManager,
     now,
     // F4 — the trader's stored watchdog settings (unset → the defaults), re-read every tick.
-    settings: () => exitWatchdogSettingsOf(futuresSettingsRepo.get(db)),
+    // Equity order-type swap — plus the stored equity LIMIT-entry TTL (eqEntryTtlS).
+    settings: () => ({ ...exitWatchdogSettingsOf(futuresSettingsRepo.get(db)), ...eqWatchdogSettingsOf(orderSettingsRepo.get(db)) }),
     liveReady: () => sessionManager.isUsable(),
     alert: (a) => {
       log.warn("exit_watchdog_alert", { level: a.level, code: a.code, ...a.payload });

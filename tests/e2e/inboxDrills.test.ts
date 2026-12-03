@@ -34,6 +34,7 @@ import { closeDb } from "../../src/store/db.ts";
 import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
 import type { OrderUpdate } from "../../src/broker/types.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
 import { checkInbox, checkInvariants } from "../helpers/invariants.ts";
 
 const TODAY = "2026-11-30";
@@ -159,7 +160,10 @@ afterEach(() => {
   }
 });
 
-const entries = () => api.orders.filter((o) => o.ordertype === "MARKET");
+// Equity order-type swap — select by ROLE (the ordertag's role char), not type: under the limit_sll
+// default the entry is a LIMIT and the stop an SL-L.
+const roleOf = (o: { ordertag?: string | undefined }) => (o.ordertag ? parseOrdertag(o.ordertag)?.role : undefined);
+const entries = () => api.orders.filter((o) => roleOf(o) === "E");
 function invariants(core: Core): void {
   expect(checkInvariants(core.db, api, TODAY)).toEqual([]);
   expect(checkInbox(core.db, new Date(clock), MAX_AGE_S)).toEqual([]);
@@ -370,7 +374,7 @@ describe("inbox drills K1, K2, K19, K24 (+ invariants I1–I7)", () => {
     const db = openDb(dbPath);
     try {
       expect(positionsRepo.getById(db, 1)!.status).toBe("open");
-      expect(api.working().filter((o) => o.ordertype === "STOPLOSS_MARKET")).toHaveLength(1);
+      expect(api.working().filter((o) => roleOf(o) === "S")).toHaveLength(1);
       expect(checkInvariants(db, api, TODAY)).toEqual([]);
       expect(checkInbox(db, new Date(clock), MAX_AGE_S)).toEqual([]);
       expect(inboxRepo.get(db, 2)).toMatchObject({ state: "done", decision: "PLACE" });

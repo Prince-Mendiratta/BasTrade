@@ -100,7 +100,9 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
         const nfo = { symbol: "NIFTY1!", qty: 65, product: "MIS" as const, kind: "FUT" as const, positionSide: side };
         expect(p.entry({ ...nfo, quote: () => 25_700 }).kind).toBe("LIMIT");
         expect(p.entry({ ...nfo, exchange: "NFO", quote: () => 25_700 })).toEqual(p.entry({ ...nfo, quote: () => 25_700 }));
-        expect(p.entry({ symbol: "RELIANCE", qty: 10, product: "MIS", positionSide: side }).kind).toBe("MARKET");
+        // Equity order-type swap — CURRENT's equity default is limit_sll (a LIMIT off the quote); the
+        // legacy kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, …) still builds a MARKET.
+        expect(p.entry({ symbol: "RELIANCE", qty: 10, product: "MIS", positionSide: side, quote: () => 2500 }).kind).toBe(p === CURRENT_ORDER_POLICY ? "LIMIT" : "MARKET");
       }
     }
   });

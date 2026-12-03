@@ -34,6 +34,18 @@
 //                  halted ||= (maxDailyLoss > 0 && realizedPnl <= -maxDailyLoss) ;
 //                  on a STOP-LOSS exit add the symbol to the day lockout (a TARGET does not).
 //
+// ── Order types modelled (equity order-type swap, Dec 2026) ──────────────────────────────
+// `orderPolicy` (default limit_sll — what production runs) — on 1-minute candles:
+//   limit_sll   entry: a marketable LIMIT at the signal price ± entryBufferPct. It fills at the signal
+//               price (as MARKET did) unless the NEXT minute never trades inside the limit (BUY: its
+//               low above it; SELL: its high below) → an 'unfilled' outcome (live: the entry TTL
+//               cancels it) — no trade, no capital, no slot, no lockout. Stop: SL-L — a candle that
+//               OPENS through the stop (a gap) exits at that candle's open (the SL-L is left behind; the
+//               exit watchdog reprices it to the market); touched intrabar → the stop level. The entry
+//               minute's own open predates the entry and is never read as a gap.
+//   market_slm  v1, byte for byte: entry at the signal price, stops exactly at the level.
+// Target and EOD square-off are the same under both.
+//
 // We replay on the LIVE lane: decide() reads the live counters (deployedCapital/realizedPnl/
 // halted) and the live `stoppedOutToday`, and orderManager's live branch updates those same
 // fields. A backtest is conceptually a single-lane live replay, so globalPaperMode SHOULD be
@@ -52,6 +64,7 @@ import type {
   SymbolConfig,
 } from "../engine/types.ts";
 import type { Candle } from "../broker/candles.ts";
+import { DEFAULT_EQUITY_ORDER_POLICY, DEFAULT_EQUITY_ORDER_SETTINGS, type EquityOrderPolicyName } from "../execution/orderPolicy.ts";
 
 /**
  * An entry signal to replay (BUY = open a LONG, SELL = open a SHORT). Mirrors the on-the-wire
@@ -97,7 +110,23 @@ export interface SkipOutcome {
   exitReason?: undefined; // present so `outcomes[i].exitReason` is type-safe across the union
 }
 
-export type ReplayOutcome = TradeOutcome | SkipOutcome;
+/**
+ * Equity order-type swap — a PLACE whose marketable LIMIT entry never traded inside its limit in the
+ * next minute (limit_sll only): live, the entry TTL cancels it ('unfilled'). Holds nothing.
+ */
+export interface UnfilledOutcome {
+  kind: "unfilled";
+  decision: Decision; // the PLACE decision decide() returned
+  symbol: string;
+  side: PositionSide;
+  qty: number;
+  entryTime: string;
+  /** The LIMIT the entry would have rested at (signal price ± the entry buffer, unrounded). */
+  limitPrice: number;
+  exitReason?: undefined;
+}
+
+export type ReplayOutcome = TradeOutcome | SkipOutcome | UnfilledOutcome;
 
 export interface ReplayInput {
   /** Trading day "YYYY-MM-DD" (IST) — seeds the DayState.date. */
@@ -114,6 +143,10 @@ export interface ReplayInput {
    * the trader confirmed capital that morning; set false to exercise the gate.
    */
   capitalConfirmed?: boolean;
+  /** Equity order-type swap — which equity order types to model (default limit_sll, the live default). */
+  orderPolicy?: EquityOrderPolicyName;
+  /** limit_sll: the marketable-LIMIT entry buffer, % (default DEFAULT_EQUITY_ORDER_SETTINGS.entryBufferPct). */
+  entryBufferPct?: number;
 }
 
 export interface ReplayResult {
@@ -127,6 +160,8 @@ export interface ReplayResult {
  */
 export function replay(input: ReplayInput): ReplayResult {
   const settings = input.settings;
+  const limitSll = (input.orderPolicy ?? DEFAULT_EQUITY_ORDER_POLICY) === "limit_sll";
+  const entryBufferPct = input.entryBufferPct ?? DEFAULT_EQUITY_ORDER_SETTINGS.entryBufferPct;
   // R3b — MIS squares off at squareOffTime, as live (absent = the pre-R3b tradingEnd, 15:15).
   const trailingEndMin = hhmmToMinutes(settings.squareOffTime ?? settings.tradingEnd);
 
@@ -269,6 +304,15 @@ export function replay(input: ReplayInput): ReplayResult {
     // ── PLACE → simulate the fill, pre-compute the exit, and open the position. ──
     const order = decision.order;
     const side = positionSideFor(order.side);
+    // limit_sll — the marketable LIMIT entry misses when the next minute never trades inside it.
+    if (limitSll) {
+      const limitPrice = side === "SHORT" ? bs.price * (1 - entryBufferPct / 100) : bs.price * (1 + entryBufferPct / 100);
+      const next = candles.find((k) => parseTs(k.timestamp).getTime() > now.getTime());
+      if (next && (side === "SHORT" ? next.high < limitPrice : next.low > limitPrice)) {
+        outcomes.push({ kind: "unfilled", decision, symbol: order.symbol, side, qty: order.qty, entryTime: bs.barTime, limitPrice });
+        continue;
+      }
+    }
     const fill = bs.price; // MARKET fill on the confirmed bar = the signal reference price
     const { slLevel: slPrice, targetLevel: targetPrice } = protectiveLevels(
       side,
@@ -298,7 +342,7 @@ export function replay(input: ReplayInput): ReplayResult {
 
     // Walk candles to the first level touched (or EOD square-off). The exit is deterministic
     // from the candles, so we compute it now and BOOK it later when the clock reaches it.
-    const exit = walkToExit(candles, now, side, slPrice, targetPrice, trailingEndMin, fill);
+    const exit = walkToExit(candles, now, side, slPrice, targetPrice, trailingEndMin, fill, limitSll);
 
     // Reserve this trade's outcome slot (exit fields filled in at booking time).
     const outcomeIndex = outcomes.length;
@@ -371,6 +415,8 @@ function walkToExit(
   targetPrice: number,
   tradingEndMin: number,
   entryFill: number,
+  /** limit_sll — a candle (after the entry minute) that OPENS through the stop exits at its open. */
+  gapAware = false,
 ): ExitResult {
   const entryMs = entryTime.getTime();
   let lastInSession: Candle | undefined;
@@ -388,7 +434,9 @@ function walkToExit(
     const hitsTarget = side === "SHORT" ? c.low <= targetPrice : c.high >= targetPrice;
     if (hitsSl) {
       // Tie-break: if BOTH levels are inside this candle, stop-loss wins (conservative).
-      return { reason: "stop_loss", price: slPrice, time: c.timestamp };
+      // limit_sll: a gap through the SL-L (the candle OPENS beyond the stop) exits at that open.
+      const gapped = gapAware && ct.getTime() > entryMs && (side === "SHORT" ? c.open >= slPrice : c.open <= slPrice);
+      return { reason: "stop_loss", price: gapped ? c.open : slPrice, time: c.timestamp };
     }
     if (hitsTarget) {
       return { reason: "target", price: targetPrice, time: c.timestamp };

@@ -316,6 +316,7 @@ describe("follow-up F1–F6", () => {
     settingsRepo.ensureDefault(db);
     dayStateRepo.ensureToday(db, TODAY);
     broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     mgr = new OrderManager(broker, db, () => new Date(clock), undefined, undefined, { unknownLookup: { sleep: async (ms) => void slept.push(ms), ordertagEchoVerified: true } });
     broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
     const { entryOrderId } = await mgr.placeEntry(INTENT);

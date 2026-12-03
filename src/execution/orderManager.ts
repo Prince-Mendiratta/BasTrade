@@ -46,6 +46,9 @@
 // every broker order comes from the injected OrderTypePolicy (src/execution/orderPolicy.ts)
 // and is placed via Broker.placeOrder. This class never names an order type or a transaction
 // side, so swapping MARKET → LIMIT / SL-M → SL-Limit is a policy change with no edits here.
+// (Equity did swap in Dec 2026 — limit_sll by default, market_slm for rollback. The one thing this
+// class adds: each row records the equity policy its entry used and every later order of the row is
+// built with it — policyOf — so a switch never changes how an open position is handled.)
 // Shared by both sides, unchanged: capital (qty × fill deployed on fill, released on exit),
 // the per-lane daily-loss halt, and the per-SYMBOL stop-loss lockout (a stopped-out short
 // locks the symbol for both sides).
@@ -55,7 +58,7 @@ import type { Broker, BrokerOrder, BrokerOrderStatus, OrderId, OrderSpec, OrderU
 import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
-import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
+import { CURRENT_ORDER_POLICY, type EquityOrderPolicyName, type OrderTypePolicy } from "./orderPolicy.ts";
 import { buildOrdertag, parseOrdertag, roleForPurpose, type OrderRole } from "./ordertag.ts";
 import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
 import { isGatewayTokenRejection } from "../broker/authErrors.ts";
@@ -335,6 +338,8 @@ export type GapStep =
   | { kind: "unresolved"; reason: string; why: string }
   | { kind: "flatten_failed"; message: string; rearmed: number; attempt: number }
   | { kind: "exhausted"; flattens: number; repriced: boolean }
+  /** The stop's order was read from the book and is not working (or nothing is held): nothing to do here. */
+  | { kind: "not_working"; status: string | null }
   | { kind: "unpriceable"; message: string };
 
 /** Round 3 — gap flattens per position before the stop is simply kept (THE TRADER'S DECISION). */
@@ -421,11 +426,14 @@ export class OrderManager {
     }
     // F1 — the contract this position will trade, frozen now and stored on the row.
     const instrument = intent.instrument ?? this.equitySnapshotFor(intent.symbol);
+    // Equity order-type swap — the equity policy this entry uses, decided ONCE here and recorded on
+    // the row: every later order of the position is built with it (a switch never touches it).
+    const orderPolicy = isFutKey(instrument) ? undefined : this.currentEquityPolicy();
     // K.3 — forward the gauntlet-resolved lane (spec.mode) so RoutingBroker doesn't re-resolve
     // under a possibly-flipped global_paper_mode. modeFromOrderId(entryOrderId) below MUST
     // agree with intent.mode: the intent's mode chose the broker, and that broker's order-id
     // prefix is what modeFromOrderId reads. If they disagreed, paper P&L could leak to live.
-    const spec = this.policyFor(instrument).entry({
+    const spec = this.policyFor(instrument, orderPolicy).entry({
       symbol: intent.symbol,
       qty: intent.qty,
       product: intent.product,
@@ -469,6 +477,7 @@ export class OrderManager {
         instrument,
         capitalCharge,
         inboxId: opts.inboxId ?? null,
+        ...(orderPolicy !== undefined ? { orderPolicy } : {}),
         // F4 — FUT only: the risk at stop, the entry estimate and the exit spec (equity rows unchanged).
         ...(instrument?.kind === "FUT"
           ? {
@@ -1024,7 +1033,7 @@ export class OrderManager {
     let spec: OrderSpec;
     try {
       spec = withInstrument(
-        this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
+        this.policyOf(pos).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(update.avgPrice ? { refPrice: update.avgPrice } : {}) }),
         pos.instrument,
       );
     } catch (e) {
@@ -1245,7 +1254,7 @@ export class OrderManager {
     try {
       // The spec is built INSIDE the try (a policy throw must still take the flatten path);
       // mark() never throws, so the sent-mark cannot trip it.
-      const slSpec = withInstrument(this.policyFor(pos.instrument).stop({ ...leg, level: slLevel }), pos.instrument);
+      const slSpec = withInstrument(this.policyOf(pos).stop({ ...leg, level: slLevel }), pos.instrument);
       // R1b — adopt-first: a stop this position already placed (before a crash) is reused.
       const out = await this.adoptOrPlace(pos, slSpec, "protect.sl.sent");
       if (out.kind === "unresolved") {
@@ -1301,7 +1310,7 @@ export class OrderManager {
     let target: { orderId: OrderId; price: number; intentId: number } | null = null;
     let targetExecuted: number | null = null;
     if (slExecuted === null) try {
-      const targetSpec = withInstrument(this.policyFor(pos.instrument).target({ ...leg, level: targetLevel }), pos.instrument);
+      const targetSpec = withInstrument(this.policyOf(pos).target({ ...leg, level: targetLevel }), pos.instrument);
       const out = await this.adoptOrPlace(pos, targetSpec, "protect.target.sent");
       if (out.kind !== "placed") throw out.error;
       target = { orderId: out.placed.orderId, price: heldTargetPrice(out.placed, targetLevel), intentId: out.intentId };
@@ -1446,7 +1455,7 @@ export class OrderManager {
         let out: FollowUpOutcome;
         try {
           if (level === undefined) throw new Error("no stop level");
-          out = await this.adoptOrPlace(pos, withInstrument(this.policyFor(pos.instrument).stop({ ...leg, level }), pos.instrument), "protect.sl.sent", opts.book);
+          out = await this.adoptOrPlace(pos, withInstrument(this.policyOf(pos).stop({ ...leg, level }), pos.instrument), "protect.sl.sent", opts.book);
         } catch (e) {
           if (e instanceof SimulatedCrash) throw e;
           out = { kind: "failed", error: e };
@@ -1483,7 +1492,7 @@ export class OrderManager {
         const level = pos.targetPrice ?? levels?.targetLevel;
         try {
           if (level === undefined) throw new Error("no target level");
-          const out = await this.adoptOrPlace(pos, withInstrument(this.policyFor(pos.instrument).target({ ...leg, level }), pos.instrument), "protect.target.sent", opts.book);
+          const out = await this.adoptOrPlace(pos, withInstrument(this.policyOf(pos).target({ ...leg, level }), pos.instrument), "protect.target.sent", opts.book);
           if (out.kind !== "placed") throw out.error;
           const price = heldTargetPrice(out.placed, level);
           const intentId = out.intentId;
@@ -1524,7 +1533,7 @@ export class OrderManager {
         // The broker's order qty includes what this leg already executed.
         const newQty = held + (o.filledQty ?? 0);
         const base = { symbol: pos.symbol, qty: newQty, product: pos.product, positionSide: pos.side, mode: pos.mode };
-        const spec = withInstrument(role === "S" ? this.policyFor(pos.instrument).stop({ ...base, level }) : this.policyFor(pos.instrument).target({ ...base, level }), pos.instrument);
+        const spec = withInstrument(role === "S" ? this.policyOf(pos).stop({ ...base, level }) : this.policyOf(pos).target({ ...base, level }), pos.instrument);
         try {
           if (!this.broker.modifyOrder) throw new Error("broker cannot modify orders");
           await this.broker.modifyOrder(id, spec);
@@ -1761,7 +1770,7 @@ export class OrderManager {
       //     flatten is never priced off the entry fill, so with no live / last price at all this round
       //     sends nothing and keeps the stop (P1; the next round tries again).
       try {
-        this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
+        this.policyOf(pos).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
       } catch (e) {
         auditRepo.append(this.db, "error", JSON.stringify({ positionId, message: errMsg(e) }), "P1", "alert:P1:squareoff_unpriced");
         return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
@@ -1837,7 +1846,7 @@ export class OrderManager {
       let spec: OrderSpec;
       try {
         spec = withInstrument(
-          this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+          this.policyOf(pos).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
           pos.instrument,
         );
       } catch (e) {
@@ -2079,6 +2088,8 @@ export class OrderManager {
       side: o.side,
       traceId: null,
       instrument: this.equitySnapshotFor(o.symbol),
+      // Review — an adopted orphan is protected with the CURRENT equity policy, recorded like an entry's.
+      ...(this.currentEquityPolicy() !== undefined ? { orderPolicy: this.currentEquityPolicy()! } : {}),
     });
     auditRepo.append(this.db, "order", JSON.stringify({ ...o, positionId: id, ltp }), "ADOPT", "orphan_position_protected");
     await this.processEntryFill(id, ltp, o.qty);
@@ -2119,7 +2130,7 @@ export class OrderManager {
     if (held > 0) {
       try {
         const spec = withInstrument(
-          this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
+          this.policyOf(pos).flatten({ symbol: pos.symbol, qty: held, product: pos.product, positionSide: pos.side, mode: pos.mode, ...(pos.entryPrice ? { refPrice: pos.entryPrice } : {}) }),
           pos.instrument,
         );
         const out = await this.placeFollowUp(pos.id, spec, "flatten.sent", true, { why }, () => this.resendFlattenCheck(pos));
@@ -2440,7 +2451,7 @@ export class OrderManager {
   /** A stop / target spec for `pos` at `level` and `qty` (the position's lane and contract). */
   private legSpec(pos: PositionRecord, kind: "stop" | "target", qty: number, level: number): OrderSpec {
     const base = { symbol: pos.symbol, qty, product: pos.product, positionSide: pos.side, mode: pos.mode, level };
-    return withInstrument(kind === "stop" ? this.policyFor(pos.instrument).stop(base) : this.policyFor(pos.instrument).target(base), pos.instrument);
+    return withInstrument(kind === "stop" ? this.policyOf(pos).stop(base) : this.policyOf(pos).target(base), pos.instrument);
   }
 
   /**
@@ -2523,7 +2534,7 @@ export class OrderManager {
         auditRepo.append(this.db, "error", JSON.stringify({ positionId: pos.id, filled, capacity: cap }), "P1", "alert:P1:exit_capacity_refused");
         throw new Error(`exit capacity: stop growth to ${filled} > ${cap}`);
       }
-      await modify(pos.slOrderId, withInstrument(this.policyFor(pos.instrument).stop({ ...leg, level: pos.slPrice }), pos.instrument));
+      await modify(pos.slOrderId, withInstrument(this.policyOf(pos).stop({ ...leg, level: pos.slPrice }), pos.instrument));
       const si = pos.slOrderId ? ordersRepo.getByBrokerOrderId(this.db, pos.slOrderId) : undefined;
       if (si) ordersRepo.setQty(this.db, si.id, filled, this.now()); // R1 review 2: intent follows the modify
     } catch (e) {
@@ -2538,7 +2549,7 @@ export class OrderManager {
       mark("partial.grow.error", { positionId: pos.id, extra, message: errMsg(e) });
       try {
         const flat = withInstrument(
-          this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, refPrice: avgPrice }),
+          this.policyOf(pos).flatten({ symbol: pos.symbol, qty: extra, product: pos.product, positionSide: pos.side, mode: pos.mode, refPrice: avgPrice }),
           pos.instrument,
         );
         // Role X: the extra is NOT part of the position's quantity (held math / guard exclude it).
@@ -2553,7 +2564,7 @@ export class OrderManager {
     }
     if (pos.targetOrderId !== null && pos.targetPrice !== null) {
       try {
-        await modify(pos.targetOrderId, withInstrument(this.policyFor(pos.instrument).target({ ...leg, level: pos.targetPrice }), pos.instrument));
+        await modify(pos.targetOrderId, withInstrument(this.policyOf(pos).target({ ...leg, level: pos.targetPrice }), pos.instrument));
         const ti = ordersRepo.getByBrokerOrderId(this.db, pos.targetOrderId);
         if (ti) ordersRepo.setQty(this.db, ti.id, filled, this.now());
       } catch (e) {
@@ -2722,7 +2733,7 @@ export class OrderManager {
     let refused = false;
     try {
       const flattenSpec = withInstrument(
-        this.policyFor(pos.instrument).flatten({
+        this.policyOf(pos).flatten({
           symbol: pos.symbol,
           qty: pos.qty,
           product: pos.product,
@@ -2956,12 +2967,12 @@ export class OrderManager {
       if (now.getTime() - Date.parse(st.seenAt) < opts.gapThroughS * 1000) return { kind: "watching" };
       if (opts.blocked) return { kind: "blocked" };
       const o = await this.readOrder(pos.mode, pos.slOrderId);
-      if (!o || o.status !== "open" || this.heldQty(pos) <= 0) return { kind: "none" }; // the fill handler / supervisor own it
+      if (!o || o.status !== "open" || this.heldQty(pos) <= 0) return { kind: "not_working", status: o?.status ?? null }; // the fill handler / supervisor own it
 
       const leg = { symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
       let exit: OrderSpec | undefined;
       try {
-        exit = this.policyFor(pos.instrument).flatten(leg);
+        exit = this.policyOf(pos).flatten(leg);
       } catch {
         exit = undefined;
       }
@@ -2970,7 +2981,7 @@ export class OrderManager {
       const exhausted = st.flattens >= (opts.flattenAttempts ?? DEFAULT_STOP_FLATTEN_ATTEMPTS);
       if (exhausted) return this.repriceKeptStop(pos, intent, exit, limit, st.flattens, now);
       if (reachable && st.reprices < opts.maxAttempts) {
-        const base = this.policyFor(pos.instrument).stop({ ...leg, level: pos.slPrice });
+        const base = this.policyOf(pos).stop({ ...leg, level: pos.slPrice });
         const spec = withInstrument({ ...base, limitPrice: limit, ...(exit!.limitRounding ? { limitRounding: exit!.limitRounding } : {}) }, pos.instrument);
         let error: string | null = null;
         try {
@@ -3014,7 +3025,7 @@ export class OrderManager {
     const tick = pos.instrument?.tickSize && pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0.05;
     if (intent.limitPrice !== null && Math.abs(kept - intent.limitPrice) < tick) return { kind: "exhausted", flattens, repriced: false };
     const leg = { symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode };
-    const base = this.policyFor(pos.instrument).stop({ ...leg, level: pos.slPrice });
+    const base = this.policyOf(pos).stop({ ...leg, level: pos.slPrice });
     const spec = withInstrument({ ...base, limitPrice: kept, ...(exit?.limitRounding ? { limitRounding: exit.limitRounding } : {}) }, pos.instrument);
     let error: string | null = null;
     try {
@@ -3107,7 +3118,7 @@ export class OrderManager {
    */
   private async gapFlatten(pos: PositionRecord, quote: number, why: string): Promise<GapStep> {
     try {
-      this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
+      this.policyOf(pos).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
     } catch (e) {
       return { kind: "unpriceable", message: errMsg(e) };
     }
@@ -3156,7 +3167,7 @@ export class OrderManager {
     const attempt = exitWatchRepo.bumpFlattens(this.db, cur.id);
     let spec: OrderSpec;
     try {
-      spec = withInstrument(this.policyFor(cur.instrument).flatten({ symbol: cur.symbol, qty: held, product: cur.product, positionSide: cur.side, mode: cur.mode }), cur.instrument);
+      spec = withInstrument(this.policyOf(cur).flatten({ symbol: cur.symbol, qty: held, product: cur.product, positionSide: cur.side, mode: cur.mode }), cur.instrument);
     } catch (e) {
       return this.gapFlattenEnded(cur, `${why}; no price: ${errMsg(e)}`, attempt);
     }
@@ -3320,7 +3331,7 @@ export class OrderManager {
       if (!o || o.status !== "open") return { kind: "none" };
       let spec: OrderSpec;
       try {
-        spec = withInstrument(this.policyFor(pos.instrument).flatten({ symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode }), pos.instrument);
+        spec = withInstrument(this.policyOf(pos).flatten({ symbol: pos.symbol, qty: intent.qty, product: pos.product, positionSide: pos.side, mode: pos.mode }), pos.instrument);
       } catch {
         return { kind: "no_price" };
       }
@@ -3345,15 +3356,16 @@ export class OrderManager {
   }
 
   /**
-   * MEDIUM-6 — a FUTURES LIMIT entry still working past its TTL: cancel it (proven). A pending row
-   * that filled nothing closes 'unfilled' (its reservation released); whatever filled is kept and
-   * protected (the fill path opens / grows the row). An open row's working remainder is cancelled
-   * the same way. Equity (MARKET) entries are never expired.
+   * MEDIUM-6 (+ the equity order-type swap) — a LIMIT entry (futures, or equity limit_sll) still working
+   * past its TTL: cancel it (proven). A pending row that filled nothing closes 'unfilled' (its
+   * reservation released); whatever filled is kept and protected (the fill path opens / grows the
+   * row). An open row's working remainder is cancelled the same way. A MARKET entry (legacy equity)
+   * is never expired. Kind-agnostic: the watchdog picks the TTL (futEntryTtlS / eqEntryTtlS).
    */
   async expireEntry(positionId: number): Promise<"closed" | "opened" | "kept" | "unproven" | "unresolved" | "skipped"> {
     return this.withLock(positionId, async () => {
       const pos = positionsRepo.getById(this.db, positionId);
-      if (!pos || pos.instrument?.kind !== "FUT") return "skipped";
+      if (!pos) return "skipped";
       const e = ordersRepo.latestForRole(this.db, positionId, "E");
       if (!e || e.kind !== "LIMIT") return "skipped";
       if (pos.status === "pending") return this.cancelPendingEntryUnlocked(pos, "entry TTL expired", "entry_ttl_cancelled");
@@ -3375,25 +3387,82 @@ export class OrderManager {
   }
 
   /**
-   * Wave 2 F3 — the order-type policy as seen by ONE contract. Equity (or no contract): the policy
-   * itself, called exactly as before. A futures contract (kind FUT, or an NFO key such as an orphan's):
-   * every request carries kind "FUT", and the entry / flatten / roll legs quote THAT contract's warm
-   * LTP by its feed label ("NFO:<token>") — never the alert symbol, which is not a contract.
+   * Equity order-type swap — the policy every later order of `pos` is built with: the equity policy its
+   * ENTRY used (positions.order_policy), so switching settings.eq_order_policy never changes how an
+   * open position is protected or closed. A NULL row predates the swap: it was opened MARKET / SL-M.
+   * FUT rows route to the futures policy regardless.
    */
-  private policyFor(instrument: { exchange: string; token: string; kind?: ContractKind } | null | undefined): OrderTypePolicy {
-    // MCX M1 — by SEGMENT: equity (or no contract) is the policy itself, exactly as before; any futures
-    // segment gets the contract view below, which also tells the policy the exchange (an MCX request
-    // is refused there until MCX M6 — it must never fall onto the equity policy).
-    if (!instrument || segmentOf(instrument) === "NSE_EQ") return this.policy;
+  private policyOf(pos: { instrument: ContractSnapshot | null; orderPolicy?: EquityOrderPolicyName | null }): OrderTypePolicy {
+    // Review — a row with NO recorded policy uses the CURRENT setting (fail toward the order types NSE
+    // accepts). Rows from before the swap were backfilled 'market_slm' by the column migration.
+    return this.policyFor(pos.instrument, pos.orderPolicy ?? undefined);
+  }
+
+  /** The equity policy a NEW entry uses now (a switchable policy), else undefined (a plain test policy). */
+  private currentEquityPolicy(): EquityOrderPolicyName | undefined {
+    try {
+      return this.policy.equityVariant?.();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Wave 2 F3 — the order-type policy as seen by ONE contract. A futures contract (kind FUT, or an NFO
+   * key such as an orphan's): every request carries kind "FUT", and the entry / flatten / roll legs
+   * quote THAT contract's warm LTP by its feed label ("NFO:<token>") — never the alert symbol, which is
+   * not a contract. Equity (or no contract): every request carries `orderPolicy` (when given — absent
+   * = the current setting), and a flatten is quoted off the symbol's own feed label.
+   */
+  private policyFor(
+    instrument: { exchange: string; token: string; kind?: ContractKind; tickSize?: number } | null | undefined,
+    orderPolicy?: EquityOrderPolicyName,
+  ): OrderTypePolicy {
     const p = this.policy;
-    const exchange = instrument.exchange as InstrumentExchange;
-    const label = `${instrument.exchange}:${instrument.token}`;
+    // Review — the tick, so a marketable LIMIT is at least one tick through the quote (the snapshot's,
+    // else the instrument source's for an equity symbol; unknown → the % buffer alone).
+    const tickOf = (r: { symbol: string }): { tickSize?: number } => {
+      const t = instrument?.tickSize ?? (isFutKey(instrument) ? undefined : this.tickOf(r.symbol));
+      return t !== undefined && t > 0 ? { tickSize: t } : {};
+    };
+    if (!isFutKey(instrument)) {
+      const op = orderPolicy !== undefined ? { orderPolicy } : {};
+      return {
+        name: p.name,
+        entry: (r) => p.entry({ ...r, ...op, ...tickOf(r) }),
+        stop: (r) => p.stop({ ...r, ...op }),
+        target: (r) => p.target({ ...r, ...op }),
+        // A LIMIT flatten (limit_sll) is priced off the symbol's LIVE quote, then its LAST one (paged);
+        // a MARKET flatten never reads it.
+        flatten: (r) => p.flatten({ ...r, ...op, ...tickOf(r), quote: r.quote ?? this.exitQuote(r.symbol, r) }),
+      };
+    }
+    // MCX M1 — the contract view also tells the policy the exchange (an MCX request is refused there
+    // until MCX M6 — it must never fall onto the equity policy).
+    const exchange = instrument!.exchange as InstrumentExchange;
+    const label = `${instrument!.exchange}:${instrument!.token}`;
     const quote = (): number => this.broker.getLtp(label);
-    // Review MEDIUM-4 — an EXIT on a stale feed is priced off the LAST LTP regardless of age (paged),
-    // never the entry fill; with no price at all the policy throws (the caller's failure path).
-    const exitQuote = (r: { symbol: string; qty: number }) => (): number => {
+    const view: OrderTypePolicy = {
+      name: p.name,
+      entry: (r) => p.entry({ ...r, kind: "FUT", exchange, ...tickOf(r), quote }),
+      stop: (r) => p.stop({ ...r, kind: "FUT", exchange }),
+      target: (r) => p.target({ ...r, kind: "FUT", exchange }),
+      flatten: (r) => p.flatten({ ...r, kind: "FUT", exchange, ...tickOf(r), quote: this.exitQuote(label, r) }),
+    };
+    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", exchange, ...tickOf(r), quote: r.quote ?? this.exitQuote(label, r) });
+    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", exchange, ...tickOf(r), quote: r.quote ?? quote });
+    return view;
+  }
+
+  /**
+   * Review MEDIUM-4 — an EXIT's quote by feed label: the live LTP; on a stale feed the LAST LTP
+   * regardless of age (P1 flatten_priced_stale, once per label per IST day), never the entry fill;
+   * with no price at all it throws (the caller's failure path keeps the stop).
+   */
+  private exitQuote(label: string, r: { symbol: string; qty: number }): () => number {
+    return () => {
       try {
-        return quote();
+        return this.broker.getLtp(label);
       } catch (e) {
         const last = this.broker.getLastLtp?.(label);
         if (!last || !Number.isFinite(last.price) || last.price <= 0) throw e;
@@ -3412,16 +3481,6 @@ export class OrderManager {
         return last.price;
       }
     };
-    const view: OrderTypePolicy = {
-      name: p.name,
-      entry: (r) => p.entry({ ...r, kind: "FUT", exchange, quote }),
-      stop: (r) => p.stop({ ...r, kind: "FUT", exchange }),
-      target: (r) => p.target({ ...r, kind: "FUT", exchange }),
-      flatten: (r) => p.flatten({ ...r, kind: "FUT", exchange, quote: exitQuote(r) }),
-    };
-    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", exchange, quote: r.quote ?? exitQuote(r) });
-    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", exchange, quote: r.quote ?? quote });
-    return view;
   }
 
   tickOf(symbol: string): number | undefined {
@@ -3471,6 +3530,15 @@ function specAttrs(spec: OrderSpec): Record<string, unknown> {
     ...(spec.triggerPrice !== undefined ? { trigger: spec.triggerPrice } : {}),
     ...(spec.limitPrice !== undefined ? { limit: spec.limitPrice } : {}),
   };
+}
+
+/**
+ * A futures contract — routed to the futures policy (the contract view). MCX M1: by SEGMENT — any
+ * futures segment (NSE_FUT: kind FUT or an NFO key such as an orphan's; MCX_FUT); NSE equity (or no
+ * instrument) gets the equity view with its recorded policy.
+ */
+function isFutKey(instrument: { exchange: string; kind?: ContractKind } | null | undefined): boolean {
+  return !!instrument && segmentOf(instrument) !== "NSE_EQ";
 }
 
 /**

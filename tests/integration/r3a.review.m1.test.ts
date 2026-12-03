@@ -56,6 +56,7 @@ const pos = () => db.query<{ status: string; exit_reason: string | null }, []>("
 beforeEach(() => {
   db = openDb(":memory:");
   broker = new AuthFlakyBroker();
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   waits = [];
   usable = true;
   db.query(

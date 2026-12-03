@@ -13,7 +13,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test"
 import { BrokerError, SmartApiRest, isAmbiguousBrokerError } from "../../src/broker/smartApiRest.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
 import { openDb } from "../../src/store/db.ts";
-import { CURRENT_ORDER_POLICY } from "../../src/execution/orderPolicy.ts";
+import { MARKET_SLM_LIMIT_POLICY } from "../../src/execution/orderPolicy.ts";
 
 const PLACE = "/rest/secure/angelbroking/order/v1/placeOrder";
 const CANCEL = "/rest/secure/angelbroking/order/v1/cancelOrder";
@@ -121,7 +121,7 @@ describe("SmartApiRest — hard timeouts", () => {
       ltpSource: { getLtp: () => 2500 },
       db: openDb(":memory:"),
     });
-    const spec = CURRENT_ORDER_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" });
+    const spec = MARKET_SLM_LIMIT_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" }); // any well-formed spec (legacy MARKET: no quote needed)
     expect(await codeOf(angel.placeOrder(spec))).toBe("TIMEOUT");
     await Bun.sleep(600); // long enough for any retry to have landed
     expect(hits.filter((h) => h === PLACE)).toHaveLength(1);

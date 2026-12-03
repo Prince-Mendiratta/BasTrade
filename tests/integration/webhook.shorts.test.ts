@@ -99,7 +99,7 @@ describe("webhook — SELL opens a SHORT end to end", () => {
     const r = await alert({ action: "SELL" });
     expect(r.decision).toBe("PLACE");
     const entry = broker.getOrders().find((o) => o.id === r.entryOrderId)!;
-    expect(entry).toMatchObject({ side: "SELL", kind: "MARKET", purpose: "entry" });
+    expect(entry).toMatchObject({ side: "SELL", kind: "LIMIT", purpose: "entry" }); // equity order-type swap: a marketable LIMIT (was MARKET)
     expect(positions(db)[0]).toMatchObject({ status: "pending", side: "SHORT" });
 
     await broker.markFilled(r.entryOrderId!, 2500);
@@ -222,6 +222,10 @@ describe("paper EOD square-off books 'eod' (no lockout) for a LONG too", () => {
     const paper = new PaperBroker({ db, ltpSource: ltp, slippageTicksFor: () => 0, tickSizeFor: () => 0.05, now: () => clock });
     const mgr = new OrderManager(paper, db, () => clock);
     paper.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
+    // Equity order-type swap: a warm feed when the (now LIMIT) entry is placed → marketable → it fills
+    // at the next tick's market price (slippage 0 here), as the MARKET entry did.
+    ltp.setLtp("RELIANCE", 2500);
+    await new Promise((r) => setTimeout(r, 0));
     await mgr.placeEntry({ symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "paper" });
     ltp.setLtp("RELIANCE", 2500);
     await new Promise((r) => setTimeout(r, 0));

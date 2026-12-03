@@ -18,6 +18,7 @@
 // it only orchestrates the per-day loop and concatenates results.
 
 import { replay, type BacktestSignal, type ReplayOutcome, type ReplayResult } from "./replay.ts";
+import type { EquityOrderPolicyName } from "../execution/orderPolicy.ts";
 import type { Candle } from "../broker/candles.ts";
 import type { DayState, Settings, SymbolConfig } from "../engine/types.ts";
 
@@ -43,6 +44,10 @@ export interface ReplayMultiDayInput {
    * reported as `{ ok:false }` and that day's symbol is skipped (logged + counted), never abort.
    */
   getDayCandles: (symbol: string, date: string) => DayCandleFetch | Promise<DayCandleFetch>;
+  /** Equity order-type swap — the order types every day's replay models (default limit_sll). */
+  orderPolicy?: EquityOrderPolicyName;
+  /** limit_sll: the marketable-LIMIT entry buffer, % (default 0.2). */
+  entryBufferPct?: number;
 }
 
 /** Per-day record so the runner can log what happened and surface candle-fetch failures. */
@@ -129,6 +134,8 @@ export async function replayMultiDay(input: ReplayMultiDayInput): Promise<Replay
       configsBySymbol: input.configsBySymbol,
       settings: input.settings,
       capitalConfirmed: input.capitalConfirmed ?? true,
+      ...(input.orderPolicy !== undefined ? { orderPolicy: input.orderPolicy } : {}),
+      ...(input.entryBufferPct !== undefined ? { entryBufferPct: input.entryBufferPct } : {}),
     });
 
     mergedOutcomes.push(...result.outcomes);

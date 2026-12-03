@@ -126,6 +126,10 @@ trader-facing results always state their configuration). It also shows:
 
 ### The golden scenarios
 
+Since the Dec 2026 equity order-type swap (`docs/runbooks/order-types.md`) every equity entry in the
+golden day is a marketable LIMIT, every stop an SL-L and every square-off a LIMIT (the `limit_sll`
+default); checks select orders by their ordertag role, never their type.
+
 | id | golden # (plan / research §4.4) | scenario |
 |---|---|---|
 | S01 | 1 | long → target; the stop is cancelled (OCO); a target exit may re-enter |
@@ -140,6 +144,8 @@ trader-facing results always state their configuration). It also shows:
 | S10 | session expiry | the session expires mid-day (REST token dead, sockets left up): ONE re-mint, both sockets swap to the new token, no handshake refused (`feed_handshake_rejected` is forbidden), the next entry trades |
 | S11 | 9 (feed drop) | the LTP feed is refused for 20 s: a live alert is HELD, then placed once ticks return |
 | S14 | 13 | restart mid-position: the core is SIGKILLed, the stop fills while it is down, and the reboot books `stop_loss` plus the lockout |
+| S19 | equity SL-L gap-through (order-type swap) | an IOC long; at 09:32:15 the price GAPS from 200 to 196, below its SL-L's ~197.05 limit (triggered, unfilled); the exit watchdog reprices the limit, it fills, booked `stop_loss` + the lockout; the broker ends flat. **Mutation-proven**: with `checkGappedStop` returning `none` for a non-FUT row, S19 fails 5/8 checks (the row stays open, the watchdog never acts, 5 shares still held) |
+| S18 | equity LIMIT entry TTL (order-type swap) | BPCL's marketable LIMIT entry (₹300.60): the price jumps 1.2 % the moment it is placed, so it rests unfilled; after the 30 s entry TTL it is cancelled and closed `unfilled`, with nothing filled and no stop ever placed. **Mutation-proven**: with `expireEntry` restored to its pre-swap FUT-only guard, S18 fails (the row stays `pending`, the entry stays open at the broker) |
 | S07 | capital | an entry costing more than the confirmed capital left is SKIPped `insufficient_capital` |
 | S09 | 7 (halt) | a big stop takes realized P&L below −₹1 500, so the next entry is SKIPped `daily_loss_halt` |
 | S15 | cancel-pending (R3b H1) | at the 15:00 square-off Angel only ACKs HDFCBANK's cancels (applied 8 s later), and the price crosses the stop 3.5 s after the latest ack. Requires: P1 `squareoff_cancel_unproven` for HDFCBANK, no square-off order before the pending cancels resolve, HDFCBANK flat, 10 sold. **Mutation-proven**: with the `if (!gone.proven) return … cancel_unproven` line (orderManager.ts, the target/stop loop) deleted, S15 fails (an early flatten, 20 sold, −10 net) |

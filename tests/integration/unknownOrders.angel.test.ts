@@ -2,6 +2,7 @@
 // its response arrives after the hard timeout. The real AngelBroker + SmartApiRest + OrderManager
 // must turn that into exactly ONE order at the broker, found by its ordertag and adopted.
 
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { openDb } from "../../src/store/db.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
@@ -124,8 +125,9 @@ describe("AngelBroker: accepted order, response after the hard timeout", () => {
     expect(entryOrderId).toBe("A-1");
     expect(ordersRepo.listForPosition(db, positionId)[0]).toMatchObject({ state: "placed", resolvedVia: "tradebook" });
     // One entry POST. R1b: a trade-book hit is an EXECUTED entry, so it is protected at once.
-    expect(placed.filter((p) => p.body.ordertype === "MARKET")).toHaveLength(1);
-    expect(placed.map((p) => p.body.ordertype)).toEqual(["MARKET", "STOPLOSS_MARKET", "LIMIT"]);
+    // Equity order-type swap: LIMIT entry → SL-L stop → LIMIT target (was MARKET → SL-M → LIMIT).
+    expect(placed.filter((p) => parseOrdertag(String(p.body.ordertag ?? ""))?.role === "E")).toHaveLength(1);
+    expect(placed.map((p) => p.body.ordertype)).toEqual(["LIMIT", "STOPLOSS_LIMIT", "LIMIT"]);
   }, 30_000); // hygiene: a heavy test (~2 s idle) must not hit bun's 5 s default on a loaded VM
 
   it("a timed-out stop is adopted with the broker's held trigger; exactly one stop", async () => {
@@ -134,7 +136,7 @@ describe("AngelBroker: accepted order, response after the hard timeout", () => {
     slowPlace = 400; // the stop's response is late
     await angel.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500.03 });
     slowPlace = 0;
-    const stops = placed.filter((p) => p.body.ordertype === "STOPLOSS_MARKET");
+    const stops = placed.filter((p) => p.body.ordertype === "STOPLOSS_LIMIT"); // equity order-type swap: SL-L (was SL-M)
     expect(stops).toHaveLength(1);
     const pos = positionsRepo.getById(db, positionId)!;
     expect(pos.status).toBe("open");

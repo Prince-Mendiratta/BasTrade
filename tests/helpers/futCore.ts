@@ -10,6 +10,7 @@ import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { PaperBroker } from "../../src/broker/paper.ts";
 import { RoutingBroker } from "../../src/broker/routing.ts";
 import { OrderManager, type OrderManagerOptions } from "../../src/execution/orderManager.ts";
+import type { OrderTypePolicy } from "../../src/execution/orderPolicy.ts";
 import { settingsRepo } from "../../src/store/repositories.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import type { TickHandler, TickSource } from "../../src/broker/types.ts";
@@ -58,9 +59,11 @@ export interface FutCore {
   clock: { t: number };
   /** Detach the current OrderManager from the order-update stream (restartMgr). */
   unsubscribe?: () => void;
+  /** The order-type policy the OrderManager is built with (absent = CURRENT_ORDER_POLICY). */
+  policy?: OrderTypePolicy;
 }
 
-export function buildFutCore(baseUrl: string, opts: { mgr?: OrderManagerOptions } = {}): FutCore {
+export function buildFutCore(baseUrl: string, opts: { mgr?: OrderManagerOptions; policy?: OrderTypePolicy } = {}): FutCore {
   const clock = { t: ist("10:00") };
   const db = openDb(":memory:");
   settingsRepo.ensureDefault(db);
@@ -88,7 +91,7 @@ export function buildFutCore(baseUrl: string, opts: { mgr?: OrderManagerOptions 
     },
   });
   const broker = new RoutingBroker({ db, paper, live: angel });
-  const core: FutCore = { db, ticks, angel, paper, broker, mgr: null as unknown as OrderManager, clock };
+  const core: FutCore = { db, ticks, angel, paper, broker, mgr: null as unknown as OrderManager, clock, ...(opts.policy ? { policy: opts.policy } : {}) };
   restartMgr(core, opts.mgr);
   return core;
 }
@@ -96,7 +99,7 @@ export function buildFutCore(baseUrl: string, opts: { mgr?: OrderManagerOptions 
 /** (Re)build the core's OrderManager on the same DB + brokers — a process restart (or the first boot). */
 export function restartMgr(core: FutCore, opts: OrderManagerOptions = {}): OrderManager {
   core.unsubscribe?.();
-  const mgr = new OrderManager(core.broker, core.db, () => new Date(core.clock.t), undefined, undefined, {
+  const mgr = new OrderManager(core.broker, core.db, () => new Date(core.clock.t), core.policy, undefined, {
     instruments: nfoResolver(),
     unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
     cancelConfirm: { sleep: async () => {}, delaysMs: [0, 0] },

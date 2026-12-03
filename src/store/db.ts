@@ -4,7 +4,7 @@
 import { Database } from "bun:sqlite";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { pointValueSql } from "../market/segment.ts";
+import { pointValueSql, segmentSql } from "../market/segment.ts";
 
 // Read the schema once at module load rather than on every openDb call.
 const SCHEMA_SQL = readFileSync(join(import.meta.dir, "schema.sql"), "utf-8");
@@ -163,6 +163,14 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   // which every existing EQ / NFO row is, so no row is rewritten.
   { table: "positions", column: "inst_qty_unit", def: "TEXT" },
   { table: "positions", column: "inst_point_value", def: "REAL" },
+  // Equity order-type swap (Dec 2026) — the stored switch / buffers / TTL, and each row's policy (added
+  // with its backfill in one transaction — migrate(); the F1 inst_* columns above exist by then).
+  { table: "settings", column: "eq_order_policy", def: "TEXT" },
+  { table: "settings", column: "eq_entry_buffer_pct", def: "REAL" },
+  { table: "settings", column: "eq_exit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "eq_stop_limit_gap_pct", def: "REAL" },
+  { table: "settings", column: "xw_eq_entry_ttl_s", def: "REAL" },
+  { table: "positions", column: "order_policy", def: "TEXT" },
 ];
 
 /**
@@ -196,6 +204,19 @@ const INDEX_MIGRATIONS: string[] = [
   "CREATE INDEX IF NOT EXISTS idx_positions_inbox_id ON positions(inbox_id) WHERE inbox_id IS NOT NULL",
 ];
 
+/**
+ * Equity order-type swap (review) — on the run that ADDS positions.order_policy (inside its
+ * transaction): every existing EQUITY row was opened under the legacy MARKET / SL-M types, so it is
+ * recorded 'market_slm' (futures rows — any segment but NSE_EQ — trade LIMIT / SL-L and keep NULL). Afterwards a NULL
+ * means "no recorded policy" and uses the CURRENT setting. The F1 instrument columns precede this one
+ * in COLUMN_MIGRATIONS, so they exist here.
+ */
+function backfillOrderPolicy(db: Database): void {
+  db.exec(
+    `UPDATE positions SET order_policy = 'market_slm' WHERE order_policy IS NULL AND ${segmentSql("NSE_EQ")}`,
+  );
+}
+
 function migrate(db: Database): void {
   for (const { table, column, def } of COLUMN_MIGRATIONS) {
     const cols = db
@@ -205,7 +226,18 @@ function migrate(db: Database): void {
     if (!cols.includes(column)) {
       // ALTER TABLE ADD COLUMN cannot be parameterized; identifiers/def come from the
       // hardcoded list above (no user input), so string interpolation is safe here.
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      const add = (): void => void db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      // Equity order-type swap (review nit) — positions.order_policy is added TOGETHER with its
+      // backfill, in ONE transaction: a crash between them would leave legacy rows NULL, and NULL
+      // now means "the current setting" (limit_sll), not the MARKET / SL-M they were opened with.
+      if (table === "positions" && column === "order_policy") {
+        db.transaction(() => {
+          add();
+          backfillOrderPolicy(db);
+        })();
+      } else {
+        add();
+      }
     }
   }
   // Indexes after columns: they may reference columns the loop above just added.
