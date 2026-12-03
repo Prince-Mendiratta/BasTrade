@@ -1,12 +1,48 @@
+// MCX M3a test helpers: the committed scrip-master excerpt and a deterministic trading calendar.
+//
+// The excerpt (tests/fixtures/mcx/scripmaster-mcx-excerpt.json) is a verbatim copy of real rows from
+// Angel's OpenAPIScripMaster.json as written on 3 Dec 2026. It is never downloaded.
+//
 // MCX M1 — shared MCX fixtures. Rows as Angel's real scrip master carries them (02 §1.3, 10 §2.1,
 // read 3 Dec 2026): exch_seg "MCX", instrumenttype "FUTCOM", strike "0.000000", tick_size in paise,
 // lotsize in the commodity's own unit (GOLDM 100 g, ZINC 5 t), freeze_qty in the same unit.
 // The rupee multiplier is NOT in the master (02 §1.4): GOLDM ₹10, ZINC ₹5,000 per ₹1 move per lot,
 // i.e. pointValue 0.1 and 1000 per unit of quantity (quantity = lots × lotsize, as on NFO).
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { McxMasterRow, McxTradingCalendar } from "../../src/market/mcx/index.ts";
 import type { Database } from "bun:sqlite";
 import type { ScripMasterRow } from "../../src/broker/instruments.ts";
 import type { ContractSnapshot } from "../../src/engine/types.ts";
+
+const FIXTURE = join(import.meta.dir, "..", "fixtures", "mcx", "scripmaster-mcx-excerpt.json");
+
+/** A fresh deep copy of the excerpt's rows (tests may mutate it). */
+export function loadMcxExcerpt(): McxMasterRow[] {
+  const doc = JSON.parse(readFileSync(FIXTURE, "utf8")) as { rows: McxMasterRow[] };
+  return doc.rows;
+}
+
+/** MCX holidays the test calendar closes fully (25 Dec 2026 is MCX's only full closure left in 2026). */
+const TEST_FULL_CLOSURES: ReadonlySet<string> = new Set(["2026-12-25"]);
+
+/**
+ * A test stand-in for M2's MCX calendar: weekdays, minus 25 Dec 2026. Split days (morning closed,
+ * evening open, or the reverse on 1 Jan) still trade, so they count as trading days.
+ */
+export function mcxTestTradingDay(isoDate: string): boolean {
+  const wd = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
+  return wd !== 0 && wd !== 6 && !TEST_FULL_CLOSURES.has(isoDate);
+}
+
+/**
+ * The test calendar as the resolver takes it. `completeUntil` is set past every fixture expiry so the
+ * incomplete-calendar buffer stays out of the way; tests of the buffer pass their own.
+ */
+export const mcxTestCalendar: McxTradingCalendar = { isTradingDay: mcxTestTradingDay, completeUntil: "2028-12-31" };
+
+// ── MCX M1 fixtures ──────────────────────────────────────────────────────────────
 
 export const MCX_ROWS: ScripMasterRow[] = [
   { token: "578779", symbol: "GOLDM05JAN27FUT", name: "GOLDM", exch_seg: "MCX", tick_size: "100.000000", expiry: "05JAN2027", lotsize: "100", instrumenttype: "FUTCOM", strike: "0.000000", freeze_qty: "10000" },
