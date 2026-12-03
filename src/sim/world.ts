@@ -80,6 +80,8 @@ export interface WorldOptions {
    * process. "warp" (default here): the plain piecewise fast-forward.
    */
   clock?: "warp" | "skip";
+  /** Skip clock: wall ms a stalled core may freeze the time before the run fails (default 10 s; tests shorten it). */
+  skipStallFailMs?: number;
 }
 
 export interface AlertOptions {
@@ -157,6 +159,11 @@ export class SimWorld {
   readonly skip: SkipCoordinator | null = null;
   /** The focus / warp schedule (pure mapping): the speed the OLD mode ran at, at a sim time. */
   readonly cadence: SimClock;
+  /**
+   * Rejects with "core stalled: …" if the skip clock gave up waiting for a stalled core (it never
+   * resolves otherwise, and never in warp mode). runGoldenDay races the day against it.
+   */
+  readonly fatal: Promise<never>;
   readonly paths: ScriptedPaths;
   readonly sim: AngelSim;
   readonly secret = `sim-${randomBytes(12).toString("hex")}`;
@@ -185,9 +192,14 @@ export class SimWorld {
       // focus / warp schedule still sets the price loop's cadence and the poll pauses (this.cadence).
       const shm = new SkipShm(join(this.dir, "simclock.shm"), true);
       this.clock = new SimClock(buildDaySchedule({ ...sched, warpSpeed: opts.speed }), undefined, shm.source());
-      this.skip = new SkipCoordinator(shm, this.clock);
+      this.skip = new SkipCoordinator(shm, this.clock, opts.skipStallFailMs !== undefined ? { stallFailMs: opts.skipStallFailMs } : {});
       this.skip.hold("boot");
     } else this.clock = new SimClock(spec);
+    const skip = this.skip;
+    this.fatal = new Promise<never>((_, reject) => {
+      if (skip) skip.onFatal = (reason) => reject(new Error(reason));
+    });
+    this.fatal.catch(() => {}); // observed by runGoldenDay's race; never an unhandled rejection
     const scripted: Record<string, { tick: number; points: readonly Waypoint[] }> = {};
     for (const s of opts.symbols) scripted[s.symbol] = { tick: s.tick ?? 0.05, points: s.path ?? [["09:00:00", s.price]] };
     this.paths = new ScriptedPaths(scripted, opts.date);

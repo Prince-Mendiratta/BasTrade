@@ -135,6 +135,7 @@ describe("test:quick classification (scripts/test-affected.ts) — when in doubt
     expect(sameCode("// @ts-expect-error\nconst a: number = 'x';", "const a: number = 'x';")).toBe(false);
     expect(sameCode("// @ts-ignore\nf();", "// @ts-nocheck\nf();")).toBe(false);
     expect(sameCode('/// <reference types="bun-types" />\nf();', "f();")).toBe(false);
+    expect(sameCode("// @bun\nf();", "f();")).toBe(false); // Bun's pragma (a pre-transpiled file) changes how it loads
     // a parse error on either side → not provably comment-only
     expect(sameCode("const a = ;", "const a = ; // x")).toBe(false);
   });

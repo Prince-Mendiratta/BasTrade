@@ -21,7 +21,7 @@
 
 import { writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
-import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type SimDay } from "../src/sim/runner.ts";
+import { runGoldenDay, formatReport, EQUITY_GOLDEN_DAY, type RunOptions, type RunReport, type SimDay } from "../src/sim/runner.ts";
 import { FUTURES_DAY } from "../src/sim/goldenFutures.ts";
 import { shutdownAllWorlds } from "../src/sim/world.ts";
 
@@ -156,13 +156,63 @@ async function runDays(argv: readonly string[], days: readonly string[], report:
     return { day, code: p.exitCode ?? 1, verdict, wall };
   });
   const results = await Promise.all(runs);
+  // A day passes only if its exit code AND its printed verdict both say so (they must agree).
+  const passed = (r: (typeof results)[number]): boolean => r.code === 0 && r.verdict === "PASS";
   console.log(`\n══ sim-run --days ${days.join(",")} ══`);
-  for (const r of results) console.log(`  ${r.code === 0 ? "PASS" : "FAIL"}  ${r.day.padEnd(8)} ${r.wall.padStart(8)}  (exit ${r.code}${r.verdict !== "?" ? `, report ${r.verdict}` : ""})`);
+  for (const r of results) {
+    const mismatch = (r.code === 0) !== (r.verdict === "PASS") ? "  ✗ the exit code and the report verdict DISAGREE" : "";
+    console.log(`  ${passed(r) ? "PASS" : "FAIL"}  ${r.day.padEnd(8)} ${r.wall.padStart(8)}  (exit ${r.code}, report ${r.verdict})${mismatch}`);
+  }
   console.log(`  wall ${((performance.now() - t0) / 1000).toFixed(1)} s`);
-  return results.every((r) => r.code === 0) ? 0 : 1;
+  return results.every(passed) ? 0 : 1;
 }
 
 const children = new Set<ReturnType<typeof Bun.spawn>>();
+
+export interface SimRunDeps {
+  runGoldenDay: typeof runGoldenDay;
+  writeFile: (path: string, text: string) => void;
+  out: (line: string) => void;
+  err: (line: string) => void;
+}
+
+/**
+ * The CLI, minus process.exit: returns the exit code. INVARIANT (tests/sim/cli.test.ts): the code is 0
+ * if and only if the printed verdict is PASS. The --report JSON is written BEFORE the verdict is
+ * printed, and a failure to write it is folded into the run (a crash → FAIL), so a printed PASS can
+ * never be followed by a non-zero exit, nor a FAIL by 0. 2 = usage.
+ */
+export async function simRunMain(argv: readonly string[], deps: SimRunDeps): Promise<number> {
+  let o: ReturnType<typeof parseSimRunArgs>;
+  try {
+    o = parseSimRunArgs(argv);
+  } catch (e) {
+    deps.err(`sim-run: ${e instanceof Error ? e.message : String(e)}`);
+    return e instanceof UsageError ? 2 : 1;
+  }
+  if (o.days) return runDays(argv, o.days, o.report);
+  const day = o.day ?? EQUITY_GOLDEN_DAY;
+  if (o.list) {
+    for (const sc of day.scenarios()) deps.out(`${sc.id}  [golden ${sc.golden}]  ${sc.title}`);
+    return 0;
+  }
+  let r: RunReport;
+  try {
+    r = await deps.runGoldenDay(o);
+  } catch (e) {
+    deps.err(`sim-run: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+  if (o.report) {
+    try {
+      deps.writeFile(o.report, JSON.stringify(r, null, 2));
+    } catch (e) {
+      r = { ...r, ok: false, crashes: [...r.crashes, `could not write the --report file ${o.report}: ${e instanceof Error ? e.message : String(e)}`] };
+    }
+  }
+  deps.out(formatReport({ ...r, config: { ...r.config, keepDir: o.keepDir === true } }, day.scenarios()));
+  return r.ok ? 0 : 1;
+}
 
 if (import.meta.main) {
   // Ctrl-C / kill: stop the core child and angel-sim and remove the temp dir (unless --keep).
@@ -174,20 +224,11 @@ if (import.meta.main) {
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
   process.on("SIGHUP", () => onSignal("SIGHUP"));
-  try {
-    const o = parseSimRunArgs(process.argv.slice(2));
-    if (o.days) process.exit(await runDays(process.argv.slice(2), o.days, o.report));
-    const day = o.day ?? EQUITY_GOLDEN_DAY;
-    if (o.list) {
-      for (const s of day.scenarios()) console.log(`${s.id}  [golden ${s.golden}]  ${s.title}`);
-      process.exit(0);
-    }
-    const r = await runGoldenDay(o);
-    console.log(formatReport({ ...r, config: { ...r.config, keepDir: o.keepDir === true } }, day.scenarios()));
-    if (o.report) writeFileSync(o.report, JSON.stringify(r, null, 2));
-    process.exit(r.ok ? 0 : 1);
-  } catch (e) {
-    console.error(`sim-run: ${e instanceof Error ? e.message : String(e)}`);
-    process.exit(e instanceof UsageError ? 2 : 1);
-  }
+  const code = await simRunMain(process.argv.slice(2), {
+    runGoldenDay,
+    writeFile: (path, text) => writeFileSync(path, text),
+    out: (l) => console.log(l),
+    err: (l) => console.error(l),
+  });
+  process.exit(code);
 }

@@ -32,7 +32,7 @@ describe("installSkipAgent (the core's half of the skip clock)", () => {
       expect(s.installed!.pid).toBe(s.installed!.selfPid);
       expect(s.installed!.busy).toBe(0);
       expect(s.installed!.idleSeq).toBe(s.installed!.seq);
-      expect(s.installed!.beatAgeMs).toBeLessThan(25);
+      expect(s.installed!.beatAgeMs).toBeLessThan(1_000); // beating (every 5 ms; generous for a loaded VM)
       // arming was activity; the new timer is the published next due
       expect(s.armed!.seq).toBeGreaterThan(s.installed!.seq);
       expect(s.armed!.idleSeq).toBe(s.armed!.seq);

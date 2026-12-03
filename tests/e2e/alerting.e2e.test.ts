@@ -10,6 +10,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { wireApp } from "../../src/bootstrap.ts";
 import { buildResolver, type ScripMasterRow } from "../../src/broker/instruments.ts";
@@ -20,7 +21,6 @@ import { TradingCalendar } from "../../src/util/calendar.ts";
 import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
 import { percentile } from "../../src/util/percentile.ts";
 import { startMockTelegram } from "../helpers/mockAlerting.ts";
-import { diskTmpdir } from "../helpers/tmp.ts";
 
 const TOKEN = "123456789:AAFakeFakeFakeFakeFakeFakeFakeFake00"; // invented
 const N = 150;
@@ -30,9 +30,7 @@ describe("alerting e2e (production wiring, mock Telegram)", () => {
   it("P1 → one Telegram message; a repeat is deduped; a 500 is retried; webhook latency unchanged", async () => {
     const prevLog = getLogger();
     setLogger(new Logger({ sink: { write: () => {} } }));
-    // the real disk (test-infra): part 4 compares webhook latency on a WAL+FULL file DB, and part B
-    // needs the notifier to keep retrying for the run's (fsync-bound) duration — on tmpfs it is over too soon
-    const dir = mkdtempSync(join(diskTmpdir(), "bastrade-r4-e2e-"));
+    const dir = mkdtempSync(join(tmpdir(), "bastrade-r4-e2e-"));
     const tg = startMockTelegram();
     const clock = new Date("2026-12-03T03:42:00.000Z"); // Thu 09:12 IST: past the 09:10 no-session alarm
     const wired = wireApp({
@@ -116,6 +114,14 @@ describe("alerting e2e (production wiring, mock Telegram)", () => {
       tg.setDelay(300);
       tg.failNext(500, 10_000);
       for (let i = 0; i < 300; i += 1) p1("ltp_symbol_stale", { symbol: `B${i}` });
+      // B is only meaningful once the notifier IS failing and retrying: wait for that (bounded),
+      // instead of hoping the run lasts long enough (it did on a slow disk; on tmpfs it did not).
+      const retryingBy = performance.now() + 10_000;
+      for (;;) {
+        const n = alerting.stats().notifier;
+        if ((n.failed >= 2 && n.state === "retrying") || performance.now() > retryingBy) break;
+        await Bun.sleep(20);
+      }
       startTrickle();
       const storm = await webhookRun(N);
       stopTrickle();

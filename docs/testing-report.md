@@ -56,7 +56,7 @@ in the parallel run on tmpfs, after the changes.
 | integration/gapFlattenRecovery | 2.0 s | 2.3 s | 1 s waits (a timed-out exit while the book is unreadable) |
 | integration/trace.overhead | 2.0 s | 1.9 s | a deliberate A/B microbenchmark (the serial lane) |
 
-The merge added `e2e/alerting` (R4): 10.5 s of mostly waiting, on the real disk. It now shares the
+The merge added `e2e/alerting` (R4): 10.5 s of mostly waiting. It now shares the
 batch's critical path with `canary.dryRun`.
 
 ## Parallel-safety fixes
@@ -72,9 +72,12 @@ batch's critical path with `canary.dryRun`.
 - **The real disk where the fsync IS the budget.** `diskTmpdir()` in `tests/helpers/tmp.ts` is used
   by:
   - `inbox.latency`;
-  - `inbox.flood`'s real alert;
-  - R4's `alerting.e2e`. Its notifier must keep retrying for an fsync-bound webhook run; on tmpfs
-    that run ends too soon, and it failed on tmpfs before the fix.
+  - `inbox.flood`'s real alert.
+
+  R4's `alerting.e2e` failed on tmpfs after the merge. It assumed its webhook run would outlast the
+  notifier's retry backoff, which held only on a slow disk. It now waits (bounded) until the
+  notifier is failing and retrying, and then measures. So it runs on tmpfs again: it was a timing
+  race, not a durability need.
 - **The serial latency lane** runs `inbox.latency`, `inbox.flood`, `latency`, `trace.overhead` and
   `recorder.overhead` alone, after the batch.
 - **The network guard, proven in every worker.** `tests/unit/networkGuard.parallel.test.ts` runs 6

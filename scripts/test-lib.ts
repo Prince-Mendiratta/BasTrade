@@ -21,10 +21,10 @@ export const LATENCY_LANE: readonly string[] = [
   "tests/integration/trace.overhead.test.ts", // tracing adds < 100 µs (median, paired)
   "tests/integration/recorder.overhead.test.ts", // the raw recorder adds < 10 µs / < 200 µs (median, paired)
 ];
-// Not in the lane: tests/e2e/alerting.e2e.test.ts (R4). It runs on the REAL disk (diskTmpdir: its
-// notifier must keep retrying for an fsync-bound webhook run), but its latency check is RELATIVE
-// (alerting on vs off, both in the same run), so contention hits both halves alike. It is 10 s of
-// mostly waiting, which the parallel batch absorbs and the serial lane would not.
+// Not in the lane: tests/e2e/alerting.e2e.test.ts (R4). Its latency check is RELATIVE (alerting on
+// vs off, both in the same run), so contention hits both halves alike; it waits (bounded) until the
+// notifier is retrying before it measures. It is ~10 s of mostly waiting, which the parallel batch
+// absorbs and the serial lane would not. tmpfs, like the rest.
 
 /**
  * Tests that run code as a CHILD PROCESS (Bun.spawn), which `bun test --changed` cannot see through
@@ -62,6 +62,7 @@ export const SPAWN_NOT_CALLED: Readonly<Record<string, string>> = {
   "tests/sim/world.test.ts": "constructs SimWorld (temp dir, scrip master, OWNER file) but never boots the core",
   "tests/sim/worldScripMaster.test.ts": "constructs SimWorld to read its scrip master rows; never boots the core",
   "tests/sim/cli.test.ts": "parses the sim-run / angel-sim arguments only",
+  "tests/sim/skipClock.test.ts": "constructs a skip-clock SimWorld to test its stall `fatal`; never boots the core",
 };
 
 /** Changes here can alter EVERY test (preloads, runner config, deps): run the whole core suite. */

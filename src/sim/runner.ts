@@ -215,7 +215,24 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   let p1Rows: P1Row[] = [];
   const crashes: string[] = [];
   let latencies: RunReport["latencies"] = { note: "", stages: [], webhookClientMs: stats("webhook (client, wall)", []) };
+  // Skip clock: a core that stalls past the cap rejects w.fatal — the day is aborted (FAIL), not hung.
+  const guarded = <T>(p: Promise<T>): Promise<T> => Promise.race([p, w.fatal]);
   try {
+    await guarded(runDay());
+  } catch (e) {
+    crashes.push(`run aborted: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    // The core must still be up (only S14 kills it, and restarts it).
+    if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
+    try {
+      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
+      if (stopCode !== null && stopCode !== 0 && w.skip?.fatal == null) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    } catch (e) {
+      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function runDay(): Promise<void> {
     log(`[sim-run] booting angel-sim + the core in ${w.dir} (${day.name} day, sim ${day.date} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
     await w.boot();
     log(`[sim-run] core ready at ${w.hhmmss()} IST (wall +${((performance.now() - wall0) / 1000).toFixed(1)} s)`);
@@ -309,17 +326,6 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       stages: keys.map((k) => stats(k, per[k]!)),
       webhookClientMs: stats("webhook POST → 200 (tv-emulate, wall)", w.alerts.flatMap((a) => a.sends.map((s) => s.latencyMs))),
     };
-  } catch (e) {
-    crashes.push(`run aborted: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
-    // The core must still be up (only S14 kills it, and restarts it).
-    if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
-    try {
-      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
-      if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
-    } catch (e) {
-      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
-    }
   }
   const coreErrors: Record<string, number> = {};
   try {

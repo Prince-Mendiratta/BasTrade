@@ -22,7 +22,7 @@ no test can reach production, Angel One, or the VM's live services on :8080 / :3
 | `bun run test:sims` | Both golden days (equity + futures) **concurrently**, on the skip-idle sim clock. | ~1 min (was 7 + 9 min) | When the table says so (order flow, timing, session/feeds, square-off, the sim, the scrip master). |
 | `bun run test:sims:stress` | Both golden days **under load**: the core suite runs in parallel, back to back, until the days end. `-- --pairs 3` runs 3 pairs (6 sims) at once. Zero unexplained P1s required. | ~2 min | After a change to the sim clock or to anything timing-related; part of `test:release`. |
 | `bun run test:release` | One after another: `test:core` **×2** (the flake check), `tests/e2e` once more **on the real disk** (`BASTRADE_TEST_TMPFS=0`, so fsync and commit-count regressions show), `test:web --e2e`, `test:sims:stress`. | ~5 min + Playwright | Before every production deploy. |
-| `bun run test:nightly` | `test:release`, plus both golden days in the REFERENCE mode (`--clock warp`), which the skip clock must match. | ~15 min | Nightly. |
+| `bun run test:nightly` | `test:release`, plus both golden days in the REFERENCE mode (`--clock warp`), which the skip clock must match. | ~15 min | **Every night.** It is the only regular run of the reference mode. Not automated yet; see "Who runs what". |. |
 | `bun run test:timings` | The core suite with a per-file and per-test timing report. `-- --write` refreshes `tests/timings.json`. | ~25 s | When the suite feels slow, or after adding slow tests. |
 | `bun test` | Plain Bun: the whole core suite, serially, in one process (tmpfs and the guard still apply). | ~70 s (was ~130 s) | Still works (the deploy pre-flight may use it). Prefer `test:core`. |
 
@@ -79,7 +79,14 @@ hand over. When in doubt, it runs more.
   lines) into the report. A new test also gets its ×5 solo run.
 - **The lead, before merging into `feat/v2`:** `bun run test:core` on the merged tree. Add `test:web`
   if the merge touches `web/`, and `test:sims` if anything in the merge is in a `test:sims` row.
-- **Before a production deploy:** `bun run test:release`. **Nightly:** `bun run test:nightly`.
+- **Before a production deploy:** `bun run test:release`.
+- **Every night:** `bun run test:nightly`. It must ACTUALLY run: the skip clock drifting from the
+  reference mode (`--clock warp`) is only caught there. Nothing schedules it yet.
+  - Until someone does, the lead runs it once a day and reads the `════ test:nightly ════` summary.
+  - To schedule it, use a user crontab on a DEDICATED worktree of `feat/v2`. Never use the
+    production checkout, and never `git pull` there. For example:
+    `0 2 * * * cd /home/prince/BasTrade/.worktrees/nightly && git fetch -q && git checkout -q --detach origin/feat/v2 && bun install -q && bun run test:nightly > /tmp/bastrade-nightly-$(date +\%F).log 2>&1`.
+  - Off-hours only, because it loads the VM for ~15 min. Check the log's last lines every morning.
 
 ## How the core suite runs (`test:core`)
 
@@ -198,7 +205,9 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
   This is the fix for the "golden day flakes under load" P1s (`ltp_no_ticks`, `ltp_symbol_stale`,
   `positions_unreadable` at random times): in the old mode, a 150 ms stall at 100× was 15 s of sim
   time with no ticks. The report's `skip-idle clock` line counts the freezes. The P1 rules are
-  unchanged. Details are in `src/sim/skipClock.ts`.
+  unchanged. A freeze is capped: if the core's heartbeat stays stale for 10 s of wall time, the
+  run FAILS with "run aborted: core stalled: …" (`sim-run` exits 1) instead of hanging.
+  Details are in `src/sim/skipClock.ts`.
 - **`--clock warp`: the old mode, and the REFERENCE.** Fast-forward only: 10× in the focus windows,
   100× between them. `test:nightly` runs it so the skip clock keeps matching it. It has no lease, so
   it still flakes under load. A futures run failed that way on a busy VM.

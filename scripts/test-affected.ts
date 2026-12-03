@@ -73,7 +73,7 @@ function contentAt(base: string, path: string): string | null {
 const CODE_EXT = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 
 /** Comments that are CODE: compiler / tooling directives. */
-const DIRECTIVE = /@ts-|^\/\/\/|@jsx|eslint|biome-ignore|@vitest-environment|prettier-ignore|istanbul|c8 ignore|bun:/;
+const DIRECTIVE = /@ts-|^\/\/\/|@jsx|@bun\b|eslint|biome-ignore|@vitest-environment|prettier-ignore|istanbul|c8 ignore|bun:/;
 
 /**
  * The code stream of a source file: every AST node's kind (so ASI / grouping changes show), every

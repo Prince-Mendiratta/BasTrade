@@ -91,6 +91,11 @@ export const BEAT_STALE_MS = 25;
 export const LEASE_TICK_MS = 2;
 /** …this far ahead (wall ms at the speed in force). */
 export const LEASE_AHEAD_WALL_MS = 20;
+/**
+ * A core whose heartbeat stays stale this long (wall ms) is not "slow", it is STALLED (a deadlock,
+ * an endless loop): the run fails with "core stalled" instead of freezing the sim time forever.
+ */
+export const STALL_FAIL_WALL_MS = 10_000;
 /** Jump to just past the due time, so float rounding can never leave the due timer "early". */
 const EPS_SIM_MS = 0.001;
 
@@ -376,11 +381,22 @@ export class SkipCoordinator {
   private forgiven = 0;
   private freezes = 0;
   private frozenSimMs = 0;
+  private lastGrantReal: number | null = null;
+  private lastExtendReal: number | null = null;
+  private rebasedLastTick = false;
+  /** Set once the core has been stalled past the cap: the run must fail with this reason. */
+  fatal: string | null = null;
+  /** Called once with `fatal` (SimWorld rejects its `fatal` promise: the runner aborts the day). */
+  onFatal: ((reason: string) => void) | null = null;
+  private readonly stallFailMs: number;
 
   constructor(
     readonly shm: SkipShm,
     readonly clock: SimClock,
-  ) {}
+    opts: { stallFailMs?: number } = {},
+  ) {
+    this.stallFailMs = opts.stallFailMs ?? STALL_FAIL_WALL_MS;
+  }
 
   get f(): Float64Array {
     return this.shm.f;
@@ -431,17 +447,45 @@ export class SkipCoordinator {
     if (this.stopped) return;
     const f = this.f;
     const real = this.clock.wallNow();
+    const sinceLast = this.lastGrantReal === null ? 0 : real - this.lastGrantReal;
+    this.lastGrantReal = real;
+    this.lastExtendReal ??= real;
     const beat = f[SLOT.CORE_BEAT]!;
-    if (!this.coreDown && beat > 0 && real - beat > BEAT_STALE_MS) return; // the core is stalled: freeze
+    if (!this.coreDown && beat > 0 && real - beat > BEAT_STALE_MS) {
+      // the core is stalled: freeze — but not forever (checkFrozen fails the run past the cap)
+      this.checkFrozen(real, `core stalled: no heartbeat for ${((real - beat) / 1000).toFixed(1)} s of wall time`);
+      return;
+    }
     const lease = f[SLOT.LEASE]!;
     const mapped = this.clock.simAt(real + f[SLOT.OFFSET]!);
     if (mapped > lease) {
-      this.freezes += 1;
-      this.frozenSimMs += mapped - lease;
-      f[SLOT.OFFSET] = this.clock.specWallAt(lease) - real; // the mapping now resumes at the lease
+      if (this.rebasedLastTick && sinceLast <= LEASE_AHEAD_WALL_MS) {
+        // the normal flow since the re-base tick (one on-time tick): extend below, a small step FORWARD
+      } else {
+        // the time was frozen at the lease (this driver or the core stalled): re-base the offset so the
+        // mapping resumes FROM the lease — never a catch-up burst. NOT extended on this tick: a reader
+        // holding the OLD offset with a NEW lease would see time ahead of the re-based mapping, then
+        // step back. The next on-time tick extends it.
+        this.freezes += 1;
+        this.frozenSimMs += mapped - lease;
+        f[SLOT.OFFSET] = this.clock.specWallAt(lease) - real;
+        this.rebasedLastTick = true;
+        this.checkFrozen(real, "the sim clock froze: the lease was not extended");
+        return;
+      }
     }
+    this.rebasedLastTick = false;
+    this.lastExtendReal = real;
     const now = this.clock.simAt(real + f[SLOT.OFFSET]!);
     f[SLOT.LEASE] = now + LEASE_AHEAD_WALL_MS * this.clock.speedAt(now);
+  }
+
+  /** Fail the run once the lease has gone unextended past the cap (a stalled core, or a bug: never a hang). */
+  private checkFrozen(real: number, why: string): void {
+    if (this.fatal !== null || this.lastExtendReal === null || real - this.lastExtendReal <= this.stallFailMs) return;
+    const ist = new Date(this.clock.now() + 5.5 * 3_600_000).toISOString().slice(11, 19);
+    this.fatal = `${why} (frozen ${((real - this.lastExtendReal) / 1000).toFixed(1)} s, sim ${ist} IST)`;
+    this.onFatal?.(this.fatal);
   }
 
   /** No jumps while any hold is set (boot, a core start / stop). */

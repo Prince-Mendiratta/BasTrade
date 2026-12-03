@@ -48,11 +48,13 @@ snap("armed", { expectDue: armedAt + 60_000 });
 // 2. an inbound request + an outbound fetch (+ its body) are in flight until they settle
 let release!: () => void;
 const gate = new Promise<void>((r) => (release = r));
+let entered = false;
 const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   async fetch(req, srv) {
     if (srv.upgrade(req)) return undefined;
+    entered = true;
     await gate;
     return new Response("ok");
   },
@@ -66,7 +68,8 @@ const server = Bun.serve({
   },
 });
 const inflight = fetch(`http://127.0.0.1:${server.port}/`).then((r) => r.text());
-await pause(30);
+while (!entered) await pause(2); // the request has reached the handler: both ends are in flight
+await pause(5);
 snap("fetching");
 release();
 await inflight;

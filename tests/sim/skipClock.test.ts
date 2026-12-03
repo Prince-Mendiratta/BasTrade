@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SimClock, type RealTime } from "../../src/sim/clock.ts";
 import { BEAT_STALE_MS, LEASE_AHEAD_WALL_MS, LOSS_WALL_MS, SLOT, SkipCoordinator, SkipShm } from "../../src/sim/skipClock.ts";
+import { SimWorld } from "../../src/sim/world.ts";
 
 const T0 = Date.parse("2026-11-30T09:00:00+05:30");
 
@@ -116,11 +117,11 @@ describe("SkipCoordinator (the driver's half)", () => {
     coord = null;
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
-  const setup = () => {
+  const setup = (opts: { stallFailMs?: number } = {}) => {
     dir = mkdtempSync(join(tmpdir(), "bastrade-skip-"));
     const shm = new SkipShm(join(dir, "simclock.shm"), true);
     const clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: T0, speed: 10 }] }, undefined, shm.source());
-    coord = new SkipCoordinator(shm, clock);
+    coord = new SkipCoordinator(shm, clock, opts);
     return { shm, clock, coord };
   };
 
@@ -230,5 +231,65 @@ describe("SkipCoordinator (the driver's half)", () => {
     }
     // 120 ms at 10× would be 1.2 sim s; the lease capped it at ~LEASE_AHEAD_WALL_MS of wall time
     expect(clock.now() - before).toBeLessThanOrEqual(LEASE_AHEAD_WALL_MS * 10 + 1);
+  });
+
+  it("after a freeze the time RESUMES and keeps flowing (the re-base tick must not leave the lease stuck)", async () => {
+    const { clock, coord } = setup();
+    coord.hold("flow only");
+    coord.start();
+    const end = performance.now() + 120;
+    while (performance.now() < end) {
+      /* a driver stall: the lease freezes the time */
+    }
+    const frozen = clock.now();
+    await Bun.sleep(100); // ~1 sim s of flow at 10× once the lease moves again
+    const resumed = clock.now() - frozen;
+    expect(resumed).toBeGreaterThan(300); // flowing again (not stuck at the frozen instant)
+    expect(resumed).toBeLessThan(1_200 + 1_000); // and no catch-up of the 1.2 s stall
+    expect(coord.stats().freezes).toBeGreaterThanOrEqual(1);
+  });
+
+  it("a core stalled past the cap FAILS the run (\"core stalled\") instead of freezing the time forever", async () => {
+    const { clock, coord, shm } = setup({ stallFailMs: 150 });
+    const f = shm.f;
+    const reasons: string[] = [];
+    coord.onFatal = (r) => reasons.push(r);
+    coord.start();
+    coord.coreStarting();
+    f[SLOT.CORE_PID] = process.pid;
+    f[SLOT.CORE_BEAT] = clock.wallNow() - BEAT_STALE_MS - 10; // stalled from now on
+    coord.coreReady();
+    await Bun.sleep(60);
+    expect(coord.fatal).toBeNull(); // frozen, not failed: a slow core may still come back
+    await Bun.sleep(400);
+    expect(coord.fatal).toMatch(/^core stalled: no heartbeat for [\d.]+ s/);
+    expect(reasons).toHaveLength(1); // reported once
+  });
+
+  it("a world on the skip clock rejects its `fatal` promise (runGoldenDay races the day against it)", async () => {
+    const w = new SimWorld({
+      date: "2026-11-30",
+      start: "08:40",
+      speed: 10,
+      warpSpeed: 100,
+      focus: [],
+      seed: 1,
+      symbols: [{ symbol: "RELIANCE", token: "2885", price: 1000 }],
+      settings: {},
+      clock: "skip",
+      skipStallFailMs: 150,
+    });
+    try {
+      const skip = w.skip!;
+      skip.start();
+      skip.coreStarting();
+      skip.f[SLOT.CORE_PID] = process.pid;
+      skip.f[SLOT.CORE_BEAT] = w.clock.wallNow() - BEAT_STALE_MS - 10;
+      skip.coreReady();
+      skip.release("boot");
+      await expect(w.fatal).rejects.toThrow(/core stalled/);
+    } finally {
+      await w.shutdown();
+    }
   });
 });
