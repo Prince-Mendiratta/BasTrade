@@ -131,6 +131,7 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   // MCX M7 — the evening (live MCX square-off, supervisor, calendar).
   squareoff_no_window: L("No square-off time today (MCX)", "An open intraday MCX position has no automatic square-off today: MCX is closed today, or its calendar has no data for today.", ACT_BY_HAND, "urgent"),
   mcx_calendar_coverage_low: L("MCX calendar running out", "The MCX holiday / closing-time data ends within 30 days; after that MCX takes no new trades.", TELL_DEV, "urgent"),
+  scrip_refresh_window_empty: L("Contract list not refreshed", "The daily refresh of Angel's contract list is set at or after the MCX open, so it cannot run today.", TELL_DEV, "urgent"),
   mcx_cutoff_hold: L("MCX stop not put back (Angel's cut-off)", "An MCX position's stop or target was missing after Angel's MCX square-off time; Angel accepts no new order now, so its own square-off closes it.", CHECK_ANGEL, "urgent"),
   feed_exchange_unsupported: L("Symbol has no price feed", "An enabled symbol's contract is on an exchange the live feed cannot subscribe, so it gets no price and cannot trade.", TELL_DEV, "urgent"),
   ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
