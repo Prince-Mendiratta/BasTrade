@@ -14,8 +14,12 @@ export type Product = "MIS" | "CNC" | "NRML";
 // after a futures roll the symbol maps to a DIFFERENT contract. Types only: the engine does
 // not read them yet (F2 adds kind-aware gates).
 
-/** Exchange segment of an instrument. Tokens are unique only WITHIN an exchange. */
-export type InstrumentExchange = "NSE" | "BSE" | "NFO";
+/**
+ * Exchange of an instrument. Tokens are unique only WITHIN an exchange (MCX shares 117 tokens with
+ * NSE / NFO: docs/research/2026-11-28-algo/10-mcx-code-impact.md §2.1). MCX M1 — "MCX" is
+ * representable everywhere; it cannot trade until the three gates open (MCX M7; src/market/segment.ts).
+ */
+export type InstrumentExchange = "NSE" | "BSE" | "NFO" | "MCX";
 
 /** The identity of one tradeable contract: exchange + numeric token (stringified "NFO:58875"). */
 export interface InstrumentKey {
@@ -24,6 +28,12 @@ export interface InstrumentKey {
 }
 
 export type ContractKind = "EQ" | "FUT";
+
+/**
+ * MCX M1 — what the broker's order `quantity` counts for a contract: "units" = lots × lotSize (NSE
+ * equity, NFO, and MCX per 02 §1.1, pending the M0 canary) or "lots".
+ */
+export type QtyUnit = "units" | "lots";
 
 /** The contract a position traded, frozen at entry (positions.inst_* columns). */
 export interface ContractSnapshot extends InstrumentKey {
@@ -37,6 +47,19 @@ export interface ContractSnapshot extends InstrumentKey {
   lotSize: number;
   /** Tick in RUPEES (the scrip master stores paise). */
   tickSize: number;
+  /**
+   * MCX M1 (03 §3.9) — what the order quantity (and `qty` everywhere) counts. Absent = "units", which
+   * every EQ and NFO snapshot is. FUT only.
+   */
+  qtyUnit?: QtyUnit;
+  /**
+   * MCX M1 (03 §3.9) — ₹ of P&L per 1.0 price move per ONE unit of quantity (per `qtyUnit`). Absent = 1
+   * (every EQ and NFO snapshot). On MCX the master's lotsize is NOT the rupee multiplier (02 §1.4):
+   * GOLDM (lotsize 100 g, ₹10 per point per lot) is 0.1; ZINC (lotsize 5 t, ₹5,000) is 1000. Every ₹
+   * figure (P&L, notional, risk) is price × qty × pointValue. FUT only; never inferred — the MCX
+   * contract-spec table (M3) supplies it.
+   */
+  pointValue?: number;
 }
 
 /**
@@ -253,6 +276,8 @@ export interface OpenPosition {
   capitalCharge?: number;
   /** ₹ loss if the stop fills (FUT NRML: including the overnight gap allowance). */
   riskAtStop?: number;
+  /** MCX M1 — the snapshot's ₹ per point per unit of qty (ContractSnapshot.pointValue). Absent = 1. */
+  pointValue?: number;
 }
 
 export interface DayState {

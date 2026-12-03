@@ -28,12 +28,20 @@
 //
 // THE TIMES ARE THE TRADER'S DECISION: settings.squareOffTime (15:00) / futSquareOffTime (15:10);
 // see src/execution/eodTimes.ts for the facts they must beat.
+//
+// MCX M1 — the segments are src/market/segmentProfile.ts SQUARE_OFF_SEGMENTS (NSE_EQ → eod_run "EQ",
+// NSE_FUT → "FUT", exactly today's two), and every time / block question is asked of the segment's
+// profile (byte-identical for NSE). An open MCX MIS row is in no segment our square-off runs until
+// MCX M7 (its calendar and Angel's MCX cut-off): it is NEVER swept at an NSE time — it pages P1
+// squareoff_segment_unwired once per row per day instead.
 
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
 import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { inSmartApiEntryBlock, squareOffWindow, type EodSegment } from "./eodTimes.ts";
+import type { SquareOffWindow } from "./eodTimes.ts";
+import { segmentOf, segmentSql, type Segment } from "../market/segment.ts";
+import { SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
@@ -72,7 +80,8 @@ export interface SquareOffReport {
 
 interface Candidate {
   pos: PositionRecord;
-  segment: EodSegment;
+  /** The square-off lane label ("EQ" / "FUT"): eod_run.segment and the alert payloads, as before. */
+  segment: EodLabel;
   /** IST "HH:MM" this row is due from. */
   at: string;
   deadline: string;
@@ -110,31 +119,44 @@ export class SquareOffWatchdog {
     const date = istDate(at);
     this.coverage(date);
     for (const lane of this.lanes) {
-      for (const segment of ["EQ", "FUT"] as const) {
+      for (const seg of SQUARE_OFF_SEGMENTS) {
+        const profile = segmentProfile(seg);
         try {
-          await this.runSegment(lane, segment, at, report);
+          await this.runSegment(lane, profile, at, report);
         } catch (e) {
           if (e instanceof Error && e.name === "SimulatedCrash") throw e;
-          this.alert("P1", "squareoff_error", { lane, segment, message: errMsg(e) });
+          this.alert("P1", "squareoff_error", { lane, segment: profile.eodLabel, message: errMsg(e) });
         }
+      }
+      try {
+        this.unwired(lane, date);
+      } catch (e) {
+        this.alert("P1", "squareoff_error", { lane, segment: "unwired", message: errMsg(e) });
       }
     }
     return report;
   }
 
-  private async runSegment(lane: PositionMode, segment: EodSegment, at: Date, report: SquareOffReport): Promise<void> {
+  private async runSegment(lane: PositionMode, profile: SegmentProfile, at: Date, report: SquareOffReport): Promise<void> {
     const date = istDate(at);
     const hhmm = istHHMM(at);
     const settings = settingsRepo.get(this.db);
     const tradingDay = this.cal.isTradingDay(date);
+    const segment = profile.eodLabel;
+    /** The segment's window today (`expiryToday`: that contract expires today). Wired segments always have one. */
+    const windowOf = (expiryToday: boolean): SquareOffWindow => {
+      const w = profile.squareOffWindow(settings, date, expiryToday);
+      if (!w) throw new Error(`square-off: segment ${profile.segment} has no square-off window on ${date}`);
+      return w;
+    };
     // NRML in a contract expiring today: never flattened here (F8), but paged at the time.
-    if (segment === "FUT" && tradingDay) this.expiringCarry(lane, date, hhmm, settings);
+    if (profile.futures && tradingDay) this.expiringCarry(lane, profile, date, hhmm, settings);
 
     // R3b fix — PENDING MIS rows too: an entry still working is cancelled (never into the cut-off).
-    const all = [...this.openMis(lane, segment), ...this.openMis(lane, segment, "pending")];
+    const all = [...this.openMis(lane, profile.segment), ...this.openMis(lane, profile.segment, "pending")];
     const cands: Candidate[] = [];
     for (const pos of all) {
-      const w = squareOffWindow(segment, settings, segment === "FUT" && pos.instrument?.expiry === date);
+      const w = windowOf(profile.futures && pos.instrument?.expiry === date);
       const late = lane === "paper" && !!pos.openedAt && istDate(new Date(pos.openedAt)) < date;
       if (late || (tradingDay && hhmm >= w.at)) cands.push({ pos, segment, at: w.at, deadline: w.deadline, late });
     }
@@ -142,7 +164,7 @@ export class SquareOffWatchdog {
     if (cands.length === 0) {
       // Everything squared off (or nothing to do): close the day's record once it has started.
       if (run && run.state === "running") eodRunRepo.set(this.db, date, lane, segment, "done", at);
-      else if (!run && tradingDay && hhmm >= squareOffWindow(segment, settings).at) eodRunRepo.set(this.db, date, lane, segment, "done", at, { detail: "nothing open" });
+      else if (!run && tradingDay && hhmm >= windowOf(false).at) eodRunRepo.set(this.db, date, lane, segment, "done", at, { detail: "nothing open" });
       return;
     }
     if (run && (run.state === "missed" || run.state === "failed") && !cands.some((c) => c.late)) return; // decided for today
@@ -151,7 +173,7 @@ export class SquareOffWatchdog {
       // N1 — seconds, with the safety margin: too late to START a round → the missed branch.
       const past = cands.filter((c) => this.tooLate(date, c, at));
       if (past.length > 0) {
-        await this.missed(lane, segment, date, at, past, report);
+        await this.missed(lane, profile, date, at, past, report);
         return;
       }
       // N1 — the readiness wait may not run past (the earliest) deadline minus 30 s.
@@ -164,7 +186,7 @@ export class SquareOffWatchdog {
       // deadline now → the missed branch for everything (our orders would hit SmartAPI's block).
       const late = cands.filter((c) => this.tooLate(date, c, this.now()));
       if (late.length > 0) {
-        await this.missed(lane, segment, date, this.now(), late, report);
+        await this.missed(lane, profile, date, this.now(), late, report);
         return;
       }
     }
@@ -197,10 +219,10 @@ export class SquareOffWatchdog {
       if (out.kind === "gave_up" || (out.kind === "skipped" && out.why === "gave_up")) gaveUp += 1;
     }
     if (missedNow.length > 0) {
-      await this.missed(lane, segment, date, this.now(), missedNow, report);
+      await this.missed(lane, profile, date, this.now(), missedNow, report);
       return;
     }
-    const left = [...this.openMis(lane, segment), ...this.openMis(lane, segment, "pending")].filter((p) => cands.some((c) => c.pos.id === p.id));
+    const left = [...this.openMis(lane, profile.segment), ...this.openMis(lane, profile.segment, "pending")].filter((p) => cands.some((c) => c.pos.id === p.id));
     if (left.length === 0) eodRunRepo.set(this.db, date, lane, segment, "done", this.now());
     else if (gaveUp > 0 && gaveUp === left.length) eodRunRepo.set(this.db, date, lane, segment, "failed", this.now());
   }
@@ -209,7 +231,8 @@ export class SquareOffWatchdog {
    * Past the deadline: Angel's RMS owns these now — no order of ours (it would race the RMS / hit
    * SmartAPI's 15:15–15:20 block). The supervisor books what the RMS did.
    */
-  private async missed(lane: PositionMode, segment: EodSegment, date: string, at: Date, past: readonly Candidate[], report: SquareOffReport): Promise<void> {
+  private async missed(lane: PositionMode, profile: SegmentProfile, date: string, at: Date, past: readonly Candidate[], report: SquareOffReport): Promise<void> {
+    const segment = profile.eodLabel;
     report.missed += past.length;
     for (const c of past) {
       if (positionsRepo.getEod(this.db, c.pos.id).state === "squaring") positionsRepo.setEodState(this.db, c.pos.id, "gave_up");
@@ -218,7 +241,8 @@ export class SquareOffWatchdog {
       const fresh = positionsRepo.getById(this.db, c.pos.id);
       // N2 — a future at/after 15:15 is inside SmartAPI's order-entry block: any stop we send is
       // rejected (and would cascade into a flatten + P1 noise). Angel's 15:20 F&O RMS owns it.
-      if (segment === "FUT" && inSmartApiEntryBlock(this.now())) continue;
+      // MCX M1 — the segment's re-arm hold (NSE_FUT: that block; NSE_EQ: never, as before).
+      if (profile.inRearmHold(this.now())) continue;
       if (fresh?.status === "open") await this.mgr.ensureStopAfterSquareOff(c.pos.id);
     }
     eodRunRepo.set(this.db, date, lane, segment, "missed", at, { detail: JSON.stringify(past.map((c) => c.pos.id)) });
@@ -278,26 +302,48 @@ export class SquareOffWatchdog {
     }
   }
 
-  /** Open (or pending) MIS rows of the lane and segment (FUT = a futures contract snapshot). */
-  private openMis(lane: PositionMode, segment: EodSegment, status: "open" | "pending" = "open"): PositionRecord[] {
-    const kind = segment === "FUT" ? "= 'FUT'" : "IS NOT 'FUT'";
+  /**
+   * Open (or pending) MIS rows of the lane and segment (MCX M1: segmentSql — for NSE exactly today's
+   * `inst_kind = 'FUT'` / `IS NOT 'FUT'` split; a corrupt row of another segment never breaks this one).
+   */
+  private openMis(lane: PositionMode, seg: Segment, status: "open" | "pending" = "open"): PositionRecord[] {
     return this.db
-      .query<{ id: number }, [string, string]>(`SELECT id FROM positions WHERE status = ? AND product = 'MIS' AND mode = ? AND inst_kind ${kind} ORDER BY id`)
+      .query<{ id: number }, [string, string]>(`SELECT id FROM positions WHERE status = ? AND product = 'MIS' AND mode = ? AND ${segmentSql(seg)} ORDER BY id`)
       .all(status, lane)
       .map((r) => positionsRepo.getById(this.db, r.id)!)
       .filter((p) => !!p);
   }
 
-  /** NRML positions in a contract that expires today: P1 once, from the futures square-off time. */
-  private expiringCarry(lane: PositionMode, date: string, hhmm: string, settings: ReturnType<typeof settingsRepo.get>): void {
-    const w = squareOffWindow("FUT", settings, true);
-    if (hhmm < w.at) return;
+  /** NRML positions in a contract that expires today: P1 once, from the segment's (expiry-day) square-off time. */
+  private expiringCarry(lane: PositionMode, profile: SegmentProfile, date: string, hhmm: string, settings: ReturnType<typeof settingsRepo.get>): void {
+    const w = profile.squareOffWindow(settings, date, true);
+    if (!w || hhmm < w.at) return;
     const rows = this.db
       .query<{ id: number; symbol: string }, [string, string]>(
-        "SELECT id, symbol FROM positions WHERE status = 'open' AND product = 'NRML' AND inst_kind = 'FUT' AND mode = ? AND inst_expiry = ?",
+        `SELECT id, symbol FROM positions WHERE status = 'open' AND product = 'NRML' AND inst_kind = 'FUT' AND mode = ? AND inst_expiry = ? AND ${segmentSql(profile.segment)}`,
       )
       .all(lane, date);
     for (const r of rows) this.alertOnce(`expiry_contract_open:${r.id}:${date}`, "P1", "expiry_contract_open", { positionId: r.id, symbol: r.symbol, expiry: date, lane });
+  }
+
+  /**
+   * MCX M1 — an open / pending MIS row in a segment our square-off does not run yet (MCX until M7): it
+   * is never swept at an NSE time and never silently left either — P1 once per row per IST day.
+   */
+  private unwired(lane: PositionMode, date: string): void {
+    const rows = this.db
+      .query<{ id: number; symbol: string; status: string; inst_kind: string | null; inst_exchange: string | null }, [string]>(
+        "SELECT id, symbol, status, inst_kind, inst_exchange FROM positions WHERE status IN ('open', 'pending') AND product = 'MIS' AND mode = ? ORDER BY id",
+      )
+      .all(lane);
+    for (const r of rows) {
+      const seg = segmentOf({ kind: r.inst_kind, exchange: r.inst_exchange });
+      if (SQUARE_OFF_SEGMENTS.includes(seg)) continue;
+      this.alertOnce(`squareoff_unwired:${r.id}:${date}`, "P1", "squareoff_segment_unwired", {
+        positionId: r.id, symbol: r.symbol, status: r.status, lane, segment: seg, date,
+        message: `no ${seg} square-off in this build: square this ${r.status} MIS position off by hand before the broker's cut-off`,
+      });
+    }
   }
 
   /** P1 once a day while the published holiday calendar runs out within 30 days. */

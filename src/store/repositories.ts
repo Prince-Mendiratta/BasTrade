@@ -22,6 +22,7 @@ import type {
   ContractSnapshot,
   InstrumentExchange,
 } from "../engine/types.ts";
+import { isInstrumentExchange, isQtyUnit } from "../market/segment.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
 
@@ -94,6 +95,8 @@ interface PositionRow {
   inst_expiry?: string | null;
   inst_lot_size?: number | null;
   inst_tick_size?: number | null;
+  inst_qty_unit?: string | null;
+  inst_point_value?: number | null;
   entry_qty?: number | null;
   capital_charge?: number | null;
   inbox_id?: number | null;
@@ -581,16 +584,16 @@ export interface PositionRecord {
   openedAt: string | null;
 }
 
-const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
-
 /**
  * The stored snapshot, or null when the row has none. A partially written snapshot (some
  * identity column missing) also reads as null — and is never "repaired" with guesses.
+ * MCX M1 — an MCX FUT row is a whole snapshot like any other (it used to throw here, which made
+ * every positions read fail once one MCX row existed: 03 §1 item 5).
  */
 function toSnapshot(row: PositionRow): ContractSnapshot | null {
   const kind = row.inst_kind;
   const complete = !!(
-    row.inst_exchange && INST_EXCHANGES.has(row.inst_exchange) && row.inst_token && row.inst_tradingsymbol &&
+    isInstrumentExchange(row.inst_exchange) && row.inst_token && row.inst_tradingsymbol &&
     row.inst_underlying && row.inst_lot_size != null && row.inst_tick_size != null
   );
   // R1a review LOW — a FUTURES row MUST carry its whole contract: re-resolving its symbol would
@@ -598,10 +601,17 @@ function toSnapshot(row: PositionRow): ContractSnapshot | null {
   if (kind === "FUT" && !complete) {
     throw new Error(`positionsRepo: position id=${row.id} has a partial FUT snapshot (corrupt row)`);
   }
+  // MCX M1 — the multiplier is never guessed either: a stored qty unit / point value that is not
+  // usable makes the FUT row corrupt (NULL is fine: 'units' / 1).
+  const qtyUnit = row.inst_qty_unit ?? null;
+  const pointValue = row.inst_point_value ?? null;
+  if (kind === "FUT" && ((qtyUnit !== null && !isQtyUnit(qtyUnit)) || (pointValue !== null && !(Number.isFinite(pointValue) && pointValue > 0)))) {
+    throw new Error(`positionsRepo: position id=${row.id} has an unusable FUT qty unit / point value (corrupt row)`);
+  }
   if (
     (kind !== "EQ" && kind !== "FUT") ||
     !row.inst_exchange ||
-    !INST_EXCHANGES.has(row.inst_exchange) ||
+    !isInstrumentExchange(row.inst_exchange) ||
     !row.inst_token ||
     !row.inst_tradingsymbol ||
     !row.inst_underlying ||
@@ -622,6 +632,9 @@ function toSnapshot(row: PositionRow): ContractSnapshot | null {
     tickSize: row.inst_tick_size,
   };
   if (row.inst_expiry) s.expiry = row.inst_expiry;
+  // MCX M1 — FUT only, and only when stored (an EQ / NFO row reads back exactly as before).
+  if (kind === "FUT" && qtyUnit !== null && isQtyUnit(qtyUnit)) s.qtyUnit = qtyUnit;
+  if (kind === "FUT" && pointValue !== null) s.pointValue = pointValue;
   return s;
 }
 
@@ -679,6 +692,10 @@ function f2Fields(row: PositionRow): Partial<OpenPosition> {
   if (typeof row.capital_charge === "number" && Number.isFinite(row.capital_charge)) out.capitalCharge = row.capital_charge;
   // F4 — the stored ₹ risk at the stop (F2's daily risk budget sees open FUT risk).
   if (typeof row.risk_at_stop === "number" && Number.isFinite(row.risk_at_stop)) out.riskAtStop = row.risk_at_stop;
+  // MCX M1 — the snapshot's ₹ per point per unit (the notional cap and open risk take it). FUT only.
+  if (row.inst_kind === "FUT" && typeof row.inst_point_value === "number" && Number.isFinite(row.inst_point_value) && row.inst_point_value > 0) {
+    out.pointValue = row.inst_point_value;
+  }
   return out;
 }
 
@@ -727,7 +744,7 @@ function toOpenPosition(row: PositionRow): OpenPosition {
  * EXIT does not release capital either.
  */
 const FILL_CHARGE_SQL = `CASE WHEN inst_kind = 'FUT' AND capital_charge IS NOT NULL THEN capital_charge
-       ELSE MAX(COALESCE(capital_charge, 0), MAX(COALESCE(entry_qty, qty), COALESCE(?, qty)) * ?) END`;
+       ELSE MAX(COALESCE(capital_charge, 0), MAX(COALESCE(entry_qty, qty), COALESCE(?, qty)) * ? * COALESCE(inst_point_value, 1)) END`;
 
 export const positionsRepo = {
   /** Insert one `open` row; returns the autoincrement id. */
@@ -772,8 +789,9 @@ export const positionsRepo = {
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
                               inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,
-                              capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points,
+                              inst_qty_unit, inst_point_value)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -801,6 +819,9 @@ export const positionsRepo = {
       p.exit ? p.exit.mode : null,
       p.exit && p.exit.mode === "points" ? p.exit.sl : null,
       p.exit && p.exit.mode === "points" ? p.exit.target : null,
+      // MCX M1 — FUT only, and only when the snapshot has them (NULL = 'units' / 1).
+      i?.kind === "FUT" ? (i.qtyUnit ?? null) : null,
+      i?.kind === "FUT" ? (i.pointValue ?? null) : null,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
@@ -1126,9 +1147,11 @@ export const positionsRepo = {
   },
 
   deployedCapital(db: Database, mode: PositionMode): number {
+    // MCX M1 — a row with no stored charge falls back to its notional: qty × entry × point value
+    // (NULL = 1: every EQ / NFO row, unchanged).
     const row = db
       .query<{ c: number | null }, [string]>(
-        `SELECT SUM(COALESCE(capital_charge, qty * entry_price, 0)) AS c
+        `SELECT SUM(COALESCE(capital_charge, qty * entry_price * COALESCE(inst_point_value, 1), 0)) AS c
            FROM positions WHERE status IN ('open', 'pending') AND mode = ?`,
       )
       .get(mode);
@@ -2552,16 +2575,17 @@ export const paperOrdersRepo = {
   },
 
   /**
-   * Wave 2 F3 — open NFO DAY orders whose session is over: a trade date before `today`, or today's
-   * once `closed` (the F&O close has passed). Oldest first.
+   * Wave 2 F3 — open DAY orders on `exchange` (default NFO) whose session is over: a trade date before
+   * `today`, or today's once `closed` (that exchange's close has passed). Oldest first. MCX M1 — the
+   * exchange is the caller's segment's (src/broker/paper.ts lapseDayOrders).
    */
-  listExpiredDay(db: Database, today: string, closed: boolean): PaperOrderRecord[] {
+  listExpiredDay(db: Database, today: string, closed: boolean, exchange: string = "NFO"): PaperOrderRecord[] {
     return db
-      .query<PaperOrderRow, [string, number, string]>(
-        `SELECT * FROM paper_orders WHERE status = 'open' AND exchange = 'NFO' AND validity = 'DAY'
+      .query<PaperOrderRow, [string, string, number, string]>(
+        `SELECT * FROM paper_orders WHERE status = 'open' AND exchange = ? AND validity = 'DAY'
            AND (trade_date < ? OR (? = 1 AND trade_date = ?)) ORDER BY placed_at, id`,
       )
-      .all(today, closed ? 1 : 0, today)
+      .all(exchange, today, closed ? 1 : 0, today)
       .map(toPaperOrderRecord);
   },
 
@@ -2631,10 +2655,13 @@ export const paperOrdersRepo = {
 
 export type EodRunState = "running" | "done" | "missed" | "failed";
 
+/** eod_run.segment (free text in SQL): "EQ" and "FUT" are NSE's (unchanged); MCX M1 reserves "MCX" (M7 writes it). */
+export type EodRunSegment = "EQ" | "FUT" | "MCX";
+
 export interface EodRunRecord {
   date: string;
   lane: PositionMode;
-  segment: "EQ" | "FUT";
+  segment: EodRunSegment;
   state: EodRunState;
   rounds: number;
   startedAt: string | null;
@@ -2643,7 +2670,7 @@ export interface EodRunRecord {
 }
 
 export const eodRunRepo = {
-  get(db: Database, date: string, lane: PositionMode, segment: "EQ" | "FUT"): EodRunRecord | null {
+  get(db: Database, date: string, lane: PositionMode, segment: EodRunSegment): EodRunRecord | null {
     const r = db
       .query<{ date: string; lane: string; segment: string; state: string; rounds: number; started_at: string | null; finished_at: string | null; detail: string | null }, [string, string, string]>(
         "SELECT * FROM eod_run WHERE date = ? AND lane = ? AND segment = ?",
@@ -2651,13 +2678,13 @@ export const eodRunRepo = {
       .get(date, lane, segment);
     if (!r) return null;
     return {
-      date: r.date, lane: r.lane as PositionMode, segment: r.segment as "EQ" | "FUT", state: r.state as EodRunState, rounds: r.rounds,
+      date: r.date, lane: r.lane as PositionMode, segment: r.segment as EodRunSegment, state: r.state as EodRunState, rounds: r.rounds,
       startedAt: r.started_at, finishedAt: r.finished_at, detail: r.detail,
     };
   },
 
   /** Insert or move the run to `state` (a round bumps `rounds`; a terminal state stamps finished_at). */
-  set(db: Database, date: string, lane: PositionMode, segment: "EQ" | "FUT", state: EodRunState, at: Date, opts: { round?: boolean; detail?: string } = {}): void {
+  set(db: Database, date: string, lane: PositionMode, segment: EodRunSegment, state: EodRunState, at: Date, opts: { round?: boolean; detail?: string } = {}): void {
     const ts = at.toISOString();
     const finished = state === "running" ? null : ts;
     db.query(

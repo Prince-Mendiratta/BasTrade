@@ -158,6 +158,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "target_points", def: "REAL" },
   { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
+  // MCX M1 — the snapshot's quantity unit and point value. Nullable, no default: NULL = 'units' / 1,
+  // which every existing EQ / NFO row is, so no row is rewritten.
+  { table: "positions", column: "inst_qty_unit", def: "TEXT" },
+  { table: "positions", column: "inst_point_value", def: "REAL" },
 ];
 
 /**

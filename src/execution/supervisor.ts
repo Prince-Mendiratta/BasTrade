@@ -32,11 +32,10 @@
 // The supervisor never closes a row while the broker still shows the position (R05), and treats
 // a DELIVERY sale as a CNC exit, never as a short.
 
-import { inSmartApiEntryBlock } from "./eodTimes.ts";
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrder, BrokerPosition, BrokerTrade } from "../broker/types.ts";
 import { exitOrderSide, realizedPnl } from "../engine/side.ts";
-import type { PositionSide, Product } from "../engine/types.ts";
+import type { InstrumentKey, PositionSide, Product } from "../engine/types.ts";
 import {
   auditRepo,
   dayStateRepo,
@@ -57,7 +56,8 @@ import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
 import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { squareOffWindow } from "./eodTimes.ts";
+import { pointValueOf } from "../market/segment.ts";
+import { profileOf } from "../market/segmentProfile.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -75,7 +75,8 @@ export interface OrphanPosition {
   qty: number;
   product: Product;
   mode: PositionMode;
-  instrument?: { exchange: "NSE" | "BSE" | "NFO"; token: string };
+  /** The broker row's contract key (MCX M1: any modelled exchange, MCX included). */
+  instrument?: InstrumentKey;
 }
 
 export interface SupervisorDeps {
@@ -400,9 +401,12 @@ export class PositionSupervisor {
     const settings = settingsRepo.get(this.db);
     const hhmm = istHHMM(this.now());
     // R3b — a flat MIS row after OUR square-off time (or tradingEnd, if earlier) was squared off
-    // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd).
-    const afterClose = (p: PositionRecord): boolean =>
-      hhmm >= (p.product === "MIS" ? minHHMM(squareOffWindow(p.instrument?.kind === "FUT" ? "FUT" : "EQ", settings).at, settings.tradingEnd) : settings.tradingEnd);
+    // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd). MCX M1 — the
+    // row's segment's square-off (NSE: exactly today's FUT / EQ); none known here (MCX) → the old rule.
+    const afterClose = (p: PositionRecord): boolean => {
+      const w = p.product === "MIS" ? profileOf(p.instrument).squareOffWindow(settings, this.today(), false) : null;
+      return hhmm >= (w ? minHHMM(w.at, settings.tradingEnd) : settings.tradingEnd);
+    };
     const ids = this.db
       .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
       .all(s.lane)
@@ -501,7 +505,8 @@ export class PositionSupervisor {
           // R3 follow-up — a FUTURES re-arm inside SmartAPI's 15:15–15:20 order-entry block would be
           // rejected (and cascade into a flatten that is rejected too): one P1, Angel's 15:20 F&O RMS
           // owns the row; the next pass after 15:20 re-arms as usual.
-          if ((needStop || needTarget) && pos.instrument?.kind === "FUT" && inSmartApiEntryBlock(s.at)) {
+          // MCX M1 — the row's segment's re-arm hold (NSE_FUT: that block; NSE_EQ never, as before).
+          if ((needStop || needTarget) && profileOf(pos.instrument).inRearmHold(s.at)) {
             this.alertOnce(`fut_entry_block_hold:${id}:${this.today()}`, "P1", "fut_entry_block_hold", { positionId: id, symbol: pos.symbol, needStop, needTarget });
             continue;
           }
@@ -764,7 +769,7 @@ export class PositionSupervisor {
         continue;
       }
       // M3 — the remainder at the flatten / manual price, plus any executed partial exits.
-      const pnl = this.mgr.exitPnl(pos, price) ?? realizedPnl(pos.side, pos.entryPrice, price, this.mgr.heldQty(pos));
+      const pnl = this.mgr.exitPnl(pos, price) ?? realizedPnl(pos.side, pos.entryPrice, price, this.mgr.heldQty(pos), pointValueOf(pos.instrument));
       const exitFill = price;
       this.db.transaction(() => {
         this.db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, id);
@@ -952,7 +957,8 @@ export class PositionSupervisor {
 
   /** Does working order `o` have the shape of stop/target intent `i` (of position `pos`)? */
   private shapeFit(i: OrderIntentRecord, pos: PositionRecord, o: BrokerOrder): boolean {
-    const sameInstrument = o.instrument && i.instToken ? o.instrument.token === i.instToken : o.symbol.replace(/-EQ$/, "") === i.symbol;
+    // MCX M1 — the same contract is exchange + token (MCX shares 117 tokens with NSE / NFO).
+    const sameInstrument = o.instrument && i.instToken ? o.instrument.token === i.instToken && (i.instExchange === null || o.instrument.exchange === i.instExchange) : o.symbol.replace(/-EQ$/, "") === i.symbol;
     if (!sameInstrument || o.side !== i.side || o.qty - (o.filledQty ?? 0) !== i.qty - i.filledQty) return false;
     const tick = Math.max(pos.instrument?.tickSize ?? 0.05, this.mgr.tickOf(pos.symbol) ?? 0); // L2
     if (i.role === "S") {

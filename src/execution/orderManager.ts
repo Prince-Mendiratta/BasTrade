@@ -52,7 +52,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { Broker, BrokerOrder, BrokerOrderStatus, OrderId, OrderSpec, OrderUpdate, PlacedOrder } from "../broker/types.ts";
-import type { ContractKind, ContractSnapshot, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
+import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey, OrderIntent, PositionSide, Product } from "../engine/types.ts";
 import { equitySnapshot, type InstrumentResolver } from "../broker/instruments.ts";
 import { positionSideFor, protectiveLevels, realizedPnl } from "../engine/side.ts";
 import { CURRENT_ORDER_POLICY, type OrderTypePolicy } from "./orderPolicy.ts";
@@ -62,7 +62,8 @@ import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
-import { NFO_SL_LIMIT_GAP_MAX_PCT } from "../broker/orderSpec.ts";
+import { pointValueOf, segmentOf } from "../market/segment.ts";
+import { profileOf } from "../market/segmentProfile.ts";
 import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
 import {
@@ -1570,8 +1571,10 @@ export class OrderManager {
     if (pos.entryPrice === null) return null;
     const held = this.heldQty(pos);
     if (held > 0 && remainderPrice === null) return null;
-    const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty), 0);
-    return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held) : 0) + legs;
+    // MCX M1 — × the contract's point value (absent = 1: EQ / NFO unchanged).
+    const pv = pointValueOf(pos.instrument);
+    const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty, pv), 0);
+    return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held, pv) : 0) + legs;
   }
 
   /**
@@ -2596,9 +2599,10 @@ export class OrderManager {
     const others = ordersRepo.exitFills(this.db, pos.id).filter((f) => f.brokerOrderId !== filledOrderId);
     const otherFilled = others.reduce((n, f) => n + f.qty, 0);
     const entry = pos.entryPrice;
+    const pv = pointValueOf(pos.instrument); // MCX M1 — absent = 1 (EQ / NFO unchanged)
     const pnl =
-      realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled) +
-      others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty), 0);
+      realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled, pv) +
+      others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty, pv), 0);
     const cost = this.notional(pos, pos.entryPrice * pos.qty);
     const closedAt = this.now();
     const today = this.today();
@@ -2876,7 +2880,8 @@ export class OrderManager {
   /** The FRESH quote of a position's own contract (FUT: its feed label; EQ: the symbol), or undefined. */
   private freshQuote(pos: PositionRecord): number | undefined {
     const i = pos.instrument;
-    const label = i && (i.kind === "FUT" || i.exchange === "NFO") ? `${i.exchange}:${i.token}` : pos.symbol;
+    // MCX M1 — any futures segment (NFO, MCX) quotes its contract's key label.
+    const label = i && segmentOf(i) !== "NSE_EQ" ? `${i.exchange}:${i.token}` : pos.symbol;
     try {
       const q = this.broker.getLtp(label);
       return Number.isFinite(q) && q > 0 ? q : undefined;
@@ -3007,19 +3012,29 @@ export class OrderManager {
     return { kind: "exhausted", flattens, repriced: error === null };
   }
 
-  /** The nearest limit to `limit` the exchange's SL-L gap cap allows (NFO; equity: unchanged). */
+  /**
+   * The nearest limit to `limit` the exchange's SL-L gap cap allows. MCX M1 — the cap is the position's
+   * SEGMENT's (NFO: 2%; equity: none known; MCX: none known until M6).
+   */
   private clampToSlLimitGap(pos: PositionRecord, trigger: number, limit: number, side: "BUY" | "SELL"): number {
-    if (pos.instrument?.exchange !== "NFO") return limit;
-    const tick = pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0;
-    const room = (trigger * NFO_SL_LIMIT_GAP_MAX_PCT) / 100 - tick;
+    const cap = this.slLimitGapCap(pos);
+    if (cap === null) return limit;
+    const tick = pos.instrument!.tickSize > 0 ? pos.instrument!.tickSize : 0;
+    const room = (trigger * cap) / 100 - tick;
     return side === "SELL" ? Math.max(limit, trigger - room) : Math.min(limit, trigger + room);
   }
 
   /** The exchange's SL-L gap cap (NFO: ≤ 2% of the trigger, one tick of rounding margin). Equity: no cap known. */
   private withinSlLimitGap(pos: PositionRecord, trigger: number, limit: number): boolean {
-    if (pos.instrument?.exchange !== "NFO") return true;
-    const tick = pos.instrument.tickSize > 0 ? pos.instrument.tickSize : 0;
-    return Math.abs(limit - trigger) + tick <= (trigger * NFO_SL_LIMIT_GAP_MAX_PCT) / 100;
+    const cap = this.slLimitGapCap(pos);
+    if (cap === null) return true;
+    const tick = pos.instrument!.tickSize > 0 ? pos.instrument!.tickSize : 0;
+    return Math.abs(limit - trigger) + tick <= (trigger * cap) / 100;
+  }
+
+  /** The position's segment's SL-L gap cap (%), or null — always null without a stored contract. */
+  private slLimitGapCap(pos: PositionRecord): number | null {
+    return pos.instrument ? profileOf(pos.instrument).slLimitGapMaxPct : null;
   }
 
   /**
@@ -3304,8 +3319,12 @@ export class OrderManager {
    * LTP by its feed label ("NFO:<token>") — never the alert symbol, which is not a contract.
    */
   private policyFor(instrument: { exchange: string; token: string; kind?: ContractKind } | null | undefined): OrderTypePolicy {
-    if (!instrument || (instrument.kind !== "FUT" && instrument.exchange !== "NFO")) return this.policy;
+    // MCX M1 — by SEGMENT: equity (or no contract) is the policy itself, exactly as before; any futures
+    // segment gets the contract view below, which also tells the policy the exchange (an MCX request
+    // is refused there until MCX M6 — it must never fall onto the equity policy).
+    if (!instrument || segmentOf(instrument) === "NSE_EQ") return this.policy;
     const p = this.policy;
+    const exchange = instrument.exchange as InstrumentExchange;
     const label = `${instrument.exchange}:${instrument.token}`;
     const quote = (): number => this.broker.getLtp(label);
     // Review MEDIUM-4 — an EXIT on a stale feed is priced off the LAST LTP regardless of age (paged),
@@ -3333,13 +3352,13 @@ export class OrderManager {
     };
     const view: OrderTypePolicy = {
       name: p.name,
-      entry: (r) => p.entry({ ...r, kind: "FUT", quote }),
-      stop: (r) => p.stop({ ...r, kind: "FUT" }),
-      target: (r) => p.target({ ...r, kind: "FUT" }),
-      flatten: (r) => p.flatten({ ...r, kind: "FUT", quote: exitQuote(r) }),
+      entry: (r) => p.entry({ ...r, kind: "FUT", exchange, quote }),
+      stop: (r) => p.stop({ ...r, kind: "FUT", exchange }),
+      target: (r) => p.target({ ...r, kind: "FUT", exchange }),
+      flatten: (r) => p.flatten({ ...r, kind: "FUT", exchange, quote: exitQuote(r) }),
     };
-    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", quote: r.quote ?? exitQuote(r) });
-    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", quote: r.quote ?? quote });
+    if (p.rollExit) view.rollExit = (r) => p.rollExit!({ ...r, kind: "FUT", exchange, quote: r.quote ?? exitQuote(r) });
+    if (p.rollEntry) view.rollEntry = (r) => p.rollEntry!({ ...r, kind: "FUT", exchange, quote: r.quote ?? quote });
     return view;
   }
 

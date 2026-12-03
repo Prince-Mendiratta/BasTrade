@@ -131,7 +131,14 @@ function decimalPlaces(tick: number): number {
   return dot === -1 ? 0 : s.length - dot - 1;
 }
 
-/** Realised P&L of a round-trip: (exit − entry) × qty for a LONG, (entry − exit) × qty for a SHORT. */
-export function realizedPnl(side: PositionSide, entry: number, exit: number, qty: number): number {
-  return side === "SHORT" ? (entry - exit) * qty : (exit - entry) * qty;
+/**
+ * Realised P&L of a round-trip: (exit − entry) × qty for a LONG, (entry − exit) × qty for a SHORT,
+ * × `pointValue` (MCX M1, 03 §3.9: ₹ per 1.0 price move per unit of qty — the contract snapshot's;
+ * GOLDM 0.1, ZINC 1000). pointValue 1 (absent; every EQ and NFO position) returns exactly the
+ * pre-MCX value — no rounding. Any other multiplier is booked to the paise: it scales the float noise
+ * of a price difference (ZINC × 1000), and the contract note is in paise.
+ */
+export function realizedPnl(side: PositionSide, entry: number, exit: number, qty: number, pointValue = 1): number {
+  const raw = side === "SHORT" ? (entry - exit) * qty : (exit - entry) * qty;
+  return pointValue === 1 ? raw : Math.round(raw * pointValue * 100) / 100;
 }

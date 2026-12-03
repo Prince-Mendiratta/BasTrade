@@ -14,6 +14,7 @@ import type {
   OpenPosition,
   SymbolConfig,
 } from "./types.ts";
+import { pointValueOf, qtyPerLot } from "../market/segment.ts";
 
 /**
  * F4 review low 3 — the day-lockout key of a futures UNDERLYING: namespaced ("FUT:NIFTY"), so it can
@@ -156,6 +157,9 @@ export function snapshotOf(inst: InstrumentContext): ContractSnapshot {
     ...(inst.expiry !== undefined ? { expiry: inst.expiry } : {}),
     lotSize: inst.lotSize,
     tickSize: inst.tickSize,
+    // MCX M1 — carried only when the contract has them (an NFO snapshot stays byte-identical).
+    ...(inst.qtyUnit !== undefined ? { qtyUnit: inst.qtyUnit } : {}),
+    ...(inst.pointValue !== undefined ? { pointValue: inst.pointValue } : {}),
   };
 }
 
@@ -182,18 +186,23 @@ export function basisWithinBound(ltp: number, refLtp: number, s: EngineSettings)
   return refLtp > 0 && Math.abs(ltp - refLtp) <= (refLtp * pct) / 100;
 }
 
-/** Sizing of one FUT entry: units, margin charge and ₹ risk at the stop. */
+/**
+ * Sizing of one FUT entry: units, margin charge and ₹ risk at the stop. MCX M1 (03 §3.9): `units` is
+ * the BROKER quantity (lots × lotSize, or lots when the contract's qtyUnit is "lots"), and every ₹
+ * figure is × the snapshot's pointValue. Absent qtyUnit / pointValue (every NFO contract) → exactly
+ * the pre-MCX numbers.
+ */
 export interface FuturesSizing {
   lots: number;
   lotSize: number;
   units: number;
   /** lots × marginPerLot × (1 + buffer%) — NaN when marginPerLot is unusable. */
   capitalCharge: number;
-  /** units × LTP (the traded contract). */
+  /** units × LTP × pointValue (the traded contract). */
   notional: number;
-  /** lotSize × LTP: one lot's notional (for the margin plausibility check). */
+  /** One lot's notional: qtyPerLot × LTP × pointValue (for the margin plausibility check). */
   lotNotional: number;
-  /** units × risk per unit; NRML: risk per unit = max(stop distance, overnight gap allowance). */
+  /** units × risk per unit × pointValue; NRML: risk per unit = max(stop distance, overnight gap allowance). */
   riskAtStop: number;
 }
 
@@ -206,7 +215,9 @@ export function sizeFutures(
 ): FuturesSizing {
   const lots = cfg.lots as number;
   const lotSize = inst.lotSize;
-  const units = lots * lotSize;
+  const perLot = qtyPerLot(inst); // lotSize unless the quantity counts lots
+  const pv = pointValueOf(inst); // 1 unless the contract says otherwise (MCX)
+  const units = lots * perLot;
   const isCarry = cfg.product === "NRML";
   const bufferPct = isCarry ? (s.futCarryMarginBufferPct as number) : 0;
   const marginPerLot = isPos(inst.marginPerLot) ? inst.marginPerLot : NaN;
@@ -219,9 +230,10 @@ export function sizeFutures(
     lotSize,
     units,
     capitalCharge,
-    notional: units * ltp,
-    lotNotional: lotSize * ltp,
-    riskAtStop: toPaise(units * perUnit),
+    // × pv last: × 1 is exact, so an NFO sizing is bit-identical.
+    notional: units * ltp * pv,
+    lotNotional: perLot * ltp * pv,
+    riskAtStop: toPaise(units * perUnit * pv),
   };
 }
 
@@ -239,11 +251,14 @@ export function marginUsable(inst: InstrumentContext, s: EngineSettings, now: Da
   return inst.marginPerLot >= lotNotional / MIN_MARGIN_DIVISOR && inst.marginPerLot <= lotNotional;
 }
 
-/** ₹ at risk on an open position: its stored riskAtStop, else qty × |entry − stop|; null = unknown. */
+/**
+ * ₹ at risk on an open position: its stored riskAtStop, else qty × |entry − stop| × pointValue (MCX M1;
+ * absent = 1); null = unknown.
+ */
 export function openRiskOf(p: OpenPosition): number | null {
   if (p.riskAtStop !== undefined) return isNonNeg(p.riskAtStop) ? p.riskAtStop : null;
   if (!isPos(p.entryPrice) || !isPos(p.slPrice) || !isPos(p.qty)) return null; // e.g. a pending row
-  return p.qty * Math.abs(p.entryPrice - p.slPrice);
+  return p.qty * Math.abs(p.entryPrice - p.slPrice) * pointValueOf(p);
 }
 
 export const isFutPosition = (p: OpenPosition): boolean => p.kind === "FUT";

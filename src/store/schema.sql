@@ -119,12 +119,17 @@ CREATE TABLE IF NOT EXISTS positions (
   -- at insert; pre-F1 rows stay NULL (legacy: follow-ups re-resolve the symbol as in v1).
   inst_kind          TEXT,                          -- 'EQ' | 'FUT'
   inst_underlying    TEXT,                          -- EQ: the symbol; FUT: e.g. 'NIFTY'
-  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO'
+  inst_exchange      TEXT,                          -- 'NSE' | 'BSE' | 'NFO' | 'MCX' (MCX M1: representable, not tradeable)
   inst_token         TEXT,                          -- SmartAPI symboltoken
   inst_tradingsymbol TEXT,                          -- e.g. 'RELIANCE-EQ', 'NIFTY29DEC26FUT'
   inst_expiry        TEXT,                          -- FUT only, YYYY-MM-DD
   inst_lot_size      INTEGER,                       -- units per lot (EQ: 1)
   inst_tick_size     REAL,                          -- RUPEES (the scrip master stores paise)
+  -- MCX M1 (03 §3.9): what the order quantity counts ('units' = lots x lot size | 'lots') and the
+  -- rupees per 1.0 price move per unit of it (MCX: GOLDM 0.1, ZINC 1000 — the master's lotsize is not
+  -- the multiplier). FUT only. NULL = 'units' / 1: every EQ and NFO row (the migration rewrites none).
+  inst_qty_unit      TEXT,
+  inst_point_value   REAL,
   -- Wave 2 R1b: the quantity the ENTRY ORDER asked for. `qty` is what is actually held once the
   -- position opens (a partial fill opens with the filled part and grows). NULL on old rows = qty.
   entry_qty          INTEGER,
