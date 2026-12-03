@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — decrypt one backup file into a plain SQLite DB. Run on PRINCE'S machine (the private key never
 // goes to the server). Runbook: docs/runbooks/backups.md §Real restore.
 //

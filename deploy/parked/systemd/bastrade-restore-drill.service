@@ -1,3 +1,5 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
 # BasTrade — monthly restore drill (Wave 2 R5). TEMPLATE ONLY.
 # The server holds NO private key, so this is the STRUCTURAL drill: download the newest backup of each
 # DB from Blob, check its age, its sha256 against the local ledger and its key id against the configured

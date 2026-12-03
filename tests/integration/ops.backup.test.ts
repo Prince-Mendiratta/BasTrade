@@ -1,3 +1,4 @@
+// Tests PARKED code (backups; Prince, 3 Dec 2026) — kept running so it does not rot.
 // R5 — nightly / on-change encrypted backups and the restore drill, end to end against a local
 // directory target (the stand-in for the Blob container). Nothing here contacts Azure.
 import { afterEach, describe, expect, test } from "bun:test";

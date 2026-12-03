@@ -1,91 +1,26 @@
-# BasTrade core — the TradingView → Angel One order bridge (Bun). RELEASE-FOLDER LAYOUT (Wave 2 R5).
+# BasTrade core — the TradingView → Angel One order bridge. RELEASE-FOLDER LAYOUT (Wave 2 R5).
 #
-# TEMPLATE ONLY: not installed by any script. Install per docs/runbooks/first-migration.md:
-#   sudo install -m 0644 deploy/systemd/bastrade.service /etc/systemd/system/bastrade.service
-#   sudo systemctl daemon-reload
-#
-# Runs the release `current` points at, with its OWN pinned bun (runtime/bun, a copy made at build
-# time) — no `bun run` wrapper, nothing outside the release folder. State lives in shared/.
-# A deploy flips `current` and restarts this unit (scripts/ops/deploy.ts).
+# TEMPLATE ONLY: not installed by any script. Install per docs/runbooks/first-migration.md (step 6).
+# Compared with today's /etc/systemd/system/bastrade.service, ONLY the paths change: WorkingDirectory
+# and EnvironmentFile move to the release layout, and ExecStart runs the release's own pinned bun
+# (runtime/bun, copied at build time) directly instead of `~/.bun/bin/bun run start`. No hardening
+# (Prince, 3 Dec 2026). R4's alerting drop-in (bastrade.service.d/r4-alerting.conf) adds OnFailure.
 
 [Unit]
-Description=BasTrade core (TradingView -> Angel One order bridge)
-Documentation=file:///home/prince/bastrade/current/docs/runbooks/deploy.md
+Description=BasTrade order bridge (TradingView -> Angel One)
 After=network-online.target
 Wants=network-online.target
-# A crash loop is bounded and loud (audit R21): 10 failed starts in 5 min → the unit enters `failed`
-# (and OnFailure pages) instead of looping silently for hours. Recover with:
-#   sudo systemctl reset-failed bastrade && sudo systemctl start bastrade
-StartLimitIntervalSec=300
-StartLimitBurst=10
-# R4 — page on entering `failed`: install R4's drop-in deploy/systemd/bastrade.service.d/r4-alerting.conf
-# (OnFailure=bastrade-alert@%n.service) with its bastrade-alert@.service — OR uncomment this line. One
-# of the two, not both. OnFailure fires once the start limit above trips.
-#OnFailure=bastrade-alert@%n.service
 
 [Service]
 Type=simple
 User=prince
-Group=prince
 WorkingDirectory=/home/prince/bastrade/current
 EnvironmentFile=/home/prince/bastrade/shared/.env
-# The release is read-only: never try to write bun's transpiler cache.
-Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 ExecStart=/home/prince/bastrade/current/runtime/bun src/index.ts
-Restart=on-failure
-RestartSec=2
-# The core's SIGTERM drain is SHUTDOWN_DRAIN_MS (default 20 s) + flush + WAL checkpoint; 30 s covers it.
-# Keep TimeoutStopSec ABOVE SHUTDOWN_DRAIN_MS if that is ever raised.
-TimeoutStopSec=30
-KillMode=mixed
-KillSignal=SIGTERM
-# R4 — the optional sd_notify watchdog (Type=notify / NotifyAccess=all / WatchdogSec=60) lives,
-# commented out, in R4's drop-in. With Type=notify the core sends READY=1 when it starts LISTENING, so
-# `systemctl restart` returns before recovery ends; the deploy's /health/ready poll still gates.
-
-# ── priority on the SHARED VM: trading wins ─────────────────────────────────────────────────
-OOMScoreAdjust=-800
-CPUWeight=1000
-IOWeight=1000
-Nice=-5
-# Steady state ~60 MB RSS; boot parses the 38 MB scrip master. MemoryHigh throttles, MemoryMax kills.
-MemoryHigh=768M
-MemoryMax=1G
-TasksMax=256
-
-# ── hardening ───────────────────────────────────────────────────────────────────────────────
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=read-only
-# The ONLY writable place: the DB (+ -wal/-shm), the scrip-master cache and the recordings.
-ReadWritePaths=/home/prince/bastrade/shared
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-ProtectProc=invisible
-RestrictSUIDSGID=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
-LockPersonality=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-SystemCallArchitectures=native
-# Denied calls fail with EPERM instead of killing the process. If the first start logs EPERM from bun,
-# comment this line out (first-migration runbook, step 6) and report it.
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-CapabilityBoundingSet=
-AmbientCapabilities=
-UMask=0027
-# NOT set on purpose: MemoryDenyWriteExecute (bun's JIT needs W+X pages).
-
+Restart=always
+RestartSec=3
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=bastrade
 
 [Install]
 WantedBy=multi-user.target

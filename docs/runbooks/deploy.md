@@ -1,6 +1,10 @@
 # Runbook: deploying BasTrade (release folders)
 
-Wave 2 R5 (audit 05: R11, R15, R21, R22, R27). The code is `scripts/ops/`; the templates are `deploy/`.
+Wave 2 R5 (audit 05: R15). The code is `scripts/ops/`; the templates are `deploy/systemd/`.
+
+**Scope (Prince, 3 Dec 2026).** Release-folder deploys, the quiet-window guard, a DB snapshot before
+the switch, the health gate, automatic rollback, `rollback.ts`, the maintenance flag and the
+disk-free alert. There are no backups (Azure backs up the VM disk) and no unit hardening for now.
 
 > **Status:** these are the operating steps for AFTER the first migration. Until Prince and the lead
 > run [`first-migration.md`](first-migration.md), production still runs from the dev checkout and the
@@ -20,13 +24,13 @@ Wave 2 R5 (audit 05: R11, R15, R21, R22, R27). The code is `scripts/ops/`; the t
       web/data  -> ../../../shared/web-data
   current -> releases/<name>         what systemd runs (flipped atomically by rename(2))
   shared/
-    .env  web.env  ops.env           secrets and config (mode 600)
+    .env  web.env  ops.env           secrets and config (mode 600; ops.env is optional)
     data/          bastrade.db (+ -wal/-shm), scripmaster.json, recordings/
     web-data/      auth.db (the dashboard login)
-    backups/       store/ (encrypted copies), ledger.jsonl, predeploy/<release>/, prerestore/
-    keys/          backup-recipient.pub (Prince's PUBLIC key only)
+    backups/       predeploy/<release>/ (the DB snapshot taken before each switch), prerestore/
     ops-state/     disk-check state
-  logs/            deploy.log, history.jsonl, backup.log, ops-check.log
+    MAINTENANCE    present only during a deploy / rollback / planned stop (R4's watchdog stands down)
+  logs/            deploy.log, history.jsonl, ops-check.log
 ```
 
 **Why read-only releases.** This week something deleted every `node_modules` on the VM, and the
@@ -52,16 +56,16 @@ if `current` ever loses `node_modules`, its runtime, its build or a shared link.
 
 - **The file:** `deploy/ops-schedule.json` in the release. It holds `quietWindows` (each with
   `days`: `nse-trading` | `weekdays` | `daily`, and `from`–`to` in IST, `24:00` allowed),
-  `specialSessions` (block, lead, trail), `backupTimes` and `restoreDrill`.
-- **Overrides:** `OPS_QUIET_WINDOWS`, `OPS_BACKUP_TIMES` and `OPS_RESTORE_DRILL` in `shared/ops.env`
-  win over the file. Example: `OPS_QUIET_WINDOWS=nse-trading@08:40-15:40,weekdays@08:40-24:00`.
+  and `specialSessions` (block, lead, trail).
+- **Override:** `OPS_QUIET_WINDOWS` in `shared/ops.env` wins over the file. Example:
+  `OPS_QUIET_WINDOWS=nse-trading@08:40-15:40,weekdays@08:40-24:00`.
 - **Check it:** `bun scripts/ops/schedule.ts` prints the effective schedule and whether deploys are
   blocked right now.
 - **With MCX** the windows grow to about **08:40–23:59 on weekdays**, NSE holidays included (MCX opens
   an evening session on many of them). That leaves deploys only 00:00–08:40. The MCX audit proposes a
   narrower rule: keep the NSE window as the hard block, and in MCX hours allow a deploy only when MCX
   is flat. **That is Prince's call, and it is not built.**
-- **The same windows** also gate `rollback.ts` and the nightly backup's skip.
+- **The same windows** also gate `rollback.ts`.
 
 The deploy checks the window twice: before building and again just before the switch. Override:
 `--emergency --reason "<why>"`, logged in `logs/deploy.log` (`emergency_override`) and in
@@ -127,8 +131,8 @@ Exit codes: 0 deployed · 1 failed · 2 usage · 3 refused · 4 rolled back.
 
 **The restart window.** During `systemctl restart bastrade` the core drains (≤ 20 s,
 `SHUTDOWN_DRAIN_MS`). The listener keeps accepting alerts into the inbox while it drains, and the new
-core listens first (~300 ms after start). Caddy holds a TradingView POST and retries the dial for 2 s
-(`lb_try_duration`). Deploys are outside market hours anyway; this matters only for `--emergency`.
+core listens first (~300 ms after start). An alert that hits the ~1–3 s gap gets a 502 from Caddy, and
+TradingView resends it. Deploys are outside market hours anyway; this matters only for `--emergency`.
 
 **Pre-building.** `deploy.ts --repo $R/src --ref v2.0.1 --build-only` builds, tests and finalizes the release and
 stops there: no DB step, no switch, no restart. It is still subject to the window, because the tests
@@ -145,8 +149,7 @@ $R/current/runtime/bun $R/current/scripts/ops/deploy.ts --repo $R/src --ref v2.0
 Before you run it:
 - Look at the dashboard: open positions, and anything `processing` in the inbox. The drain waits for
   in-flight work, but a restart in the middle of a session is still a restart.
-- Expect a ~1–3 s gap on `/webhook`. Caddy's 2 s retry covers most of it, and TradingView resends on
-  a 5xx.
+- Expect a ~1–3 s gap on `/webhook`. TradingView resends on a 5xx.
 - `--skip-tests` is possible, with `--tests-reason`. Avoid it if you can; a broken emergency deploy
   rolls back on its own, but only if it fails health.
 
@@ -183,77 +186,44 @@ $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --to 20261203T104507Z-
 | What a release is | `/home/prince/bastrade/current/RELEASE.json` (sha, ref, runtimes, ABI, lockfile hashes, pre-flight) |
 | Service logs | `journalctl -u bastrade -u bastrade-web` |
 | Health | `curl -s http://127.0.0.1:8080/health` · `curl -sI http://127.0.0.1:3000/login` |
-| Hardening score | `systemd-analyze security bastrade` (the template scores 1.6 "OK"; the live unit today 9.0 "UNSAFE") |
+| The quiet windows in effect | `bun scripts/ops/schedule.ts` |
+| Is the watchdog standing down? | `cat /home/prince/bastrade/shared/MAINTENANCE` (present = yes) |
 
-## 7. Caddy
+## 7. The maintenance flag (agreed with R4)
 
-Template: `deploy/caddy/bastrade.caddy`. It is installed as `/etc/caddy/bastrade.caddy` and imported
-from the shared Caddyfile ([first-migration.md](first-migration.md), step 9). It was checked with
-`caddy adapt` on the VM's Caddy 2.6.2.
+While `/home/prince/bastrade/shared/MAINTENANCE` exists, R4's watchdog (`scripts/health-watchdog.ts`)
+does nothing: it does not restart the core and does not page. `BASTRADE_MAINTENANCE_FILE` overrides
+the path, on both sides.
 
-- `POST /webhook` is proxied **only from TradingView's 4 IPv4 addresses**: 52.89.214.238,
-  34.212.75.30, 54.218.53.128, 52.32.178.7 (source:
-  [TradingView, "About webhooks"](https://www.tradingview.com/support/solutions/43000529348-about-webhooks/),
-  fetched 2026-12-03; IPv6 is not used; TradingView gives up after 3 s). Everything else on
-  `/webhook` gets 403. The shared secret stays as the second factor.
-- Body cap 16 KB at Caddy (the core also caps at `WEBHOOK_MAX_BODY_BYTES`). The upstream dial times
-  out at 500 ms and the response headers at 2.5 s. `lb_try_duration 2s` + `buffer_requests` hold and
-  replay the alert across a core restart. On Caddy ≥ 2.7, write `request_buffers 16KB` instead.
-- `/health` and `/health/live` are public. Any other `/health/*` (R4's `/health/ready`) is 404 from
-  outside.
-- Security headers: HSTS, nosniff, `X-Frame-Options DENY`, Referrer-Policy, Permissions-Policy, COOP;
-  the `Server` header is removed.
-- **If TradingView changes its IPs,** alerts get 403 here. Check the TradingView page monthly.
-- Always run `sudo caddy validate --config /etc/caddy/Caddyfile` before `sudo systemctl reload caddy`.
-  The Caddyfile is shared with link-stack and brain. A failed reload keeps the old config; a failed
-  restart takes every site down.
-
-### Caddy: TradingView client certificate (optional)
-
-TradingView sends a client certificate with every HTTPS webhook. Subject:
-`CN=webhook-server@tradingview.com, O=TradingView, Inc., L=Westerville, ST=Ohio, C=US`
-([TradingView, "Webhook authentication"](https://www.tradingview.com/support/solutions/43000680459-webhook-authentication/)).
-Verifying it is a documented option, commented out at the bottom of the template:
-
-1. Client auth is per TLS host, and asking for a certificate on `bastrade.princem.si` would make
-   browsers prompt on the dashboard. So use a **dedicated host**: a new DNS A record
-   `hook.bastrade.princem.si → 20.219.30.202` (DNS-only).
-2. **Capture TradingView's certificate once.** On the hook host, temporarily:
-   - use `tls { client_auth { mode request } }`;
-   - add `request_header +X-Client-Cert {http.request.tls.client.certificate_pem}`;
-   - add an access log (`log { output file /var/log/caddy/hook.log }`).
-
-   Then:
-   1. Fire one TradingView test alert.
-   2. Take the PEM from the log.
-   3. Read its issuer and AIA: `openssl x509 -noout -issuer -ext authorityInfoAccess`.
-   4. Download the issuing CA chain from the AIA URL.
-   5. Check it: `openssl verify -CAfile ca.pem leaf.pem`.
-   6. Save the chain as `/etc/caddy/tradingview-webhook-ca.pem`.
-3. Uncomment the `hook.bastrade.princem.si` block. It uses `mode require_and_verify` +
-   `trusted_ca_cert_file` + the subject match. Validate, reload, and point the TradingView alerts at
-   `https://hook.bastrade.princem.si/webhook`.
-4. Never match on the subject without the CA check: anyone can mint a self-signed certificate with
-   that subject.
+- `deploy.ts` and `rollback.ts` create the flag just before they stop or restart a service, with the
+  reason, the start time and the user in it.
+- They remove it in a `finally` block once the health gate (or the automatic rollback) is done, and
+  also on exit and on `^C` / SIGTERM, so a crashed run never leaves the watchdog muted.
+- A flag that already exists belongs to someone else, for example an operator's planned stop. The
+  tools leave it exactly as it is: they never take it over and never delete it.
+- **A planned stop by hand:**
+  ```bash
+  echo "planned stop: <why> $(date -u +%FT%TZ)" > /home/prince/bastrade/shared/MAINTENANCE
+  ```
+  Then stop, work, start, and check `/health`. Then:
+  ```bash
+  rm /home/prince/bastrade/shared/MAINTENANCE
+  ```
+  Never leave it behind: while it exists, a crashed core is not restarted.
+- R4's watchdog also never restarts a unit that is `inactive` (stopped on purpose); a `failed` one is
+  left to `OnFailure`.
 
 ## 8. Notes carried from the R2 review
 
 - **No long write transactions from other tools during market hours.** bun:sqlite blocks the core's
-  event loop for up to `busy_timeout` (5 s) while another connection holds the write lock. Every R5
-  tool only reads the live DB (`VACUUM INTO` is a read transaction under WAL), except one short
-  autocommit INSERT when an ops job raises a P1. Do not open the live DB in a `sqlite3` shell and leave
-  a transaction open; use `scripts/ops/snapshot-db.ts` to get a copy instead.
+  event loop for up to `busy_timeout` (5 s) while another connection holds the write lock. The R5
+  tools only read the live DB (the pre-deploy snapshot is `VACUUM INTO`, a read transaction under
+  WAL). The exception is one short autocommit INSERT when an ops job raises a P1. Do not open the live
+  DB in a `sqlite3` shell and leave a transaction open; use `scripts/ops/snapshot-db.ts` to get a copy
+  instead.
 - The SIGTERM drain stops accepting NEW connections and does not wait for requests already in flight
   on keep-alive connections. One cut off before its inbox commit is a Caddy 502, which TradingView
   resends. The comment in `src/server/lifecycle.ts` now says so.
-
-## 9. Host maintenance (audit R22) — templates in `deploy/host/`
-
-- **apt.** `apt-daily-upgrade.timer` fires at 06:00 UTC ± 60 min (10:30–12:30 IST, inside the
-  session). The override moves it to weekends at 11:00 UTC.
-- **needrestart.** Never auto-restart `bastrade*` or `caddy`.
-- **Caddy restart drop-in.** Already installed on 2026-11-28 (R0).
-- **journald cap** (`deploy/journald/50-bastrade.conf`). `SystemMaxUse=2G`, `SystemKeepFree=20G`. This
-  is **system-wide**: it affects every project's logs on the VM. Today the journal is ~3.4 GB.
-- **The pending kernel reboot.** Do it on a weekend, as a drill: all units are `enabled`. Check
-  `/health`, the dashboard login and `systemctl list-timers 'bastrade*'` afterwards.
+- **Restart window.** Today's Caddy config has no retry on `/webhook`. An alert that arrives during the
+  ~1–3 s core restart may get a 502, and TradingView resends it. Deploys are outside market hours
+  anyway.

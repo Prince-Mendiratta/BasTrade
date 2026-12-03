@@ -82,7 +82,8 @@ describe("parked material is marked and never referenced", () => {
     const active = ["docs/runbooks/deploy.md", "docs/runbooks/first-migration.md", "scripts/ops/deploy.ts", "scripts/ops/rollback.ts", "scripts/ops/lib/deployer.ts"];
     for (const f of active) {
       const text = readFileSync(join(REPO, f), "utf8");
-      for (const bad of ["deploy/parked", "backups.md", "bastrade-backup", "restore-drill", "bastrade.caddy", "50-bastrade.conf", "needrestart"]) {
+      // (the manual copies dir /home/prince/bastrade-backups/ may be named; the parked backup UNITS may not)
+      for (const bad of ["deploy/parked", "backups.md", "bastrade-backup.", "bastrade-backup-onchange", "restore-drill", "bastrade.caddy", "50-bastrade.conf", "needrestart"]) {
         expect(text.includes(bad), `${f} mentions ${bad}`).toBe(false);
       }
     }

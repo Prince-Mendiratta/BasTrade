@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — encrypted backups of the core DB and the dashboard auth DB (audit 05 §4.7, R14).
 //
 // Per database:

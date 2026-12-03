@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — backup configuration, from <root>/shared/ops.env (+ the process env, which wins).
 // docs/runbooks/backups.md explains each value and how Prince creates them.
 //

@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — where encrypted backups go. Remote names are `<tier>/<label>/<file>` (see retention.ts).
 //
 //   • AzureRestTarget (default, `BACKUP_TARGET=azure`): the Blob REST API over fetch with a SAS —

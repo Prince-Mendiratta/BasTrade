@@ -1,3 +1,4 @@
+// Tests PARKED code (backups; Prince, 3 Dec 2026) — kept running so it does not rot.
 // R5 — a tiny in-memory stand-in for Azure Blob storage (the subset BasTrade's backups use), on
 // loopback with an OS-picked port. Real Blob storage is never contacted by any test.
 //

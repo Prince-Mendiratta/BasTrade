@@ -12,12 +12,14 @@ import { existsSync } from "node:fs";
 export type Severity = "P1" | "P2";
 
 /**
- * Every alert kind scripts/ops raises. Each has a trader label in web/app/lib/trader-labels.ts
+ * Every alert kind the ACTIVE ops tools raise. Each has a trader label in web/app/lib/trader-labels.ts
  * (ALERT_LABELS), which R4's Notifier uses on the phone. R4 shows only known detail keys from the
  * payload, so every payload carries `why` (what happened) and `fix` (what to do).
  */
-export const OPS_ALERT_KINDS = ["backup_failed", "restore_drill_failed", "disk_low", "release_damaged", "deploy_failed", "rollback_failed"] as const;
-export type OpsAlertKind = (typeof OPS_ALERT_KINDS)[number];
+export const OPS_ALERT_KINDS = ["disk_low", "release_damaged", "deploy_failed", "rollback_failed"] as const;
+/** Raised only by the PARKED backup / restore-drill tools; no trader label while parked. */
+export const PARKED_ALERT_KINDS = ["backup_failed", "restore_drill_failed"] as const;
+export type OpsAlertKind = (typeof OPS_ALERT_KINDS)[number] | (typeof PARKED_ALERT_KINDS)[number];
 
 export type AlertSink = (kind: OpsAlertKind, payload: Record<string, unknown>, severity?: Severity) => Promise<void>;
 

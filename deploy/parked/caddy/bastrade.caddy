@@ -1,3 +1,5 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
 # BasTrade site for Caddy (Wave 2 R5; audit R11, R27, §4.9–4.10). TEMPLATE ONLY — nothing installs it.
 # Written for the VM's Caddy v2.6.2 (`remote_ip`, not 2.7's `client_ip`; `trusted_ca_cert_file`).
 #

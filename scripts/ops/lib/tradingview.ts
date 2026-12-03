@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no hardening for now) — used only by the parked Caddy template
+// (deploy/parked/caddy/bastrade.caddy). Kept for later; not referenced by the runbooks or the deployer.
 // TradingView's webhook facts the Caddy template depends on (deploy/caddy/bastrade.caddy).
 //
 // Source: TradingView, "About webhooks", https://www.tradingview.com/support/solutions/43000529348-about-webhooks/

@@ -1,5 +1,9 @@
 # Runbook: encrypted backups, the restore drill, and a real restore
 
+> **PARKED (Prince, 3 Dec 2026): no backups. Azure already backs up the VM disk.** This runbook and
+> its tools (`scripts/ops/backup.ts`, `restore-drill.ts`, `decrypt.ts`; `deploy/parked/`) are kept
+> for later. They are not installed, and nothing else refers to them.
+
 Wave 2 R5 (audit 05 R14, §4.7). Code: `scripts/ops/backup.ts`, `restore-drill.ts`, `decrypt.ts`,
 `snapshot-db.ts`. Templates: `deploy/systemd/bastrade-backup*`, `bastrade-restore-drill.*`,
 `deploy/azure/lifecycle-policy.json`, `deploy/ops.env.example`.

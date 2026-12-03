@@ -1,3 +1,5 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
 # BasTrade — encrypted backup of the core DB + the dashboard auth DB (Wave 2 R5). TEMPLATE ONLY.
 # Snapshot (VACUUM INTO, read-only on the source) → integrity_check → gzip → encrypt to Prince's
 # PUBLIC key → shared/backups/store + Azure Blob. Inside a quiet window of the ops schedule

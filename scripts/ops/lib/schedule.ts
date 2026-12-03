@@ -1,5 +1,5 @@
-// R5 — the ops schedule: WHEN deploys are refused, and when the backup / restore-drill timers fire.
-// It is CONFIG, not code, because MCX (trading until 23:30 / 23:55 IST) is coming
+// R5 — the ops schedule: WHEN deploys and rollbacks are refused (the quiet windows). It is CONFIG,
+// not code, because MCX (trading until 23:30 / 23:55 IST) is coming
 // (docs/research/2026-12-03-mcx/03-mcx-code-impact.md §3.6).
 //
 // Sources, later wins:
@@ -7,8 +7,6 @@
 //   2. deploy/ops-schedule.json of the release the tool runs from (or OPS_SCHEDULE_FILE);
 //   3. env — shared/ops.env or the process env:
 //        OPS_QUIET_WINDOWS="nse-trading@08:40-15:40,weekdays@08:40-24:00"
-//        OPS_BACKUP_TIMES="00:30,08:15"
-//        OPS_RESTORE_DRILL="1 07:30"          (day of month, IST time)
 //
 // Quiet window days:
 //   nse-trading  a weekday that is not an NSE holiday (the core's calendar + NSE_HOLIDAYS)
@@ -41,19 +39,13 @@ export interface QuietWindow {
 export interface OpsSchedule {
   quietWindows: QuietWindow[];
   specialSessions: { block: boolean; leadMin: number; trailMin: number };
-  /** IST "HH:MM" times of the nightly backup timer. */
-  backupTimes: string[];
-  /** The monthly restore drill: day of month + IST "HH:MM". */
-  restoreDrill: { dayOfMonth: number; time: string };
-  /** Where this came from (for logs and `schedule.ts --print`). */
+  /** Where this came from (for logs and `schedule.ts`). */
   source?: string;
 }
 
 export const DEFAULT_SCHEDULE: OpsSchedule = {
   quietWindows: [{ name: "NSE equity + F&O", days: "nse-trading", from: "08:40", to: "15:40" }],
   specialSessions: { block: true, leadMin: 35, trailMin: 10 },
-  backupTimes: ["00:30", "08:15"],
-  restoreDrill: { dayOfMonth: 1, time: "07:30" },
 };
 
 /** The committed schedule beside this code: deploy/ops-schedule.json of the same release / checkout. */
@@ -93,10 +85,6 @@ function validate(s: OpsSchedule): OpsSchedule {
   s.quietWindows.forEach(validateWindow);
   const ss = s.specialSessions;
   if (!ss || typeof ss.block !== "boolean" || !(ss.leadMin >= 0) || !(ss.trailMin >= 0)) throw new Error("specialSessions needs block (bool), leadMin and trailMin (≥ 0)");
-  if (!Array.isArray(s.backupTimes) || s.backupTimes.length === 0) throw new Error("backupTimes needs at least one HH:MM");
-  s.backupTimes.forEach((t) => hhmmToMin(t));
-  if (!Number.isInteger(s.restoreDrill?.dayOfMonth) || s.restoreDrill.dayOfMonth < 1 || s.restoreDrill.dayOfMonth > 28) throw new Error("restoreDrill.dayOfMonth must be 1–28");
-  hhmmToMin(s.restoreDrill.time);
   return s;
 }
 
@@ -115,8 +103,6 @@ export function loadSchedule(o: { file?: string; env?: Record<string, string | u
     s = {
       quietWindows: parsed.quietWindows ?? s.quietWindows,
       specialSessions: parsed.specialSessions ?? s.specialSessions,
-      backupTimes: parsed.backupTimes ?? s.backupTimes,
-      restoreDrill: parsed.restoreDrill ?? s.restoreDrill,
     };
     sources.push(file);
   } else {
@@ -126,29 +112,5 @@ export function loadSchedule(o: { file?: string; env?: Record<string, string | u
     s.quietWindows = parseQuietWindowsEnv(env.OPS_QUIET_WINDOWS);
     sources.push("OPS_QUIET_WINDOWS");
   }
-  if (env.OPS_BACKUP_TIMES?.trim()) {
-    s.backupTimes = env.OPS_BACKUP_TIMES.split(",").map((t) => t.trim()).filter(Boolean);
-    sources.push("OPS_BACKUP_TIMES");
-  }
-  if (env.OPS_RESTORE_DRILL?.trim()) {
-    const m = /^(\d{1,2})\s+(\d{2}:\d{2})$/.exec(env.OPS_RESTORE_DRILL.trim());
-    if (!m) throw new Error(`OPS_RESTORE_DRILL must be "<day of month> HH:MM" (got "${env.OPS_RESTORE_DRILL}")`);
-    s.restoreDrill = { dayOfMonth: Number(m[1]), time: m[2]! };
-    sources.push("OPS_RESTORE_DRILL");
-  }
   return { ...validate(s), source: sources.join(" + ") };
-}
-
-/**
- * systemd drop-ins that put the schedule's times on the timers (install them under
- * /etc/systemd/system/, then daemon-reload). The committed timer templates carry the defaults.
- */
-export function renderTimerDropins(s: OpsSchedule): Record<string, string> {
-  const head = `# Rendered by scripts/ops/schedule.ts from ${s.source ?? "the ops schedule"}. Do not edit by hand.\n`;
-  const backup = s.backupTimes.map((t) => `OnCalendar=*-*-* ${t}:00 Asia/Kolkata\n`).join("");
-  const day = String(s.restoreDrill.dayOfMonth).padStart(2, "0");
-  return {
-    "bastrade-backup.timer.d/schedule.conf": `${head}[Timer]\nOnCalendar=\n${backup}`,
-    "bastrade-restore-drill.timer.d/schedule.conf": `${head}[Timer]\nOnCalendar=\nOnCalendar=*-*-${day} ${s.restoreDrill.time}:00 Asia/Kolkata\n`,
-  };
 }

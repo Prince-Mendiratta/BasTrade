@@ -154,10 +154,8 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   squareoff_missed_stop_not_rearmed: L("No stop (missed square-off)", "After a missed square-off, the stop could not be put back.", ACT_BY_HAND, "urgent"),
   squareoff_fill_no_price: L("Square-off price unknown", "A squared-off trade was booked without a price, so its P&L is blank.", "Take the price from the contract note."),
   mis_overnight_eod_unpriced: L("Closed by Angel overnight", "Angel squared off an intraday position while the system was down; P&L is blank.", "Take the price from that day's contract note.", "warn"),
-  // Operations (Wave 2 R5, scripts/ops; docs/runbooks/deploy.md, backups.md). Raised by the backup,
-  // restore-drill, disk-check and deploy tools as audit rows; they do not affect trading directly.
-  backup_failed: L("Backup failed", "A database backup did not complete (snapshot, check, encryption or upload).", "Trading is not affected. " + TELL_DEV, "warn"),
-  restore_drill_failed: L("Backup check failed", "The restore drill could not confirm that the latest backup is complete and readable.", "Trading is not affected. " + TELL_DEV, "warn"),
+  // Operations (Wave 2 R5, scripts/ops; docs/runbooks/deploy.md). Raised by the disk check and the
+  // deploy / rollback tools as audit rows; they do not affect trading directly.
   disk_low: L("Disk space low", "The server's disk is getting full; the trading database needs room to write.", TELL_DEV, "warn"),
   release_damaged: L("Installed version damaged", "Files the running version needs are missing (for example removed by a cleanup); a restart would fail.", "Do not restart anything. " + TELL_DEV, "urgent"),
   deploy_failed: L("Update failed", "A software update failed its checks; the previous version is kept or was put back automatically.", "Check the dashboard loads. " + TELL_DEV, "warn"),

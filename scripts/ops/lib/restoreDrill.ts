@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — the restore drill (audit 05 §4.7). It NEVER restores over live data: everything happens in a
 // fresh private work directory (mkdtemp, 0700), which must not be inside a live database's directory.
 //

@@ -1,3 +1,5 @@
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — backup tiers and retention. Policy: daily copies 14 days, weekly 8 weeks, monthly 6 months.
 //
 // Every nightly backup lands in the `daily/` tier. The FIRST backup of an ISO week (IST) is also

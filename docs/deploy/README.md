@@ -631,7 +631,7 @@ held rather than skipped `outside_price_band`. Paper is unchanged.
 - Open positions keep their stored contract snapshots (F1), so a refresh never changes an open
   position's contract.
 
-## Release-folder deploys, backups and host checks (Wave 2 R5)
+## Release-folder deploys (Wave 2 R5)
 
 After the one-time [first migration](../runbooks/first-migration.md) (run by the lead with Prince):
 - production runs from `/home/prince/bastrade/current`, an immutable, self-contained release with its
@@ -641,9 +641,9 @@ After the one-time [first migration](../runbooks/first-migration.md) (run by the
 
 | Task | Runbook |
 |---|---|
-| Deploy, emergency deploy (the quiet-window guard: 08:40–15:40 IST NSE default, configurable for MCX), rollback, Caddy allowlist | [`docs/runbooks/deploy.md`](../runbooks/deploy.md) |
-| The one-time move off the dev checkout + worktree (step-by-step, a rollback per step) | [`docs/runbooks/first-migration.md`](../runbooks/first-migration.md) |
-| Encrypted backups to Azure Blob, the restore drill, a real restore | [`docs/runbooks/backups.md`](../runbooks/backups.md) |
+| Deploy, emergency deploy (the quiet-window guard: 08:40–15:40 IST NSE default, configurable for MCX), rollback, the maintenance flag | [`docs/runbooks/deploy.md`](../runbooks/deploy.md) |
+| The one-time move off the dev checkout + worktrees (step-by-step, a rollback per step) | [`docs/runbooks/first-migration.md`](../runbooks/first-migration.md) |
 
-The templates are in `deploy/`; the tools are in `scripts/ops/`. A full dry run, all under /tmp:
+The tools are in `scripts/ops/`; the unit templates are in `deploy/systemd/`. Backups and hardening
+are PARKED (Prince, 3 Dec 2026): `deploy/parked/`. A full dry run, all under /tmp:
 `bun scripts/ops/dry-run-deploy.ts`.

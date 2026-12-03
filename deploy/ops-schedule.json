@@ -1,14 +1,22 @@
 {
   "$comment": [
-    "BasTrade ops schedule (Wave 2 R5). Read by scripts/ops (deploy, rollback, backup) from the release's deploy/ copy;",
-    "OPS_QUIET_WINDOWS / OPS_BACKUP_TIMES / OPS_RESTORE_DRILL in shared/ops.env override it (scripts/ops/lib/schedule.ts).",
-    "quietWindows: no deploy / rollback, and no nightly backup, inside these IST windows [from, to). days: nse-trading | weekdays | daily.",
+    "BasTrade ops schedule (Wave 2 R5): the quiet windows in which deploy.ts / rollback.ts refuse to run (without --emergency --reason).",
+    "Read from the release's deploy/ copy by scripts/ops/lib/schedule.ts; OPS_QUIET_WINDOWS in shared/ops.env overrides it.",
+    "Windows are IST [from, to); days: nse-trading | weekdays | daily; '24:00' allowed as the end; a window cannot cross midnight.",
     "NSE default (Prince's decision): 08:40-15:40 on NSE trading days. MCX (to 23:30/23:55 IST) will add {days: weekdays, 08:40-24:00},",
-    "i.e. about 08:40-23:59, leaving deploys 00:00-08:40 (docs/research/2026-12-03-mcx/03-mcx-code-impact.md section 3.6).",
-    "backupTimes / restoreDrill: the timer times; after a change run `bun scripts/ops/schedule.ts --render-timers <dir>` and install the drop-ins."
+    "i.e. about 08:40-23:59, leaving deploys 00:00-08:40 (docs/research/2026-12-03-mcx/03-mcx-code-impact.md section 3.6)."
   ],
-  "quietWindows": [{ "name": "NSE equity + F&O", "days": "nse-trading", "from": "08:40", "to": "15:40" }],
-  "specialSessions": { "block": true, "leadMin": 35, "trailMin": 10 },
-  "backupTimes": ["00:30", "08:15"],
-  "restoreDrill": { "dayOfMonth": 1, "time": "07:30" }
+  "quietWindows": [
+    {
+      "name": "NSE equity + F&O",
+      "days": "nse-trading",
+      "from": "08:40",
+      "to": "15:40"
+    }
+  ],
+  "specialSessions": {
+    "block": true,
+    "leadMin": 35,
+    "trailMin": 10
+  }
 }

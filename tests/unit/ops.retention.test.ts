@@ -1,3 +1,4 @@
+// Tests PARKED code (backups; Prince, 3 Dec 2026) — kept running so it does not rot.
 // R5 — backup tiers and retention (daily 14, weekly 8, monthly 6), file names, the on-change debounce.
 import { describe, expect, test } from "bun:test";
 import {

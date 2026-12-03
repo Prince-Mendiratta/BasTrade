@@ -1,3 +1,4 @@
+// Tests PARKED code (backups; Prince, 3 Dec 2026) — kept running so it does not rot.
 // R5 — client-side backup encryption. The server holds ONLY Prince's public key; decryption needs
 // the private key, which stays on Prince's own machine.
 import { afterEach, describe, expect, test } from "bun:test";

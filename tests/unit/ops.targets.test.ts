@@ -1,3 +1,4 @@
+// Tests PARKED code (backups; Prince, 3 Dec 2026) — kept running so it does not rot.
 // R5 — backup targets. Azure is NEVER contacted: the REST target is exercised against a local fake
 // blob server on loopback, the az CLI target against a recording runner, plus a directory target.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";

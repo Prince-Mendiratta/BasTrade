@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+// PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk). Kept for later and still
+// tested, but NOT installed, and not referenced by the runbooks or the deployer.
 // R5 — encrypted backups of the core DB and the dashboard auth DB. Runbook: docs/runbooks/backups.md.
 // Run by bastrade-backup.timer (nightly) and bastrade-backup-onchange.timer (every 2 min, --on-change).
 //
