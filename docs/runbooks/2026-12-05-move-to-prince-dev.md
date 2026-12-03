@@ -4,7 +4,7 @@
 
 - **Revision 2** applied the lead's review of 3 Dec (verdict NOT_READY), items 1 and 6 to 11.
 - **Revision 3** (the ops-render session, 3 Dec; the author session has ended) applies review-move's
-  rev-2 findings 1 to 8. Review items 2 to 5 (rendered unit templates, one release root for the
+  rev-2 findings 1 to 8, its final LOWs, and Prince's two decisions of 3 Dec (below). Review items 2 to 5 (rendered unit templates, one release root for the
   watchdog, the deploy tools and the disk check) are built on `feat/v2-ops-render`. This runbook
   assumes that branch is merged into `feat/v2` and tagged (M0.1).
 - Commands match the code on `feat/v2-ops-render`:
@@ -15,17 +15,27 @@
 
   The base runbooks are that branch's `docs/runbooks/first-migration.md` and `docs/runbooks/deploy.md` (§9 covers the units).
 
-## Open decisions for Prince (decide before M0)
+## Decided (Prince, 3 Dec 2026)
 
-1. **GitHub key on `prince-dev`.** Today `prince-dev` holds Prince's personal key, copied on his
-   order. Anyone with the trader's SSH login, and every Claude session as `prince-dev`, can then act
-   as Prince on GitHub: every repo, and his commit-signing key if it is the same key.
-   - **A:** keep it, as ordered.
-   - **B (recommended by the lead):** a new key, added as a write **deploy key on
-     `Prince-Mendiratta/BasTrade` only**, and the copy of the personal key deleted. `prince-dev`
-     then reaches BasTrade and nothing else.
-2. **Who runs Claude sessions on BasTrade after the move.** The plan assumes all of them run as
-   `prince-dev`, Prince's included, via SSH or `sudo -iu prince-dev`, on the reused Claude account.
+1. **Saturday ships the move AND the new code.** `$TAG` is cut from the `feat/v2` freeze SHA the
+   lead names on Friday 4 Dec by 15:30 IST. It carries:
+   - v3 (signal modes);
+   - the equity order types (`limit_sll`: a LIMIT entry and an SL-L stop);
+   - MCX, disabled;
+   - whichever MCX batches have merged by then.
+
+   Two gates guard it:
+   - **the pre-live gate** (M1): the test tiers and the rehearsal, on the tag;
+   - **the canary gate** (M0.7): Angel must accept the new equity order types, else `market_slm`
+     before Monday's open.
+
+   Rolling the code back is no longer "the same schema": see **Rolling the code back** below.
+2. **GitHub key:** Prince keeps his personal key on `prince-dev`. The trade-off, accepted: anyone with
+   the trader's SSH login, and every Claude session as `prince-dev`, can act as Prince on GitHub (every
+   repo), where a BasTrade-only deploy key would have reached one repo.
+
+**Assumed (unchanged):** every Claude session on BasTrade runs as `prince-dev` after the move,
+Prince's included, via SSH or `sudo -iu prince-dev`, on the reused Claude account.
 
 ## What and why
 
@@ -59,7 +69,7 @@
 Set these in **both** shells, `prince`'s and `prince-dev`'s (one tmux window each):
 
 ```bash
-export TAG=prince-dev-v2.1-20261204                # the release tag M0.1 pushes (use the real name)
+export TAG=prod-v3-20261205                        # PLACEHOLDER: cut from the feat/v2 freeze SHA the lead names Fri 4 Dec by 15:30 IST
 export R=/home/prince-dev/bastrade                 # the new production root (R5 layout), owned by prince-dev
 export OLD=/home/prince/BasTrade                   # the dev checkout; it stays here until M5
 export WEB=$OLD/.worktrees/prod/web                # today's dashboard runtime
@@ -112,7 +122,8 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
      - `deploy.ts` and `rollback.ts`;
      - `disk-check.ts`, whose unit also passes `--root`.
 
-   Then tag the merged `feat/v2` as `$TAG` (for example `prince-dev-v2.1-20261204`) and push the tag.
+   Then, **after** the lead names the freeze SHA (Friday by 15:30 IST), tag that SHA as `$TAG`
+   (`prod-v3-20261205`) and push the tag. Nothing is tagged before then.
 2. **Runtimes for building. [sudo]** Copied, not downloaded. The core has no native modules; better-sqlite3 comes from the release's `npm ci`.
    ```bash
    sudo install -d -o prince-dev -g prince-dev /home/prince-dev/.bun/bin /home/prince-dev/.local/node
@@ -133,6 +144,41 @@ sudo. So that check proves only the file modes, not that `prince` has no access.
    - Do not copy a credential file: Claude refresh tokens are single-use, so two copies break each other (the header of the brain's `apps/claude-usage-collector/claude-use.sh`).
 5. **Claude settings BasTrade sessions rely on.** Prince's user-level settings, MCP servers (Playwright for the dashboard e2e) and skills live in his `~/.claude`. The lead lists which ones BasTrade needs, and those are copied.
 6. **Known break.** BasTrade sessions as `prince-dev` cannot read the brain at `/home/prince/new-creatr-os`, so the crawl4ai path used today stops working. The lab's vendored web tools (`lab/tools/web/`) replace it once their review fixes and Python environment are done.
+7. **The canary gate. [prince], Friday 4 Dec, 10:00–14:30 IST, before the freeze.**
+   Friday's live ₹0 canary must show that Angel **accepts NSE equity LIMIT and STOPLOSS_LIMIT
+   through SmartAPI**: the order types `limit_sll` sends. `docs/runbooks/live-canary.md` §2 to §4
+   apply:
+   - run it after the morning login;
+   - **never `--mint-session`** while production trades;
+   - it reads production's DB read-only, so it migrates nothing.
+
+   ```bash
+   mkdir -p $MOVE && chmod 700 $MOVE
+   CANARY=$OLD/.worktrees/v2                             # a checkout of feat/v2 as of Friday morning
+   [ "$(git -C $CANARY rev-parse HEAD)" = "$(git -C $OLD rev-parse feat/v2)" ] && echo "at feat/v2"
+   cd $OLD                                              # production's .env, DB and scrip cache (live-canary.md §3)
+   bun run $CANARY/scripts/live-canary.ts --mode equity --symbol <SYMBOL> --confirm-live
+   #   "[canary] equity: ok (order …)": LIMIT place, modify and cancel accepted
+   ```
+
+   - **LIMIT:** covered by the script above.
+   - **STOPLOSS_LIMIT: no scripted probe exists.** `live-canary.ts` places only LIMIT orders. The
+     probe is `live-canary.md` §4 item 7: a BUY SL-L, variety `STOPLOSS`, `INTRADAY`, 1 share,
+     trigger far ABOVE the LTP (it cannot trigger), limit just above the trigger, then cancel.
+     It must go through **SmartAPI**. An order from the Angel app proves nothing about the API: on
+     NFO, the app takes MARKET orders that the algo route refuses.
+   - **Record the result** in `$MOVE/canary-gate.txt`:
+     - the time and the order ids;
+     - accepted or refused, with Angel's message;
+     - the `orderstatus` of the SL-L while it waits;
+     - the decision below.
+
+     Pin the fixture as in `live-canary.md` §4.
+   - **The decision:**
+     - **both accepted** → keep `limit_sll` (the default; nothing to do);
+     - **either refused, or the SL-L not tested by 14:30** → the new core trades **`market_slm`**
+       (the legacy MARKET / SL-M types, as production today). It is set in M4, on the new core,
+       **before Monday's open**. The old v2 core has no such setting, so it cannot be set earlier.
 
 ## M1. Friday after 15:40 IST: build the first release (no impact; a failed build costs nothing)
 
@@ -145,8 +191,16 @@ mkdir -p $R/releases $R/logs $R/shared/{data,web-data,backups,ops-state} $PRE/et
 chmod 700 $R/shared $R/shared/backups
 git clone git@github.com:Prince-Mendiratta/BasTrade.git $R/src
 git -C $R/src fetch --tags && git -C $R/src checkout --detach $TAG
-cd $R/src && bun install
+cd $R/src && bun install && (cd web && npm ci)
+
+# THE PRE-LIVE GATE, on the tag. Every line must PASS; any failure: STOP and tell the lead
+# (never tag another SHA on your own).
+bun run test:core                                  # the whole core suite + typecheck
+bun run test:sims                                  # both golden days (equity + futures)
+bun run test:web                                   # web typecheck + Vitest
 bun scripts/ops/dry-run-deploy.ts                  # rehearsal under /tmp, no Angel: ends "units: 5 services … for user prince-dev …" and "PASS"
+ls ~/.cache/ms-playwright/ 2>/dev/null             # test:release ONLY if Playwright's browser is installed (below)
+
 bun scripts/ops/deploy.ts --ref $TAG --root $R --repo $R/src --unit-user prince-dev --build-only
 export REL=$(ls $R/releases | grep -v '^\.' | tail -1); echo $REL
 head -40 $R/releases/$REL/RELEASE.json             # sha, runtimes, lockfile hashes, pre-flight
@@ -160,6 +214,15 @@ grep -h -E '^(User|WorkingDirectory|EnvironmentFile|Environment|ExecStart)=' $PR
 (cd $PRE/rendered && systemd-analyze verify --man=no *.service *.timer 2>&1 | grep -vE '/current/runtime/(bun|node) is not executable')   # prints NOTHING
 ```
 
+- **`test:release`** (`test:core` ×2, the e2e on the real disk, `test:web --e2e`, `test:sims:stress`)
+  runs **only if Playwright's browser is installed** for `prince-dev`. `~/.cache/ms-playwright/` must
+  hold the `chromium_headless_shell-NNNN` build that `web/`'s Playwright expects (`docs/testing.md`).
+  `prince-dev`'s cache starts empty.
+  - Either install it (`cd web && npx playwright install chromium`, network) and run
+    `bun run test:release`;
+  - or skip it, and **write down that it was skipped**, in `$R/logs/move-notes.txt` (`prince-dev`'s
+    notes file for this move). The tiers above still gate the tag; only the browser e2e and the
+    stress pass are missing.
 - `$PRE/rendered` holds every file that gets installed:
   - the 5 units: `bastrade`, `bastrade-web`, `bastrade-watchdog`, `bastrade-disk-check` and
     `bastrade-alert@`;
@@ -473,6 +536,27 @@ $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance
 systemctl show -p Environment bastrade-watchdog     # BASTRADE_ROOT=/home/prince-dev/bastrade (the unit's env: what the timer runs with)
 ```
 
+**[prince-dev] The equity order policy in force**, set per the canary gate (M0.7). The dashboard
+does not show it (as of `feat/v2` c0c0b5b): read it from the core's API. The password goes through
+the environment, never the command line:
+
+```bash
+J=$(mktemp); chmod 600 $J                                              # a cookie jar, removed below
+P="$(sed -n 's/^DASHBOARD_PASSWORD=//p' $R/shared/.env)" $R/current/runtime/bun -e 'process.stdout.write(JSON.stringify({password: process.env.P}))' \
+  | curl -s -o /dev/null -w '%{http_code}\n' -c $J -H 'content-type: application/json' --data-binary @- http://127.0.0.1:8080/api/login   # 200
+curl -s -b $J http://127.0.0.1:8080/api/order-settings; echo          # "effective":{"orderPolicy":"limit_sll",…}
+# ONLY if the canary gate failed (or as Monday's first lever, M7):
+curl -s -b $J -X PUT -H 'content-type: application/json' -d '{"orderPolicy":"market_slm"}' http://127.0.0.1:8080/api/order-settings; echo
+curl -s -b $J http://127.0.0.1:8080/api/order-settings; echo          # "effective":{"orderPolicy":"market_slm",…}
+rm -f $J
+```
+
+- A change writes an `ORDER_SETTINGS` audit row, and applies from the next order: no restart.
+- Record the policy in force, and why (the canary gate's result: **[prince]**
+  `cat $MOVE/canary-gate.txt`), in `$R/logs/move-notes.txt`. `prince-dev` cannot write to `$MOVE`
+  before M5.
+- `docs/runbooks/order-types.md` has the rest.
+
 - Log in through the public URL; the operator password is unchanged.
 - **Monday readiness: one of these two.**
   - A manual Angel login from the dashboard on Saturday: session minted, feed connected, and the recorder writing under `$R/shared/data/recordings/`.
@@ -534,11 +618,108 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
      - every other file that `git grep -l /home/prince/` lists. Leave the dated reports
        (`docs/runbooks/*-report.md`) as the record they are.
 
-## M7. Afterwards
+## M7. Monday 7 Dec: the first live session on the new code
+
+**Before 09:15.**
+- The morning login (session minted, feed connected) and the capital confirm, as every day.
+- The order policy in force is what M4 recorded: `GET /api/order-settings` (M4's commands).
+- Telegram is quiet: no P1 since Saturday.
+
+**Watch the first live equity trade** (the Angel order book, `journalctl -u bastrade -f`, the dashboard):
+
+1. **The entry is a LIMIT, not a MARKET** (`limit_sll`), and it **fills**. It must not sit unfilled:
+   the entry TTL (`xw_eq_entry_ttl_s`) cancels it.
+2. **Its stop is placed as an SL-L** (variety `STOPLOSS`, `STOPLOSS_LIMIT`), and it waits as "trigger
+   pending". There must be no `protect_failed`, no rejected stop, and no P1.
+3. **The target is placed**, when the symbol has one.
+4. **The position records the policy it opened with:** `limit_sll`, or `market_slm` if M4 switched it.
+   - The dashboard does not show the policy.
+   - The order book shows it in the order types: LIMIT / SL-L, or MARKET / SL-M.
+
+**The first lever: `market_slm`.** Use it if any of these goes wrong:
+- a stop is rejected (the position is flattened at once, `protect_failed`);
+- entries do not fill;
+- Angel converts or refuses the LIMIT.
+
+Switch with M4's `PUT /api/order-settings {"orderPolicy":"market_slm"}`.
+- It applies from the next order, with no restart.
+- Positions already open keep their policy; close one by hand if it must change.
+- Record the switch in `$R/logs/move-notes.txt`, then tell the lead and Prince.
+- Only if that does not help: R5's rollback, under the rules in **Rolling the code back** below.
+
+## M8. Afterwards
 
 - **R5's "After a week" list applies**, with the new paths.
 - **Keep `$MOVE` until Prince is sure.** It holds the snapshots, the snapshot tool, the bundle, and the env checksums. Then archive or delete it: the old `.env` copies under the moved tree hold live credentials.
 - **Static IP and Caddy are unaffected:** the same VM and the same loopback ports.
+
+## Rolling the code back (the DB after the new code has run)
+
+The new core migrates the DB the first time it starts (step 6). **"Same v2 schema, DB compatible"
+no longer holds.** This was checked by reading `src/store/db.ts` and `schema.sql` at `23a91b2`
+(`prod-v2-20261203`) and at `feat/v2` c0c0b5b, and the old code's INSERTs. Then a round trip under
+`/tmp`:
+1. a v2 DB made by 23a91b2;
+2. migrated by c0c0b5b, which wrote a v3 symbol, an `eq_order_policy` and a `limit_sll` /
+   `signal_exit` row;
+3. reopened by 23a91b2, which read it, inserted and closed positions through its own repositories;
+4. `integrity_check` ok.
+
+**What the migration does: additive only.**
+- **Nullable columns, no defaults:**
+  - `symbols.signal_mode`, `symbols.target_mode`;
+  - `positions.target_mode`, `exit_signal`, `order_policy`, `inst_qty_unit`, `inst_point_value`;
+  - `alert_inbox.exchange`;
+  - `settings.eq_order_policy`, `eq_entry_buffer_pct`, `eq_exit_buffer_pct`, `eq_stop_limit_gap_pct`,
+    `xw_eq_entry_ttl_s`.
+- **New tables:** `notify_state`, `notify_sent`, `health_probe`, `segment_halt`.
+- **Two backfills:**
+  - every existing equity position gets `order_policy = 'market_slm'` (what it was opened with);
+  - open rows with no `capital_charge` get `qty × entry × point value`. The point value is 1 for
+    every EQ / NFO row, which is the old formula.
+- **Nothing is dropped, renamed or retyped.**
+
+**What 23a91b2 does with the migrated DB.**
+- It opens it normally. It has no schema-version check, and its own migrations find their columns
+  and skip them.
+- Every INSERT names its columns, so its new rows get NULL in the new ones. `SELECT *` hands it extra
+  fields it never reads.
+- It **ignores** every new column and table. So under the old code:
+  - **v3 symbols trade as v2:**
+    - BUY opens a long, and SELL opens a short if `allowShort`;
+    - the stop and target come from `sl_pct` / `target_pct`;
+    - an **`EXIT` alert is refused** (`bad_action` in the audit), and no reversal happens;
+    - positions leave only by stop, target or EOD.
+
+    Tell the trader before his TradingView alerts rely on EXIT.
+  - **Equity orders are MARKET / SL-M again**, whatever `eq_order_policy` says. The setting stays in
+    the DB for a roll forward.
+  - The R4 notifier state is ignored: 23a91b2 has no R4.
+
+**Switch code (either way) only when FLAT: no open and no pending positions, CNC longs included.**
+- The old code manages a `limit_sll` row with MARKET / SL-M types. Its working SL-L stop would be
+  re-armed or modified as SL-M.
+- A row the old code opens gets `order_policy` NULL. After a roll forward, the new code reads NULL as
+  the **current** setting (`limit_sll`), though the row was opened MARKET / SL-M. The round trip
+  confirmed this.
+- MIS rows are flat after the square-off. A CNC long is not: close it, or ask Prince first.
+
+**The ways back, and what each does with the data:**
+
+| Way back | Code | DB | Trades since |
+|---|---|---|---|
+| **Code-only, keep the DB** (the default) | 23a91b2 in the OLD layout: R5's full rollback below (undo M5 first if it ran) | The migrated DB, **copied back** over the restored original (R5's note; as [sudo], with `$SNAP`, then `chown prince:prince`). 23a91b2 runs on it, as above | **kept** |
+| **Full rollback with the original DB** | 23a91b2, old layout | `$OLD/data/bastrade.db` (the `*.pre-r5` original from step 5, never migrated; the same as `$MOVE/core-stopped.db`) | **lost**: everything since Saturday's cutover |
+| **`rollback.ts --restore-db`** (release layout) | An older RELEASE in `$R/releases`. All are `$TAG` builds, so not 23a91b2 | `shared/backups/predeploy/<current>/core.db`: the snapshot taken just before the CURRENT release went live (deploy.md §5). It is already migrated | **lost**: every trade, fill, P&L and capital confirm since that snapshot |
+
+- **There is no 23a91b2 release in the release layout,** and that tree lacks what the installed units
+  run: the watchdog, the disk check, the alert handler, `scripts/ops/`. Going back to the v2 CODE
+  therefore means the old layout.
+- **Use a code-only rollback** (keep the DB) when the code misbehaves and the data is sound. That is
+  almost always the case: the new columns are inert for the old code.
+- **Use `--restore-db`, or the original DB, only when the new code DAMAGED data:** wrong rows,
+  corrupted state. Use it with the market closed, and only after Prince accepts losing the trades in
+  the table above. The broker remains the truth: the core reconciles against it at boot.
 
 ## Full rollback
 
@@ -552,8 +733,8 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
 
    The old units find `/home/prince/BasTrade` unchanged.
 2. **After M5:** first undo M5 (the guarded `mv -T` back, `chown -R prince:prince`, `git worktree repair` as `prince`). Then run R5's full rollback as in 1.
-3. **In both cases**, the data written after the cutover lives in `$R/shared/`. R5's note on copying it
-   back applies, with two changes:
+3. **In both cases**, the data written after the cutover lives in `$R/shared/`. Whether to copy it
+   back is **Rolling the code back** above. R5's note on copying it back applies, with two changes:
    - `prince` reads it only through `sudo`;
    - **[sudo]** makes the copy: `snapshot-db.ts` run by root, with `$SNAP`, then `chown prince:prince`.
 
@@ -566,4 +747,9 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
    `render-units.ts --user prince-dev --root $R --out $PRE/rendered`, identical to the release's
    `units/` (M1 checks this with `diff -r`).
 3. The list of Prince's user-level Claude settings, MCP servers and skills to copy (M0.5).
-4. Open decision 1 (the GitHub key) must be settled before M0.3.
+4. ~~The GitHub key.~~ **Decided:** the personal key stays (see Decided).
+5. **The STOPLOSS_LIMIT probe (M0.7) has no script.** Someone must place it through SmartAPI on
+   Friday by 14:30 IST. Otherwise the canary gate fails by default, and Monday trades `market_slm`.
+6. **The dashboard does not show the equity order policy** (as of c0c0b5b). M4 and M7 read it from
+   `/api/order-settings`. If the freeze SHA adds it to the dashboard, check it there too.
+7. **The freeze SHA and `$TAG`:** the lead names them Friday by 15:30 IST. M0.1 waits for that.

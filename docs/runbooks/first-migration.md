@@ -454,7 +454,12 @@ starting the old units:
   Do the same for `$AUTHDB`. Or
 - accept the pre-migration state.
 
-Both layouts run the same v2 schema, so either way the DB is compatible.
+If the release carries the same schema as the old code, either way the DB is compatible. **A release
+with newer code (v3, the order types) migrates the DB:** before copying it back under older code, read
+"Rolling the code back" in `docs/runbooks/2026-12-05-move-to-prince-dev.md`. In short:
+- the migration is additive, and 23a91b2 runs on the migrated DB;
+- switch code only when flat;
+- restore a DB only when the new code damaged data.
 
 ## Appendix — the live units vs the templates
 
