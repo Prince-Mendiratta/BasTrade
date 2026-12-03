@@ -21,6 +21,8 @@ import { mcxEngineSettingsOf } from "../../src/server/futuresSettings.ts";
 import { buildResolver, type ScripMasterRow } from "../../src/broker/instruments.ts";
 import { settledFetch } from "../helpers/settle.ts";
 import { GOLDM_JAN, insertMcxRow, loadMcxExcerpt } from "../helpers/mcx.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 /** 20:00 IST on Wed 9 Dec 2026: a US-winter MCX day (close 23:55, Angel's cut-off 23:40), not a devolvement day. */
 const EVENING = new Date("2026-12-09T14:30:00.000Z");
@@ -106,6 +108,17 @@ describe("PUT /api/futures-settings — the MCX segment settings", () => {
     expect(await err({ mcxEntryStart: "22:45" })).toMatch(/after/); // the default last entry is 22:30
     expect((await put({ mcxLastEntry: "21:00" })).status).toBe(200);
     expect(await err({ mcxEntryStart: "21:30" })).toMatch(/after/);
+  });
+
+  it("the columns are in schema.sql (the source of truth) and migrated onto older databases (db.ts)", () => {
+    const root = join(import.meta.dir, "..", "..");
+    const schema = readFileSync(join(root, "src/store/schema.sql"), "utf8");
+    const settings = /CREATE TABLE IF NOT EXISTS settings \(([\s\S]*?)\n\);/.exec(schema)![1]!;
+    const dbTs = readFileSync(join(root, "src/store/db.ts"), "utf8");
+    for (const [c, t] of [["mcx_enabled", "INTEGER"], ["mcx_entry_start", "TEXT"], ["mcx_last_entry", "TEXT"], ["mcx_max_basis_pct", "REAL"], ["mcx_margin_budget", "REAL"]] as const) {
+      expect(settings).toMatch(new RegExp(`\\n\\s*${c}\\s+${t},?\\s*(--.*)?\\n`));
+      expect(dbTs).toContain(`{ table: "settings", column: "${c}", def: "${t}" }`);
+    }
   });
 
   it("mcxEngineSettingsOf hands the engine exactly M4's McxSettings keys (configured ones only)", () => {
