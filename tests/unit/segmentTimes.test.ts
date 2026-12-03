@@ -274,6 +274,11 @@ describe("segmentTimes — MCX: Angel's cut-off and our times, per date", () => 
     expect(t.lastEntry <= t.squareOffAt).toBe(true);
   });
 
+  it("a non-finite offset (a corrupt row) falls back to that field's default: resolution never throws on the square-off path", () => {
+    const t = mcxDayTimes("2026-12-07", { entryStartAfterOpenMin: Number.NaN, lastEntryBeforeCutoffMin: Number.POSITIVE_INFINITY, squareOffBeforeCutoffMin: Number.NaN }, undefined, cals)!;
+    expect([t.entryStart, t.lastEntry, t.squareOffAt]).toEqual(["09:15", "22:30", "23:00"]);
+  });
+
   it("an entry window that resolves empty is null", () => {
     const t = mcxDayTimes("2026-01-01", { entryStartAfterOpenMin: 15, lastEntryBeforeCutoffMin: 300, squareOffBeforeCutoffMin: 290 }, undefined, known)!;
     expect(t.lastEntry).toBe("11:45");

@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 const ist = (hhmm: string, date: string) => new Date(`${date}T${hhmm}:00.000+05:30`);
-const regular = (close: string) => [{ open: "09:00", close, kind: "regular" }];
+const regular = (close: string) => [{ open: "09:00", close, kind: "regular" as const }];
 
 describe("mcxCalendar — the data (09-mcx.md §2, §3, §5.5)", () => {
   it("non-agri opens 09:00; the 17:00 split is the morning/evening boundary on holidays", () => {
@@ -363,5 +363,26 @@ describe("mcxCalendar — environment overrides", () => {
     expect(mcxCalendar()).toBe(a);
     setMcxCalendarForTests(null);
     expect(mcxCalendar()).not.toBe(a);
+  });
+
+  it("an env entry that would break the day's sessions is dropped and recorded, never thrown (the calendar is read on hot paths)", () => {
+    // An evening opening after the winter close; a close switch that would make 10 Nov and 24 Nov
+    // (evening-only from 17:00) empty. Each alone is well formed, so only the data check catches it.
+    process.env.MCX_HOLIDAYS = "2027-01-05:E@23:58, 2027-01-06:E";
+    process.env.MCX_CLOSE_SWITCHES = "2026-11-02=16:00, 2027-03-15=23:30";
+    setMcxCalendarForTests(null);
+    let c!: McxCalendar;
+    expect(() => (c = mcxCalendar())).not.toThrow();
+    expect(c.sessions("2027-01-05")).toEqual(regular("23:55")); // the bad entry is not applied
+    expect(c.sessions("2027-01-06")).toEqual([{ open: "17:00", close: "23:55", kind: "evening_only" }]);
+    expect(c.closeOf("2026-11-24")).toBe("23:55"); // the bad switch is not applied
+    expect(c.closeRegime("2027-03-16")!.verified).toBe(true); // the good one is
+    expect(c.configIssues.filter((i) => i.includes("2027-01-05") || i.includes("2026-11-02=16:00"))).toHaveLength(2);
+  });
+
+  it("an evening cannot open before the morning does (MCX_HOLIDAYS DATE:E@HH:MM)", () => {
+    const { holidays, issues } = parseMcxHolidayList("2027-01-05:E@08:30");
+    expect(holidays).toHaveLength(0);
+    expect(issues).toHaveLength(1);
   });
 });
