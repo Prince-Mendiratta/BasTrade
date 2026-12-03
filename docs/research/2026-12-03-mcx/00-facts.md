@@ -22,8 +22,8 @@ This file lists every MCX fact that batch M2 puts into code, with its source, wh
 | S6 | 1 Jan – 8 Mar 2026 closed at 23:55 | Switch `2026-01-01` → 23:55 | Inferred: the summer timetable began 9 Mar 2026 [M11]; the 2025–26 winter circular was not read | **N** | `MCX_CLOSE_SWITCHES` |
 | S7 | 23:30 from Mon 9 Mar 2026 | Switch `2026-03-09` → 23:30 | MCX/TRD/068/2026 [M11] | Y | `MCX_CLOSE_SWITCHES` |
 | S8 | 23:55 from Mon 2 Nov 2026 to Fri 12 Mar 2027 | Switch `2026-11-02` → 23:55 | MCX/TRD/550/2026 [M10] | Y | `MCX_CLOSE_SWITCHES` |
-| S9 | 23:30 from Mon 15 Mar 2027 | Switch `2027-03-15` → 23:30 | Inferred from the US DST start, Sun 14 Mar 2027 [M25]; MCX's circular is not out (U11) | **N** | `MCX_CLOSE_SWITCHES=2027-03-15=23:30` once the circular is out |
-| S10 | 23:55 from Mon 8 Nov 2027 | Switch `2027-11-08` → 23:55 | Projected from the pattern (US DST ends Sun 7 Nov 2027) [M25] | **N** | `MCX_CLOSE_SWITCHES` |
+| S9 | 23:30 from Mon 15 Mar 2027 | Switch `2027-03-15` → 23:30 | Inferred from the US DST start, Sun 14 Mar 2027 [M25], which is statutory (15 U.S.C. §260a; 04-calendar-2027 C3, pinned by a unit test); MCX's circular is not out (U11) | **N** | `MCX_CLOSE_SWITCHES=2027-03-15=23:30` once the circular is out |
+| S10 | 23:55 from Mon 8 Nov 2027 | Switch `2027-11-08` → 23:55 | Projected from the pattern (US DST ends Sun 7 Nov 2027, statutory; 04-calendar-2027 C3) [M25] | **N** | `MCX_CLOSE_SWITCHES` |
 | S11 | MCX switches on the Monday after the US clock change | How S6–S10 were dated | [M10][M11] | Y | n/a |
 | S12 | No session crosses midnight (the latest close is 23:55) | Asserted on all data; tested for every date Jan 2026 – Jan 2028 | [M10] | Y | enforced |
 | S13 | Data horizon | 31 Dec of the year of the last switch (2027-12-31). Past it, and before 1 Jan 2026, MCX is **closed** (no data, so no trading on a guess) | Design (03 §3.3: "a missing year fails loudly") | n/a | a `MCX_CLOSE_SWITCHES` entry in a later year extends it |
@@ -59,7 +59,7 @@ Each entry closes the morning half (09:00–17:00), the evening half (17:00–cl
 |---|---|---|---|---|---|
 | H1 | The evening opens at 17:00 on a morning-closed holiday | `MCX_SESSION_SPLIT` = 17:00 (per-entry `eveningOpen`) | [M9] | Y | `MCX_HOLIDAYS=DATE:E@HH:MM` |
 | H2 | New Year closes the evening: the session ends 17:00 | per-entry `morningClose` default 17:00 | [M9] | Y | `MCX_HOLIDAYS=DATE:M` |
-| H3 | The list is complete through 31 Dec 2026; MCX's 2027 list is not published (expected mid-December) | `MCX_CALENDAR_COMPLETE_UNTIL` = 2026-12-31 | [M9][M31] (U12) | Y | `MCX_HOLIDAYS` + `MCX_CALENDAR_COMPLETE_UNTIL` |
+| H3 | The list is complete through 31 Dec 2026; MCX's 2027 list is not published (expected mid-December; re-checked 3 Dec 2026, 04-calendar-2027 C1–C2) | `MCX_CALENDAR_COMPLETE_UNTIL` = 2026-12-31 | [M9][M31] (U12) | Y | `MCX_HOLIDAYS` + `MCX_CALENDAR_COMPLETE_UNTIL` |
 | H4 | An MCX holiday on an NSE trading day | 1 Jan 2026 (evening closed) is the only one in 2026; every full MCX closure is also an NSE holiday | [M9] vs the NSE list | Y | n/a |
 
 ## 3. Angel's cut-off, our times, order blocks, lapse
@@ -106,9 +106,9 @@ How the unverified items can fail:
 | `MCX_CLOSE_SWITCHES` | comma list: `YYYY-MM-DD=HH:MM` | The non-agri close from that date; treated as verified (taken from a circular); a switch in a later year extends the data horizon to that year's end. An entry more than a year past the last built-in switch (8 Nov 2027) is refused |
 | `MCX_DEVOLVEMENT_DAYS` | comma list: `YYYY-MM-DD` | Adds devolvement days ("yes") only; never extends the known range |
 
-Malformed entries are ignored. So are well-formed entries that would break a day's sessions, such as an evening opening after the close, and the widening entries refused above. Both kinds are listed in `McxCalendar.configIssues` and never thrown. `coverageWarning(today)` names the first dataset to run out: `holidays`, `close_switches` or `devolvement_days`. As of 3 Dec 2026 it is the holiday list: 28 days left.
+Malformed entries are ignored. So are well-formed entries that would break a day's sessions, such as an evening opening after the close, and the widening entries refused above. Both kinds are listed in `McxCalendar.configIssues` and never thrown. `coverageWarning(today)` names the first dataset to run out: `holidays`, `close_switches` or `devolvement_days`. As of 3 Dec 2026 it is the holiday list: 28 days left. M7a's daily checks page it as P2 `mcx_calendar_coverage_low` from 15 days ahead (from 16 Dec 2026), enabled or not; see `04-calendar-2027.md` §3.
 
 **Yearly and monthly upkeep:**
-1. MCX's 2027 holiday circular (mid-December): set `MCX_HOLIDAYS` and `MCX_CALENDAR_COMPLETE_UNTIL=2027-12-31`.
+1. MCX's 2027 holiday circular (mid-December): set `MCX_HOLIDAYS` and `MCX_CALENDAR_COMPLETE_UNTIL=2027-12-31` (the exact steps: `04-calendar-2027.md` §4).
 2. The March 2027 timetable circular (expected February): set `MCX_CLOSE_SWITCHES=2027-03-15=23:30`, or the date it gives.
 3. Devolvement days: none, once a later batch calls `setMcxDevolvementFromMaster(devolvementFromMaster(rows, today))` after each scrip refresh. Until then, every day after 29 Jan 2027 that is not listed gets the early cut-off, which is safe. Adding a day to `MCX_DEVOLVEMENT_DAYS` makes that day a devolvement day but makes no other day known.

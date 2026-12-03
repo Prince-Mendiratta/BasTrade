@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS settings (
   eq_exit_buffer_pct          REAL,
   eq_stop_limit_gap_pct       REAL,
   xw_eq_entry_ttl_s           REAL,
+  -- MCX M7 — the trader's MCX end-of-day OFFSETS (minutes; M2's McxEodOffsets): first entry = the day's
+  -- first open + entry_start_after_open; last entry / our square-off = Angel's MCX cut-off − the offset.
+  -- NULL = M2's defaults (15 / 70 / 40). THE TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them too.)
+  mcx_entry_start_after_open_min   INTEGER,
+  mcx_last_entry_before_cutoff_min INTEGER,
+  mcx_square_off_before_cutoff_min INTEGER,
   -- MCX M6 — the MCX order-policy buffers / SL-L gap (mcxOrderPolicy) and the exit watchdog's MCX
   -- LIMIT-entry TTL. ALL NULLABLE: NULL = the code default (DEFAULT_MCX_ORDER_SETTINGS, 30 s). THE
   -- TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them to an older database.)
@@ -91,6 +97,14 @@ CREATE TABLE IF NOT EXISTS settings (
   mcx_exit_limit_buffer_pct   REAL,
   mcx_stop_limit_gap_pct      REAL,
   xw_mcx_entry_ttl_s          REAL,
+  -- MCX M8 — the MCX segment settings the dashboard edits (M4's McxSettings): the master switch (NULL = OFF),
+  -- the trader's entry window (NULL = 09:15 / 22:30), the basis bound (NULL = 2%) and the MCX margin budget
+  -- (NULL = every MCX entry refused). THE TRADER'S DECISION. (db.ts COLUMN_MIGRATIONS adds them too.)
+  mcx_enabled                 INTEGER,
+  mcx_entry_start             TEXT,
+  mcx_last_entry              TEXT,
+  mcx_max_basis_pct           REAL,
+  mcx_margin_budget           REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).

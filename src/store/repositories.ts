@@ -419,6 +419,14 @@ export const settingsRepo = {
  * An absent key = the code default (policy / watchdog) or "not configured" (risk → futures off).
  */
 export interface FuturesStoredSettings {
+  /**
+   * MCX M7 — the trader's MCX end-of-day OFFSETS in whole minutes (M2's McxEodOffsets; NULL = M2's
+   * defaults 15 / 70 / 40): entries from the day's first open + entryStartAfterOpen; the last entry and
+   * our square-off at Angel's MCX cut-off − the offset (right on every date across the US DST switch).
+   */
+  mcxEntryStartAfterOpenMin?: number;
+  mcxLastEntryBeforeCutoffMin?: number;
+  mcxSquareOffBeforeCutoffMin?: number;
   futLeverageCap?: number;
   maxRiskPerTrade?: number;
   riskBudgetMode?: "daily" | "off";
@@ -442,12 +450,25 @@ export interface FuturesStoredSettings {
   mcxExitLimitBufferPct?: number;
   mcxStopLimitGapPct?: number;
   mcxEntryTtlS?: number;
+  /**
+   * MCX M8 — the MCX segment settings (M4's McxSettings; src/server/futuresSettings.ts validates them):
+   * the master switch (absent = OFF), the trader's entry window, the basis bound and the MCX margin budget
+   * (absent = every MCX entry refused).
+   */
+  mcxEnabled?: boolean;
+  mcxEntryStart?: string;
+  mcxLastEntry?: string;
+  mcxMaxBasisPct?: number;
+  mcxMarginBudget?: number;
 }
 
 /** A partial update: a value sets it, null clears it (back to "not configured" / the default). */
 export type FuturesSettingsUpdate = { [K in keyof FuturesStoredSettings]?: FuturesStoredSettings[K] | null };
 
 export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: string } = {
+  mcxEntryStartAfterOpenMin: "mcx_entry_start_after_open_min",
+  mcxLastEntryBeforeCutoffMin: "mcx_last_entry_before_cutoff_min",
+  mcxSquareOffBeforeCutoffMin: "mcx_square_off_before_cutoff_min",
   futLeverageCap: "fut_leverage_cap",
   maxRiskPerTrade: "fut_max_risk_per_trade",
   riskBudgetMode: "fut_risk_budget_mode",
@@ -470,7 +491,15 @@ export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: s
   mcxExitLimitBufferPct: "mcx_exit_limit_buffer_pct",
   mcxStopLimitGapPct: "mcx_stop_limit_gap_pct",
   mcxEntryTtlS: "xw_mcx_entry_ttl_s",
+  mcxEnabled: "mcx_enabled",
+  mcxEntryStart: "mcx_entry_start",
+  mcxLastEntry: "mcx_last_entry",
+  mcxMaxBasisPct: "mcx_max_basis_pct",
+  mcxMarginBudget: "mcx_margin_budget",
 };
+
+/** MCX M8 — stored settings kept as SQLite integers (0 / 1) and read back as booleans. */
+const FUTURES_BOOLEAN_KEYS: ReadonlySet<string> = new Set(["mcxEnabled"]);
 
 export const futuresSettingsRepo = {
   /** Only the CONFIGURED keys (a fresh DB → {}). */
@@ -480,7 +509,7 @@ export const futuresSettingsRepo = {
     if (!row) return out as FuturesStoredSettings;
     for (const [key, col] of Object.entries(FUTURES_SETTINGS_COLUMNS)) {
       const v = row[col];
-      if (v !== null && v !== undefined) out[key] = v;
+      if (v !== null && v !== undefined) out[key] = FUTURES_BOOLEAN_KEYS.has(key) ? v === 1 || v === true : v;
     }
     return out as FuturesStoredSettings;
   },
@@ -493,7 +522,7 @@ export const futuresSettingsRepo = {
       const col = FUTURES_SETTINGS_COLUMNS[key as keyof FuturesStoredSettings];
       if (!col) throw new Error(`futuresSettingsRepo.update: unknown key ${key}`);
       sets.push(`${col} = ?`);
-      values.push(v as string | number | null);
+      values.push(typeof v === "boolean" ? (v ? 1 : 0) : (v as string | number | null));
     }
     if (sets.length === 0) return;
     db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...values);
@@ -547,7 +576,7 @@ export const orderSettingsRepo = {
       const col = ORDER_SETTINGS_COLUMNS[key as keyof OrderStoredSettings];
       if (!col) throw new Error(`orderSettingsRepo.update: unknown key ${key}`);
       sets.push(`${col} = ?`);
-      values.push(v as string | number | null);
+      values.push(typeof v === "boolean" ? (v ? 1 : 0) : (v as string | number | null));
     }
     if (sets.length === 0) return;
     db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...values);
@@ -1447,6 +1476,11 @@ export const positionsRepo = {
       wheres.push("side = ?");
       params.push(opts.side);
     }
+    // MCX M8 — the market a row traded on (reportExchangeSql: NSE shares, NFO index futures, MCX).
+    if (opts.exchange) {
+      wheres.push(`${reportExchangeSql()} = ?`);
+      params.push(opts.exchange);
+    }
     if (opts.strategyId) {
       // "default" → null bucket; otherwise exact match.
       if (opts.strategyId === "default") {
@@ -1467,12 +1501,18 @@ export const positionsRepo = {
       qty: number;
       opened_at: string | null;
       closed_at: string | null;
+      exchange: ReportExchange;
+      inst_kind: string | null;
+      inst_exchange: string | null;
+      inst_point_value: number | null;
+      inst_qty_unit: string | null;
     }
 
     // Order by closed_at so the per-group drawdown loop sees rows in chronological order.
     const rows = db
       .query<ClosedRow, (string | number | null)[]>(
-        `SELECT symbol, strategy_id, mode, side, pnl, entry_price, qty, opened_at, closed_at
+        `SELECT symbol, strategy_id, mode, side, pnl, entry_price, qty, opened_at, closed_at, ${reportExchangeSql()} AS exchange,
+                inst_kind, inst_exchange, inst_point_value, inst_qty_unit
          FROM positions WHERE ${wheres.join(" AND ")}
          ORDER BY closed_at ASC, id ASC`,
       )
@@ -1480,6 +1520,7 @@ export const positionsRepo = {
 
     interface GroupAcc {
       symbol: string;
+      exchange: ReportExchange;
       strategyId: string | null;
       mode: "paper" | "live";
       side: PositionSide;
@@ -1493,7 +1534,8 @@ export const positionsRepo = {
       peakPnl: number;
       maxDrawdown: number;
       totalTradeSec: number;
-      exposureRupees: number;
+      /** null once a trade of the group has an unknown ₹ per point (MCX M8: never a figure at × 1). */
+      exposureRupees: number | null;
     }
 
     const groups = new Map<string, GroupAcc>();
@@ -1504,6 +1546,7 @@ export const positionsRepo = {
       if (!g) {
         g = {
           symbol: r.symbol,
+          exchange: r.exchange,
           strategyId: r.strategy_id,
           mode: r.mode === "paper" ? "paper" : "live",
           side,
@@ -1541,8 +1584,10 @@ export const positionsRepo = {
         const ms = new Date(r.closed_at).getTime() - new Date(r.opened_at).getTime();
         if (ms > 0) g.totalTradeSec += ms / 1000;
       }
-      if (r.entry_price !== null) {
-        g.exposureRupees += r.entry_price * r.qty;
+      if (r.entry_price !== null && g.exposureRupees !== null) {
+        // MCX M8 — ₹ exposure = price × qty × ₹ per point (GOLDM 0.1, ZINC 1000; 1 for NSE / NFO).
+        const pv = storedPointValue({ kind: r.inst_kind, exchange: r.inst_exchange, pointValue: r.inst_point_value, qtyUnit: r.inst_qty_unit });
+        g.exposureRupees = pv === null ? null : g.exposureRupees + r.entry_price * r.qty * pv;
       }
     }
 
@@ -1554,6 +1599,7 @@ export const positionsRepo = {
       const avgTimeInTradeSec = g.trades > 0 ? Math.round(g.totalTradeSec / g.trades) : 0;
       out.push({
         symbol: g.symbol,
+        exchange: g.exchange,
         strategyId: g.strategyId,
         mode: g.mode,
         side: g.side,
@@ -1597,11 +1643,30 @@ export interface StrategySummaryOpts {
   strategyId?: string;
   /** Batch B — LONG or SHORT only; omitted = both. */
   side?: PositionSide;
+  /** MCX M8 — one market only (NSE shares, NFO index futures, MCX commodity futures); omitted = all. */
+  exchange?: ReportExchange;
+}
+
+/** MCX M8 — the market a trade was on, as the reports group and filter it. */
+export type ReportExchange = "NSE" | "BSE" | "NFO" | "MCX";
+
+export const REPORT_EXCHANGES: readonly ReportExchange[] = Object.freeze(["NSE", "BSE", "NFO", "MCX"] as const);
+
+/**
+ * MCX M8 — the SQL of a positions row's market: its snapshot's exchange; a row with none (a legacy
+ * equity row) is NSE, or MCX when its key is "MCX:<ticker>" (03 §3.7: the key decides).
+ */
+export function reportExchangeSql(alias?: string): string {
+  const c = (col: string) => (alias ? `${alias}.${col}` : col);
+  return `(CASE WHEN ${c("inst_exchange")} IN ('NSE', 'BSE', 'NFO', 'MCX') THEN ${c("inst_exchange")}
+      WHEN ${c("symbol")} LIKE 'MCX:%' THEN 'MCX' ELSE 'NSE' END)`;
 }
 
 /** One per-group row in the Strategy report. */
 export interface StrategySummaryRow {
   symbol: string;
+  /** MCX M8 — the market the group traded on (a symbol keeps one). */
+  exchange: ReportExchange;
   strategyId: string | null;
   mode: "paper" | "live";
   /** Batch B — the rows are split per side. */
@@ -1623,8 +1688,11 @@ export interface StrategySummaryRow {
   maxDrawdown: number;
   /** Mean (closed_at − opened_at) in seconds, rounded to integer. */
   avgTimeInTradeSec: number;
-  /** Sum of qty × entry_price across all trades in the group (rupee exposure). */
-  exposureRupees: number;
+  /**
+   * Sum of entry_price × qty × ₹ per point across the group's trades (rupee exposure; MCX M8: × pointValue).
+   * null when a trade's ₹ per point is unknown (an MCX row without a stored point value).
+   */
+  exposureRupees: number | null;
 }
 
 /** A closed position as the dashboard displays it (entry/exit/P&L summary). */

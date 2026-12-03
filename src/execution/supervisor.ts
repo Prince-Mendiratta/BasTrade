@@ -56,9 +56,9 @@ import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
 import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, pointValueSql } from "../market/segment.ts";
+import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, pointValueSql, segmentOf, type SegmentInput } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
-import { segmentSessions } from "../util/segmentTimes.ts";
+import { DEFAULT_MCX_EOD_OFFSETS, brokerCutoff, inSegmentSession, segmentSessions, type McxEodOffsets } from "../util/segmentTimes.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -102,6 +102,14 @@ export interface SupervisorDeps {
    * window a pass is read-only. Default: Mon–Fri 09:15–15:30 IST (inject a holiday-aware one).
    */
   inTradingWindow?: (now: Date) => boolean;
+  /**
+   * MCX M7 — may the supervisor place / modify / cancel for an MCX row (or an MCX broker order / orphan)
+   * now? canActFor(row) picks the row's segment's window: NSE rows `inTradingWindow` (unchanged), MCX rows
+   * this one. Default: the MCX session (the process MCX calendar). Bootstrap: only while MCX is supervised.
+   */
+  mcxTradingWindow?: (now: Date) => boolean;
+  /** MCX M7 — the trader's MCX offsets (afterClose's MCX square-off time). Default M2's. */
+  mcxOffsets?: () => Readonly<McxEodOffsets>;
   /** R1 re-verify N1(b) — a held position with no working stop for longer is flattened. Default 2 min. */
   nakedMaxMs?: number;
   /** R1 re-verify N2 — flat-but-uncorroborated for longer → our legs are cancelled anyway. Default 5 min. */
@@ -160,6 +168,8 @@ export class PositionSupervisor {
   private readonly tracer: TraceRecorder;
   private readonly echoVerified: boolean;
   private readonly windowFn: (now: Date) => boolean;
+  private readonly mcxWindowFn: (now: Date) => boolean;
+  private readonly mcxOffsetsFn: () => Readonly<McxEodOffsets>;
   private readonly nakedMaxMs: number;
   private readonly flatMaxMs: number;
   private report!: SupervisorReport;
@@ -178,6 +188,8 @@ export class PositionSupervisor {
     this.tracer = deps.tracer ?? getTracer();
     this.echoVerified = deps.ordertagEchoVerified ?? config.ordertagEchoVerified;
     this.windowFn = deps.inTradingWindow ?? makeTradingWindow(config.nseHolidays);
+    this.mcxWindowFn = deps.mcxTradingWindow ?? ((now) => inSegmentSession("MCX_FUT", now));
+    this.mcxOffsetsFn = deps.mcxOffsets ?? (() => DEFAULT_MCX_EOD_OFFSETS);
     this.nakedMaxMs = deps.nakedMaxMs ?? config.nakedMaxMs;
     this.flatMaxMs = deps.flatUncorroboratedMaxMs ?? 5 * 60_000;
   }
@@ -200,9 +212,35 @@ export class PositionSupervisor {
     }
   }
 
-  /** Placement allowed in this pass? */
-  private canAct(s: Snapshot): boolean {
-    return this.windowFn(s.at);
+  /**
+   * MCX M7 — placement allowed in this pass for an instrument (a row's snapshot, a broker order's or an
+   * orphan's key; none = NSE equity)? Its SEGMENT's window: NSE (equity / NFO) the NSE trading window,
+   * exactly as before; MCX the MCX window (its session; bootstrap: while MCX is supervised).
+   */
+  private canActFor(s: Snapshot, inst: SegmentInput): boolean {
+    return segmentOf(inst) === "MCX_FUT" ? this.mcxWindow(s.at) : this.windowFn(s.at);
+  }
+
+  /** canActFor by position id (the row's stored snapshot). */
+  private canActForId(s: Snapshot, id: number): boolean {
+    return this.canActFor(s, positionsRepo.getById(this.db, id)?.instrument);
+  }
+
+  /** The MCX window now; a failing calendar = closed (read-only), never a throw out of the pass. */
+  private mcxWindow(at: Date): boolean {
+    try {
+      return this.mcxWindowFn(at);
+    } catch {
+      return false;
+    }
+  }
+
+  private mcxOffsets(): Readonly<McxEodOffsets> {
+    try {
+      return this.mcxOffsetsFn();
+    } catch {
+      return DEFAULT_MCX_EOD_OFFSETS;
+    }
   }
 
   /** One convergence pass over every supervised lane. Throws only if the order book is unreadable. */
@@ -320,7 +358,7 @@ export class PositionSupervisor {
           this.traced(id, { kind: "entry_adopted", ordertag: intent.ordertag, orderId });
           // Its state is IN this snapshot (we just found it there): protect an executed entry now.
           const filled = inBook ? (inBook.status === "complete" ? (inBook.filledQty ?? intent.qty) : (inBook.filledQty ?? 0)) : (inTrades?.qty ?? 0);
-          if (filled > 0 && this.canAct(s)) {
+          if (filled > 0 && this.canActForId(s, id)) {
             const status = inBook ? (inBook.status === "complete" ? "FILLED" : inBook.status === "open" ? "OPEN" : "CANCELLED") : "FILLED";
             await this.mgr.processEntryFill(id, inBook?.avgPrice ?? inTrades?.price, filled, status);
             if (positionsRepo.getById(this.db, id)!.status === "open") this.report.promoted += 1;
@@ -366,7 +404,7 @@ export class PositionSupervisor {
         const o = s.byId.get(entryId);
         const filled = o ? (o.status === "complete" ? (o.filledQty ?? pos.entryQty) : (o.filledQty ?? 0)) : 0;
         if (o && filled > 0) {
-          if (!this.canAct(s)) {
+          if (!this.canActFor(s, pos.instrument)) {
             // H3 — read-only outside the trading window; a held, unprotected fill still re-pages.
             if (s.net !== null && heldQty(s, pos.symbol, pos.side, null, pos.product) - this.openQty(s.lane, pos.symbol, pos.side, id, pos.product) >= filled) {
               await this.nakedDeadline(id, s, false, filled);
@@ -431,7 +469,8 @@ export class PositionSupervisor {
       const profile = profileOf(p.instrument);
       const end = profile.calendar === "MCX" ? segmentSessions(profile.segment, this.today())?.at(-1)?.close ?? null : settings.tradingEnd;
       if (end === null) return false;
-      const w = p.product === "MIS" ? profile.squareOffWindow(this.today(), { settings }) : null;
+      // MCX M7 — an MCX row's square-off time is the TRADER'S offset before Angel's cut-off.
+      const w = p.product === "MIS" ? profile.squareOffWindow(this.today(), { settings, ...(profile.calendar === "MCX" ? { mcx: this.mcxOffsets() } : {}) }) : null;
       return hhmm >= (w ? minHHMM(w.at, end) : end);
     };
     const ids = this.db
@@ -502,7 +541,7 @@ export class PositionSupervisor {
           // F3 review nit 3 — a gap flatten the book shows dead is settled (locked) BEFORE the pure check.
           await this.mgr.settleGapFlattenFromBook(id, s.byId);
           if (this.mgr.squareOffOwnsProtection(id, s.byId)) continue;
-          if (!this.canAct(s)) {
+          if (!this.canActFor(s, pos.instrument)) {
             // H3 — read-only outside the trading window; a naked hold still re-pages.
             const stopUp = !!pos.slOrderId && (sl === undefined || sl.status === "open");
             await this.nakedDeadline(id, s, stopUp, expected);
@@ -534,8 +573,14 @@ export class PositionSupervisor {
           // rejected (and cascade into a flatten that is rejected too): one P1, Angel's 15:20 F&O RMS
           // owns the row; the next pass after 15:20 re-arms as usual.
           // MCX M1 — the row's segment's re-arm hold (NSE_FUT: that block; NSE_EQ never, as before).
-          if ((needStop || needTarget) && profileOf(pos.instrument).inRearmHold(s.at)) {
-            this.alertOnce(`fut_entry_block_hold:${id}:${this.today()}`, "P1", "fut_entry_block_hold", { positionId: id, symbol: pos.symbol, needStop, needTarget });
+          const holdProfile = profileOf(pos.instrument);
+          if ((needStop || needTarget) && holdProfile.inRearmHold(s.at)) {
+            // MCX M7 — from Angel's MCX cut-off its RMS owns the row (no fresh intraday order is accepted).
+            if (holdProfile.segment === "MCX_FUT") {
+              this.alertOnce(`mcx_cutoff_hold:${id}:${this.today()}`, "P1", "mcx_cutoff_hold", { positionId: id, symbol: pos.symbol, needStop, needTarget, cutoff: brokerCutoff("MCX_FUT", this.today()) });
+            } else {
+              this.alertOnce(`fut_entry_block_hold:${id}:${this.today()}`, "P1", "fut_entry_block_hold", { positionId: id, symbol: pos.symbol, needStop, needTarget });
+            }
             continue;
           }
           if (needStop || needTarget) {
@@ -592,7 +637,7 @@ export class PositionSupervisor {
         // R3b review L4 — a trade of UNKNOWN product never proves our exit (strict here).
         const netAgrees = s.tradesReadable && this.tradeNet(s, pos.symbol, pos.product, true) === this.positionNet(s, pos.symbol, pos.product);
         if (legsWorking && exitTrade === null && !netAgrees) {
-          if (s.at.getTime() - Date.parse(firstSeen) >= this.flatMaxMs && this.canAct(s)) {
+          if (s.at.getTime() - Date.parse(firstSeen) >= this.flatMaxMs && this.canActFor(s, pos.instrument)) {
             // Still uncorroborated after ~5 min: cancel our legs anyway (a SELL stop on a flat
             // account is the worse risk). Self-correcting: if the broker does hold it, the next
             // pass sees "held" and re-arms.
@@ -610,8 +655,9 @@ export class PositionSupervisor {
         const reason = afterClose(pos) || overnight ? "eod" : "manual";
         // Outside the trading window nothing is sent: a row whose legs are all gone may still be
         // closed (a book entry only); one with working legs waits for the window.
-        if (!this.canAct(s) && legsWorking) continue;
-        if (await this.mgr.bookExternalExit(id, { price: exitPrice, reason, cancelLegs: this.canAct(s) })) {
+        const canAct = this.canActFor(s, pos.instrument);
+        if (!canAct && legsWorking) continue;
+        if (await this.mgr.bookExternalExit(id, { price: exitPrice, reason, cancelLegs: canAct })) {
           this.report.closed += 1;
           if (overnight) {
             this.alertOnce(`mis_overnight_eod:${id}`, "P1", "mis_overnight_eod_unpriced", {
@@ -703,7 +749,7 @@ export class PositionSupervisor {
     // R1 re-verify addendum — an unresolved naked hold RE-PAGES once per NAKED_MAX_MS it lasts
     // (the per-day alertOnce of the hold itself is not enough), inside the window or not.
     const bucket = Math.floor(nakedForMs / this.nakedMaxMs);
-    const canAct = this.canAct(s);
+    const canAct = this.canActForId(s, id);
     this.alertOnce(`naked_hold:${id}:${since}:${bucket}`, "P1", "naked_hold_escalation", { positionId: id, since, nakedForMs, flattening: canAct });
     if (!canAct) return;
     this.alertOnce(`naked_deadline:${id}:${this.today()}`, "P1", "naked_deadline_flatten", { positionId: id, since });
@@ -892,10 +938,13 @@ export class PositionSupervisor {
   // ── orphan orders ───────────────────────────────────────────────────────────────
 
   private async orphanOrders(s: Snapshot): Promise<void> {
-    if (!this.canAct(s)) return; // H3 — no cancels outside the trading window
+    // H3 — no cancels outside the trading window. MCX M7 — per order: its segment's window (NSE orders
+    // exactly as before; an MCX order of ours in the MCX session).
+    if (!this.windowFn(s.at) && !this.mcxWindow(s.at)) return;
     const cutoff = s.at.getTime() - this.graceMs;
     for (const o of s.book) {
       if (o.status !== "open") continue;
+      if (!this.canActFor(s, o.instrument)) continue;
       const tag = o.ordertag ?? "";
       if (tag.startsWith(CANARY_TAG_PREFIX)) continue; // the live canary's own orders
       const parsed = parseOrdertag(tag);
@@ -1119,7 +1168,7 @@ export class PositionSupervisor {
       if (excess <= 0) continue;
       const orphan: OrphanPosition = { ...g, qty: excess };
       // R1 final (G1b) — our own just-closed row first: never leave it to the alert-only policy.
-      if (this.canAct(s) && (await this.reopenJustClosed(s, g, excess))) continue;
+      if (this.canActFor(s, g.instrument) && (await this.reopenJustClosed(s, g, excess))) continue;
       this.report.orphanPositions += 1;
       this.alertOnce(`orphan_position:${g.symbol}:${g.side}:${this.today()}`, "P1", "orphan_position", { ...orphan });
       const action = this.orphanPolicy(orphan);

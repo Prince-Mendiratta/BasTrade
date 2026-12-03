@@ -178,12 +178,25 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "eq_stop_limit_gap_pct", def: "REAL" },
   { table: "settings", column: "xw_eq_entry_ttl_s", def: "REAL" },
   { table: "positions", column: "order_policy", def: "TEXT" },
+  // MCX M7 — the trader's MCX end-of-day offsets (minutes before Angel's MCX cut-off / after the open).
+  // Nullable, no default: NULL = M2's DEFAULT_MCX_EOD_OFFSETS. THE TRADER'S DECISION.
+  { table: "settings", column: "mcx_entry_start_after_open_min", def: "INTEGER" },
+  { table: "settings", column: "mcx_last_entry_before_cutoff_min", def: "INTEGER" },
+  { table: "settings", column: "mcx_square_off_before_cutoff_min", def: "INTEGER" },
   // MCX M6 — the MCX order-policy settings and the MCX LIMIT-entry TTL. Nullable, no default: NULL = the
   // code defaults (DEFAULT_MCX_ORDER_SETTINGS, 30 s). THE TRADER'S DECISION.
   { table: "settings", column: "mcx_entry_limit_buffer_pct", def: "REAL" },
   { table: "settings", column: "mcx_exit_limit_buffer_pct", def: "REAL" },
   { table: "settings", column: "mcx_stop_limit_gap_pct", def: "REAL" },
   { table: "settings", column: "xw_mcx_entry_ttl_s", def: "REAL" },
+  // MCX M8 — the MCX segment settings the dashboard edits (M4's McxSettings). Nullable, no default: NULL =
+  // MCX OFF (mcx_enabled), no margin budget (every MCX entry refused) or the engine default (times, basis).
+  // THE TRADER'S DECISION. Read by the alert worker once M7 wires the `mcx.settings` seam (mcxEngineSettingsOf).
+  { table: "settings", column: "mcx_enabled", def: "INTEGER" },
+  { table: "settings", column: "mcx_entry_start", def: "TEXT" },
+  { table: "settings", column: "mcx_last_entry", def: "TEXT" },
+  { table: "settings", column: "mcx_max_basis_pct", def: "REAL" },
+  { table: "settings", column: "mcx_margin_budget", def: "REAL" },
 ];
 
 /**

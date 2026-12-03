@@ -15,6 +15,14 @@
 //     MCX trades on is not what was configured). An entry APPLIED with a warning ("applied, check
 //     it": a deliberate override), and every issue while MCX is disabled → P2 mcx_calendar_config_issue
 //     (a standing override never pages P1 every day).
+//   • 2027 calendar batch — the calendar's COVERAGE: the engine refuses MCX entries on a date the
+//     calendar does not cover (mcxDayTimes().covered), so data that runs out stops MCX. From
+//     MCX_COVERAGE_WARN_DAYS (15) days before the last covered day, and every day after it → P2
+//     mcx_calendar_coverage_low naming the dataset and the fix. Raised ENABLED OR NOT (production
+//     has MCX off, and the next year's holidays must be in before it is turned on), over the holiday
+//     list and the verified closes; the devolvement range counts only while MCX is enabled (only the
+//     master hook extends it, and that runs only with MCX on). What to add when MCX publishes:
+//     docs/research/2026-12-03-mcx/04-calendar-2027.md §4.
 // ONE LEVEL PER KIND (review nit 2), and the trader label's tone matches it (P1 urgent, P2 warn). A
 // failing check is P2 mcx_checks_error, raised here only: tick() never throws.
 //
@@ -29,9 +37,12 @@ import type { McxMaster } from "../market/mcx/master.ts";
 import { mcxReviewFindings, mcxWatchedUnderlyings } from "../market/mcx/reviewWatch.ts";
 import { getLogger } from "../observability/logger.ts";
 import { auditRepo, symbolsRepo } from "../store/repositories.ts";
-import { istDate } from "../util/calendar.ts";
-import { mcxCalendar, mcxDevolvementFromMaster, type McxCalendar, type McxDevolvementData } from "../util/mcxCalendar.ts";
+import { addDays, istDate } from "../util/calendar.ts";
+import { mcxCalendar, mcxDevolvementFromMaster, type McxCalendar, type McxCoverageWarning, type McxDevolvementData } from "../util/mcxCalendar.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
+
+/** Days before the MCX calendar's last covered day that P2 mcx_calendar_coverage_low starts. */
+export const MCX_COVERAGE_WARN_DAYS = 15;
 
 /** Gate 1: MCX is traded only when the instrument resolver loads it (src/market/segment.ts). */
 export function mcxGateOpen(): boolean {
@@ -88,6 +99,7 @@ export class McxDailyChecks {
         ["config_issues", () => this.configIssues(d, cal, enabled)],
         ["devolvement", () => this.devolvement(d, enabled)],
         ["review", () => this.review(d, cal, enabled)],
+        ["coverage", () => this.coverage(d, cal, enabled)],
       ] as const) {
         try {
           run();
@@ -180,6 +192,22 @@ export class McxDailyChecks {
     }
   }
 
+  private coverage(date: string, cal: McxCalendar, enabled: boolean): void {
+    const w = cal.coverageWarning(date, MCX_COVERAGE_WARN_DAYS, enabled ? [] : ["devolvement_days"]);
+    if (!w) return;
+    const n = w.daysLeft;
+    const when = n > 1 ? `ends in ${n} days` : n === 1 ? "ends tomorrow" : n === 0 ? "ends today" : "ended";
+    this.alertOnce(`mcx_calendar_coverage_low:${date}`, "P2", "mcx_calendar_coverage_low", {
+      date,
+      completeUntil: w.completeUntil,
+      daysLeft: n,
+      limitedBy: w.limitedBy,
+      mcxEnabled: enabled,
+      why: `MCX calendar coverage ${when} (last covered day ${w.completeUntil}: ${COVERAGE_WHAT[w.limitedBy]}); MCX takes no new entries after it`.slice(0, 160),
+      fix: coverageFix(w, cal),
+    });
+  }
+
   private alertOnce(key: string, level: SupervisorAlert["level"], code: string, payload: Record<string, unknown>): void {
     const seen = this.deps.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(`seen:${key}`);
     if (seen) return;
@@ -197,6 +225,25 @@ function defaultAlert(db: Database): (a: SupervisorAlert) => void {
     getLogger().warn("mcx_check_alert", { level: a.level, code: a.code, ...a.payload });
     auditRepo.append(db, "error", JSON.stringify(a.payload), a.level, `alert:${a.level}:${a.code}`);
   };
+}
+
+const COVERAGE_WHAT: Readonly<Record<McxCoverageWarning["limitedBy"], string>> = {
+  holidays: "the holiday list",
+  close_switches: "the verified closing times",
+  devolvement_days: "the option-expiry days",
+};
+
+function coverageFix(w: McxCoverageWarning, cal: McxCalendar): string {
+  if (w.limitedBy === "holidays") {
+    const y = Number(w.completeUntil.slice(0, 4)) + 1;
+    return `add MCX's ${y} trading-holiday circular to MCX_HOLIDAYS (DATE closed, DATE:E evening only, DATE:M morning only) and set MCX_CALENDAR_COMPLETE_UNTIL=${y}-12-31 in .env, restart (see docs/research/2026-12-03-mcx/04-calendar-2027.md); tell Prince`;
+  }
+  if (w.limitedBy === "close_switches") {
+    const next = cal.closeRegime(addDays(w.completeUntil, 1));
+    const entry = next ? `MCX_CLOSE_SWITCHES=${next.from}=${next.close} (or the date and time MCX's circular gives)` : "MCX_CLOSE_SWITCHES=DATE=HH:MM from MCX's circular";
+    return `confirm MCX's trading-hours circular, then set ${entry} in .env and restart; tell Prince`;
+  }
+  return "the MCX option-expiry days come from Angel's scrip master: check the daily scrip refresh ran with MCX (setMcxDevolvementFromMaster); tell Prince";
 }
 
 function errMsg(e: unknown): string {

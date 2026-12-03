@@ -35,6 +35,8 @@ import {
 import { cn } from "@/lib/utils";
 import { formatInr, formatNumber, formatPnl, pnlTone } from "@/lib/format";
 import { reportTotals, spansBothLanes, BLEND_CAVEAT } from "@/lib/report-charts";
+import { exchangeLabel } from "@/lib/report-exchange";
+import { symbolDisplay } from "@/lib/mcx";
 
 function PnlCell({ pnl }: { pnl: number }) {
   const tone = pnlTone(pnl);
@@ -102,6 +104,7 @@ export function StrategyTable({
               <TableHeader>
                 <TableRow>
                   <TableHead>Symbol</TableHead>
+                  <TableHead>Market</TableHead>
                   <TableHead>Strategy</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Side</TableHead>
@@ -115,7 +118,8 @@ export function StrategyTable({
               <TableBody>
                 {rows.map((r) => (
                   <TableRow key={`${r.symbol}|${r.strategyId ?? "default"}|${r.mode}|${r.side}`}>
-                    <TableCell className="font-medium">{r.symbol}</TableCell>
+                    <TableCell className="font-medium">{symbolDisplay(r.symbol).name}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{exchangeLabel(r.exchange ?? (r.symbol.startsWith("MCX:") ? "MCX" : "NSE"))}</TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {r.strategyId ?? "default"}
                     </TableCell>

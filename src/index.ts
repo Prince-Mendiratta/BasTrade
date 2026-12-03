@@ -29,8 +29,7 @@ import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { angelSessionRepo, auditRepo, symbolsRepo } from "./store/repositories.ts";
 import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
-import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
-import { fastStopsInterval } from "./execution/exitWatchdog.ts"; // equity order-type swap — the 2 s stop pass
+import { ReconcilerLoop } from "./execution/reconcilerLoop.ts";
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
 import { startObservabilityMaintenance } from "./observability/maintenance.ts";
@@ -39,7 +38,8 @@ import { createRawRecorder, startRecorders } from "./observability/recorders.ts"
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
 import { enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement, scanMcxBootRows } from "./broker/mcxInstruments.ts";
-import { TRADED_EXCHANGES } from "./market/segment.ts";
+import { tradedExchanges } from "./market/segment.ts";
+import { mcxEnabledIn, mcxSessionWhenSupervised } from "./execution/mcxLive.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
 import { failurePager } from "./notify/failureStreak.ts";
@@ -53,7 +53,8 @@ const log = getLogger();
 const bootT0 = performance.now();
 const resolver = new DeferredResolver();
 // Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX).
-// MCX M1 — GATE 1: defined in src/market/segment.ts (tested there); MCX stays out until MCX M7.
+// MCX M1 — GATE 1: defined in src/market/segment.ts (tested there). MCX M7 — opened by the trader's stored
+// switch (tradedExchanges(mcxEnabled)); off by default, which is exactly NSE + NFO.
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];
@@ -160,7 +161,8 @@ const reconcilerLoop = new ReconcilerLoop({
     }
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
-  ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
+  // MCX M7 — the union cadence (also the MCX session while MCX is supervised): wired.supervisorInterval.
+  ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: wired.supervisorInterval }),
   onError: (e) => {
     log.error("reconciler_error", { message: safeMsg(e) });
     supervisorPager.onError(new Error(safeMsg(e)));
@@ -208,6 +210,8 @@ const alerting = startAlerting({
   autoMint: config.r3a.autoMintSession,
   autoMintAt: config.r3a.autoMintAt,
   loginBy: config.r3a.noSessionAlertAt,
+  // MCX M7 — the capital page covers the MCX day too while MCX is supervised (an evening-only day).
+  extraSession: mcxSessionWhenSupervised(wired.db),
   p1,
 });
 const systemd = sdNotify();
@@ -293,7 +297,8 @@ await listenFirstBoot({
             url: config.angel.instrumentMasterUrl,
             cachePath: config.angel.instrumentMasterCachePath,
             // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
-            exchanges: TRADED_EXCHANGES,
+            // MCX M7 — GATE 1: + MCX FUTCOM when the trader's stored switch (mcxEnabled) is on at boot.
+            exchanges: tradedExchanges(mcxEnabledIn(wired.db)),
             onStale: (why) => {
               scripStale = true;
               p1("scrip_master_stale", { why: safeMsg(why) });
@@ -331,7 +336,8 @@ await listenFirstBoot({
             scripRefresher = new ScripMasterRefresher({
               url: config.angel.instrumentMasterUrl,
               cachePath: config.angel.instrumentMasterCachePath,
-              exchanges: TRADED_EXCHANGES,
+              // MCX M7 — re-read at every refresh: switching MCX on loads it at the next refresh (or a restart).
+              exchanges: () => tradedExchanges(mcxEnabledIn(wired.db)),
               refreshAt: config.r3a.scripRefreshAt,
               isTradingDay: wired.isTradingDay,
               // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.
@@ -460,7 +466,8 @@ await listenFirstBoot({
             reconcilerLoop.start();
             // Equity order-type swap (review) — the stop gap-through check on its own 2 s timer: under
             // SL-L the watchdog is the exit of a gapped stop, so it must not wait for the 15 s pass.
-            wired.exitWatchdog.startFastStops((now) => fastStopsInterval(now));
+            // MCX M7 — on the union cadence (the MCX session too while MCX is supervised).
+            wired.exitWatchdog.startFastStops((now) => wired.fastStopsInterval(now));
             // A feed reconnect may have hidden fills or exits: converge now, not at the next tick.
             wired.setReconnectHandler(() => reconcilerLoop.kick());
           },

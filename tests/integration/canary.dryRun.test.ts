@@ -29,13 +29,22 @@ function readFixture(path: string): Record<string, any> {
 }
 
 describe("runDryRun (the --dry-run flow)", () => {
-  it("equity: place far LIMIT qty 1 → modify lower → cancel; fixture written, redacted, nothing left open", async () => {
+  it("equity: place far LIMIT qty 1 → modify lower → cancel → the SL-L probe; fixture written, redacted, nothing left open", async () => {
     const { reports, mock } = await runDryRun({ modes: ["equity"], outDir: out, settleMs: 30, log, keepMock: true });
     try {
       const r = reports[0]!;
       expect(r.outcome.status).toBe("ok");
       expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
-      expect(r.steps.map((s) => s.name)).toEqual(["quote", "orderbook_preflight", "place", "orderbook_after_place", "quote_before_modify", "modify", "orderbook_after_modify", "cancel", "orderbook_final"]);
+      expect(r.steps.map((s) => s.name)).toEqual([
+        "quote", "orderbook_preflight", "place", "orderbook_after_place", "quote_before_modify", "modify", "orderbook_after_modify", "cancel", "orderbook_final",
+        "sll_quote", "sll_place", "sll_orderbook_after_place", "sll_cancel", "sll_orderbook_final",
+      ]);
+      // --dry-run exercises the SL-L probe: ACCEPTED ("trigger pending"), cancelled, proven closed.
+      expect(r.equitySll).toMatchObject({ verdict: "ACCEPTED", closedProven: true, transactiontype: "SELL", product: "INTRADAY" });
+      expect(r.equitySll!.check.orderStatus).toBe("trigger pending");
+      const sll = mock.requests.filter((q) => q.path.endsWith("/placeOrder"))[1]!.body;
+      expect(sll).toMatchObject({ variety: "STOPLOSS", ordertype: "STOPLOSS_LIMIT", transactiontype: "SELL", producttype: "INTRADAY", quantity: "1", exchange: "NSE" });
+      expect(lines.join("\n")).toMatch(/SL-L.*ACCEPTED/);
 
       const place = mock.requests.find((q) => q.path.endsWith("/placeOrder"))!.body;
       expect(place).toMatchObject({ variety: "NORMAL", ordertype: "LIMIT", transactiontype: "BUY", quantity: "1", exchange: "NSE", duration: "DAY" });
@@ -45,8 +54,9 @@ describe("runDryRun (the --dry-run flow)", () => {
       const modify = mock.requests.find((q) => q.path.endsWith("/modifyOrder"))!.body;
       expect(Number(modify.price)).toBeLessThan(Number(place.price));
       expect(modify.orderid).toBe(r.orderId);
-      const cancel = mock.requests.find((q) => q.path.endsWith("/cancelOrder"))!.body;
-      expect(cancel).toEqual({ variety: "NORMAL", orderid: r.orderId });
+      const cancels = mock.requests.filter((q) => q.path.endsWith("/cancelOrder")).map((q) => q.body);
+      expect(cancels[0]).toEqual({ variety: "NORMAL", orderid: r.orderId });
+      expect(cancels[1]).toEqual({ variety: "STOPLOSS", orderid: r.equitySll!.check.orderId });
 
       expect(existsSync(r.fixturePath)).toBe(true);
       const text = readFileSync(r.fixturePath, "utf8");

@@ -62,6 +62,19 @@ export interface FeedManagerDeps {
    * instant in the future (a test forcing marketOpen) is ignored.
    */
   marketOpenAt?: (nowMs: number) => number | null;
+  /**
+   * MCX M7 — PER-MARKET hours (03 §3.11): each subscription's market (`of`), whether a market is open now,
+   * and the instant it opened today. A subscription's staleness is watched only while ITS market is open
+   * (an NSE token is never stale in the MCX evening), and the no-tick reconnect runs only while some
+   * subscription's market is open; the order-update alarm while any market is. Absent = ONE market for
+   * every subscription: `marketOpen` / `marketOpenAt`, exactly as before.
+   */
+  markets?: {
+    list: readonly string[];
+    of: (sub: FeedSubscription) => string;
+    open: (market: string, nowMs: number) => boolean;
+    openAt: (market: string, nowMs: number) => number | null;
+  };
   /** ANGEL_USE_ORDER_POLLER=1: no order-update socket (the REST poller is the order stream). */
   usePoller?: boolean;
   /** Defaults: 15 s / 30 s / 60 s, watchdog every 1 s, subscription poll every 5 s (0 = no timer). */
@@ -280,29 +293,84 @@ export class FeedManager {
     }
   }
 
-  /** One watchdog step (market hours only). */
+  /**
+   * The market picture of one watchdog step: the markets open now, a subscription's market, and the
+   * (clamped) instant a market opened today. Without `markets`: one market "*" = marketOpen / marketOpenAt.
+   */
+  private marketsNow(now: number): { open: ReadonlySet<string>; of: (s: FeedSubscription) => string; openedAt: (market: string) => number } {
+    const clamp = (t: number | null): number => (t !== null && Number.isFinite(t) && t <= now ? t : 0);
+    const mk = this.deps.markets;
+    if (!mk) {
+      const isOpen = !this.deps.marketOpen || this.deps.marketOpen();
+      let at = 0;
+      try {
+        at = clamp(this.deps.marketOpenAt?.(now) ?? null);
+      } catch {
+        at = 0;
+      }
+      return { open: new Set(isOpen ? ["*"] : []), of: () => "*", openedAt: () => at };
+    }
+    const open = new Set<string>();
+    for (const name of mk.list) {
+      try {
+        if (mk.open(name, now)) open.add(name);
+      } catch {
+        /* a market whose hours cannot be read is not watched */
+      }
+    }
+    const at = new Map<string, number>();
+    const openedAt = (name: string): number => {
+      let t = at.get(name);
+      if (t === undefined) {
+        try {
+          t = clamp(mk.openAt(name, now));
+        } catch {
+          t = 0;
+        }
+        at.set(name, t);
+      }
+      return t;
+    };
+    return {
+      open,
+      of: (s) => {
+        try {
+          return mk.of(s);
+        } catch {
+          return mk.list[0] ?? "*";
+        }
+      },
+      openedAt,
+    };
+  }
+
+  /** One watchdog step (market hours only; MCX M7 — per market with `markets`). */
   watchdogTick(): void {
     if (this.stopped) return;
     const now = Date.now();
-    if (this.deps.marketOpen && !this.deps.marketOpen()) {
+    const markets = this.marketsNow(now);
+    if (markets.open.size === 0) {
       this.noTickEpisode = false;
       this.staleSymbols.clear();
       this.watchedSince.clear();
       this.ordersDownAlerted = false;
       return;
     }
-    // F-1 — nothing can be stale from before today's open.
-    let openedAt = 0;
-    try {
-      const t = this.deps.marketOpenAt?.(now) ?? null;
-      if (t !== null && Number.isFinite(t) && t <= now) openedAt = t;
-    } catch {
-      openedAt = 0;
-    }
+    // F-1 — nothing can be stale from before today's open (MCX M7: the earliest open of the open markets).
+    const openedAt = Math.min(...[...markets.open].map((m) => markets.openedAt(m)));
     const feed = this.ltp;
     if (feed) {
       const h = feed.health();
-      const subs = feed.subscriptions();
+      const all = feed.subscriptions();
+      // MCX M7 — only subscriptions whose market is open are watched; a closed market's episode ends.
+      const subs = all.filter((s) => markets.open.has(markets.of(s)));
+      if (subs.length !== all.length) {
+        for (const s of all) {
+          if (markets.open.has(markets.of(s))) continue;
+          this.staleSymbols.delete(s.symbol);
+          this.watchedSince.delete(s.symbol);
+        }
+      }
       if (h.state === "open" && h.openSince !== null && subs.length > 0) {
         const lastAny = Math.max(h.openSince, h.lastTickAt ?? 0, openedAt);
         // R3a review — a tick since the last forced reconnect ends the lull: back to one window.
@@ -327,7 +395,7 @@ export class FeedManager {
           // Measured from the symbol's last tick (or since we started watching it) — NOT from the
           // latest socket open: a feed that keeps reconnecting without ticks must still alarm.
           if (!this.watchedSince.has(s.symbol)) this.watchedSince.set(s.symbol, h.openSince);
-          const last = Math.max(feed.lastTickAt(s.symbol) ?? this.watchedSince.get(s.symbol)!, openedAt);
+          const last = Math.max(feed.lastTickAt(s.symbol) ?? this.watchedSince.get(s.symbol)!, markets.openedAt(markets.of(s)));
           if (now - last > this.staleAlertMs) {
             if (!this.staleSymbols.has(s.symbol)) {
               this.staleSymbols.add(s.symbol);

@@ -36,10 +36,10 @@ const GOLDM_CTX: InstrumentContext = { ...GOLDM_JAN, marginPerLot: 90_000, margi
 const mcxConfig = { ...futConfig, symbol: "MCX:GOLDM1!", underlying: "GOLDM", lots: 1 };
 
 describe("GATE 1 — the resolver loads NSE + NFO only", () => {
-  it("TRADED_EXCHANGES is exactly NSE + NFO, and src/index.ts builds the resolver from it", () => {
+  it("TRADED_EXCHANGES is exactly NSE + NFO, and src/index.ts builds the resolver from it (MCX M7: tradedExchanges(the stored switch), = TRADED_EXCHANGES while MCX is off)", () => {
     expect([...TRADED_EXCHANGES]).toEqual(["NSE", "NFO"]);
     const index = readFileSync(join(ROOT, "src/index.ts"), "utf8");
-    expect(index).toMatch(/import \{[^}]*\bTRADED_EXCHANGES\b[^}]*\} from "\.\/market\/segment\.ts"/);
+    expect(index).toMatch(/import \{[^}]*\btradedExchanges\b[^}]*\} from "\.\/market\/segment\.ts"/);
     expect(index).not.toMatch(/const TRADED_EXCHANGES\s*=/); // one definition, the shared one
     expect(index).not.toMatch(/"MCX"/);
   });

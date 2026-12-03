@@ -38,7 +38,11 @@ import { getLogger } from "../observability/logger.ts";
 export interface ScripRefreshDeps {
   url?: string;
   cachePath: string;
-  exchanges?: readonly Exchange[];
+  /**
+   * The exchanges the new resolver loads. MCX M7 — may be a getter, read at every refresh (index.ts:
+   * tradedExchanges(the stored mcxEnabled)), so switching MCX on takes effect at the next refresh.
+   */
+  exchanges?: readonly Exchange[] | (() => readonly Exchange[]);
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** Swap the new resolver in (bootstrap: DeferredResolver.set) and see the rows (T0b futures rows). */
@@ -157,7 +161,13 @@ export class ScripMasterRefresher {
 
   /** MCX M3b — is MCX enabled for this refresher (its exchanges include it)? */
   private get mcxOn(): boolean {
-    return (this.deps.exchanges ?? []).includes("MCX");
+    return this.exchanges().includes("MCX");
+  }
+
+  /** The exchanges now (MCX M7: a getter is re-read; default NSE). */
+  private exchanges(): readonly Exchange[] {
+    const e = this.deps.exchanges;
+    return (typeof e === "function" ? e() : e) ?? ["NSE"];
   }
 
   private mcxCal(): McxCalendar {
@@ -202,7 +212,7 @@ export class ScripMasterRefresher {
 
   /** R3a review — the boot master's rows: the total and the equity-row baselines. */
   noteMaster(rows: readonly ScripMasterRow[]): void {
-    this.noteCounts(rows.length, countEquity(rows, this.deps.exchanges ?? ["NSE"]));
+    this.noteCounts(rows.length, countEquity(rows, this.exchanges()));
   }
 
   /** The same baselines from counts (the boot path does not keep the 38 MB array around). */
@@ -225,12 +235,34 @@ export class ScripMasterRefresher {
       }
     }
     const minute = istMinute(now);
+    this.checkWindow(today);
     if (minute < this.refreshAt || !this.isRefreshDay(today) || minute >= this.windowEnd(today)) return;
     const doneToday = this.cacheDay === today && this.cacheMinute >= this.refreshAt;
     if (doneToday) return;
     if (this.lastAttemptAt !== 0 && now.getTime() - this.lastAttemptAt < this.retryEveryMs && this.lastError !== null) return;
     this.lastAttemptAt = now.getTime();
     await this.refresh("daily");
+  }
+
+  /** MCX M7 — the IST day scrip_refresh_window_empty was paged (once a day). */
+  private emptyWindowDay: string | null = null;
+
+  /**
+   * MCX M7 (the M3b carry-over) — with MCX on, the daily window ends at the MCX open (09:00): a
+   * SCRIP_REFRESH_AT at or after it leaves no window, so only the boot catch-up would ever refresh. P1 once
+   * a day on a refresh day, naming the fix. MCX off: the window is NSE's, as before (never paged).
+   */
+  private checkWindow(today: string): void {
+    if (!this.mcxOn || this.emptyWindowDay === today || !this.isRefreshDay(today)) return;
+    const end = this.windowEnd(today);
+    if (this.refreshAt < end) return;
+    this.emptyWindowDay = today;
+    this.deps.alert?.("scrip_refresh_window_empty", {
+      date: today,
+      refreshAt: hhmmOf(this.refreshAt),
+      windowEnd: hhmmOf(end),
+      fix: `set SCRIP_REFRESH_AT before ${hhmmOf(end)} (the MCX open; default 08:30) and restart: today's scrip master is NOT refreshed (only a restart's catch-up refreshes it)`,
+    });
   }
 
   /** Download, validate, write atomically, swap. Single-flight. Never throws. */
@@ -288,7 +320,7 @@ export class ScripMasterRefresher {
   private async doRefresh(reason: string): Promise<"refreshed" | "failed"> {
     const log = getLogger();
     const url = this.deps.url ?? SCRIP_MASTER_URL;
-    const exchanges = this.deps.exchanges ?? ["NSE"];
+    const exchanges = this.exchanges();
     const t0 = performance.now();
     let text: string;
     let rows: ScripMasterRow[];
@@ -438,4 +470,9 @@ export function countEquity(rows: readonly ScripMasterRow[], exchanges: readonly
   let n = 0;
   for (const r of rows) if (r && allowed.has(r.exch_seg) && typeof r.symbol === "string" && r.symbol.endsWith("-EQ")) n += 1;
   return n;
+}
+
+/** IST minutes → "HH:MM". */
+function hhmmOf(min: number): string {
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }

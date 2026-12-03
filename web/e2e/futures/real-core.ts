@@ -128,8 +128,18 @@ insertPosition({
   inst_lot_size: 30, inst_tick_size: 0.2, capital_charge: 170_000, risk_at_stop: 15_600,
 });
 
+// MCX M8 — an open evening MCX paper position (GOLDM 1 lot = 100 g at ₹1,30,000 per 10 g; ₹0.1 per point
+// per unit of quantity) and an MCX lockout, for e2e/futures/mcx.spec.ts. MCX itself stays off (gate 1).
+insertPosition({
+  symbol: "MCX:GOLDM1!", qty: 100, entry_price: 130_000, sl_price: 128_700, target_price: 132_600, product: "MIS", status: "open", opened_at: opened,
+  mode: "paper", side: "LONG", sl_order_id: "E2E-SL-3", target_order_id: "E2E-T-3",
+  inst_kind: "FUT", inst_underlying: "GOLDM", inst_exchange: "MCX", inst_token: "578779", inst_tradingsymbol: "GOLDM05JAN27FUT", inst_expiry: "2027-01-05",
+  inst_lot_size: 100, inst_tick_size: 1, inst_qty_unit: "units", inst_point_value: 0.1, capital_charge: 90_000, risk_at_stop: 13_000,
+});
+lockoutRepo.add(db, today, "FUT:MCX:CRUDEOIL");
+
 // The warm-feed LTPs the routes read (no socket: an in-memory source).
-const px = new Map([["NFO:58875", 25_800]]);
+const px = new Map([["NFO:58875", 25_800], ["MCX:578779", 130_100]]);
 const src = {
   getLtp: (l: string) => {
     const v = px.get(l);

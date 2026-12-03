@@ -7,6 +7,12 @@
 //   equity — 1 share of a configured cheap, liquid NSE stock, LIMIT at ≤ 0.9 × LTP (default
 //            exactly 0.9, rounded DOWN to the tick) and never below the stock's lower circuit.
 //            The band is read from the FULL quote; if it is missing the canary aborts.
+//            Then (Dec 2026, the equity order-type swap) the SL-L probe: once that LIMIT is
+//            cancelled and proven closed, ONE SELL STOPLOSS_LIMIT for the 1 share, INTRADAY, its
+//            trigger ~3% BELOW a fresh LTP (≥ 2% away, inside the band), limit = trigger − a small
+//            gap, read back ("trigger pending"), cancelled, the cancel proven. ACCEPTED / REJECTED
+//            (with Angel's message) goes into report.equitySll. INTRADAY because a DELIVERY sell
+//            needs holdings: Angel would reject it for that, which says nothing about SL-L.
 //   nfo    — 1 lot (qty = lotsize from the scrip master, in UNITS) of the near-month NIFTY
 //            future, producttype INTRADAY. A "≤ 0.97 × LTP" limit would be REJECTED, not rest:
 //            NSE's Limit Price Protection (LPP) rejects index-futures limit orders more than ±2%
@@ -96,6 +102,11 @@ export const CANARY_PATHS = {
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const EQUITY_MAX_FRACTION = 0.9;
+/** Equity SL-L probe: trigger this far below LTP (%), never closer than the minimum (fill risk). */
+export const EQUITY_SLL_OFFSET_PCT = 3;
+const EQUITY_SLL_MIN_OFFSET_PCT = 2;
+/** The limit's gap below the trigger (%): the production default eq_stop_limit_gap_pct (orderPolicy.ts). */
+const EQUITY_SLL_GAP_PCT = 0.5;
 const NFO_MIN_OFFSET_PCT = 1.0;
 const NFO_MAX_OFFSET_PCT = 1.9;
 /** No sane index-futures lot is bigger than this (NIFTY 65, MIDCPNIFTY 120). */
@@ -213,6 +224,34 @@ export function equityModifyPrice(a: { price: number; tick: number; lowerCircuit
   if (a.price - a.tick <= 0) return null;
   const oneTick = roundToTickDirected(a.price - a.tick, a.tick, "nearest");
   return oneTick < a.price && oneTick >= a.lowerCircuit ? oneTick : null;
+}
+
+/**
+ * The equity SL-L probe's prices: a SELL stop that cannot trigger in the seconds it lives. Trigger
+ * = LTP × (1 − 3%) rounded DOWN to the tick (strictly below LTP, ≥ 2% away); limit = trigger − the
+ * gap (0.5% of the trigger rounded UP to the tick, at least one tick). Both must lie inside the
+ * stock's band (≥ the lower circuit), else refused: pick a stock with a wider band.
+ */
+export function equityStopLossPrices(a: { ltp: number; tick: number; lowerCircuit: number | null | undefined }): { trigger: number; limit: number } {
+  assertPositive(a.ltp, "bad_ltp", "LTP");
+  assertPositive(a.tick, "bad_tick", "tick size");
+  const lc = a.lowerCircuit;
+  if (lc === null || lc === undefined || !Number.isFinite(lc) || lc <= 0) {
+    throw new CanaryRefused("band_unknown", "refused: the stock's price band (lower circuit) is unknown, so the SL-L cannot be proven inside it");
+  }
+  const trigger = roundToTickDirected(a.ltp * (1 - EQUITY_SLL_OFFSET_PCT / 100), a.tick, "down");
+  const gap = Math.max(a.tick, roundToTickDirected(trigger * (EQUITY_SLL_GAP_PCT / 100), a.tick, "up"));
+  const limit = roundToTickDirected(trigger - gap, a.tick, "nearest");
+  if (!(trigger < a.ltp) || ((a.ltp - trigger) / a.ltp) * 100 < EQUITY_SLL_MIN_OFFSET_PCT - 1e-9) {
+    throw new CanaryRefused("fill_risk", `refused: the SL-L trigger ${trigger} is not ≥ ${EQUITY_SLL_MIN_OFFSET_PCT}% below LTP ${a.ltp}`);
+  }
+  if (trigger < lc || limit < lc || !(limit > 0)) {
+    throw new CanaryRefused(
+      "below_band",
+      `refused: the SL-L (trigger ${trigger}, limit ${limit}) would sit below the stock's price band (lower circuit ${lc}); pick a stock with a wider band`,
+    );
+  }
+  return { trigger, limit };
 }
 
 /** NFO BUY LIMIT price: offsetPct below LTP, rounded DOWN; must stay within [1.0%, 1.9%] (LPP). */
@@ -338,6 +377,8 @@ export interface CanaryOptions {
   product?: "DELIVERY" | "INTRADAY";
   /** Equity limit as a fraction of LTP (≤ 0.9). */
   equityPct?: number;
+  /** Equity: run the SL-L probe after the LIMIT (default true; the move runbook's M0.7 gate needs it). */
+  equityStopLimit?: boolean;
   /** NFO underlying (default NIFTY); MCX underlying (default CRUDEOILM). */
   underlying?: string;
   nfoOffsetPct?: number;
@@ -405,8 +446,8 @@ export function canaryExitCode(status: CanaryStatus): number {
   }
 }
 
-/** What one MCX probe order did. */
-export interface McxCheckResult {
+/** What one probe order did (MCX probes; the equity SL-L probe). */
+export interface ProbeCheckResult {
   ordertag: string;
   orderId: string | null;
   request: Record<string, unknown>;
@@ -421,7 +462,32 @@ export interface McxCheckResult {
   orderStatus?: string;
   text?: string;
   cancelled?: boolean;
+  /** The order never rested, or it was cancelled and the final order-book check proved it closed. */
+  closed?: boolean;
   note?: string;
+}
+/** The MCX name of a probe result (unchanged shape). */
+export type McxCheckResult = ProbeCheckResult;
+
+/** The equity SL-L probe (the move runbook's M0.7 gate: does Angel accept NSE equity STOPLOSS_LIMIT?). */
+export interface EquitySllReport {
+  /**
+   * ACCEPTED — Angel took the STOPLOSS_LIMIT (it rested, e.g. "trigger pending", or even filled);
+   * REJECTED — placeOrder refused it, or the order book shows it rejected (`message` has Angel's
+   * words: a rejection for another reason, e.g. margin or the band, says nothing about SL-L);
+   * UNPROVEN — not sent (skipped: see `message`), or never visible: run it again.
+   */
+  verdict: "ACCEPTED" | "REJECTED" | "UNPROVEN";
+  /** The order never rested, or its cancel was proven by the final order-book check. */
+  closedProven: boolean;
+  transactiontype: "SELL";
+  product: "INTRADAY";
+  ltp: number | null;
+  trigger: number | null;
+  limit: number | null;
+  /** Angel's words: the placeOrder errorcode + message, or the order book's text; or why it was skipped. */
+  message: string;
+  check: ProbeCheckResult;
 }
 
 /** MCX M0 — what the MCX canary settles (each field is a fact the MCX build is waiting for). */
@@ -490,6 +556,8 @@ export interface CanaryReport {
   outcome: { status: CanaryStatus; errors: string[]; warnings: string[]; openCanaryOrdersRemaining: number };
   fixturePath: string;
   mcx?: McxCanaryReport;
+  /** Equity: the SL-L probe (absent when it did not run: equityStopLimit false, or the LIMIT step did not end ok). */
+  equitySll?: EquitySllReport;
 }
 
 type OrderRow = Record<string, unknown>;
@@ -772,7 +840,8 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     log(
       `[canary] ${opts.mode}: ${tradingsymbol} (${exchange}:${symboltoken}) LTP ${ltp}` +
         (lowerCircuit !== null ? ` band ${lowerCircuit}–${upperCircuit ?? "?"}` : "") +
-        ` → BUY LIMIT ${qty} @ ${price} ${producttype}, modify → ${modifyPrice ?? "(skipped)"}, tag ${tag}`,
+        ` → BUY LIMIT ${qty} @ ${price} ${producttype}, modify → ${modifyPrice ?? "(skipped)"}, tag ${tag}` +
+        (opts.mode === "equity" && opts.equityStopLimit !== false ? "; then the SL-L probe (SELL STOPLOSS_LIMIT 1, INTRADAY, ~3% below LTP)" : ""),
     );
 
     // C4 — never stack canaries: refuse if an earlier BTCANARY order is still open.
@@ -816,7 +885,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     // Review H1: continue ONLY on a rejection that is positively the lot-multiple one.
     if (opts.mode === "mcx" && opts.qtyUnit === "units" && report.mcx!.lotSize > 1) {
       const lp = await freshMcxPrice("lot_");
-      const res = await probeOrder("lotMultiple", "lot_", "Q", limitBody(lp, 1));
+      const res = await probeOrder("lotMultiple", "lot_", "Q", limitBody(lp, 1), (r) => (report.mcx!.checks.lotMultiple = r));
       if (res.outcome === "filled" || report.outcome.status !== "ok") return report;
       if (res.outcome === "accepted_resting" || res.outcome === "unknown") {
         throw new Error(
@@ -930,6 +999,14 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       if (report.outcome.status !== "ok") return report;
       await mcxProbeOrders();
     }
+
+    // Equity — the SL-L probe, only once the LIMIT is proven closed (the move runbook's M0.7 gate).
+    if (opts.mode === "equity" && opts.equityStopLimit !== false) {
+      await verifyClosed(main);
+      main.settled = true;
+      if (report.outcome.status !== "ok") return report;
+      await equityStopLimitProbe();
+    }
   } catch (e) {
     if (e instanceof CanaryRefused) report.outcome.status = "refused";
     else if (e instanceof CanaryAborted) report.outcome.status = "aborted";
@@ -943,6 +1020,9 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       await verifyClosed(a);
       a.settled = true;
     }
+    // An abort / error mid-probe: the SL-L's closure is what the final check just proved (or not).
+    const sllAttempt = report.equitySll ? attempts.find((x) => x.tag === report.equitySll!.check.ordertag) : undefined;
+    if (report.equitySll && sllAttempt) report.equitySll.closedProven = sllAttempt.remaining === 0;
     // MCX — read the position and trade books (read-only) once any order went out; skipped on abort.
     if (report.mcx && attempts.length > 0 && !mcxSkip.has("positions") && report.outcome.status !== "aborted") {
       await readPositions();
@@ -1109,15 +1189,17 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   }
 
   /**
-   * One MCX probe order: place → book → (rejected | filled | cancel → verify). Every probe order is
-   * closed before this returns; on an abort or error the finally block verifies it instead.
+   * One probe order (MCX probes; the equity SL-L): place → book → (rejected | filled | cancel →
+   * verify). Every probe order is closed before this returns; on an abort or error the finally block
+   * verifies it instead. `store` receives the result first (so an abort still leaves it in the report).
    */
   async function probeOrder(
-    key: keyof McxCanaryReport["checks"],
+    key: string,
     prefix: string,
     letter: string,
     body: Record<string, unknown>,
-  ): Promise<McxCheckResult> {
+    store: (r: ProbeCheckResult) => void,
+  ): Promise<ProbeCheckResult> {
     const ptag = makeCanaryTag(opts.mode, startedAt, letter);
     const a: OrderAttempt = {
       prefix,
@@ -1130,8 +1212,8 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       remaining: 0,
       finalRow: null,
     };
-    const res: McxCheckResult = { ordertag: ptag, orderId: null, request: { ...body, ordertag: ptag }, outcome: "unknown" };
-    report.mcx!.checks[key] = res;
+    const res: ProbeCheckResult = { ordertag: ptag, orderId: null, request: { ...body, ordertag: ptag }, outcome: "unknown" };
+    store(res);
     checkAbort();
     attempts.push(a);
     let restRejected = false;
@@ -1153,6 +1235,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       await verifyClosed(a);
       a.settled = true;
       res.orderId = a.orderId;
+      res.closed = a.remaining === 0;
       const fr = a.finalRow;
       if (fr) {
         res.orderStatus = statusOf(fr);
@@ -1178,11 +1261,13 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     if (isFilled(row)) {
       if (TERMINAL.has(statusOf(row))) a.settled = true;
       res.outcome = "filled";
+      res.closed = a.settled;
       markFilled(row, `(the ${key} probe order)`, a);
       return res;
     }
     if (statusOf(row) === "rejected") {
       a.settled = true;
+      res.closed = true;
       res.outcome = "rejected_exchange";
       log(`[canary] ${key}: rejected by the broker/exchange: ${res.text}`);
       return res;
@@ -1196,6 +1281,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     await verifyClosed(a);
     a.settled = true;
     res.cancelled = a.remaining === 0 && report.outcome.status !== "filled";
+    res.closed = a.remaining === 0;
     return res;
   }
 
@@ -1250,9 +1336,94 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
         log(`[canary] ${p.key} probe skipped: ${why}`);
         continue;
       }
-      await probeOrder(p.key, p.prefix, p.letter, body);
+      await probeOrder(p.key, p.prefix, p.letter, body, (r) => (report.mcx!.checks[p.key] = r));
       if (report.outcome.status !== "ok") return;
     }
+  }
+
+  /**
+   * Equity — the SL-L probe (see the header). The window is re-checked and the price taken from a
+   * fresh quote right before it; if either refuses, the probe is skipped (UNPROVEN, with a warning),
+   * never sent. Exactly one order type: STOPLOSS / STOPLOSS_LIMIT, never MARKET.
+   */
+  async function equityStopLimitProbe(): Promise<void> {
+    const sll: EquitySllReport = {
+      verdict: "UNPROVEN",
+      closedProven: false,
+      transactiontype: "SELL",
+      product: "INTRADAY",
+      ltp: null,
+      trigger: null,
+      limit: null,
+      message: "",
+      check: { ordertag: "", orderId: null, request: {}, outcome: "skipped" },
+    };
+    report.equitySll = sll;
+    let body: Record<string, unknown>;
+    try {
+      checkAbort();
+      if (!isCanaryWindow(deps.now())) throw new CanaryRefused("outside_window", "refused: the canary window (09:20–15:00 IST on a trading day) has closed");
+      const q = await readQuote("sll_quote");
+      const px = equityStopLossPrices({ ltp: q.ltp, tick, lowerCircuit: q.lowerCircuit ?? firstLc });
+      sll.ltp = q.ltp;
+      sll.trigger = px.trigger;
+      sll.limit = px.limit;
+      assertCanaryQty({ mode: "equity", qty });
+      body = {
+        variety: "STOPLOSS",
+        tradingsymbol,
+        symboltoken,
+        transactiontype: "SELL",
+        exchange,
+        ordertype: "STOPLOSS_LIMIT",
+        producttype: "INTRADAY",
+        duration: "DAY",
+        price: String(px.limit),
+        triggerprice: String(px.trigger),
+        squareoff: "0",
+        stoploss: "0",
+        quantity: String(qty),
+      };
+    } catch (e) {
+      if (!(e instanceof CanaryRefused)) throw e;
+      const why = e.message.replace(/^refused: /, "");
+      sll.check = { ordertag: "", orderId: null, request: {}, outcome: "skipped", note: why };
+      sll.message = why;
+      report.outcome.warnings.push(`equity SL-L probe skipped (NOT proven): ${why}`);
+      log(`[canary] equity SL-L probe skipped (NOT proven): ${why}`);
+      return;
+    }
+    if (body.variety !== "STOPLOSS" || body.ordertype !== "STOPLOSS_LIMIT") throw new Error("internal: the SL-L probe sends STOPLOSS / STOPLOSS_LIMIT only");
+    log(`[canary] equity SL-L probe: SELL STOPLOSS_LIMIT ${qty} ${tradingsymbol} INTRADAY, trigger ${sll.trigger} limit ${sll.limit} (LTP ${sll.ltp})`);
+    const res = await probeOrder("equity SL-L", "sll_", "S", body, (r) => (sll.check = r));
+    sll.closedProven = res.closed === true;
+    sll.message = res.outcome === "rejected_rest" ? `${res.errorcode ? `${res.errorcode} ` : ""}${res.message ?? ""}`.trim() : (res.text ?? "");
+    if (res.outcome === "rejected_rest" || res.outcome === "rejected_exchange") {
+      sll.verdict = "REJECTED";
+      report.outcome.warnings.push(`equity SL-L REJECTED by Angel: ${sll.message || "(no message)"}`);
+    } else if (res.outcome === "accepted_resting" || res.outcome === "filled") {
+      sll.verdict = "ACCEPTED";
+    } else {
+      sll.verdict = "UNPROVEN";
+      report.outcome.warnings.push(`equity SL-L UNPROVEN: the order was not visible in the order book (${res.orderStatus ?? "no row"}); run the canary again`);
+    }
+    if (!sll.closedProven && sll.verdict !== "REJECTED") {
+      log(
+        `[canary] !!! the SL-L probe order ${res.orderId ?? "(no id)"} (${res.ordertag}) is NOT proven cancelled — cancel it in the Angel One app NOW: ` +
+          `Orders → Pending → ${tradingsymbol} SELL SL (${res.ordertag}) → Cancel.`,
+      );
+    }
+  }
+
+  /** The SL-L probe in one line, for the summary. */
+  function describeSll(e: EquitySllReport): string {
+    const what = `SELL STOPLOSS_LIMIT ${qty} ${tradingsymbol} INTRADAY, trigger ${e.trigger ?? "?"} limit ${e.limit ?? "?"} (LTP ${e.ltp ?? "?"})`;
+    if (e.verdict === "ACCEPTED") {
+      const end = e.check.outcome === "filled" ? "FILLED" : e.closedProven ? "cancel proven" : "cancel NOT proven";
+      return `SL-L probe: ACCEPTED ("${e.check.orderStatus ?? "?"}"), ${end} — ${what}`;
+    }
+    if (e.verdict === "REJECTED") return `SL-L probe: REJECTED — ${e.message || "(no message)"} — ${what}`;
+    return `SL-L probe: UNPROVEN — ${e.message || e.check.note || e.check.outcome}; run the canary again`;
   }
 
   /** MCX: getPosition / getTradeBook (read-only), keeping only MCX rows. Never fails the run. */
@@ -1561,6 +1732,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       );
       if (m.netqtyNote) log(`  getPosition      : ${m.netqtyNote}`);
     }
+    if (report.equitySll) log(`[canary] equity ${describeSll(report.equitySll)}`);
     const rem = report.outcome.openCanaryOrdersRemaining;
     log(`  open canary orders remaining: ${rem < 0 ? "UNKNOWN — verify in the Angel One order book" : rem}`);
     if (report.fixturePath) log(`[canary] fixture: ${report.fixturePath}`);

@@ -47,7 +47,12 @@ import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.t
 import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
-import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
+import { exitWatchdogSettingsOf, mcxEngineSettingsOf } from "./server/futuresSettings.ts";
+import { mcxEnabledIn, mcxMarketOpen, mcxOffsetsIn, mcxOpenedAt, mcxSessionWhenSupervised, mcxSupervisedIn } from "./execution/mcxLive.ts";
+import { supervisorInterval } from "./execution/reconcilerLoop.ts";
+import { fastStopsInterval } from "./execution/exitWatchdog.ts";
+import { inSegmentSession } from "./util/segmentTimes.ts";
+import type { McxWorkerDeps } from "./execution/alertWorker.ts";
 import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
 import { snapshotOf, type Contract } from "./broker/instruments.ts";
@@ -135,7 +140,7 @@ export interface WireConfig {
   /** FeedManager options. */
   feeds?: Pick<
     FeedManagerDeps,
-    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen" | "marketOpenAt"
+    "noTickReconnectMs" | "staleAlertMs" | "orderDownAlertMs" | "watchdogIntervalMs" | "subscriptionPollMs" | "feedOptions" | "orderUpdateOptions" | "marketOpen" | "marketOpenAt" | "markets"
   > & {
     /**
      * Live entries also need a fresh tick for their symbol (within liveFreshTickMs, default 10 s) and
@@ -157,6 +162,9 @@ export interface WireConfig {
   /** Wave 2 R4 — health thresholds (default: config.alerting — INBOX_BACKLOG_ALERT_S etc.). */
   health?: Partial<HealthThresholds>;
 }
+
+/** MCX M7 — the websocket exchangeType of MCX contracts (mcx_fo): the feed watchdog's MCX market. */
+const MCX_EXCHANGE_TYPE = 5;
 
 export interface WiredApp {
   /** The built fetch handler — ready to hand to Bun.serve. */
@@ -237,6 +245,13 @@ export interface WiredApp {
    * the health monitor. index.ts hands it the drain flag and the scrip master's freshness.
    */
   health: HealthModel;
+  /**
+   * MCX M7 — the supervisor loop's cadence on the UNION (index.ts): 15 s in NSE hours and, while MCX is
+   * supervised (the switch, or an MCX row held), through the MCX session; 5 min otherwise.
+   */
+  supervisorInterval: (now: Date) => number;
+  /** MCX M7 — the 2 s stop pass's cadence on the same union (index.ts startFastStops). */
+  fastStopsInterval: (now: Date) => number;
   /**
    * R4 review MED-1 — late-bind the DIRECT P1 sink (index.ts: the notifier, started after wireApp).
    * Used where no audit row can be written (the webhook's inbox commit failed).
@@ -391,6 +406,20 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // R3a review M3 + the R3b merge — ONE trading-day predicate (the NSE calendar) for the alert worker
   // and every R3a manager (session auto-mint / no-session alarm, scrip refresh).
   const isTradingDay = cfg.isTradingDay ?? ((d: string) => calendar.isTradingDay(d));
+  const nseMarketOpen = cfg.feeds?.marketOpen ?? (() => inTradingWindow(now()));
+  // F-1 — today's session open from the shared calendar (special sessions included): staleness
+  // clocks start no earlier. Wall clock, like the feed's own tick ages.
+  const nseMarketOpenAt =
+    cfg.feeds?.marketOpenAt ??
+    ((nowMs: number) => {
+      const date = istDate(nowMs);
+      const hours = calendar.sessionHours(date);
+      const open = hours ? hhmmMinutes(hours.open) : null;
+      return open === null ? null : istMidnight(date).getTime() + open * 60_000;
+    });
+  // MCX M7 — "MCX supervised" (the trader's switch, or an MCX row still held): the process-level
+  // schedules (cadence, session day, health hours) follow the union of the sessions while it is on.
+  const mcxSupervised = (): boolean => mcxSupervisedIn(db);
 
   // R3a — the FeedManager is the ONE owner of the trading LTP feed and the order-update socket. A
   // second login hot-swaps their tokens (the old code built a new LtpFeed and left the old one
@@ -416,17 +445,16 @@ export function wireApp(cfg: WireConfig): WiredApp {
     onReconnect: () => reconnectHandler(),
     onAuthSuspect: (stream, why) => void probeSession(stream, why),
     alert,
-    marketOpen: cfg.feeds?.marketOpen ?? (() => inTradingWindow(now())),
-    // F-1 — today's session open from the shared calendar (special sessions included): staleness
-    // clocks start no earlier. Wall clock, like the feed's own tick ages.
-    marketOpenAt:
-      cfg.feeds?.marketOpenAt ??
-      ((nowMs: number) => {
-        const date = istDate(nowMs);
-        const hours = calendar.sessionHours(date);
-        const open = hours ? hhmmMinutes(hours.open) : null;
-        return open === null ? null : istMidnight(date).getTime() + open * 60_000;
-      }),
+    marketOpen: nseMarketOpen,
+    marketOpenAt: nseMarketOpenAt,
+    // MCX M7 — per market: an MCX contract (exchangeType 5) is watched in the MCX session while MCX is
+    // supervised; everything else in NSE hours, exactly as before.
+    markets: cfg.feeds?.markets ?? {
+      list: ["NSE", "MCX"],
+      of: (s) => (s.exchangeType === MCX_EXCHANGE_TYPE ? "MCX" : "NSE"),
+      open: (m) => (m === "MCX" ? mcxMarketOpen(db, now()) : nseMarketOpen()),
+      openAt: (m, nowMs) => (m === "MCX" ? mcxOpenedAt(nowMs) : nseMarketOpenAt(nowMs)),
+    },
     ...(cfg.orderUpdates?.useOrderPoller === true ? { usePoller: true } : {}),
     tracer,
     ...(cfg.trace?.feedTickSampleEvery !== undefined
@@ -475,6 +503,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
     alert,
     isTradingDay,
+    // MCX M7 — the MCX day while MCX is supervised: an evening-only day auto-mints / pages too.
+    extraSession: mcxSessionWhenSupervised(db),
     ...(cfg.session ?? {}),
   });
   sessionManagerRef = sessionManager;
@@ -613,6 +643,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     ...(cfg.resolver instanceof DeferredResolver ? { bootReady: () => (cfg.resolver as DeferredResolver).isReady() } : {}),
     // R3b — no entries on a non-trading IST day (the NSE calendar).
     isTradingDay,
+    // MCX M7 — M5's worker seams from the STORED settings (re-read per alert): MCX off by default.
+    mcx: mcxWorkerDeps(db),
   });
   const recordedApp = rawRecorder ? wrapWithWebhookRecorder(coreApp, rawRecorder) : coreApp;
 
@@ -622,11 +654,15 @@ export function wireApp(cfg: WireConfig): WiredApp {
     db,
     now,
     worker: coreApp.worker,
-    inMarketHours: (at) => inTradingWindow(at),
+    // MCX M7 — the union: NSE hours, or the MCX session while MCX is supervised (unchanged when off).
+    inMarketHours: (at) => inTradingWindow(at) || mcxMarketOpen(db, at),
     marketOpenAt: (nowMs) => {
       const hours = calendar.sessionHours(istDate(nowMs));
       const open = hours ? hhmmMinutes(hours.open) : null;
-      return open === null ? null : istMidnight(istDate(nowMs)).getTime() + open * 60_000;
+      const nse = open === null ? null : istMidnight(istDate(nowMs)).getTime() + open * 60_000;
+      // MCX M7 — in the MCX evening (NSE closed) the clocks start at the MCX open.
+      if (!inTradingWindow(new Date(nowMs)) && mcxMarketOpen(db, new Date(nowMs))) return mcxOpenedAt(nowMs);
+      return nse;
     },
     session: () => ({ validToday: sessionManager.isValidToday(), state: sessionManager.status().state }),
     feeds: () => {
@@ -702,6 +738,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
       return false;
     },
     deadlineMarginMs: config.squareOffDeadlineMarginS * 1000,
+    // MCX M7 — the live MCX square-off while MCX is supervised (the switch, or a live MCX row still held),
+    // at the trader's offsets.
+    mcxLive: () => mcxSupervisedIn(db, "live"),
+    mcxOffsets: () => mcxOffsetsIn(db),
   });
 
   // MCX M7a — the daily MCX checks (review dates, the devolvement expected set, MCX_* config issues),
@@ -709,7 +749,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
   // MCX M3b — `master`: the MCX index of the resolver in use (the boot load or the last refresh;
   // null while MCX is not a traded exchange). Check (b) reads the devolvement derivation the scrip
   // loads feed (refreshMcxDevolvement → setMcxDevolvementFromMaster).
-  const mcxChecks = new McxDailyChecks({ db, now, master: () => cfg.resolver.mcxMaster?.() ?? null });
+  // MCX M7 — "enabled" is the trader's stored switch (M7a's hand-off), re-read on every run.
+  const mcxChecks = new McxDailyChecks({ db, now, master: () => cfg.resolver.mcxMaster?.() ?? null, enabled: () => mcxEnabledIn(db) });
 
   // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
   // rows live in our own paper_orders table and never need broker-side reconcile.
@@ -735,6 +776,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
         ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
         nakedMaxMs: config.nakedMaxMs,
         inTradingWindow,
+        // MCX M7 — an MCX row is acted on in the MCX session while MCX is supervised (NSE rows: unchanged).
+        mcxTradingWindow: (at) => mcxSupervisedIn(db, "live") && inSegmentSession("MCX_FUT", at),
+        mcxOffsets: () => mcxOffsetsIn(db),
       },
     });
     // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.
@@ -794,6 +838,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     reconcileOnce,
     tracer,
     ensureLiveEntriesReady,
+    supervisorInterval: (at: Date) => supervisorInterval(at, isTradingDay, mcxSupervised),
+    fastStopsInterval: (at: Date) => fastStopsInterval(at, isTradingDay, mcxSupervised),
     setReconnectHandler: (fn: () => void) => {
       reconnectHandler = fn;
     },
@@ -809,6 +855,18 @@ export function wireApp(cfg: WireConfig): WiredApp {
     setDirectAlert: (fn) => {
       directAlert = fn;
     },
+  };
+}
+
+/**
+ * MCX M7 — M5's alert-worker seams from the STORED settings, re-read for every MCX alert: `settings` = M4's
+ * McxSettings keys the trader configured (MCX M8's columns; absent mcxEnabled = OFF → segment_disabled),
+ * `offsets` = the trader's MCX offsets (unset = M2's defaults). The calendar stays the process one.
+ */
+export function mcxWorkerDeps(db: Database): McxWorkerDeps {
+  return {
+    settings: () => mcxEngineSettingsOf(futuresSettingsRepo.get(db)),
+    offsets: () => mcxOffsetsIn(db),
   };
 }
 
@@ -875,9 +933,12 @@ export function feedSubscriptions(
   opts: { futures?: readonly FutFeedConfig[]; isTradingDay?: (isoDate: string) => boolean } = {},
 ): readonly FeedSubscription[] {
   const equities = enabledSubscriptions(db, resolver);
+  // MCX M7 — an MCX:<ticker> symbol is planned only while MCX is on (off: nothing planned, nothing paged).
+  // A HELD MCX contract is subscribed by its snapshot below whatever the switch says.
+  const mcxOn = mcxEnabledIn(db);
   const stored = symbolsRepo
     .listEnabled(db)
-    .filter((c) => c.kind === "FUT")
+    .filter((c) => c.kind === "FUT" && (mcxOn || !isMcxSymbol(c)))
     .map((c) => {
       // MCX M6 — an MCX:<ticker> symbol plans through the MCX resolver (its rule from the ticker),
       // never the NFO name lookup.
@@ -934,8 +995,9 @@ export function feedSubscriptions(
  */
 export function futuresContractsToday(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): ContractSnapshot[] {
   const out = new Map<string, ContractSnapshot>();
+  const mcxOn = mcxEnabledIn(db); // MCX M7 — MCX contracts are priced only while MCX is on
   for (const c of symbolsRepo.listEnabled(db)) {
-    if (c.kind !== "FUT") continue;
+    if (c.kind !== "FUT" || (!mcxOn && isMcxSymbol(c))) continue;
     try {
       const snap = snapshotOf(activeContractOf(c, resolver, now, isTradingDay));
       out.set(`${snap.exchange}:${snap.token}`, snap);
@@ -952,7 +1014,9 @@ export function futuresContractsToday(db: Database, resolver: InstrumentResolver
  */
 export function enabledSymbolLabels(db: Database, resolver: InstrumentResolver, now: Date, isTradingDay?: (isoDate: string) => boolean): { symbol: string; label: string | null }[] {
   const out: { symbol: string; label: string | null }[] = [];
+  const mcxOn = mcxEnabledIn(db); // MCX M7 — an MCX symbol has a feed-health row only while MCX is on
   for (const c of symbolsRepo.listEnabled(db)) {
+    if (!mcxOn && isMcxSymbol(c)) continue;
     if (c.kind !== "FUT") {
       out.push({ symbol: c.symbol, label: c.symbol });
       continue;

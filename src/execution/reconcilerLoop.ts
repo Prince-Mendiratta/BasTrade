@@ -15,6 +15,7 @@
 // tick still runs.
 
 import { istDate, istMinutes, nseCalendar } from "../util/calendar.ts";
+import { anySegmentInSession } from "../util/segmentTimes.ts";
 import { getLogger } from "../observability/logger.ts";
 import { getMetrics } from "../observability/metrics.ts";
 
@@ -58,14 +59,34 @@ export interface ReconcilerLoopDeps {
 /**
  * Wave 2 R1b — the supervisor cadence: every 15 s in NSE market hours (09:00–15:35 IST on an NSE
  * trading day — the shared calendar, R3b), every 5 min otherwise (weekends AND holidays).
+ * MCX M7 — the UNION: while MCX is supervised (`mcxSupervised`: the trader's switch, or an MCX row held)
+ * also 15 s from MCX_LEAD_MIN before the MCX open to MCX_TRAIL_MIN after its close (the MCX calendar:
+ * evening-only days, the per-date close). Absent / false / throwing = exactly the NSE cadence.
  */
 export function supervisorInterval(
   now: Date,
   isTradingDay: (istDate: string) => boolean = (d) => nseCalendar().isTradingDay(d),
+  mcxSupervised?: () => boolean,
 ): number {
   const hhmm = istMinutes(now);
   const market = isTradingDay(istDate(now)) && hhmm >= 9 * 60 && hhmm <= 15 * 60 + 35;
-  return market ? 15_000 : 5 * 60_000;
+  if (market) return MARKET_INTERVAL_MS;
+  return mcxSupervised && mcxSessionNear(now, mcxSupervised) ? MARKET_INTERVAL_MS : 5 * 60_000;
+}
+
+const MARKET_INTERVAL_MS = 15_000;
+/** MCX M7 — the MCX market cadence starts this long before the MCX open (NSE's: 09:00 for 09:15). */
+export const MCX_LEAD_MIN = 15;
+/** …and runs this long after the MCX close (NSE's: 15:35 for 15:30). */
+export const MCX_TRAIL_MIN = 5;
+
+/** MCX M7 — MCX supervised AND within [open − lead, close + trail] now. Never throws (a failure = no). */
+function mcxSessionNear(now: Date, mcxSupervised: () => boolean): boolean {
+  try {
+    return mcxSupervised() && anySegmentInSession(now, ["MCX_FUT"], { leadMin: MCX_LEAD_MIN, trailMin: MCX_TRAIL_MIN });
+  } catch {
+    return false;
+  }
 }
 
 export class ReconcilerLoop {
