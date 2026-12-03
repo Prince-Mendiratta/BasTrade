@@ -19,6 +19,10 @@
 //   (e) Trading rules v3 — `contracts/tv-alert.exit.json` (GO LONG / GO SHORT / EXIT): every template
 //       carries `"exchange": "{{exchange}}"`; EXIT renders, parses and decides EXIT for an open v3
 //       position; a delayed chart ({{exchange}} NSE_DLY) is refused delayed_data_alert.
+//   (f) MCX M5 — ONE template set for every exchange (`{{exchange}}` renders MCX on an MCX chart; a
+//       hard-coded exchange would hide a delayed MCX_DLY chart). `contracts/tv-alert.mcx-examples.json`
+//       pins what TradingView sends from MCX (and NSE) charts and the config / idempotency key each one
+//       is filed under; the setup doc carries the MCX section and the session-input note.
 //
 // HERMETIC: pure engine + in-process createApp + MockBroker + in-memory sqlite. No network.
 
@@ -28,9 +32,10 @@ import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { decide } from "../../src/engine/decide.ts";
 import { parseSignal, createApp } from "../../src/server/webhook.ts";
+import { configKeyOf } from "../../src/market/alertExchange.ts";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
-import { angelSessionRepo, dayStateRepo, symbolsRepo } from "../../src/store/repositories.ts";
+import { angelSessionRepo, dayStateRepo, inboxRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
 import type { DayState, MarketContext, OpenPosition, Settings, SymbolConfig } from "../../src/engine/types.ts";
 import {
@@ -390,5 +395,73 @@ describe("through createApp", () => {
 describe("(d) strategy order-fill alerts are never used", () => {
   it("the template contains no {{strategy.*}} placeholder", () => {
     for (const action of ACTIONS) expect(loadTemplate(action)).not.toContain("{{strategy.");
+  });
+});
+
+describe("(f) MCX M5 — the same templates on an MCX chart; contracts/tv-alert.mcx-examples.json", () => {
+  interface Example {
+    chart: string;
+    template: "buy" | "sell" | "exit";
+    vars: { ticker: string; exchange: string; close: number; time: string; timenow: string };
+    body: Record<string, unknown>;
+    configKey: string;
+    idempotencyKey: string;
+  }
+  const file = JSON.parse(readFileSync(join(ROOT, "contracts", "tv-alert.mcx-examples.json"), "utf8")) as { examples: Example[] };
+  const actionOf = (t: Example["template"]) => t.toUpperCase() as "BUY" | "SELL" | "EXIT";
+  const renderEx = (e: Example, secret?: string) =>
+    renderTvTemplate(loadTemplate(actionOf(e.template)), { ticker: e.vars.ticker, exchange: e.vars.exchange, close: e.vars.close, time: new Date(e.vars.time), timenow: new Date(e.vars.timenow), ...(secret ? { secret } : {}) });
+
+  it("every template keeps \"exchange\": \"{{exchange}}\" — never a fixed exchange (a delayed MCX_DLY chart must stay visible)", () => {
+    for (const a of ["BUY", "SELL", "EXIT"] as const) {
+      expect(loadTemplate(a)).toContain(`"exchange": "{{exchange}}"`);
+      expect(loadTemplate(a)).not.toMatch(/"exchange": "(NSE|BSE|MCX)/);
+    }
+  });
+
+  it("the examples cover MCX continuous, single-contract and delayed charts, and NSE equity / index futures", () => {
+    const charts = file.examples.map((e) => `${e.vars.exchange}:${e.vars.ticker}`);
+    for (const c of ["MCX:CRUDEOIL1!", "MCX:GOLDMF2027", "MCX_DLY:CRUDEOIL1!", "NSE:RELIANCE", "NSE:NIFTY1!"]) expect(charts).toContain(c);
+    expect(new Set(file.examples.map((e) => e.template))).toEqual(new Set(["buy", "sell", "exit"]));
+  });
+
+  for (const e of file.examples) {
+    it(`${e.chart} ${e.template}: renders to the pinned body, filed under ${e.configKey}`, () => {
+      expect(JSON.parse(renderEx(e))).toEqual(e.body);
+      const signal = parseSignal(e.body, e.body.strategyId as string);
+      expect(configKeyOf(signal.symbol, signal.exchange)).toBe(e.configKey);
+      expect(`${configKeyOf(signal.symbol, signal.exchange)}:${signal.action}:${signal.barTime}`).toBe(e.idempotencyKey);
+    });
+  }
+
+  it("through createApp: each example is accepted (200) and stored under its config key and idempotency key", async () => {
+    const db = openDb(":memory:");
+    seed(db);
+    const app = createApp({ broker: new MockBroker(), db, now: () => NOW, inbox: { autoStart: false }, auth: { password: "pw", sessionSecret: "s" } });
+    const prev = getLogger();
+    setLogger(new Logger({ sink: { write: () => {} } }));
+    try {
+      for (const e of file.examples) {
+        const res = await app.fetch(new Request("http://localhost/webhook", { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body: renderEx(e, SECRET) }));
+        expect(res.status).toBe(200);
+        const { id } = (await res.json()) as { id: number };
+        expect(inboxRepo.get(db, id)).toMatchObject({ symbol: e.configKey, idemKey: e.idempotencyKey });
+      }
+    } finally {
+      setLogger(prev);
+      await app.worker.stop(1000);
+      db.close();
+    }
+  });
+
+  it("the setup doc has the MCX section: the dashboard row is MCX:<ticker>, the same three messages, and the session-input note", () => {
+    const doc = readFileSync(join(ROOT, "docs", "specs", "tradingview-alert-setup.md"), "utf8");
+    expect(doc).toContain("## MCX commodity futures");
+    expect(doc).toContain("`MCX:CRUDEOIL1!`");
+    expect(doc).toContain("MCX_DLY");
+    expect(doc).toContain("invalid_exchange");
+    expect(doc).toMatch(/Intraday Session/);
+    expect(doc).toContain("0915-1500");
+    expect(doc).not.toContain("These templates are for **NSE equity** (cash) charts.");
   });
 });
