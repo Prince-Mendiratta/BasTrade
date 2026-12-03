@@ -48,7 +48,8 @@ import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf, mcxEngineSettingsOf } from "./server/futuresSettings.ts";
-import { mcxEnabledIn, mcxOffsetsIn } from "./execution/mcxLive.ts";
+import { mcxEnabledIn, mcxOffsetsIn, mcxSupervisedIn } from "./execution/mcxLive.ts";
+import { inSegmentSession } from "./util/segmentTimes.ts";
 import type { McxWorkerDeps } from "./execution/alertWorker.ts";
 import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
@@ -706,6 +707,10 @@ export function wireApp(cfg: WireConfig): WiredApp {
       return false;
     },
     deadlineMarginMs: config.squareOffDeadlineMarginS * 1000,
+    // MCX M7 — the live MCX square-off while MCX is supervised (the switch, or a live MCX row still held),
+    // at the trader's offsets.
+    mcxLive: () => mcxSupervisedIn(db, "live"),
+    mcxOffsets: () => mcxOffsetsIn(db),
   });
 
   // MCX M7a — the daily MCX checks (review dates, the devolvement expected set, MCX_* config issues),
@@ -740,6 +745,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
         ordertagEchoVerified: cfg.ordertagEcho?.verified ?? config.ordertagEchoVerified,
         nakedMaxMs: config.nakedMaxMs,
         inTradingWindow,
+        // MCX M7 — an MCX row is acted on in the MCX session while MCX is supervised (NSE rows: unchanged).
+        mcxTradingWindow: (at) => mcxSupervisedIn(db, "live") && inSegmentSession("MCX_FUT", at),
+        mcxOffsets: () => mcxOffsetsIn(db),
       },
     });
     // R2 review F4 — a pass may have settled an entry a 'processing' inbox row is waiting on.

@@ -320,7 +320,9 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     for (const at of instantsOf("2026-12-04")) {
       expect(mcx.inOrderBlock(at)).toBe(false);
       expect(mcx.inOrderBlock(at)).toBe(segInOrderBlock("MCX_FUT", at));
-      expect(mcx.inRearmHold(at)).toBe(false);
+      // MCX M7 — the re-arm hold is Angel's MCX cut-off (23:40 on 4 Dec), never NSE's block.
+      const hhmm = new Date(at.getTime() + 5.5 * 3600_000).toISOString().slice(11, 16);
+      expect(mcx.inRearmHold(at)).toBe(hhmm >= "23:40");
     }
   });
 

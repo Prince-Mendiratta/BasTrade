@@ -37,6 +37,11 @@
 // MCX M6 — the PAPER lane sweeps MCX_FUT too (PAPER_SQUARE_OFF_SEGMENTS), at the MCX square-off time of
 // that date (M2's window; a day MCX does not trade has none: only an earlier day's row is swept). The
 // live lane stays NSE-only until M7. A paper MCX sweep with nothing open writes no eod_run row.
+// MCX M7 — the LIVE lane sweeps MCX_FUT too while MCX is supervised (`mcxLive`; bootstrap: the trader's
+// switch, or a live MCX row still held), on the MCX calendar, at the TRADER'S offset before Angel's MCX
+// cut-off (`mcxOffsets`), the deadline Angel's cut-off. A row whose MCX window is null (MCX closed today,
+// or no calendar data) is never swept at a guessed time: P1 (live) / P2 (paper) squareoff_no_window once
+// per row per day. While MCX is live the MCX calendar's coverage is paged too (mcx_calendar_coverage_low).
 
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
@@ -46,7 +51,8 @@ import type { SquareOffWindow } from "./eodTimes.ts";
 import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueSql, segmentOf, segmentSql, type Segment } from "../market/segment.ts";
 import { PAPER_SQUARE_OFF_SEGMENTS, SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
-import { isSegmentTradingDay } from "../util/segmentTimes.ts";
+import { DEFAULT_MCX_EOD_OFFSETS, isSegmentTradingDay, type McxEodOffsets } from "../util/segmentTimes.ts";
+import { mcxCalendar } from "../util/mcxCalendar.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
 export const DEFAULT_SQUAREOFF_ATTEMPTS = 3;
@@ -79,6 +85,13 @@ export interface SquareOffDeps {
    * inject MCX_FUT to pin its deadlines.
    */
   segments?: readonly Segment[];
+  /**
+   * MCX M7 — the LIVE lane sweeps MCX_FUT too while this is true (bootstrap: MCX supervised — the trader's
+   * switch, or a live MCX row held). Default false: exactly the NSE-only live sweep. Ignored with `segments`.
+   */
+  mcxLive?: () => boolean;
+  /** MCX M7 — the trader's MCX offsets (our MCX square-off = Angel's cut-off − the offset). Default M2's. */
+  mcxOffsets?: () => Readonly<McxEodOffsets>;
 }
 
 export interface SquareOffReport {
@@ -111,6 +124,10 @@ export class SquareOffWatchdog {
   private readonly maxAttempts: number;
   /** MCX M6 — the segments swept per lane (deps.segments for both when injected). */
   private readonly segmentsByLane: Readonly<Record<PositionMode, readonly Segment[]>>;
+  /** MCX M7 — the live segments while MCX is live (+ MCX_FUT), unless deps.segments pins them. */
+  private readonly liveWithMcx: readonly Segment[] | null;
+  private readonly mcxLiveFn: () => boolean;
+  private readonly mcxOffsetsFn: () => Readonly<McxEodOffsets>;
   /** MCX M6 — segments swept by default in the paper lane only: no "nothing open" eod_run row for them. */
   private readonly paperOnly: ReadonlySet<Segment>;
 
@@ -128,6 +145,33 @@ export class SquareOffWatchdog {
       ? { live: deps.segments, paper: deps.segments }
       : { live: SQUARE_OFF_SEGMENTS, paper: PAPER_SQUARE_OFF_SEGMENTS };
     this.paperOnly = new Set(deps.segments ? [] : PAPER_SQUARE_OFF_SEGMENTS.filter((s) => !SQUARE_OFF_SEGMENTS.includes(s)));
+    this.liveWithMcx = deps.segments ? null : Object.freeze([...SQUARE_OFF_SEGMENTS, "MCX_FUT" as const]);
+    this.mcxLiveFn = deps.mcxLive ?? (() => false);
+    this.mcxOffsetsFn = deps.mcxOffsets ?? (() => DEFAULT_MCX_EOD_OFFSETS);
+  }
+
+  /** MCX M7 — MCX supervised in the live lane now? Never throws (a failing read = not live). */
+  private mcxLive(): boolean {
+    try {
+      return this.mcxLiveFn();
+    } catch {
+      return false;
+    }
+  }
+
+  /** MCX M7 — the trader's MCX offsets (M2's defaults when the read fails: never a throw here). */
+  private mcxOffsets(): Readonly<McxEodOffsets> {
+    try {
+      return this.mcxOffsetsFn();
+    } catch {
+      return DEFAULT_MCX_EOD_OFFSETS;
+    }
+  }
+
+  /** The segments a lane sweeps this tick (MCX M7: + MCX_FUT in the live lane while MCX is live). */
+  private segmentsFor(lane: PositionMode, mcxLive: boolean): readonly Segment[] {
+    if (lane === "live" && mcxLive && this.liveWithMcx) return this.liveWithMcx;
+    return this.segmentsByLane[lane];
   }
 
   /** One pass. Never throws for a row (P1 instead) — except a drill's SimulatedCrash. */
@@ -135,9 +179,11 @@ export class SquareOffWatchdog {
     const report: SquareOffReport = { placed: 0, closed: 0, failed: 0, missed: 0 };
     const at = this.now();
     const date = istDate(at);
-    this.coverage(date);
+    const mcxLive = this.mcxLive();
+    this.coverage(date, mcxLive);
     for (const lane of this.lanes) {
-      for (const seg of this.segmentsByLane[lane]) {
+      const segments = this.segmentsFor(lane, mcxLive);
+      for (const seg of segments) {
         const profile = segmentProfile(seg);
         try {
           await this.runSegment(lane, profile, at, report);
@@ -147,7 +193,7 @@ export class SquareOffWatchdog {
         }
       }
       try {
-        this.unwired(lane, date);
+        this.unwired(lane, date, segments);
         this.unknownPointValues(lane);
       } catch (e) {
         this.alert("P1", "squareoff_error", { lane, segment: "unwired", message: errMsg(e) });
@@ -168,13 +214,14 @@ export class SquareOffWatchdog {
      * one. MCX M6 — MCX has none on a day it does not trade (an MCX holiday): null = "no window today"
      * (only an earlier day's paper row is swept then), never a throw that would stop the other segments.
      */
+    const mcx = profile.calendar === "MCX" ? this.mcxOffsets() : undefined; // MCX M7 — the trader's offsets
     const windowOf = (expiryToday: boolean): SquareOffWindow | null => {
-      const w = profile.squareOffWindow(date, { settings, expiryToday });
+      const w = profile.squareOffWindow(date, { settings, expiryToday, ...(mcx ? { mcx } : {}) });
       if (!w && profile.calendar !== "MCX") throw new Error(`square-off: segment ${profile.segment} has no square-off window on ${date}`);
       return w;
     };
     // NRML in a contract expiring today: never flattened here (F8), but paged at the time.
-    if (profile.futures && tradingDay) this.expiringCarry(lane, profile, date, hhmm, settings);
+    if (profile.futures && tradingDay) this.expiringCarry(lane, profile, date, hhmm, settings, mcx);
 
     // R3b fix — PENDING MIS rows too: an entry still working is cancelled (never into the cut-off).
     const all = [...this.openMis(lane, profile.segment), ...this.openMis(lane, profile.segment, "pending")];
@@ -182,6 +229,8 @@ export class SquareOffWatchdog {
     for (const pos of all) {
       const w = windowOf(profile.futures && pos.instrument?.expiry === date);
       const late = lane === "paper" && !!pos.openedAt && istDate(new Date(pos.openedAt)) < date;
+      // MCX M7 — no window today (MCX closed, or no calendar data): never swept at a guessed time; paged.
+      if (!w && !late) this.noWindow(lane, profile, pos, date);
       // No window today (MCX closed): a late paper row is still swept at once (paper has no deadline).
       if (late || (w && tradingDay && hhmm >= w.at)) cands.push({ pos, segment, at: w?.at ?? "00:00", deadline: w?.deadline ?? "23:59", late });
     }
@@ -345,8 +394,8 @@ export class SquareOffWatchdog {
   }
 
   /** NRML positions in a contract that expires today: P1 once, from the segment's (expiry-day) square-off time. */
-  private expiringCarry(lane: PositionMode, profile: SegmentProfile, date: string, hhmm: string, settings: ReturnType<typeof settingsRepo.get>): void {
-    const w = profile.squareOffWindow(date, { settings, expiryToday: true });
+  private expiringCarry(lane: PositionMode, profile: SegmentProfile, date: string, hhmm: string, settings: ReturnType<typeof settingsRepo.get>, mcx?: Readonly<McxEodOffsets>): void {
+    const w = profile.squareOffWindow(date, { settings, expiryToday: true, ...(mcx ? { mcx } : {}) });
     if (!w || hhmm < w.at) return;
     const rows = this.db
       .query<{ id: number; symbol: string }, [string, string]>(
@@ -360,7 +409,7 @@ export class SquareOffWatchdog {
    * MCX M1 — an open / pending MIS row in a segment our square-off does not run yet (MCX until M7): it
    * is never swept at an NSE time and never silently left either — P1 once per row per IST day.
    */
-  private unwired(lane: PositionMode, date: string): void {
+  private unwired(lane: PositionMode, date: string, segments: readonly Segment[]): void {
     const rows = this.db
       .query<{ id: number; symbol: string; status: string; inst_kind: string | null; inst_exchange: string | null }, [string]>(
         "SELECT id, symbol, status, inst_kind, inst_exchange FROM positions WHERE status IN ('open', 'pending') AND product = 'MIS' AND mode = ? ORDER BY id",
@@ -368,7 +417,7 @@ export class SquareOffWatchdog {
       .all(lane);
     for (const r of rows) {
       const seg = segmentOf({ kind: r.inst_kind, exchange: r.inst_exchange });
-      if (this.segmentsByLane[lane].includes(seg)) continue;
+      if (segments.includes(seg)) continue;
       this.alertOnce(`squareoff_unwired:${r.id}:${date}`, "P1", "squareoff_segment_unwired", {
         positionId: r.id, symbol: r.symbol, status: r.status, lane, segment: seg, date,
         message: `no ${seg} square-off in this build: square this ${r.status} MIS position off by hand before the broker's cut-off`,
@@ -394,8 +443,21 @@ export class SquareOffWatchdog {
     }
   }
 
+  /**
+   * MCX M7 — an open / pending MIS row whose segment has NO square-off window today (MCX closed today, or
+   * the MCX calendar has no data for it): never swept at a guessed time. P1 (live) / P2 (paper), once per
+   * row per IST day.
+   */
+  private noWindow(lane: PositionMode, profile: SegmentProfile, pos: PositionRecord, date: string): void {
+    this.alertOnce(`squareoff_no_window:${pos.id}:${date}`, lane === "live" ? "P1" : "P2", "squareoff_no_window", {
+      positionId: pos.id, symbol: pos.symbol, status: pos.status, lane, segment: profile.eodLabel, date,
+      message: `${profile.eodLabel} has no square-off time today (closed today, or its calendar has no data for today): this ${pos.status} MIS position is NOT squared off automatically — square it off by hand before the broker's cut-off`,
+    });
+  }
+
   /** P1 once a day while the published holiday calendar runs out within 30 days. */
-  private coverage(date: string): void {
+  private coverage(date: string, mcxLive = false): void {
+    if (mcxLive) this.mcxCoverage(date);
     const w = this.cal.coverageWarning(date);
     if (w) {
       this.alertOnce(`calendar_coverage_low:${date}`, "P1", "calendar_coverage_low", {
@@ -403,6 +465,29 @@ export class SquareOffWatchdog {
         today: date,
         fix: `add the next year's holidays from NSE's circular to NSE_HOLIDAYS (comma-separated YYYY-MM-DD), then declare the coverage with NSE_CALENDAR_COMPLETE_UNTIL=<last covered date, e.g. ${Number(w.completeUntil.slice(0, 4)) + 1}-12-31>, and restart`,
       });
+    }
+  }
+
+  /**
+   * MCX M7 — while MCX is live: P1 once a day while the MCX calendar's data (holidays, verified closes,
+   * devolvement days — whichever ends first) runs out within 30 days. Never throws.
+   */
+  private mcxCoverage(date: string): void {
+    try {
+      const w = mcxCalendar().coverageWarning(date);
+      if (!w) return;
+      this.alertOnce(`mcx_calendar_coverage_low:${date}`, "P1", "mcx_calendar_coverage_low", {
+        ...w,
+        today: date,
+        fix:
+          w.limitedBy === "holidays"
+            ? `add the next year's MCX holidays from MCX's circular to MCX_HOLIDAYS, declare MCX_CALENDAR_COMPLETE_UNTIL=<last covered date>, and restart`
+            : w.limitedBy === "close_switches"
+              ? "add MCX's next close-time circular (the US DST switch) to MCX_CLOSE_SWITCHES and restart"
+              : "check the scrip refresh (it feeds the MCX devolvement days), or set MCX_DEVOLVEMENT_DAYS, and restart",
+      });
+    } catch (e) {
+      this.alertOnce(`mcx_calendar_coverage_low:${date}:error`, "P1", "mcx_calendar_coverage_low", { today: date, message: errMsg(e) });
     }
   }
 
