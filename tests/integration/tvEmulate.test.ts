@@ -22,7 +22,7 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { createApp } from "../../src/server/webhook.ts";
-import { angelSessionRepo, dayStateRepo, symbolsRepo } from "../../src/store/repositories.ts";
+import { angelSessionRepo, dayStateRepo, inboxRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import { TraceRecorder } from "../../src/observability/trace.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
 import {
@@ -268,6 +268,41 @@ describe("--one", () => {
     expect(report.ok).toBe(true);
     expect((report.sends[0]!.json as Record<string, unknown>).accepted).toBe(true);
     noSecretPrinted();
+  });
+});
+
+describe("MCX M5 scenarios — {{exchange}} picks the config key", () => {
+  const mcx = (o: Partial<EmulatorOptions> = {}) => opts({ symbol: "CRUDEOIL1!", exchange: "MCX", price: 5482, ...o });
+
+  it("--one MCX: the ticker (with its '!') and {{exchange}} MCX are rendered verbatim; the core files it under MCX:CRUDEOIL1!", async () => {
+    expect(parseArgs(["--one", "--symbol", "CRUDEOIL1!", "--exchange", "MCX"])).toMatchObject({ symbol: "CRUDEOIL1!", exchange: "MCX" });
+    const barTime = "2026-05-23T04:25:00Z";
+    const report = await runEmulator(mcx({ barTime }), deps());
+    expect(report.ok).toBe(true);
+    expect(received[0]!.body).toBe(renderTvTemplate(loadTemplate("BUY"), { ticker: "CRUDEOIL1!", exchange: "MCX", close: 5482, time: new Date(barTime), timenow: NOW, secret: SECRET }));
+    await settle(appInstance!);
+    expect(inboxRepo.recent(db, 1)[0]).toMatchObject({ symbol: "MCX:CRUDEOIL1!", exchange: "MCX" });
+    // The plan line names the config key, so a run shows which dashboard row the alert needs.
+    expect(lines.join("\n")).toContain("MCX:CRUDEOIL1!");
+    expect(broker.getOrders()).toEqual([]); // no MCX:CRUDEOIL1! row here: SKIP symbol_not_allowed, never an order
+    noSecretPrinted();
+  });
+
+  it("--duplicate MCX: the second identical MCX body is SKIP duplicate", async () => {
+    const report = await runEmulator(mcx({ mode: "duplicate" }), deps());
+    expect(report.ok).toBe(true);
+    expect(report.sends[1]!.json).toMatchObject({ decision: "SKIP", reason: "duplicate" });
+  });
+
+  it("--one with an exchange the core does not trade (NFO) expects — and gets — 400 invalid_exchange; nothing stored", async () => {
+    const report = await runEmulator(mcx({ exchange: "NFO" }), deps());
+    expect(report.ok).toBe(true);
+    expect(report.sends[0]!.status).toBe(400);
+    expect(report.sends[0]!.json).toEqual({ ok: false, error: "invalid_exchange" });
+    expect(inboxRepo.recent(db, 5)).toHaveLength(0);
+    // …and a known exchange that the core then refuses with 400 is a FAILURE (not silently ok).
+    const broken = await runEmulator(mcx({ exchange: "MCX" }), deps({ fetch: (async (input: string | URL | Request) => String(input).endsWith("/health") ? Response.json({ ok: true, service: "bastrade", instance: "test" }) : Response.json({ ok: false, error: "invalid_exchange" }, { status: 400 })) as unknown as typeof fetch }));
+    expect(broken.ok).toBe(false);
   });
 });
 

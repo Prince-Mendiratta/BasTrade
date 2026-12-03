@@ -1,0 +1,173 @@
+{
+  "_about": [
+    "MCX M5 — what TradingView SENDS with the three templates (tv-alert.buy / sell / exit.json) from MCX and NSE charts, and the",
+    "config key BasTrade files each alert under (the symbol row it needs in the dashboard) and its idempotency key.",
+    "There is ONE template set for every exchange: {{exchange}} renders MCX on an MCX chart (MCX_DLY / MCX_DL on a delayed one),",
+    "and {{ticker}} renders without the exchange prefix (CRUDEOIL1!). An MCX alert is filed under MCX:<ticker>; every other",
+    "alert under the bare ticker, exactly as before MCX. Bodies keep the secret placeholder. Pinned by",
+    "tests/contract/alertContract.test.ts (f); the setup guide is docs/specs/tradingview-alert-setup.md."
+  ],
+  "examples": [
+    {
+      "chart": "MCX:CRUDEOIL1! (front month, continuous)",
+      "template": "buy",
+      "vars": {
+        "ticker": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "close": 5482,
+        "time": "2026-12-09T14:25:00Z",
+        "timenow": "2026-12-09T14:30:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "price": 5482,
+        "barTime": "2026-12-09T14:25:00Z",
+        "action": "BUY",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T14:30:01Z"
+      },
+      "configKey": "MCX:CRUDEOIL1!",
+      "idempotencyKey": "MCX:CRUDEOIL1!:BUY:2026-12-09T14:25:00Z"
+    },
+    {
+      "chart": "MCX:CRUDEOIL1! (front month, continuous)",
+      "template": "sell",
+      "vars": {
+        "ticker": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "close": 5476,
+        "time": "2026-12-09T14:30:00Z",
+        "timenow": "2026-12-09T14:35:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "price": 5476,
+        "barTime": "2026-12-09T14:30:00Z",
+        "action": "SELL",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T14:35:01Z"
+      },
+      "configKey": "MCX:CRUDEOIL1!",
+      "idempotencyKey": "MCX:CRUDEOIL1!:SELL:2026-12-09T14:30:00Z"
+    },
+    {
+      "chart": "MCX:CRUDEOIL1! (front month, continuous)",
+      "template": "exit",
+      "vars": {
+        "ticker": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "close": 5490,
+        "time": "2026-12-09T14:35:00Z",
+        "timenow": "2026-12-09T14:40:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "CRUDEOIL1!",
+        "exchange": "MCX",
+        "price": 5490,
+        "barTime": "2026-12-09T14:35:00Z",
+        "action": "EXIT",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T14:40:01Z"
+      },
+      "configKey": "MCX:CRUDEOIL1!",
+      "idempotencyKey": "MCX:CRUDEOIL1!:EXIT:2026-12-09T14:35:00Z"
+    },
+    {
+      "chart": "MCX:GOLDMF2027 (one contract: GOLDM January 2027)",
+      "template": "buy",
+      "vars": {
+        "ticker": "GOLDMF2027",
+        "exchange": "MCX",
+        "close": 130250,
+        "time": "2026-12-09T09:25:00Z",
+        "timenow": "2026-12-09T09:30:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "GOLDMF2027",
+        "exchange": "MCX",
+        "price": 130250,
+        "barTime": "2026-12-09T09:25:00Z",
+        "action": "BUY",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T09:30:01Z"
+      },
+      "configKey": "MCX:GOLDMF2027",
+      "idempotencyKey": "MCX:GOLDMF2027:BUY:2026-12-09T09:25:00Z"
+    },
+    {
+      "chart": "MCX:CRUDEOIL1! on a DELAYED chart (entries refused, an EXIT still closes)",
+      "template": "exit",
+      "vars": {
+        "ticker": "CRUDEOIL1!",
+        "exchange": "MCX_DLY",
+        "close": 5490,
+        "time": "2026-12-09T14:40:00Z",
+        "timenow": "2026-12-09T14:45:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "CRUDEOIL1!",
+        "exchange": "MCX_DLY",
+        "price": 5490,
+        "barTime": "2026-12-09T14:40:00Z",
+        "action": "EXIT",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T14:45:01Z"
+      },
+      "configKey": "MCX:CRUDEOIL1!",
+      "idempotencyKey": "MCX:CRUDEOIL1!:EXIT:2026-12-09T14:40:00Z"
+    },
+    {
+      "chart": "NSE:RELIANCE (equity; unchanged)",
+      "template": "buy",
+      "vars": {
+        "ticker": "RELIANCE",
+        "exchange": "NSE",
+        "close": 1245.25,
+        "time": "2026-12-09T04:25:00Z",
+        "timenow": "2026-12-09T04:30:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "RELIANCE",
+        "exchange": "NSE",
+        "price": 1245.25,
+        "barTime": "2026-12-09T04:25:00Z",
+        "action": "BUY",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T04:30:01Z"
+      },
+      "configKey": "RELIANCE",
+      "idempotencyKey": "RELIANCE:BUY:2026-12-09T04:25:00Z"
+    },
+    {
+      "chart": "NSE:NIFTY1! (index futures; unchanged)",
+      "template": "sell",
+      "vars": {
+        "ticker": "NIFTY1!",
+        "exchange": "NSE",
+        "close": 25700.5,
+        "time": "2026-12-09T04:25:00Z",
+        "timenow": "2026-12-09T04:30:01Z"
+      },
+      "body": {
+        "secret": "PASTE-YOUR-WEBHOOK-SECRET-HERE",
+        "symbol": "NIFTY1!",
+        "exchange": "NSE",
+        "price": 25700.5,
+        "barTime": "2026-12-09T04:25:00Z",
+        "action": "SELL",
+        "strategyId": "kk-v9",
+        "firedAt": "2026-12-09T04:30:01Z"
+      },
+      "configKey": "NIFTY1!",
+      "idempotencyKey": "NIFTY1!:SELL:2026-12-09T04:25:00Z"
+    }
+  ]
+}
