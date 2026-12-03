@@ -304,12 +304,12 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     expect(mcx).toMatchObject({ segment: "MCX_FUT", exchanges: ["MCX"], futures: true, eodLabel: "MCX", calendar: "MCX" });
   });
 
-  it("MCX M7a — the square-off window is wired to M2's squareOffWindowFor (the MCX day's times, the caller's offsets); the DAY lapse is still null (M6)", () => {
+  it("MCX M7a — the square-off window is wired to M2's squareOffWindowFor (the MCX day's times, the caller's offsets); MCX M6 — the DAY lapse is M2's dayOrderLapse (the MCX close)", () => {
     const tight = { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: 90 };
     for (const d of DATES) {
       expect(mcx.squareOffWindow(d, {})).toEqual(squareOffWindowFor("MCX_FUT", d, {}));
       expect(mcx.squareOffWindow(d, { mcx: tight })).toEqual(squareOffWindowFor("MCX_FUT", d, { mcx: tight }));
-      expect(mcx.dayOrderLapse(d)).toBeNull();
+      expect(mcx.dayOrderLapse(d)).toBe(segDayOrderLapse("MCX_FUT", d));
     }
     expect(mcx.squareOffWindow("2026-12-04", {})).toEqual({ at: "23:00", deadline: "23:40" }); // winter, devolvement "no"
     expect(mcx.squareOffWindow("2026-12-04", { mcx: tight })).toEqual({ at: "22:10", deadline: "23:40" });
@@ -324,8 +324,8 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     }
   });
 
-  it("no SL-L gap cap is known (M6 pins MCX's order rules); not a segment our square-off runs", () => {
-    expect(mcx.slLimitGapMaxPct).toBeNull();
+  it("MCX M6 — the SL-L gap cap is MCX_SL_LIMIT_GAP_MAX_PCT (2%, UNVERIFIED); not a segment our LIVE square-off runs (paper only, M6)", () => {
+    expect(mcx.slLimitGapMaxPct).toBe(2);
     expect(SQUARE_OFF_SEGMENTS.includes("MCX_FUT" as Segment)).toBe(false);
   });
 
