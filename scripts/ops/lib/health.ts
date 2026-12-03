@@ -1,0 +1,104 @@
+// R5 — the health gate after a restart. Both must pass before the deadline:
+//   • the core is READY: GET /health/ready → 200 with a ready body (R4's loopback-only endpoint). If
+//     that route does not exist yet (404), GET /health must be the BasTrade core
+//     (`service: "bastrade"`) with `ready: true` — the alert worker has started, i.e. recovery is
+//     done (src/server/webhook.ts). A 503 from /health/ready means "not ready", never a fallback.
+//   • the dashboard serves its login page: GET /login → 200 text/html.
+// Polls until both pass or the deadline expires; the result says what failed last.
+
+export interface HealthTargets {
+  coreUrl: string;
+  webUrl: string | null;
+}
+
+export interface HealthOptions {
+  timeoutMs: number;
+  intervalMs?: number;
+  /** Refuse a core that reports another BASTRADE_INSTANCE (dry runs pin "test"). */
+  expectInstance?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface CoreHealth {
+  ok: boolean;
+  via: "/health/ready" | "/health" | null;
+  detail: string;
+}
+
+export interface HealthResult {
+  ok: boolean;
+  core: CoreHealth;
+  web: { ok: boolean; detail: string } | null;
+  ms: number;
+}
+
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+async function getJson(f: typeof fetch, url: string): Promise<{ status: number; body: Record<string, unknown> | null }> {
+  const res = await f(url, { signal: AbortSignal.timeout(2000), headers: { accept: "application/json" } });
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    body = null;
+  }
+  return { status: res.status, body };
+}
+
+function instanceProblem(body: Record<string, unknown> | null, expect?: string): string | null {
+  if (!expect || !body || body.instance === undefined) return null;
+  return body.instance === expect ? null : `the core reports instance ${String(body.instance)}, expected ${expect}`;
+}
+
+export async function checkCore(url: string, o: Pick<HealthOptions, "expectInstance" | "fetchImpl"> = {}): Promise<CoreHealth> {
+  const f = o.fetchImpl ?? fetch;
+  const base = url.replace(/\/+$/, "");
+  try {
+    const ready = await getJson(f, `${base}/health/ready`);
+    if (ready.status !== 404) {
+      const b = ready.body;
+      const inst = instanceProblem(b, o.expectInstance);
+      if (inst) return { ok: false, via: "/health/ready", detail: inst };
+      const isReady = ready.status === 200 && b !== null && b.ready !== false && (b.ready === true || b.status === "ready" || b.status === "ok" || b.ok === true);
+      return { ok: isReady, via: "/health/ready", detail: isReady ? "ready" : `/health/ready → ${ready.status} ${JSON.stringify(b)?.slice(0, 200)}` };
+    }
+    const h = await getJson(f, `${base}/health`);
+    const b = h.body;
+    if (h.status !== 200 || !b) return { ok: false, via: "/health", detail: `/health → ${h.status}` };
+    if (b.service !== "bastrade") return { ok: false, via: "/health", detail: `/health is not the BasTrade core (service=${String(b.service)})` };
+    const inst = instanceProblem(b, o.expectInstance);
+    if (inst) return { ok: false, via: "/health", detail: inst };
+    return b.ready === true ? { ok: true, via: "/health", detail: "ready" } : { ok: false, via: "/health", detail: "listening, not ready yet (recovery running)" };
+  } catch (e) {
+    return { ok: false, via: null, detail: `unreachable: ${errText(e)}` };
+  }
+}
+
+export async function checkWeb(url: string, o: Pick<HealthOptions, "fetchImpl"> = {}): Promise<{ ok: boolean; detail: string }> {
+  const f = o.fetchImpl ?? fetch;
+  try {
+    const res = await f(`${url.replace(/\/+$/, "")}/login`, { signal: AbortSignal.timeout(5000), redirect: "manual" });
+    const type = res.headers.get("content-type") ?? "";
+    const text = await res.text();
+    if (res.status !== 200) return { ok: false, detail: `/login → ${res.status}` };
+    if (!type.includes("text/html") || !/<html/i.test(text)) return { ok: false, detail: `/login is not an HTML page (${type})` };
+    return { ok: true, detail: "login page served" };
+  } catch (e) {
+    return { ok: false, detail: `unreachable: ${errText(e)}` };
+  }
+}
+
+export async function waitHealthy(t: HealthTargets, o: HealthOptions): Promise<HealthResult> {
+  const t0 = performance.now();
+  const interval = o.intervalMs ?? 500;
+  let core: CoreHealth = { ok: false, via: null, detail: "not checked" };
+  let web: { ok: boolean; detail: string } | null = t.webUrl ? { ok: false, detail: "not checked" } : null;
+  for (;;) {
+    if (!core.ok) core = await checkCore(t.coreUrl, o);
+    if (t.webUrl && web && !web.ok) web = await checkWeb(t.webUrl, o);
+    const ok = core.ok && (web === null || web.ok);
+    const elapsed = performance.now() - t0;
+    if (ok || elapsed >= o.timeoutMs) return { ok, core, web, ms: Math.round(elapsed) };
+    await new Promise((r) => setTimeout(r, Math.min(interval, o.timeoutMs - elapsed)));
+  }
+}

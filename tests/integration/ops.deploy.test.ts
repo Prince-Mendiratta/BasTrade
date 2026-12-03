@@ -3,7 +3,7 @@
 // `current`, as systemd would) → health gate → auto-rollback on failure; plus the guard, pruning and
 // the manual rollback. A stand-in app (tests/helpers/fakeRelease.ts) replaces the real build so this
 // runs in seconds; scripts/ops/dry-run-deploy.ts does the same with the REAL build.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,8 @@ import { listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MAR
 import { freePort, linkFakeRuntimes, writeFakeApp, type FakeAppOptions } from "../helpers/fakeRelease.ts";
 
 const ist = (date: string, time: string): Date => new Date(`${date}T${time}+05:30`);
+// Real child processes and a real health-gate wait (a broken release waits out its 4 s deadline).
+setDefaultTimeout(60_000);
 
 interface Rig {
   root: string;
@@ -81,7 +83,7 @@ function rig(): Rig {
         builder: { build: async (dir) => (linkFakeRuntimes(dir), { runtimes: { bun: Bun.version }, steps: [] }) },
         preflight: { run: async () => ({ steps: [{ name: "fake tests", ms: 1 }] }) },
         services,
-        health: { wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 6000, intervalMs: 50 }) },
+        health: { wait: () => waitHealthy({ coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` }, { timeoutMs: 4000, intervalMs: 50 }) },
         db: { coreDb: join(shared, "data", "bastrade.db"), authDb: join(shared, "web-data", "auth.db") },
         keep: 5,
         ...over,

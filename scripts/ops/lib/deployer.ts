@@ -1,0 +1,429 @@
+// R5 — release-folder deploys with a market-hours guard, a health gate and rollback (audit 05 §4.9,
+// R15). The sequence, and what a failure at each step leaves behind:
+//
+//   1. lock            <root>/.deploy.lock (one deploy/rollback at a time; a dead holder is stale)
+//   2. guard           refused 08:40–15:40 IST on trading days unless --emergency --reason (logged)
+//   3. source          a commit/tag that exists on origin (git.ts) → releases/.build-<name>/
+//   4. build           its own node_modules (core + web), web build, runtime binaries (builder.ts)
+//   5. pre-flight      the release's tests (+ sims) with NO shared state linked in yet
+//   6. finalize        shared links (.env, data/, web/.env, web/data/), RELEASE.json, read-only,
+//                      rename to releases/<name>            ── any failure so far: build dir removed,
+//                                                              nothing else touched
+//   7. guard again     the build may have taken minutes
+//   8. DB              pre-deploy snapshot of both DBs, then the NEW code migrates a COPY
+//                                                           ── failure: release kept, not switched
+//   9. switch          `current` flipped atomically; history line
+//  10. restart         core, then web
+//  11. health gate     core READY + dashboard login page ── failure: release marked FAILED, `current`
+//                                                           flipped back, both restarted, re-checked
+//  12. prune           keep the newest N releases (never current or the rollback target)
+//
+// rollback(): flip `current` to the previous healthy release (or --to), optionally restoring the
+// pre-deploy DB snapshot first (with a safety snapshot of the live DB), after an explicit confirmation.
+
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
+import { join } from "node:path";
+import type { TradingCalendar } from "../../../src/util/calendar.ts";
+import type { AlertSink } from "./alert.ts";
+import { migrateOnCopy, predeployBackup, predeployDir, prunePredeploy, swapDbFile } from "./dbstep.ts";
+import type { HealthResult } from "./health.ts";
+import { deployWindow, guardDecision } from "./marketGuard.ts";
+import {
+  MANIFEST,
+  FAILED_MARKER,
+  ROLLED_BACK_MARKER,
+  deployPaths,
+  flipCurrent,
+  listReleases,
+  makeReadOnly,
+  makeWritable,
+  markRelease,
+  readCurrent,
+  releaseName,
+  removeRelease,
+  selectPrunable,
+  selectRollbackTarget,
+} from "./releases.ts";
+import { START, type ServiceController } from "./services.ts";
+import { snapshotSqlite } from "./snapshot.ts";
+
+export type Log = (event: string, data?: Record<string, unknown>) => void;
+
+export interface Source {
+  resolve(): Promise<{ sha: string; ref: string; kind: string; warnings: string[] }>;
+  export(sha: string, dest: string): Promise<void>;
+}
+
+export interface BuildInfo {
+  runtimes: Record<string, unknown>;
+  lockfiles?: Record<string, string>;
+  steps: { name: string; ms: number }[];
+}
+
+export interface DeployDeps {
+  root: string;
+  now: () => Date;
+  calendar: TradingCalendar;
+  log: Log;
+  source: Source;
+  builder: { build(releaseDir: string, log: Log): Promise<BuildInfo> };
+  /** null = tests skipped (needs DeployOptions.skipTestsReason). */
+  preflight: { run(releaseDir: string, log: Log): Promise<{ steps: { name: string; ms: number }[] }> } | null;
+  services: ServiceController;
+  health: { wait(): Promise<HealthResult> };
+  /** The SHARED database paths (what the running core and dashboard use). */
+  db: { coreDb: string; authDb: string | null };
+  /** Releases to keep (≥ 2). */
+  keep: number;
+  alert?: AlertSink;
+  /** Pre-deploy DB snapshots to keep (default 10). */
+  keepPredeploy?: number;
+}
+
+export interface DeployOptions {
+  emergency: boolean;
+  reason?: string;
+  skipTestsReason?: string;
+}
+
+export interface DeployOutcome {
+  status: "deployed" | "rolled_back" | "refused" | "failed";
+  release?: string;
+  previous?: string | null;
+  message: string;
+  health?: HealthResult;
+}
+
+interface HistoryLine {
+  at: string;
+  action: "deploy" | "auto-rollback" | "rollback";
+  from: string | null;
+  to: string;
+  sha?: string;
+  ok: boolean;
+  user: string;
+  emergency?: boolean;
+  reason?: string;
+  detail?: string;
+}
+
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const whoami = (): string => {
+  try {
+    return userInfo().username;
+  } catch {
+    return "unknown";
+  }
+};
+
+function appendHistory(root: string, h: HistoryLine): void {
+  const logs = deployPaths(root).logs;
+  mkdirSync(logs, { recursive: true });
+  appendFileSync(join(logs, "history.jsonl"), `${JSON.stringify(h)}\n`);
+}
+
+// ── the lock ────────────────────────────────────────────────────────────────────────────────
+
+function acquireLock(root: string): () => void {
+  const path = join(root, ".deploy.lock");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(path, "wx");
+      writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), user: whoami() }));
+      closeSync(fd);
+      return () => rmSync(path, { force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      let pid = 0;
+      try {
+        pid = (JSON.parse(readFileSync(path, "utf8")) as { pid: number }).pid;
+      } catch {
+        /* unreadable lock: treat as stale */
+      }
+      let alive = false;
+      if (pid > 0) {
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (k) {
+          alive = (k as NodeJS.ErrnoException).code === "EPERM";
+        }
+      }
+      if (alive) throw new Error(`another deploy/rollback is running (pid ${pid}; lock ${path})`);
+      unlinkSync(path);
+    }
+  }
+  throw new Error(`could not take the deploy lock ${path}`);
+}
+
+// ── shared links ────────────────────────────────────────────────────────────────────────────
+
+/** release-relative link → shared-relative target. Relative links keep the root relocatable. */
+export const SHARED_LINKS: readonly { link: string; target: string; dir: boolean }[] = [
+  { link: ".env", target: ".env", dir: false },
+  { link: "data", target: "data", dir: true },
+  { link: "web/.env", target: "web.env", dir: false },
+  { link: "web/data", target: "web-data", dir: true },
+];
+
+function linkShared(releaseDir: string, sharedDir: string): void {
+  for (const d of ["data", "web-data", "backups"]) mkdirSync(join(sharedDir, d), { recursive: true });
+  for (const l of SHARED_LINKS) {
+    const at = join(releaseDir, l.link);
+    if (existsSync(at)) throw new Error(`the release already contains ${l.link}; shared state must never be in git`);
+    mkdirSync(join(at, ".."), { recursive: true });
+    const depth = l.link.split("/").length; // releases/<name>/<link…>
+    symlinkSync(`${"../".repeat(depth + 1)}shared/${l.target}`, at);
+  }
+}
+
+// ── health-gated switch ─────────────────────────────────────────────────────────────────────
+
+async function restartAll(services: ServiceController): Promise<void> {
+  await services.restart("core");
+  await services.restart("web");
+}
+
+async function switchAndCheck(deps: DeployDeps, to: string): Promise<HealthResult> {
+  flipCurrent(deps.root, to);
+  deps.log("switched", { current: to });
+  try {
+    await restartAll(deps.services);
+  } catch (e) {
+    deps.log("restart_failed", { error: errText(e) });
+    return { ok: false, core: { ok: false, via: null, detail: `restart failed: ${errText(e)}` }, web: null, ms: 0 };
+  }
+  const h = await deps.health.wait();
+  deps.log(h.ok ? "health_ok" : "health_failed", { release: to, core: h.core, web: h.web, ms: h.ms });
+  return h;
+}
+
+// ── deploy ──────────────────────────────────────────────────────────────────────────────────
+
+export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<DeployOutcome> {
+  const paths = deployPaths(deps.root);
+  mkdirSync(paths.releases, { recursive: true });
+  mkdirSync(paths.logs, { recursive: true });
+  let release: (() => void) | null = null;
+  try {
+    release = acquireLock(deps.root);
+  } catch (e) {
+    return { status: "refused", message: errText(e) };
+  }
+  const user = whoami();
+  let buildDir: string | null = null;
+  try {
+    const guard = (stage: string): DeployOutcome | null => {
+      const d = guardDecision(deployWindow(deps.now(), deps.calendar), { emergency: opts.emergency, reason: opts.reason });
+      if (!d.allow) {
+        deps.log("refused_market_hours", { stage, message: d.message });
+        return { status: "refused", message: d.message };
+      }
+      if (d.emergencyUsed) deps.log("emergency_override", { stage, reason: opts.reason?.trim(), user, message: d.message });
+      return null;
+    };
+    const g1 = guard("start");
+    if (g1) return g1;
+    if (!deps.preflight && !opts.skipTestsReason?.trim()) {
+      return { status: "refused", message: "refused: skipping the tests needs a reason (--skip-tests --reason-tests \"<why>\")" };
+    }
+
+    const src = await deps.source.resolve();
+    for (const w of src.warnings) deps.log("source_warning", { warning: w });
+    const name = releaseName(deps.now(), src.sha);
+    const previous = readCurrent(deps.root);
+    deps.log("deploy_start", { release: name, sha: src.sha, ref: src.ref, kind: src.kind, previous, user, host: hostname() });
+    buildDir = join(paths.releases, `.build-${name}`);
+    rmSync(buildDir, { recursive: true, force: true });
+    mkdirSync(buildDir, { recursive: true });
+    await deps.source.export(src.sha, buildDir);
+    const build = await deps.builder.build(buildDir, deps.log);
+    let preflight: { steps: { name: string; ms: number }[] } | { skipped: string };
+    if (deps.preflight) {
+      try {
+        preflight = await deps.preflight.run(buildDir, deps.log);
+      } catch (e) {
+        throw new Error(`pre-flight failed: ${errText(e)}`);
+      }
+      deps.log("preflight_ok", { steps: preflight.steps });
+    } else {
+      preflight = { skipped: opts.skipTestsReason!.trim() };
+      deps.log("preflight_skipped", { reason: opts.skipTestsReason!.trim(), user });
+    }
+    linkShared(buildDir, paths.shared);
+    const manifest = {
+      name,
+      sha: src.sha,
+      ref: src.ref,
+      kind: src.kind,
+      builtAt: deps.now().toISOString(),
+      builtBy: user,
+      host: hostname(),
+      warnings: src.warnings,
+      build,
+      preflight,
+      start: START,
+      shared: SHARED_LINKS,
+      ...(opts.emergency ? { emergency: { reason: opts.reason?.trim() ?? "" } } : {}),
+    };
+    writeFileSync(join(buildDir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
+    const finalDir = join(paths.releases, name);
+    renameSync(buildDir, finalDir);
+    buildDir = null;
+    // Immutable from here: an accidental `rm -rf …/node_modules` by this user now fails (EACCES).
+    makeReadOnly(finalDir);
+    deps.log("release_built", { release: name });
+
+    const g2 = guard("switch");
+    if (g2) return { ...g2, release: name, previous };
+
+    // DB: snapshot before the switch, then the new code migrates a COPY.
+    const pre = predeployBackup(paths.shared, name, deps.db);
+    deps.log("predeploy_backup", { dir: pre.dir, core: pre.core !== null, auth: pre.auth !== null });
+    if (pre.core) {
+      const m = await migrateOnCopy(finalDir, pre.core, pre.dir);
+      if (!m.ok) {
+        deps.log("migrate_copy_failed", { release: name, error: m.error });
+        await deps.alert?.("deploy_failed", { release: name, stage: "migration on a copy", error: m.error });
+        return { status: "failed", release: name, previous, message: `the migration failed on a copy of the DB (nothing switched): ${m.error}` };
+      }
+      deps.log("migrate_copy_ok", { release: name, ms: m.ms, tables: m.tables });
+    } else {
+      deps.log("migrate_copy_skipped", { reason: "no core DB yet" });
+    }
+
+    const emergencyFields = opts.emergency && opts.reason?.trim() ? { emergency: true, reason: opts.reason.trim() } : {};
+    const h = await switchAndCheck(deps, name);
+    appendHistory(deps.root, { at: deps.now().toISOString(), action: "deploy", from: previous, to: name, sha: src.sha, ok: h.ok, user, ...emergencyFields });
+    if (h.ok) {
+      prune(deps, name, previous);
+      return { status: "deployed", release: name, previous, message: `deployed ${name} (health ${h.ms} ms)`, health: h };
+    }
+
+    // ── auto-rollback ──
+    markRelease(deps.root, name, FAILED_MARKER, { reason: "health gate", core: h.core, web: h.web });
+    await deps.alert?.("deploy_failed", { release: name, stage: "health gate", core: h.core.detail, web: h.web?.detail ?? null, rollbackTo: previous });
+    if (!previous) {
+      return {
+        status: "failed",
+        release: name,
+        previous,
+        message: `the health gate failed and there is no previous release to roll back to (first deploy): ${h.core.detail}; follow the first-migration runbook's rollback`,
+        health: h,
+      };
+    }
+    deps.log("auto_rollback", { from: name, to: previous });
+    const back = await switchAndCheck(deps, previous);
+    appendHistory(deps.root, { at: deps.now().toISOString(), action: "auto-rollback", from: name, to: previous, ok: back.ok, user, detail: h.core.detail });
+    if (!back.ok) {
+      await deps.alert?.("rollback_failed", { from: name, to: previous, core: back.core.detail, web: back.web?.detail ?? null });
+      return { status: "failed", release: name, previous, message: `health failed for ${name} AND for the rollback to ${previous}: ${back.core.detail}. ACT NOW.`, health: back };
+    }
+    return { status: "rolled_back", release: name, previous, message: `${name} failed the health gate (${h.core.ok ? h.web?.detail : h.core.detail}); rolled back to ${previous}`, health: h };
+  } catch (e) {
+    deps.log("deploy_failed", { error: errText(e) });
+    await deps.alert?.("deploy_failed", { stage: "build", error: errText(e) });
+    return { status: "failed", message: errText(e) };
+  } finally {
+    if (buildDir && existsSync(buildDir)) {
+      makeWritable(buildDir);
+      rmSync(buildDir, { recursive: true, force: true });
+    }
+    release?.();
+  }
+}
+
+function prune(deps: DeployDeps, current: string, previous: string | null): void {
+  try {
+    const releases = listReleases(deps.root);
+    const target = selectRollbackTarget({ releases, current });
+    const protect = [current, ...(previous ? [previous] : []), ...(target.ok ? [target.name] : [])];
+    for (const n of selectPrunable(releases, { keep: deps.keep, protect })) {
+      removeRelease(deps.root, n);
+      deps.log("release_pruned", { release: n });
+    }
+    const keptReleases = listReleases(deps.root).map((r) => r.name);
+    prunePredeploy(deployPaths(deps.root).shared, deps.keepPredeploy ?? 10, keptReleases);
+  } catch (e) {
+    deps.log("prune_failed", { error: errText(e) });
+  }
+}
+
+// ── rollback ────────────────────────────────────────────────────────────────────────────────
+
+export interface RollbackOptions {
+  to?: string;
+  allowFailed?: boolean;
+  /** Put back the pre-deploy snapshot taken before switching to the CURRENT release. */
+  restoreDb: boolean;
+  emergency: boolean;
+  reason?: string;
+  /** Shown the summary; resolves true to proceed. */
+  confirm: (summary: string) => Promise<boolean>;
+}
+
+export interface RollbackOutcome {
+  status: "rolled_back" | "aborted" | "refused" | "failed";
+  from?: string | null;
+  to?: string;
+  restoredFrom?: string;
+  message: string;
+}
+
+export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise<RollbackOutcome> {
+  let unlock: (() => void) | null = null;
+  try {
+    unlock = acquireLock(deps.root);
+  } catch (e) {
+    return { status: "refused", message: errText(e) };
+  }
+  const user = whoami();
+  try {
+    const d = guardDecision(deployWindow(deps.now(), deps.calendar), { emergency: opts.emergency, reason: opts.reason });
+    if (!d.allow) return { status: "refused", message: d.message };
+    if (d.emergencyUsed) deps.log("emergency_override", { stage: "rollback", reason: opts.reason?.trim(), user });
+    const current = readCurrent(deps.root);
+    const sel = selectRollbackTarget({ releases: listReleases(deps.root), current, to: opts.to, allowFailed: opts.allowFailed ?? false });
+    if (!sel.ok) return { status: "refused", from: current, message: sel.error };
+    const shared = deployPaths(deps.root).shared;
+    const snap = current ? join(predeployDir(shared, current), "core.db") : null;
+    if (opts.restoreDb && (!snap || !existsSync(snap))) {
+      return { status: "refused", from: current, to: sel.name, message: `no pre-deploy DB snapshot for ${current ?? "(none)"}: cannot --restore-db` };
+    }
+    const lines = [
+      `ROLLBACK ${current ?? "(no current)"}  →  ${sel.name}`,
+      opts.restoreDb
+        ? `AND RESTORE the core DB from ${snap} — taken just before ${current} went live. EVERYTHING written since then (trades, fills, P&L, capital confirms) is REMOVED from the live DB. A safety copy of the live DB is kept in shared/backups/prerestore/.`
+        : "The live DB is kept as it is (migrations are additive; older code ignores new columns).",
+      "Both services restart.",
+    ];
+    const summary = lines.join("\n");
+    if (!(await opts.confirm(summary))) return { status: "aborted", from: current, to: sel.name, message: "not confirmed" };
+
+    let restoredFrom: string | undefined;
+    if (opts.restoreDb && snap) {
+      await deps.services.stop("web");
+      await deps.services.stop("core");
+      const stamp = deps.now().toISOString().replace(/[-:.]/g, "");
+      const safetyDir = join(shared, "backups", "prerestore", stamp);
+      mkdirSync(safetyDir, { recursive: true, mode: 0o700 });
+      if (existsSync(deps.db.coreDb)) snapshotSqlite(deps.db.coreDb, join(safetyDir, "core.db"));
+      swapDbFile(deps.db.coreDb, snap);
+      restoredFrom = snap;
+      deps.log("db_restored", { from: snap, safety: safetyDir });
+    }
+    if (current) markRelease(deps.root, current, ROLLED_BACK_MARKER, { to: sel.name, user, restoreDb: opts.restoreDb });
+    const h = await switchAndCheck(deps, sel.name);
+    appendHistory(deps.root, { at: deps.now().toISOString(), action: "rollback", from: current, to: sel.name, ok: h.ok, user, ...(restoredFrom ? { detail: `db restored from ${restoredFrom}` } : {}) });
+    if (!h.ok) {
+      await deps.alert?.("rollback_failed", { from: current, to: sel.name, core: h.core.detail, web: h.web?.detail ?? null });
+      return { status: "failed", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name} but the health gate failed: ${h.core.detail}` };
+    }
+    return { status: "rolled_back", from: current, to: sel.name, ...(restoredFrom ? { restoredFrom } : {}), message: `rolled back to ${sel.name}` };
+  } catch (e) {
+    return { status: "failed", message: errText(e) };
+  } finally {
+    unlock?.();
+  }
+}
