@@ -28,16 +28,16 @@
 //          selects it; live-canary, the lock holder, the clock preload likewise;
 //        • data files read with fs (fixtures, contracts): the tests that mention them, directly or
 //          through a module they import.
-//   4. It runs: the core typecheck (incremental) ‖ the selected core files in parallel, then any
-//      selected latency-lane files serially; then the web lane. It never runs the golden days;
-//      it prints when the rules (docs/testing.md) call for `bun run test:sims`.
+//   4. It runs: the core typecheck (incremental) ‖ the selected core files in parallel (latency-lane
+//      files included: speed over rigour here, test:core runs them serially); then the web lane.
+//      It never runs the golden days; it prints when the rules (docs/testing.md) call for
+//      `bun run test:sims`.
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import ts from "typescript";
 import { CORE_GLOBAL_FILES, REPO_ROOT, SPAWNED_ENTRIES, allCoreTestFiles, bunTestCmd, coreTypecheckCmd, defaultWorkers, run, secs, summarize } from "./test-lib.ts";
-import { planCore } from "./test-core.ts";
 import { sweepTestTmpfs } from "../tests/setup/tmpfs.ts";
 
 // ── git ─────────────────────────────────────────────────────────────────────────────────────
@@ -307,7 +307,9 @@ if (import.meta.main) {
   const lines: string[] = [];
   const quiet = true;
   const tsc = p.typecheck ? run(coreTypecheckCmd(), { quiet }) : null;
-  const { batch, lane } = planCore(files);
+  // Speed over rigour here: the latency-lane files run IN the parallel batch (their ceilings are
+  // generous; test:core still runs them serially before anything is handed over).
+  const batch = files;
   const report = (name: string, r: { code: number; wallMs: number; output: string }, detail: string): void => {
     lines.push(`  ${r.code === 0 ? "PASS" : "FAIL"}  ${name.padEnd(26)} ${secs(r.wallMs).padStart(8)}  ${detail}`);
     if (r.code !== 0) {
@@ -323,11 +325,6 @@ if (import.meta.main) {
   if (tsc) {
     const r = await tsc;
     report("typecheck (tsc)", r, r.code === 0 ? "clean" : "errors");
-  }
-  if (lane.length > 0) {
-    const r = await run(bunTestCmd(lane, { timings: false }), { quiet });
-    const s = summarize(r.output);
-    report("latency lane (serial)", r, `${s.files} files, ${s.pass} pass, ${s.fail} fail`);
   }
   if (p.web && web) {
     const { webPhases } = await import("./test-web.ts");

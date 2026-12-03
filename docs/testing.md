@@ -103,7 +103,10 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
      in the core's import closure selects it. The same goes for `live-canary`, the lock holder and
      the clock preload.
    - **Data files** that are read with `fs`.
-4. `bun scripts/test-affected.ts --list` prints the plan without running anything.
+4. **It runs** the core typecheck alongside the selected files in parallel. Selected latency-lane
+   files run in the parallel batch here, which trades rigour for speed; `test:core` still runs them
+   serially. Then it runs the web lane.
+5. `bun scripts/test-affected.ts --list` prints the plan without running anything.
 
 ## Reading the timing report (`bun run test:timings`)
 
