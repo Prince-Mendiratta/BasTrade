@@ -32,7 +32,7 @@ import { buildResolver, type Exchange, type InstrumentResolver, type ScripMaster
 import { DEFAULT_DOWNLOAD_TIMEOUT_MS, SCRIP_MASTER_URL, writeCacheAtomic } from "./instrumentMaster.ts";
 import { countMcxFutcom, mcxMasterIssue, mcxResolverCalendar, type RequiredMcxFuture } from "./mcxInstruments.ts";
 import { istDate, istMinutes as istMinute, nseCalendar, parseHhmm } from "../util/calendar.ts";
-import { mcxCalendar, type McxCalendar } from "../util/mcxCalendar.ts";
+import { MCX_OPEN, mcxCalendar, type McxCalendar } from "../util/mcxCalendar.ts";
 import { getLogger } from "../observability/logger.ts";
 
 export interface ScripRefreshDeps {
@@ -147,6 +147,14 @@ export class ScripMasterRefresher {
     if (Number.isFinite(n) && n > 0) this.mcxRows = n;
   }
 
+  /**
+   * MCX M3b review (a) — the boot already paged mcx_master_invalid on IST `date`: the refresher's page
+   * for that day is spent (a boot + its catch-up refresh page once).
+   */
+  noteMcxMasterAlerted(date: string | null): void {
+    if (date) this.mcxAlertedDay = date;
+  }
+
   /** MCX M3b — is MCX enabled for this refresher (its exchanges include it)? */
   private get mcxOn(): boolean {
     return (this.deps.exchanges ?? []).includes("MCX");
@@ -156,16 +164,34 @@ export class ScripMasterRefresher {
     return (this.deps.mcxCalendar ?? mcxCalendar)();
   }
 
-  /** The days the daily run happens: NSE's; with MCX enabled, NSE ∪ MCX. */
+  /**
+   * The days the daily run happens: NSE's; with MCX enabled, NSE ∪ MCX. Review (c): an MCX calendar
+   * that throws is logged and counts as "MCX closed" — never a throw out of tick() (a timer callback).
+   */
   private isRefreshDay(date: string): boolean {
     if (this.isTradingDay(date)) return true;
-    return this.mcxOn && this.mcxCal().isTradingDay(date);
+    if (!this.mcxOn) return false;
+    try {
+      return this.mcxCal().isTradingDay(date) === true;
+    } catch (e) {
+      getLogger().error("scrip_refresh_mcx_calendar_failed", { date, message: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
   }
 
-  /** The daily window's end (IST minute): the configured end; with MCX enabled, no later than its open. */
+  /**
+   * The daily window's end (IST minute): the configured end; with MCX enabled, no later than its open.
+   * Review (c): an MCX calendar that throws → no later than MCX's earliest open (09:00), the safe side.
+   */
   private windowEnd(date: string): number {
     if (!this.mcxOn) return this.noRefreshAfter;
-    const open = this.mcxCal().openOf(date);
+    let open: string | null;
+    try {
+      open = this.mcxCal().openOf(date);
+    } catch (e) {
+      getLogger().error("scrip_refresh_mcx_calendar_failed", { date, message: e instanceof Error ? e.message : String(e) });
+      open = MCX_OPEN;
+    }
     return open === null ? this.noRefreshAfter : Math.min(this.noRefreshAfter, parseHhmm(open));
   }
 
@@ -342,10 +368,12 @@ export class ScripMasterRefresher {
         const minMcx = Math.min(1, Math.max(0, this.deps.minMcxFraction ?? 0.9));
         if (this.mcxRows !== null && n < this.mcxRows * minMcx) throw new Error(`too few MCX FUTCOM rows: ${n} vs ${this.mcxRows} before`);
         const today = istDate(this.now());
-        const calendar = mcxResolverCalendar(this.mcxCal());
+        const required = this.deps.requiredMcxFutures?.() ?? [];
+        // Read only when needed; a calendar that throws here refuses the refresh (P1), never guesses.
+        const calendar = required.length > 0 ? mcxResolverCalendar(this.mcxCal()) : null;
         const lostMcx: string[] = [];
-        for (const f of this.deps.requiredMcxFutures?.() ?? []) {
-          const rule = { ...f.rule, calendar };
+        for (const f of required) {
+          const rule = { ...f.rule, calendar: calendar! };
           if (!this.deps.current?.resolveMcxFuture) continue;
           try {
             this.deps.current.resolveMcxFuture(f.underlying, today, rule);

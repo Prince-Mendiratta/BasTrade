@@ -48,20 +48,54 @@ export interface McxFutureRule {
 }
 
 /** Angel's exchange test instruments ("011NSETEST"; MCX has none today, 02 §1.1): never loaded. */
-export function isTestInstrumentRow(row: { name: string }): boolean {
-  return row.name.endsWith("NSETEST");
+export function isTestInstrumentRow(row: { name: unknown }): boolean {
+  return typeof row.name === "string" && row.name.endsWith("NSETEST");
 }
 
-/** An MCX commodity-future row (exch_seg MCX + FUTCOM; never NCO, options, COMDTY or MCX FUTIDX). */
+/**
+ * An MCX commodity-future row (exch_seg MCX + FUTCOM; never NCO, options, COMDTY or MCX FUTIDX). A row
+ * without a string name (a corrupt master) is not one — never a throw (review MED: the boot's onRows
+ * must not throw).
+ */
 export function isMcxFutcomRow(row: ScripMasterRow): boolean {
-  return row.exch_seg === "MCX" && row.instrumenttype === MCX_HELD_INSTRUMENT_TYPE && !isTestInstrumentRow(row);
+  if (!row || typeof row !== "object") return false;
+  if (row.exch_seg !== "MCX" || row.instrumenttype !== MCX_HELD_INSTRUMENT_TYPE) return false;
+  return typeof row.name === "string" && row.name.length > 0 && !isTestInstrumentRow(row);
 }
 
 /** The MCX FUTCOM rows of a master (the refresh's plausibility count). */
 export function countMcxFutcom(rows: readonly ScripMasterRow[]): number {
   let n = 0;
-  for (const r of rows) if (r && isMcxFutcomRow(r)) n += 1;
+  for (const r of rows) if (isMcxFutcomRow(r)) n += 1;
   return n;
+}
+
+/** What the boot's scrip load does for MCX (index.ts onRows): the baseline count and the devolvement feed. */
+export interface McxBootScan {
+  /** MCX FUTCOM rows (the refresh's MCX baseline once MCX is enabled). */
+  futcomRows: number;
+  /** Why a step failed (logged by the caller), or null. */
+  error: string | null;
+}
+
+/**
+ * The boot's MCX work on the master's rows, in ONE call that never throws (index.ts onRows runs before
+ * the resolver is built: a throw there would fail the boot, on every restart that day).
+ */
+export function scanMcxBootRows(rows: readonly ScripMasterRow[], asOf: string): McxBootScan {
+  let futcomRows = 0;
+  const errors: string[] = [];
+  try {
+    futcomRows = countMcxFutcom(rows);
+  } catch (e) {
+    errors.push(`count: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  try {
+    refreshMcxDevolvement(rows, asOf);
+  } catch (e) {
+    errors.push(`devolvement: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return { futcomRows, error: errors.length > 0 ? errors.join("; ") : null };
 }
 
 /** M3a's validated contract as the broker's Contract (what snapshotOf freezes into a position). */
@@ -115,9 +149,10 @@ export function mcxMasterIssue(master: McxMaster | null | undefined): McxMasterI
 export function refreshMcxDevolvement(rows: readonly ScripMasterRow[], asOf: string): McxDevolvementData {
   const optionRows: McxMasterOptionRow[] = [];
   for (const r of rows) {
-    if (!r || r.exch_seg !== "MCX") continue;
+    if (!r || typeof r !== "object" || r.exch_seg !== "MCX") continue;
     if (r.instrumenttype !== "OPTFUT" && r.instrumenttype !== "OPTIDX") continue;
-    optionRows.push({ exch_seg: r.exch_seg, instrumenttype: r.instrumenttype, name: r.name, expiry: r.expiry ?? "" });
+    if (typeof r.name !== "string" || r.name.length === 0) continue; // a corrupt row: no underlying
+    optionRows.push({ exch_seg: r.exch_seg, instrumenttype: r.instrumenttype, name: r.name, expiry: typeof r.expiry === "string" ? r.expiry : "" });
   }
   const d = devolvementFromMaster(optionRows, asOf, { previous: mcxDevolvementFromMaster() });
   setMcxDevolvementFromMaster(d);
