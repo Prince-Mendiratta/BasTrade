@@ -81,6 +81,33 @@ export interface InstrumentContext extends ContractSnapshot {
   underlyingLtp?: number;
   /** LTP of the contract the alert chart shows, e.g. NIFTY1! (bandRef = "chart_contract"). */
   chartContractLtp?: number;
+  /**
+   * MCX M4 — MCX only (REQUIRED there; NFO ignores it): the first IST date (YYYY-MM-DD) on which no NEW
+   * entry may open in this contract — M3a's `mcxContractStatus`: `firstRollDay ?? firstBlockedDay ??
+   * expiry` (its roll window, Angel's pre-tender block, or the expiry day). The engine has no calendar,
+   * so the caller passes it; absent, malformed, after the expiry, or ≤ today → `contract_unresolved`
+   * (M3a picks the next contract; the engine refuses a restricted one it is handed). Never on the intent.
+   */
+  noEntryFrom?: string;
+}
+
+/**
+ * MCX M4 — one IST date's MCX times, resolved by the CALLER from M2's time model: pass
+ * `mcxDayTimes(istDate(now), offsets)` (src/util/segmentTimes.ts), or null when it returns null (MCX does
+ * not trade that day). The engine has no calendar: US summer / winter closes, holiday halves and
+ * option-devolvement days all arrive here. Anything missing or malformed → `outside_hours` (fail closed).
+ */
+export interface McxDayContext {
+  /** The IST date these times are for. Not the decision's IST date → outside_hours. */
+  date: string;
+  /** The day's MCX sessions, "HH:MM" IST, both ends inclusive. Empty → outside_hours. */
+  sessions: readonly { open: string; close: string }[];
+  /** Angel's intraday auto square-off that day: close − 15 min (− 45 on a devolvement day). */
+  brokerCutoff: string;
+  /** M2's first entry: the day's first open + the trader's offset (09:15; 17:15 on an evening-only day). */
+  entryStart: string;
+  /** M2's last entry: Angel's cut-off − the trader's offset (22:30 winter, 22:05 summer; 30 min earlier on a devolvement day). */
+  lastEntry: string;
 }
 
 /** Which price the band guard compares the alert price against (per symbol). */
@@ -156,6 +183,14 @@ export interface SymbolConfig {
   // decides byte-identically to v2. For FUT, `product` MIS = intraday, NRML = carry-forward.
   /** Instrument kind. Absent = "EQ". */
   kind?: ContractKind;
+  /**
+   * MCX M4 — the exchange the symbol trades on. Absent = today's meaning (EQ: NSE; FUT: NFO). "MCX" makes
+   * it an MCX commodity future (kind must be FUT): segment_disabled until mcxEnabled, its own hours, margin
+   * budget, basis bound and lockout key. EQ accepts NSE / BSE, FUT accepts NFO / MCX; anything else →
+   * futures_not_configured. When set, a snapshot on another exchange → exchange_mismatch (a legacy FUT row
+   * without it keeps today's contract_unresolved for a non-NFO snapshot).
+   */
+  exchange?: InstrumentExchange;
   /** FUT: the index the alert symbol maps to (e.g. "NIFTY" for "NIFTY1!"). Absent = symbol. */
   underlying?: string;
   /** FUT: fixed lots per trade (positive integer). `qty` is ignored for FUT. */
@@ -249,8 +284,35 @@ export interface FuturesRiskSettings {
   futCarryEnabled?: boolean;
 }
 
-/** What `decide()` reads: the persisted settings plus the (optional) futures risk settings. */
-export type EngineSettings = Settings & FuturesRiskSettings;
+/**
+ * MCX M4 — the MCX segment's own settings (03 §3.5), resolved by the CALLER (decide() keeps its
+ * signature). ALL optional; an NFO or equity symbol never reads them. SHARED with NFO (not repeated
+ * here): futLeverageCap, maxRiskPerTrade, riskBudgetMode, futMarginMaxAgeS, maxDailyLoss, the max-open
+ * cap and the confirmed capital — one account's money and one risk appetite. NOT read for MCX:
+ * futMarginBudget, futLastEntry, futExpiryCutoff, futMaxBasisPct, futCarryEnabled, tradingStart /
+ * tradingEnd. THE TRADER CONFIRMS THE DEFAULTS (docs/runbooks/mcx-m4-report.md).
+ */
+export interface McxSettings {
+  /** The MCX master switch. Absent / anything but true = OFF: every MCX entry SKIPs segment_disabled. */
+  mcxEnabled?: boolean;
+  /** "HH:MM" IST: no MCX entry before this (nor before the day's M2 entryStart). Absent = 09:15. */
+  mcxEntryStart?: string;
+  /**
+   * "HH:MM" IST: no MCX entry after this (inclusive). Absent = 22:30. Never later than the day's M2
+   * lastEntry (Angel's cut-off − the offset, 70 min by default), nor than the cut-off − 33 min.
+   */
+  mcxLastEntry?: string;
+  /**
+   * ₹ of exchange margin MCX futures may use, across open MCX positions (NFO has futMarginBudget). Absent
+   * / 0 = MCX entries refused (futures_not_configured) until the trader sets it.
+   */
+  mcxMarginBudget?: number;
+  /** bandRef chart_contract: max |traded − chart contract| as % of the chart contract's LTP. Absent = 2. */
+  mcxMaxBasisPct?: number;
+}
+
+/** What `decide()` reads: the persisted settings plus the (optional) futures and MCX settings. */
+export type EngineSettings = Settings & FuturesRiskSettings & McxSettings;
 
 /** Market snapshot the engine needs. Kept as data so the engine stays pure. */
 export interface MarketContext {
@@ -258,6 +320,11 @@ export interface MarketContext {
   now: Date; // injected clock (real, or virtual during backtest)
   /** Wave 2 F2 — the resolved contract for a FUT symbol (required for FUT; EQ ignores it). */
   instrument?: InstrumentContext;
+  /**
+   * MCX M4 — the MCX times of the decision's IST date (an MCX symbol's entry window; NSE / NFO ignore it).
+   * null / absent = MCX does not trade that day (or the caller resolved none): outside_hours.
+   */
+  mcxDay?: McxDayContext | null;
 }
 
 export interface OpenPosition {
@@ -275,6 +342,12 @@ export interface OpenPosition {
   underlying?: string;
   /** Absent = "EQ". Only FUT rows count toward the margin and notional gates. */
   kind?: ContractKind;
+  /**
+   * MCX M4 — the snapshot's exchange (positions.inst_exchange). It picks the margin budget a FUT row's
+   * capitalCharge uses: MCX → mcxMarginBudget; anything else → futMarginBudget. Absent / null = UNKNOWN:
+   * the row counts against BOTH budgets (the safe side). An MCX row's pointValue must be set (absent = unknown).
+   */
+  exchange?: InstrumentExchange | null;
   lotSize?: number;
   /** ₹ this position holds against capital: margin (incl. buffer) for FUT, notional for EQ. */
   capitalCharge?: number;
@@ -333,7 +406,10 @@ export type SkipReason =
   | "notional_cap" // Σ FUT notional would exceed futLeverageCap × confirmed capital
   | "risk_per_trade" // ₹ loss at the stop exceeds maxRiskPerTrade
   | "risk_budget" // realised loss + open risk + this risk would exceed maxDailyLoss
-  | "fut_carry_disabled"; // F3 review HIGH-1: NRML (carry-forward) futures are off until F7
+  | "fut_carry_disabled" // F3 review HIGH-1: NRML (carry-forward) futures are off until F7
+  // ── MCX M4 ──
+  | "segment_disabled" // an MCX symbol while MCX is off (mcxEnabled not true)
+  | "exchange_mismatch"; // the contract snapshot's exchange is not the one the symbol names
 
 export interface OrderIntent {
   symbol: string;
