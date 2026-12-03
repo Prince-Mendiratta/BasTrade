@@ -27,7 +27,7 @@ import {
   type McxMasterRow,
   type ResolveMcxOptions,
 } from "../../src/market/mcx/index.ts";
-import { mcxCalendar } from "../../src/util/mcxCalendar.ts";
+import { McxCalendar } from "../../src/util/mcxCalendar.ts";
 import { loadMcxExcerpt, mcxTestCalendar, mcxTestTradingDay } from "../helpers/mcx.ts";
 
 const master = parseMcxMaster(loadMcxExcerpt());
@@ -350,7 +350,9 @@ describe("calendar safety", () => {
   });
 
   it("with M2's real MCX calendar (published through 31 Dec 2026)", () => {
-    const real = mcxCalendar();
+    // The built-in data, constructed directly: the shared mcxCalendar() reads MCX_* env overrides that
+    // other test files set and reset.
+    const real = new McxCalendar();
     expect(real.completeUntil).toBe("2026-12-31");
     const opts = { master, calendar: real };
     expect(resolveMcxFuture("GOLDM", "2026-12-03", opts).tradingsymbol).toBe("GOLDM05JAN27FUT");
