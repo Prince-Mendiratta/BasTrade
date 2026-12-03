@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, closeDb } from "../../src/store/db.ts";
 import { TradingCalendar } from "../../src/util/calendar.ts";
-import { deploy, recoverInflight, rollback, INFLIGHT_FILE, type DeployDeps, type Source } from "../../scripts/ops/lib/deployer.ts";
+import { deploy, pruneReleases, recoverInflight, releasesInUse, rollback, INFLIGHT_FILE, type DeployDeps, type Source } from "../../scripts/ops/lib/deployer.ts";
 import { ProcessServices } from "../../scripts/ops/lib/services.ts";
 import { waitHealthy } from "../../scripts/ops/lib/health.ts";
 import { flipCurrent, listReleases, makeWritable, readCurrent, FAILED_MARKER, ROLLED_BACK_MARKER } from "../../scripts/ops/lib/releases.ts";
@@ -377,7 +377,7 @@ describe("an interrupted deploy (signal / SSH drop between the switch and the ga
     const a = await deploy(r.deps({ sha: A }), { emergency: false });
     const b = await deploy(r.deps({ sha: B }), { emergency: false });
     writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: b.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
-    const out = await recoverInflight(r.deps());
+    const out = await recoverInflight(r.deps(), { emergency: false });
     expect(out?.status).toBe("completed");
     expect(readCurrent(r.root)).toBe(b.release!);
     expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(false);
@@ -400,6 +400,73 @@ describe("an interrupted deploy (signal / SSH drop between the switch and the ga
     expect(next.status).toBe("deployed");
     expect((await r.coreHealth()).release).toBe("relC");
     expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(false);
+  });
+});
+
+describe("recovery respects the quiet windows and checks the code that will run (review-r5 final MED)", () => {
+  test("(a) inside the window, a left-behind marker blocks the deploy: nothing is switched or restarted; --emergency lets recovery act", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const built = await deploy(r.deps({ sha: B }), { emergency: false, buildOnly: true });
+    flipCurrent(r.root, built.release!); // killed after the flip, before any restart: A still runs
+    writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: built.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
+    const pidBefore = r.services.pid("core");
+    const inHours = () => ist("2026-12-03", "10:00:00");
+    r.apps.set(C, { label: "relC" });
+    const refused = await deploy(r.deps({ sha: C, now: inHours }), { emergency: false });
+    expect(refused.status).toBe("refused");
+    expect(refused.message).toContain("--recover");
+    expect(r.services.pid("core")).toBe(pidBefore); // untouched
+    expect(readCurrent(r.root)).toBe(built.release!);
+    expect(existsSync(join(r.root, INFLIGHT_FILE))).toBe(true);
+    const blocked = await recoverInflight(r.deps({ now: inHours }), { emergency: false });
+    expect(blocked?.status).toBe("blocked");
+    const acted = await recoverInflight(r.deps({ now: inHours }), { emergency: true, reason: "finish the interrupted deploy" });
+    expect(acted?.status).toBe("rolled_back");
+    expect(readCurrent(r.root)).toBe(a.release!);
+  });
+
+  test("(b) recovery restarts both units BEFORE the gate, so a broken `current` is not passed off by the old, healthy processes", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB", brokenCore: true });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const built = await deploy(r.deps({ sha: B }), { emergency: false, buildOnly: true });
+    flipCurrent(r.root, built.release!); // the old A processes still answer /health
+    writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: built.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
+    const out = await recoverInflight(r.deps(), { emergency: false });
+    expect(out?.status).toBe("rolled_back");
+    expect(listReleases(r.root).find((x) => x.name === built.release)?.failed).toBe(true);
+    expect((await r.coreHealth()).release).toBe("relA");
+  });
+
+  test("(b) a healthy `current` that the old processes were not yet running is restarted and verified", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    r.apps.set(B, { label: "relB" });
+    const a = await deploy(r.deps({ sha: A }), { emergency: false });
+    const built = await deploy(r.deps({ sha: B }), { emergency: false, buildOnly: true });
+    flipCurrent(r.root, built.release!);
+    writeFileSync(join(r.root, INFLIGHT_FILE), JSON.stringify({ action: "deploy", release: built.release, previous: a.release, pid: await deadPid(), startedAt: new Date().toISOString() }));
+    expect((await r.coreHealth()).release).toBe("relA");
+    const out = await recoverInflight(r.deps(), { emergency: false });
+    expect(out?.status).toBe("completed");
+    expect((await r.coreHealth()).release).toBe("relB");
+  });
+
+  test("a release a service is still running is never pruned", async () => {
+    const r = rig();
+    for (const [sha, label] of [[A, "relA"], [B, "relB"], [C, "relC"]] as const) r.apps.set(sha, { label });
+    const a = await deploy(r.deps({ sha: A, keep: 2 }), { emergency: false });
+    const b = await deploy(r.deps({ sha: B, keep: 2 }), { emergency: false, buildOnly: true });
+    const c = await deploy(r.deps({ sha: C, keep: 2 }), { emergency: false, buildOnly: true });
+    flipCurrent(r.root, c.release!); // the services still run A
+    expect(await releasesInUse(r.deps())).toEqual([a.release!]);
+    const pruned = await pruneReleases(r.deps({ keep: 2 }), c.release!, b.release!);
+    expect(pruned).not.toContain(a.release!);
+    expect(listReleases(r.root).map((x) => x.name)).toContain(a.release!);
   });
 });
 

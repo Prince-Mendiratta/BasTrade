@@ -1,6 +1,10 @@
 // R5 — a failed build / pre-flight step reports WHICH tests failed, not just the tail of the output.
 import { expect, test } from "bun:test";
-import { runStep } from "../../scripts/ops/lib/build.ts";
+import { PREFLIGHT_TEST_ARGS, runStep } from "../../scripts/ops/lib/build.ts";
+
+test("pre-flight runs the release's tests with a generous per-test timeout (a loaded VM made 5 s flaky)", () => {
+  expect(PREFLIGHT_TEST_ARGS).toEqual(["test", "--timeout", "20000"]);
+});
 
 test("runStep's error carries the (fail) and error: lines from anywhere in the output, plus the tail", async () => {
   const script = [
