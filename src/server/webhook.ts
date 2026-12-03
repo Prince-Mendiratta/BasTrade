@@ -27,6 +27,7 @@ import type { MarginCache } from "../broker/marginCache.ts";
 import { futuresOrderPolicy, kindAwarePolicy, MARKET_SLM_LIMIT_POLICY } from "../execution/orderPolicy.ts";
 import { orderSettingsOf } from "./futuresSettings.ts";
 import { RejectTally } from "./rejectTally.ts";
+import { LogSampler } from "../observability/logSampler.ts";
 import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo } from "../store/repositories.ts";
 import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
@@ -342,6 +343,9 @@ export function createApp(deps: AppDeps): App {
   });
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);
+  // R4 — journal hygiene: the unauthenticated reject log lines are sampled (5 per reason per minute,
+  // then one `log_sampled` summary); metrics + the coalesced reject audit rows still count them all.
+  const junkLog = new LogSampler({ perWindow: 5, windowMs: 60_000, autoFlush: true });
 
   /**
    * v2 Batch A — one trace per alert. Mint the ULID at receipt, run the handler inside the
@@ -396,7 +400,7 @@ export function createApp(deps: AppDeps): App {
     const declared = Number(req.headers.get("content-length") ?? NaN);
     if (Number.isFinite(declared) && declared > maxBodyBytes) {
       trace.mark("webhook.parsed", { error: "payload_too_large" });
-      log.warn("webhook_payload_too_large", { bytes: declared });
+      if (junkLog.allow("webhook_payload_too_large")) log.warn("webhook_payload_too_large", { bytes: declared });
       return reject(413, "payload_too_large");
     }
     let text: string;
@@ -408,7 +412,7 @@ export function createApp(deps: AppDeps): App {
     }
     if (Buffer.byteLength(text, "utf8") > maxBodyBytes) {
       trace.mark("webhook.parsed", { error: "payload_too_large" });
-      log.warn("webhook_payload_too_large", { bytes: Buffer.byteLength(text, "utf8") });
+      if (junkLog.allow("webhook_payload_too_large")) log.warn("webhook_payload_too_large", { bytes: Buffer.byteLength(text, "utf8") });
       return reject(413, "payload_too_large");
     }
 
@@ -417,7 +421,7 @@ export function createApp(deps: AppDeps): App {
       body = JSON.parse(text);
     } catch {
       trace.mark("webhook.parsed", { error: "invalid_json" });
-      log.warn("webhook_invalid_json", {});
+      if (junkLog.allow("webhook_invalid_json")) log.warn("webhook_invalid_json", {});
       return reject(400, "invalid_json");
     }
 
@@ -429,7 +433,7 @@ export function createApp(deps: AppDeps): App {
     const sidParse = parseStrategyId(rawStrategyId);
     if (sidParse.kind === "invalid") {
       trace.mark("webhook.parsed", { error: "invalid_strategy_id" });
-      log.warn("webhook_invalid_strategy_id", {});
+      if (junkLog.allow("webhook_invalid_strategy_id")) log.warn("webhook_invalid_strategy_id", {});
       return reject(400, "invalid_strategy_id");
     }
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
@@ -468,7 +472,7 @@ export function createApp(deps: AppDeps): App {
       trace.setOutcome("SKIP", "bad_secret");
       rejects.note("decision", "bad_secret"); // coalesced off the request path (review M1)
       metrics.incWebhook("bad_secret");
-      log.warn("webhook_decision", { symbol: signal.symbol, reason: "bad_secret" });
+      if (junkLog.allow("webhook_bad_secret")) log.warn("webhook_decision", { symbol: signal.symbol, reason: "bad_secret" });
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
 
