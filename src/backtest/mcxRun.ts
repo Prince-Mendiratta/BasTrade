@@ -20,7 +20,14 @@ import type { QtyUnit } from "./futuresIngest.ts";
 import type { SideFilter } from "./ingest.ts";
 import { MCX_COST_SCHEDULES } from "./mcxCosts.ts";
 import type { McxDayTimes } from "./mcxReplay.ts";
-import { MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER, MCX_DEFAULT_ROLL_DAYS, isMcxUnderlying, mcxSpec } from "../market/mcx/index.ts";
+import {
+  MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER,
+  MCX_DEFAULT_ROLL_DAYS,
+  MCX_MIN_BLOCK_DAYS_BEFORE_TENDER,
+  MCX_MIN_DELIVERY_ROLL_DAYS,
+  isMcxUnderlying,
+  mcxSpec,
+} from "../market/mcx/index.ts";
 import {
   McxCalendar,
   parseMcxCloseSwitches,
@@ -39,8 +46,8 @@ export const DEFAULT_MCX_MARGIN_PCT = 11;
 export const DEFAULT_MCX_MARGIN_AS_OF = "09-mcx.md §4.1 exchange floor (10% + 1% ELM; gold 6% + 1%), not an Angel quote";
 /** The engine's margin plausibility floor: a lot's margin ≥ 1/20 of its notional (futures.ts). */
 export const MIN_MCX_MARGIN_PCT = 5;
-/** Angel's "five days" block before the tender period (M3a's floor). */
-export const MIN_BLOCK_DAYS_BEFORE_TENDER = MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER;
+/** Angel's "five days" block before the tender period (M3a's floor for delivery commodities). */
+export const MIN_BLOCK_DAYS_BEFORE_TENDER = MCX_MIN_BLOCK_DAYS_BEFORE_TENDER;
 
 /** M2's calendar inputs a run overrides, and the offsets. */
 export interface McxTimesFlags {
@@ -127,8 +134,8 @@ export function mcxCalendarFor(t: McxTimesFlags): McxCalendar {
  * The run's MCX times per date: M2's mcxDayTimes on M2's calendar with the run's overrides and offsets,
  * or null when MCX does not trade that day (or M2 has no data for it: closed, fail-closed).
  */
-export function mcxDayTimesFor(c: Pick<McxRunConfig, "times">): (date: string) => McxDayTimes | null {
-  const cals = { nse: nseCalendar(), mcx: mcxCalendarFor(c.times) };
+export function mcxDayTimesFor(c: Pick<McxRunConfig, "times">, calendar: McxCalendar = mcxCalendarFor(c.times)): (date: string) => McxDayTimes | null {
+  const cals = { nse: nseCalendar(), mcx: calendar };
   return (date) => mcxDayTimes(date, c.times.offsets, DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S, cals);
 }
 
@@ -303,9 +310,9 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
   const rollDays = numArg(m, "roll-days", MCX_DEFAULT_ROLL_DAYS);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
   const delivery = [...new Set(symbols.map((x) => x.underlying))].filter((u) => mcxSpec(u).settlement === "delivery");
-  if (rollDays === 0 && delivery.length > 0) {
+  if (rollDays < MCX_MIN_DELIVERY_ROLL_DAYS && delivery.length > 0) {
     bad(
-      `--roll-days 0 is refused for ${delivery.join(", ")} (compulsory delivery): M3a's resolver needs at least 1 roll day before Angel's ` +
+      `--roll-days ${rollDays} is refused for ${delivery.join(", ")} (compulsory delivery): M3a's resolver needs at least ${MCX_MIN_DELIVERY_ROLL_DAYS} roll day before Angel's ` +
         "pre-tender block, so every signal would skip contract_unresolved. Use --roll-days 1 or more.",
     );
   }
@@ -392,7 +399,8 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
     ],
     [
       "Contract choice",
-      `M3a's resolveMcxFuture on M2's MCX trading days: roll ${c.rollDays} trading day(s) before expiry (cash-settled) or before Angel's block ` +
+      `M3a's resolveMcxFuture on M2's McxCalendar (one buffer day added to windows reaching past its completeUntil; contracts past the spec's ` +
+        `reviewedThroughExpiry never traded): roll ${c.rollDays} trading day(s) before expiry (cash-settled) or before Angel's block ` +
         `(delivery-settled${delivery.length ? `: ${delivery.join(", ")}` : ""}: the tender period from mcxSpec + Angel's ${c.blockDaysBeforeTender} trading days before it) ${PENDING}`,
     ],
     [

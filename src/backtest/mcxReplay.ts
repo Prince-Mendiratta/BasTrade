@@ -61,7 +61,7 @@ import type {
 import type { Candle } from "../broker/candles.ts";
 import type { BacktestSignal } from "./replay.ts";
 import { brokerQtyOf, makeMcxPicker, rupeesPerPointPerLot, type McxBacktestContract, type ResolvedMcxContract } from "./mcxContracts.ts";
-import { mcxSpec } from "../market/mcx/index.ts";
+import { mcxSpec, type McxTradingCalendar } from "../market/mcx/index.ts";
 import type { DevolvementStatus } from "../util/mcxCalendar.ts";
 
 // ── Types ─────────────────────────────────────────────────────────────────────────────────────
@@ -115,16 +115,15 @@ export interface McxReplayInput {
   settings: EngineSettings;
   /** The date's MCX times, or null when MCX is closed. */
   dayTimes: (date: string) => McxDayTimes | null;
+  /** M2's McxCalendar that `dayTimes` came from; M3a's resolver counts its windows on it. */
+  calendar: McxTradingCalendar;
   /** Every contract the window may trade (M3a contracts: live master + expired), any underlying. */
   contracts: readonly McxBacktestContract[];
   /** M3a's rollDays: leave a contract this many MCX trading days before its block / expiry. */
   rollDays: number;
   /** M3a's blockDaysBeforeTender (delivery commodities); absent = M3a's default (5). */
   blockDaysBeforeTender?: number;
-  /**
-   * Absent = makeMcxPicker: M3a's resolveMcxFuture on the trading-day rule "dayTimes(date) is not
-   * null" (the same calendar the session uses).
-   */
+  /** Absent = makeMcxPicker: M3a's resolveMcxFuture on `calendar`. */
   pick?: (underlying: string, date: string) => ResolvedMcxContract | { error: string };
   /** Margin per lot as a % of one lot's notional (price × ₹ per point per lot). */
   marginPct: number;
@@ -262,12 +261,11 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
       );
     }
   }
-  const isTradingDay = (d: string) => input.dayTimes(d) !== null;
   const pick =
     input.pick ??
     makeMcxPicker({
       contracts: input.contracts,
-      isTradingDay,
+      calendar: input.calendar,
       rollDays: input.rollDays,
       ...(input.blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender: input.blockDaysBeforeTender } : {}),
     });

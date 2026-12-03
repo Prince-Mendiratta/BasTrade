@@ -12,9 +12,10 @@
 //     ₹ per point of a position = order qty × pointValuePerQtyUnit = lots × (lotSize × per unit).
 //     One form, everywhere (the review's "never mixed").
 //   • resolveMcxFuture — which contract a new entry trades on a date: the roll window, and Angel's
-//     pre-tender/tender block for EVERY delivery commodity (bullion and base metals), on the MCX
-//     trading-day rule. The resolver runs over a master parsed from synthesized rows of the
-//     backtest's contracts (live + expired), so it is M3a's own code end to end.
+//     pre-tender/tender block for EVERY delivery commodity (bullion and base metals), counted on M2's
+//     real McxCalendar object (so M3a's buffer day applies past its completeUntil). The resolver runs
+//     over a master parsed from synthesized rows of the backtest's contracts (live + expired), so it
+//     is M3a's own code end to end.
 //
 // Backtest additions: `synthetic` marks a contract the live master no longer lists (expired; Angel has
 // no history for it, 02 §6), built by expiredMcxContract for runs on RECORDED candles; and `front`,
@@ -30,6 +31,7 @@ import {
   type McxFutureContract,
   type McxMaster,
   type McxMasterRow,
+  type McxTradingCalendar,
 } from "../market/mcx/index.ts";
 
 const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
@@ -156,8 +158,11 @@ export interface ResolvedMcxContract {
 
 export interface McxPickerOptions {
   contracts: readonly McxBacktestContract[];
-  /** Does MCX trade on a date (the MCX calendar; M3a requires it, with no default). */
-  isTradingDay: (isoDate: string) => boolean;
+  /**
+   * M2's McxCalendar (the run's, overrides included). Passed to M3a as is: its isTradingDay AND its
+   * completeUntil, past which M3a widens the windows by a buffer day. Never a hand-built stand-in.
+   */
+  calendar: McxTradingCalendar;
   /** M3a's rollDays (default 1). */
   rollDays?: number;
   /** M3a's blockDaysBeforeTender (default 5; delivery commodities only). */
@@ -196,7 +201,7 @@ export function makeMcxPicker(o: McxPickerOptions): (underlying: string, date: s
     try {
       resolved = resolveMcxFuture(underlying, date, {
         master: m.master,
-        isTradingDay: o.isTradingDay,
+        calendar: o.calendar,
         rollDays: o.rollDays ?? 1,
         blockDaysBeforeTender: o.blockDaysBeforeTender ?? MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER,
       });

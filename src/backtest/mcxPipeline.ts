@@ -22,7 +22,7 @@ import { MCX_EXPIRED_HISTORY, fetchMcxCandles, makeMcxCandleSource, type McxSess
 import { makeMcxPicker, mcxContractsFromMaster, rupeesPerPointPerLot, type McxBacktestContract } from "./mcxContracts.ts";
 import { replayMcx, type McxReplayResult, type McxSymbolSetup } from "./mcxReplay.ts";
 import { buildMcxReport, type McxReport, type McxStrategyBaseline } from "./mcxReport.ts";
-import { mcxDayTimesFor, mcxRunWarnings, mcxSetupLines, type McxRunConfig } from "./mcxRun.ts";
+import { mcxCalendarFor, mcxDayTimesFor, mcxRunWarnings, mcxSetupLines, type McxRunConfig } from "./mcxRun.ts";
 
 export interface McxPipelineDeps {
   /** Scrip-master rows (any exchange; M3a's parseMcxMaster keeps the MCX FUTCOM rows). */
@@ -81,13 +81,13 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     if (!contracts.some((k) => k.underlying === u)) throw new Error(`no MCX FUTCOM contracts for ${u} in the scrip master (or --contracts)`);
   }
 
-  const dayTimes = mcxDayTimesFor(c); // M2's calendar + the run's overrides
+  const calendar = mcxCalendarFor(c.times); // M2's McxCalendar + the run's overrides
+  const dayTimes = mcxDayTimesFor(c, calendar);
   const sessionOf = (d: string): McxSession | null => {
     const t = dayTimes(d);
     return t ? { open: t.open, close: t.close } : null;
   };
-  const isTradingDay = (d: string) => dayTimes(d) !== null;
-  const pick = makeMcxPicker({ contracts, isTradingDay, rollDays: c.rollDays, blockDaysBeforeTender: c.blockDaysBeforeTender });
+  const pick = makeMcxPicker({ contracts, calendar, rollDays: c.rollDays, blockDaysBeforeTender: c.blockDaysBeforeTender });
   const inWin = (ts: string) => {
     const d = istDateOf(ts);
     return d >= c.from && d <= c.to;
@@ -169,6 +169,7 @@ export async function runMcxBacktest(c: McxRunConfig, deps: McxPipelineDeps): Pr
     symbols,
     settings: { ...c.settings, webhookSecret: deps.secret },
     dayTimes,
+    calendar,
     contracts,
     rollDays: c.rollDays,
     blockDaysBeforeTender: c.blockDaysBeforeTender,
