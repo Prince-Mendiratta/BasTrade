@@ -10,7 +10,7 @@ Final, after the merges (`154a4be`) and the lead's one-underlying guard (`d8e2af
 
 | Check | Result |
 |---|---|
-| New tests: `mcx.alertExchange`, `mcx.m5.routing`, `decide.mcx.m5.oneUnderlying` (unit), `mcx.m5.webhook`, `mcx.m5.worker` (integration) | **all pass**; the first four new files, **46 pass, 0 fail**, five runs in a row |
+| New tests: `mcx.alertExchange`, `mcx.m5.routing`, `decide.mcx.m5.oneUnderlying` (unit), `mcx.m5.webhook`, `mcx.m5.worker` (integration) | **52 pass, 0 fail**, five runs in a row |
 | Contract and emulator additions: `alertContract` (f), `tvEmulate` "MCX M5 scenarios" | pass |
 | `bun run test:core` (whole suite, parallel, plus the typecheck and the serial latency lane) | **3901 pass, 0 fail, 1 skip**; typecheck clean; **latency lane 10 pass, 0 fail** |
 | `bun run test:sims` (equity and futures golden days) | **both PASS**; no unexplained P1 |
