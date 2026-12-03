@@ -158,6 +158,13 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "target_points", def: "REAL" },
   { table: "orders", column: "reprices", def: "INTEGER NOT NULL DEFAULT 0" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
+  // Equity order-type swap (Dec 2026) — the stored switch / buffers / TTL, and each row's policy.
+  { table: "settings", column: "eq_order_policy", def: "TEXT" },
+  { table: "settings", column: "eq_entry_buffer_pct", def: "REAL" },
+  { table: "settings", column: "eq_exit_buffer_pct", def: "REAL" },
+  { table: "settings", column: "eq_stop_limit_gap_pct", def: "REAL" },
+  { table: "settings", column: "xw_eq_entry_ttl_s", def: "REAL" },
+  { table: "positions", column: "order_policy", def: "TEXT" },
 ];
 
 /**

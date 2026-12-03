@@ -22,6 +22,7 @@ import type {
   ContractSnapshot,
   InstrumentExchange,
 } from "../engine/types.ts";
+import { isEquityOrderPolicyName, type EquityOrderPolicyName } from "../execution/orderPolicy.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
 
@@ -99,6 +100,7 @@ interface PositionRow {
   inbox_id?: number | null;
   risk_at_stop?: number | null;
   entry_estimate?: number | null;
+  order_policy?: string | null;
 }
 
 interface DayStateRow {
@@ -449,6 +451,60 @@ export const futuresSettingsRepo = {
   },
 };
 
+// ── Equity order-type settings (Dec 2026 swap) ──────────────────────────────────────
+// The ONE switch + the equity LIMIT / SL-L buffers + the equity entry TTL. ALL NULLABLE (NULL = the
+// code default — see src/server/orderSettings.ts). THE TRADER'S DECISION.
+
+/** The stored equity order settings: only the CONFIGURED keys are present. */
+export interface OrderStoredSettings {
+  orderPolicy?: EquityOrderPolicyName;
+  eqEntryBufferPct?: number;
+  eqExitBufferPct?: number;
+  eqStopLimitGapPct?: number;
+  eqEntryTtlS?: number;
+}
+
+/** A partial update: a value sets it, null clears it (back to the code default). */
+export type OrderSettingsUpdate = { [K in keyof OrderStoredSettings]?: OrderStoredSettings[K] | null };
+
+export const ORDER_SETTINGS_COLUMNS: { [K in keyof OrderStoredSettings]-?: string } = {
+  orderPolicy: "eq_order_policy",
+  eqEntryBufferPct: "eq_entry_buffer_pct",
+  eqExitBufferPct: "eq_exit_buffer_pct",
+  eqStopLimitGapPct: "eq_stop_limit_gap_pct",
+  eqEntryTtlS: "xw_eq_entry_ttl_s",
+};
+
+export const orderSettingsRepo = {
+  /** Only the CONFIGURED keys (a fresh DB → {}). An unknown stored policy name reads as unset. */
+  get(db: Database): OrderStoredSettings {
+    const row = db.query<Record<string, unknown>, []>("SELECT * FROM settings WHERE id = 1").get();
+    const out: Record<string, unknown> = {};
+    if (!row) return out as OrderStoredSettings;
+    for (const [key, col] of Object.entries(ORDER_SETTINGS_COLUMNS)) {
+      const v = row[col];
+      if (v === null || v === undefined) continue;
+      if (key === "orderPolicy" && !isEquityOrderPolicyName(v)) continue;
+      out[key] = v;
+    }
+    return out as OrderStoredSettings;
+  },
+  /** Set (value) / clear (null) only the keys present. The caller validates (src/server/orderSettings.ts). */
+  update(db: Database, partial: OrderSettingsUpdate): void {
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    for (const [key, v] of Object.entries(partial)) {
+      if (v === undefined) continue;
+      const col = ORDER_SETTINGS_COLUMNS[key as keyof OrderStoredSettings];
+      if (!col) throw new Error(`orderSettingsRepo.update: unknown key ${key}`);
+      sets.push(`${col} = ?`);
+      values.push(v as string | number | null);
+    }
+    if (sets.length === 0) return;
+    db.query(`UPDATE settings SET ${sets.join(", ")} WHERE id = 1`).run(...values);
+  },
+};
+
 // ── positions ──────────────────────────────────────────────────────────────────
 
 /** Position routing mode — every row is tagged with how it was routed. */
@@ -517,6 +573,8 @@ export interface InsertPendingInput {
   entryEstimate?: number | null;
   /** Wave 2 F4 — the exit spec (points mode places levels from it, never from sl/target %). */
   exit?: ExitSpec | null;
+  /** Equity order-type swap — the equity policy the entry used (null/absent: FUT, or an injected plain policy). */
+  orderPolicy?: EquityOrderPolicyName | null;
 }
 
 /** v2 Batch A — which leg of a position an order id is, and that position's trace. */
@@ -579,6 +637,11 @@ export interface PositionRecord {
   flattenOrderId: string | null;
   closedAt: string | null;
   openedAt: string | null;
+  /**
+   * Equity order-type swap — the equity policy this row's entry used; every later order of the row is
+   * built with it. Null: a pre-swap row (it was market_slm) or a FUT row (always LIMIT / SL-L).
+   */
+  orderPolicy?: EquityOrderPolicyName | null;
 }
 
 const INST_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE", "NFO"]);
@@ -648,6 +711,7 @@ function toPositionRecord(row: PositionRow): PositionRecord {
     flattenOrderId: row.flatten_order_id,
     closedAt: row.closed_at,
     openedAt: row.opened_at,
+    orderPolicy: isEquityOrderPolicyName(row.order_policy) ? row.order_policy : null,
   };
 }
 
@@ -772,8 +836,8 @@ export const positionsRepo = {
     db.query(
       `INSERT INTO positions (symbol, qty, product, entry_order_id, sl_pct, target_pct, status, mode, strategy_id, side, trace_id,
                               inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, entry_qty,
-                              capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              capital_charge, inbox_id, risk_at_stop, entry_estimate, exit_mode, sl_points, target_points, order_policy)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       p.symbol,
       p.qty,
@@ -801,6 +865,7 @@ export const positionsRepo = {
       p.exit ? p.exit.mode : null,
       p.exit && p.exit.mode === "points" ? p.exit.sl : null,
       p.exit && p.exit.mode === "points" ? p.exit.target : null,
+      isEquityOrderPolicyName(p.orderPolicy) ? p.orderPolicy : null,
     );
     const row = db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get();
     return row!.id;
