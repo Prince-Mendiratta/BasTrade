@@ -1,14 +1,14 @@
-// MCX M9a — the MCX backtest runner's pure parts (`--exchange MCX`): CLI parsing, the per-date
-// MCX session times, the "Exact test setup" listing and the run warnings. The I/O (session, scrip
-// master, candle fetches, files) lives in scripts/backtest-run.ts (mainMcx).
+// MCX M9a — the MCX backtest runner's pure parts (`--exchange MCX`): CLI parsing, the per-date MCX
+// times, the "Exact test setup" listing and the run warnings. The I/O (session, scrip master, candle
+// fetches, files) lives in scripts/backtest-run.ts (mainMcx) and mcxPipeline.ts.
 //
-// Times are PARAMETERS until M2's MCX calendar merges (src/util/mcxCalendar.ts + segmentTimes'
-// mcxDayTimes): the close per date (`--mcx-close`, or dated `--mcx-close-switches` for the US-DST
-// switches: 23:30 in US summer, 23:55 in US winter, 09-mcx.md §2.1–§2.2), the evening-only holidays
-// (open 17:00), the full holidays, and the option-devolvement days on which Angel squares off 45
-// minutes before the close instead of 15 (§5.5). Entry start, last entry and square-off are
-// OFFSETS (M2's names and defaults): 15 min after the open, 70 and 40 min before Angel's cut-off,
-// so the square-off moves with the close (winter 23:00, summer 22:35; 09 §12.2).
+// Times come from M2 (src/util/mcxCalendar.ts + segmentTimes.ts:mcxDayTimes): the session per date
+// (09:00–23:30 / 23:55 by US DST as a dated table, evening-only and morning-only holidays), Angel's
+// cut-off (close − 15 min, − 45 on option-devolvement days AND on days whose status is unknown), and
+// the entry start / last entry / square-off as OFFSETS from the open and that cut-off. Flags override
+// M2's built-in data in M2's own formats: --mcx-holidays (MCX_HOLIDAYS), --mcx-close-switches
+// (MCX_CLOSE_SWITCHES), --devolvement-days (MCX_DEVOLVEMENT_DAYS). The MCX_* environment variables
+// are NOT read here: every override of a run is a flag, stated in its report.
 //
 // Fail-closed like the NFO runner: the futures risk settings have no defaults. The ₹ multiplier and
 // the contract rules come only from M3a (src/market/mcx): a commodity outside its spec table is
@@ -21,43 +21,38 @@ import type { SideFilter } from "./ingest.ts";
 import { MCX_COST_SCHEDULES } from "./mcxCosts.ts";
 import type { McxDayTimes } from "./mcxReplay.ts";
 import { MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER, MCX_DEFAULT_ROLL_DAYS, isMcxUnderlying, mcxSpec } from "../market/mcx/index.ts";
+import {
+  McxCalendar,
+  parseMcxCloseSwitches,
+  parseMcxHolidayList,
+  type McxCloseSwitch,
+  type McxHoliday,
+} from "../util/mcxCalendar.ts";
+import { DEFAULT_MCX_EOD_OFFSETS, mcxDayTimes, validateSegmentEod, type McxEodOffsets } from "../util/segmentTimes.ts";
+import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S } from "../execution/eodTimes.ts";
+import { nseCalendar } from "../util/calendar.ts";
 
-/** MCX non-agri open, and the open of an evening-only holiday (09-mcx.md §2.1, §3). Local until M2. */
-export const MCX_OPEN = "09:00";
-export const MCX_EVENING_OPEN = "17:00";
-/** Angel's MCX intraday square-off: 15 min before the close; 45 on option-devolvement days (09 §5.5). */
-export const ANGEL_MCX_CUTOFF_BEFORE_CLOSE_MIN = 15;
-export const ANGEL_MCX_DEVOLVEMENT_CUTOFF_BEFORE_CLOSE_MIN = 45;
-/** The minimum gap between our square-off and Angel's cut-off (M2: 23:38 is the latest at 60 s). */
-export const MIN_SQUARE_OFF_BEFORE_CUTOFF_MIN = 2;
-export const MAX_OFFSET_MIN = 300;
-
-export interface McxEodOffsets {
-  entryStartAfterOpenMin: number;
-  lastEntryBeforeCutoffMin: number;
-  squareOffBeforeCutoffMin: number;
-}
-/** M2's DEFAULT_MCX_EOD_OFFSETS (09-mcx.md §12.2: last entry 22:30 / square-off 23:00 in winter). */
-export const DEFAULT_MCX_EOD_OFFSETS: McxEodOffsets = {
-  entryStartAfterOpenMin: 15,
-  lastEntryBeforeCutoffMin: 70,
-  squareOffBeforeCutoffMin: 40,
-};
+export { DEFAULT_MCX_EOD_OFFSETS, type McxEodOffsets };
 
 /** Default margin: CRUDEOIL/NATURALGAS/SILVER floor 10% + 1% ELM (09 §4.1); gold's is 6% + 1%. */
 export const DEFAULT_MCX_MARGIN_PCT = 11;
 export const DEFAULT_MCX_MARGIN_AS_OF = "09-mcx.md §4.1 exchange floor (10% + 1% ELM; gold 6% + 1%), not an Angel quote";
+/** The engine's margin plausibility floor: a lot's margin ≥ 1/20 of its notional (futures.ts). */
+export const MIN_MCX_MARGIN_PCT = 5;
+/** Angel's "five days" block before the tender period (M3a's floor). */
+export const MIN_BLOCK_DAYS_BEFORE_TENDER = MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER;
 
+/** M2's calendar inputs a run overrides, and the offsets. */
 export interface McxTimesFlags {
-  open: string;
-  /** --mcx-close: the close for every date no switch covers. */
-  defaultClose: string | null;
-  /** --mcx-close-switches: each close applies from its date on (ascending). */
-  closeSwitches: { from: string; close: string }[];
-  eveningOnly: string[];
-  holidays: string[];
+  /** --mcx-holidays (M2's MCX_HOLIDAYS format), merged over M2's list. */
+  holidays: McxHoliday[];
+  /** --mcx-close-switches, merged over M2's table. */
+  closeSwitches: McxCloseSwitch[];
+  /** --devolvement-days: each only ADDS a devolvement day. */
   devolvement: string[];
   offsets: McxEodOffsets;
+  /** The raw override flags, for the report. */
+  raw: { holidays: string | null; closeSwitches: string | null; devolvement: string | null };
 }
 
 export interface McxSymbolRun {
@@ -92,7 +87,6 @@ export interface McxRunConfig {
   futConfigPath: string | null;
 }
 
-const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function bad(msg: string): never {
@@ -120,47 +114,22 @@ function dates(m: Map<string, string>, key: string): string[] {
   for (const d of out) if (!DATE.test(d)) bad(`--${key}: "${d}" is not YYYY-MM-DD`);
   return out;
 }
-const hm = (s: string): number => Number(s.slice(0, 2)) * 60 + Number(s.slice(3, 5));
-const fmt = (min: number): string => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-const DAY_MS = 86_400_000;
-function weekday(date: string): boolean {
-  const dow = new Date(Date.parse(`${date}T00:00:00Z`)).getUTCDay();
-  return dow !== 0 && dow !== 6;
-}
-
-/** The MCX close on `date` from the flags, or null when none covers it. */
-export function mcxCloseFor(date: string, t: McxTimesFlags): string | null {
-  let close = t.defaultClose;
-  for (const s of t.closeSwitches) if (s.from <= date) close = s.close;
-  return close;
+/** M2's MCX calendar with the run's overrides merged over its built-in data. THROWS on a day it cannot build. */
+export function mcxCalendarFor(t: McxTimesFlags): McxCalendar {
+  return new McxCalendar({
+    extraHolidays: t.holidays,
+    extraCloseSwitches: t.closeSwitches,
+    extraDevolvementDays: t.devolvement,
+  });
 }
 
 /**
- * The date's MCX times from the flags, or null when MCX is closed (weekend or full holiday).
- * Matches M2's mcxDayTimes for the same facts (tests pin the values M2's tests use).
+ * The run's MCX times per date: M2's mcxDayTimes on M2's calendar with the run's overrides and offsets,
+ * or null when MCX does not trade that day (or M2 has no data for it: closed, fail-closed).
  */
-export function mcxDayTimesFromFlags(date: string, t: McxTimesFlags): McxDayTimes | null {
-  if (!weekday(date) || t.holidays.includes(date)) return null;
-  const close = mcxCloseFor(date, t);
-  if (close === null) return null;
-  const open = t.eveningOnly.includes(date) ? MCX_EVENING_OPEN : t.open;
-  const cutoffMin =
-    hm(close) - (t.devolvement.includes(date) ? ANGEL_MCX_DEVOLVEMENT_CUTOFF_BEFORE_CLOSE_MIN : ANGEL_MCX_CUTOFF_BEFORE_CLOSE_MIN);
-  return {
-    open,
-    close,
-    brokerCutoff: fmt(cutoffMin),
-    entryStart: fmt(hm(open) + t.offsets.entryStartAfterOpenMin),
-    lastEntry: fmt(cutoffMin - t.offsets.lastEntryBeforeCutoffMin),
-    squareOffAt: fmt(cutoffMin - t.offsets.squareOffBeforeCutoffMin),
-  };
-}
-
-function wholeMinutes(m: Map<string, string>, key: string, dflt: number): number {
-  const v = numArg(m, key, dflt);
-  if (!Number.isInteger(v)) bad(`--${key} must be a whole number of minutes (got ${v})`);
-  if (v < 0 || v > MAX_OFFSET_MIN) bad(`--${key} must be between 0 and ${MAX_OFFSET_MIN} minutes (got ${v})`);
-  return v;
+export function mcxDayTimesFor(c: Pick<McxRunConfig, "times">): (date: string) => McxDayTimes | null {
+  const cals = { nse: nseCalendar(), mcx: mcxCalendarFor(c.times) };
+  return (date) => mcxDayTimes(date, c.times.offsets, DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S, cals);
 }
 
 const RISK_FLAGS: Record<string, keyof FuturesRiskSettings> = {
@@ -205,8 +174,20 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
   if (m.has("last-entry")) bad("--last-entry is a clock time; MCX times are offsets from Angel's cut-off: use --last-entry-before-cutoff <min>");
   if (m.has("square-off")) bad("--square-off is a clock time; MCX times are offsets from Angel's cut-off: use --square-off-before-cutoff <min>");
   if (m.has("expiry-cutoff")) bad("--expiry-cutoff does not apply to MCX: --roll-days keeps entries off a contract's last day(s)");
-  if ((m.get("band-ref") ?? "").toLowerCase() === "spot") bad("--band-ref spot is refused on MCX: commodities have no spot series (use chart_contract or traded)");
-  const bandRef = oneOf(m, "band-ref", ["chart_contract", "traded"] as const, "chart_contract");
+  const bandRaw = (m.get("band-ref") ?? "traded").toLowerCase();
+  if (bandRaw === "spot") bad("--band-ref spot is refused on MCX: commodities have no spot series (the band compares with the traded contract)");
+  if (bandRaw === "chart_contract") {
+    bad(
+      "--band-ref chart_contract is refused on MCX: TradingView's 1! rolls by volume days before expiry (02 §8.5), so which month the " +
+        "chart showed is unknown; the band compares the alert price with the traded contract (traded)",
+    );
+  }
+  const bandRef = oneOf(m, "band-ref", ["traded"] as const, "traded");
+  for (const old of ["mcx-close", "mcx-open", "holidays", "evening-only-days", "morning-only-days"]) {
+    if (m.has(old)) {
+      bad(`--${old} is gone: the MCX calendar is M2's; override it with --mcx-holidays (MCX_HOLIDAYS format: DATE | DATE:E[@HH:MM] | DATE:M), --mcx-close-switches DATE=HH:MM or --devolvement-days`);
+    }
+  }
   const sides = oneOf(m, "sides", ["both", "long", "short"] as const, "both");
   const exitMode = oneOf(m, "exit", ["pct", "points"] as const, "pct");
 
@@ -285,56 +266,50 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
     ...fut,
   };
 
-  // MCX session times (until M2): the close per date, evening-only days, holidays, devolvement days.
-  const open = m.get("mcx-open") ?? MCX_OPEN;
-  if (!HHMM.test(open)) bad(`--mcx-open must be HH:MM (got "${open}")`);
-  const defaultClose = m.get("mcx-close") ?? null;
-  if (defaultClose !== null && !HHMM.test(defaultClose)) bad(`--mcx-close must be HH:MM (got "${defaultClose}")`);
-  const closeSwitches = list(m, "mcx-close-switches").map((x) => {
-    const mm = /^(\d{4}-\d{2}-\d{2})=(\d{2}:\d{2})$/.exec(x);
-    if (!mm || !HHMM.test(mm[2]!)) bad(`--mcx-close-switches entries are YYYY-MM-DD=HH:MM (got "${x}")`);
-    return { from: mm[1]!, close: mm[2]! };
-  });
-  closeSwitches.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
-  if (defaultClose === null && closeSwitches.length === 0) {
-    bad(
-      "--mcx-close HH:MM (or --mcx-close-switches YYYY-MM-DD=HH:MM,...) is required until M2's MCX calendar merges: " +
-        "23:55 for US-winter dates (2 Nov 2026 – 12 Mar 2027), 23:30 for US-summer dates (9 Mar – 1 Nov 2026) (09-mcx.md §2.2)",
-    );
+  // MCX times: M2's calendar, with flag overrides in M2's formats (malformed entries are refused).
+  const holRaw = m.get("mcx-holidays") ?? null;
+  const hol = parseMcxHolidayList(holRaw ?? undefined);
+  if (hol.issues.length > 0) bad(`--mcx-holidays: ${hol.issues.join("; ")}`);
+  const swRaw = m.get("mcx-close-switches") ?? null;
+  const sw = parseMcxCloseSwitches(swRaw ?? undefined);
+  if (sw.issues.length > 0) bad(`--mcx-close-switches: ${sw.issues.join("; ")}`);
+  const devRaw = m.get("devolvement-days") ?? null;
+  const devolvement = list(m, "devolvement-days");
+  for (const d of devolvement) {
+    const t = DATE.test(d) ? Date.parse(`${d}T00:00:00Z`) : NaN;
+    if (!Number.isFinite(t) || new Date(t).toISOString().slice(0, 10) !== d) bad(`--devolvement-days: "${d}" is not a real YYYY-MM-DD date`);
   }
   const offsets: McxEodOffsets = {
-    entryStartAfterOpenMin: wholeMinutes(m, "entry-start-after-open", DEFAULT_MCX_EOD_OFFSETS.entryStartAfterOpenMin),
-    lastEntryBeforeCutoffMin: wholeMinutes(m, "last-entry-before-cutoff", DEFAULT_MCX_EOD_OFFSETS.lastEntryBeforeCutoffMin),
-    squareOffBeforeCutoffMin: wholeMinutes(m, "square-off-before-cutoff", DEFAULT_MCX_EOD_OFFSETS.squareOffBeforeCutoffMin),
+    entryStartAfterOpenMin: numArg(m, "entry-start-after-open", DEFAULT_MCX_EOD_OFFSETS.entryStartAfterOpenMin),
+    lastEntryBeforeCutoffMin: numArg(m, "last-entry-before-cutoff", DEFAULT_MCX_EOD_OFFSETS.lastEntryBeforeCutoffMin),
+    squareOffBeforeCutoffMin: numArg(m, "square-off-before-cutoff", DEFAULT_MCX_EOD_OFFSETS.squareOffBeforeCutoffMin),
   };
-  if (offsets.squareOffBeforeCutoffMin < MIN_SQUARE_OFF_BEFORE_CUTOFF_MIN) {
-    bad(`--square-off-before-cutoff must be at least ${MIN_SQUARE_OFF_BEFORE_CUTOFF_MIN} min (our square-off must finish before Angel's MCX cut-off)`);
-  }
-  if (offsets.lastEntryBeforeCutoffMin <= offsets.squareOffBeforeCutoffMin) {
-    bad("--last-entry-before-cutoff must be larger than --square-off-before-cutoff (the last entry comes before the square-off)");
-  }
+  const eodError = validateSegmentEod({ segment: "MCX_FUT", ...offsets });
+  if (eodError) bad(`${eodError} (--entry-start-after-open / --last-entry-before-cutoff / --square-off-before-cutoff)`);
+  const source = (what: string) => ({ source: `${what} flag` });
   const times: McxTimesFlags = {
-    open,
-    defaultClose,
-    closeSwitches,
-    eveningOnly: dates(m, "evening-only-days"),
-    holidays: dates(m, "holidays"),
-    devolvement: dates(m, "devolvement-days"),
+    holidays: hol.holidays.map((h) => ({ ...h, name: "--mcx-holidays", ...source("--mcx-holidays") })),
+    closeSwitches: sw.switches.map((x) => ({ ...x, ...source("--mcx-close-switches") })),
+    devolvement,
     offsets,
+    raw: { holidays: holRaw, closeSwitches: swRaw, devolvement: devRaw },
   };
-  for (let ms = Date.parse(`${from}T00:00:00Z`); ms <= Date.parse(`${to}T00:00:00Z`); ms += DAY_MS) {
-    const d = new Date(ms).toISOString().slice(0, 10);
-    if (weekday(d) && !times.holidays.includes(d) && mcxCloseFor(d, times) === null) {
-      bad(`no MCX close is known for ${d}: add --mcx-close or a --mcx-close-switches entry on or before it`);
-    }
+  try {
+    mcxCalendarFor(times);
+  } catch (e) {
+    bad(`the MCX calendar overrides do not fit M2's data: ${e instanceof Error ? e.message : String(e)}`);
   }
 
   const rollDays = numArg(m, "roll-days", MCX_DEFAULT_ROLL_DAYS);
   if (!Number.isInteger(rollDays) || rollDays < 0) bad("--roll-days must be a non-negative integer");
   const blockDaysBeforeTender = numArg(m, "block-days-before-tender", MCX_DEFAULT_BLOCK_DAYS_BEFORE_TENDER);
-  if (!Number.isInteger(blockDaysBeforeTender) || blockDaysBeforeTender < 0) bad("--block-days-before-tender must be a non-negative integer");
+  if (!Number.isInteger(blockDaysBeforeTender) || blockDaysBeforeTender < MIN_BLOCK_DAYS_BEFORE_TENDER) {
+    bad(`--block-days-before-tender must be a whole number ≥ ${MIN_BLOCK_DAYS_BEFORE_TENDER} (Angel blocks fresh positions "five days prior to the staggered period")`);
+  }
   const marginPct = numArg(m, "margin-pct", DEFAULT_MCX_MARGIN_PCT);
-  if (!(marginPct > 0 && marginPct <= 100)) bad("--margin-pct must be in (0, 100]");
+  if (!(marginPct >= MIN_MCX_MARGIN_PCT && marginPct <= 100)) {
+    bad(`--margin-pct must be in [${MIN_MCX_MARGIN_PCT}, 100] (the engine refuses a margin below 1/20 of a lot's notional as implausible)`);
+  }
   const maxRowsPerRequest = numArg(m, "max-rows-per-request", 8000);
   if (!Number.isInteger(maxRowsPerRequest) || maxRowsPerRequest <= 0) bad("--max-rows-per-request must be a positive integer");
   const fetchDelayMs = numArg(m, "fetch-delay-ms", 1500);
@@ -365,6 +340,13 @@ export function parseMcxArgs(m: Map<string, string>, futJson: Partial<FuturesRis
 
 const pct = (x: number): string => `${Number((x * 100).toPrecision(6))}%`;
 const PENDING = "(default; trader decision pending)";
+const DAY_MS = 86_400_000;
+
+/** ₹ per point per lot from M3a's spec, through the rename-stable names (lotsize × per order unit). */
+function perLotOf(u: string): number {
+  const sp = mcxSpec(u);
+  return Math.round(sp.lotsizeExpected * sp.pointValuePerQtyUnit * 1e6) / 1e6;
+}
 
 /** Every setting the run used, as [label, value] rows for the report's "Exact test setup". */
 export function mcxSetupLines(c: McxRunConfig): [string, string][] {
@@ -372,53 +354,62 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
   const s = c.settings;
   const t = c.times;
   const o = t.offsets;
+  const cal = mcxCalendarFor(t);
   const exit =
     first.exitMode === "points"
-      ? `points: stop ${first.slPoints} pts, target ${first.targetPoints} pts (snapped to the contract tick)`
-      : `pct: stop ${first.slPct}%, target ${first.targetPct}% of the fill`;
-  const closes = [
-    ...(t.defaultClose !== null ? [`${t.defaultClose} (--mcx-close)`] : []),
-    ...t.closeSwitches.map((x) => `${x.close} from ${x.from}`),
-  ].join("; ");
+      ? `points: stop ${first.slPoints} pts, target ${first.targetPoints} pts (snapped to the contract tick toward the fill)`
+      : `pct: stop ${first.slPct}%, target ${first.targetPct}% of the fill (% levels are not snapped to the tick)`;
+  const overrides = [
+    t.raw.holidays !== null ? `--mcx-holidays ${t.raw.holidays}` : null,
+    t.raw.closeSwitches !== null ? `--mcx-close-switches ${t.raw.closeSwitches}` : null,
+    t.raw.devolvement !== null ? `--devolvement-days ${t.raw.devolvement}` : null,
+  ].filter(Boolean);
+  const underlyings = [...new Set(c.symbols.map((x) => x.underlying))];
+  const delivery = underlyings.filter((u) => mcxSpec(u).settlement === "delivery");
   const rows: [string, string][] = [
     ["Exchange", "MCX commodity futures (FUTCOM), intraday (MIS) only; no position is held past a date"],
     ["Symbols", c.symbols.map((x) => `${x.symbol} → ${x.underlying} (lots ${x.lots}, trades ${x.tradesPath})`).join("; ")],
     ["Window", `${c.from} .. ${c.to} (IST), ${c.timeframe} candles`],
     ["TradingView qty unit", `${c.qtyUnit} (verify once on a real export)`],
     ["Sides", `${c.sides} (allowLong ${first.allowLong}, allowShort ${first.allowShort})`],
-    ["Exit", `${exit} ${PENDING}`],
-    ["Band", `±${first.bandLowerPct}% / ±${first.bandUpperPct}%; reference ${first.bandRef} (no spot on MCX)`],
+    ["Exit", `${exit}; a candle touching both levels counts as a stop (pessimistic) ${PENDING}`],
+    [
+      "Band",
+      `±${first.bandLowerPct}% / ±${first.bandUpperPct}% of the alert price, against the traded contract's price (bandRef traded; ` +
+        "no spot on MCX; chart_contract refused). On TradingView-roll days the alert price can be the other month's: a month spread beyond the band skips outside_price_band",
+    ],
     [
       "Fill",
-      "the signal price when the traded contract is the front contract (what <UNDERLYING>1! shows); else the traded contract's candle open at the signal minute",
+      "the traded contract's candle open at the signal minute (else the latest earlier close), never the alert price: TradingView's 1! rolls " +
+        "by volume days before expiry (02 §8.5), so the alert price can be another month's",
     ],
     [
       "Contract choice",
-      `M3a's resolveMcxFuture on the MCX trading days below: roll ${c.rollDays} trading day(s) before expiry (cash) or before Angel's block ` +
-        `(delivery-settled: the tender period from mcxSpec + Angel's ${c.blockDaysBeforeTender} trading days before it) ${PENDING}`,
+      `M3a's resolveMcxFuture on M2's MCX trading days: roll ${c.rollDays} trading day(s) before expiry (cash-settled) or before Angel's block ` +
+        `(delivery-settled${delivery.length ? `: ${delivery.join(", ")}` : ""}: the tender period from mcxSpec + Angel's ${c.blockDaysBeforeTender} trading days before it) ${PENDING}`,
     ],
     [
       "MCX session",
-      `open ${t.open} (${MCX_EVENING_OPEN} on evening-only days: ${t.eveningOnly.join(", ") || "none given"}); close ${closes}; ` +
-        `full holidays: ${t.holidays.join(", ") || "none given"} (flags; M2's MCX calendar is not merged)`,
+      `M2's MCX calendar (src/util/mcxCalendar.ts): holidays complete until ${cal.holidaysCompleteUntil}, closes verified until ${cal.closeVerifiedUntil}, ` +
+        `devolvement days known ${cal.devolvementKnownFrom}..${cal.devolvementKnownUntil}, no data after ${cal.dataUntil} (closed); ` +
+        `overrides: ${overrides.length ? overrides.join("; ") : "none"}; MCX_* environment variables not read`,
     ],
     [
       "Angel MCX cut-off",
-      `${ANGEL_MCX_CUTOFF_BEFORE_CLOSE_MIN} min before the close; ${ANGEL_MCX_DEVOLVEMENT_CUTOFF_BEFORE_CLOSE_MIN} min before on option-devolvement days: ` +
-        `${t.devolvement.join(", ") || "none given"} (09-mcx.md §5.5)`,
+      "15 min before the close; 45 min before on option-devolvement days and on days whose status is unknown (M2; 09-mcx.md §5.5)",
     ],
     ["Entries", `from ${o.entryStartAfterOpenMin} min after the open to ${o.lastEntryBeforeCutoffMin} min before Angel's MCX cut-off ${PENDING}`],
     ["Square-off", `${o.squareOffBeforeCutoffMin} min before Angel's MCX cut-off, at that minute's candle close ${PENDING}`],
     [
       "₹ per point per lot",
-      [...new Set(c.symbols.map((x) => x.underlying))]
+      underlyings
         .map((u) => {
           const sp = mcxSpec(u);
-          return `${u} ${sp.pointValue} (= lotsize ${sp.lotsizeExpected} ${sp.lotsizeUnit} × ₹${sp.pointValuePerQtyUnit} per unit; ${sp.settlement})`;
+          return `${u} ${perLotOf(u)} (= lotsize ${sp.lotsizeExpected} ${sp.lotsizeUnit} × ₹${sp.pointValuePerQtyUnit} per order unit; ${sp.settlement})`;
         })
         .join("; ") + " — mcxSpec (M3a's reviewed table: MCX contract specs, Angel's master, TradingView pointvalue)",
     ],
-    ["Order quantity", "lots × Angel's lotsize (M3a qtyUnit \"units\"; canary pending). P&L = Δ × lots × pointValue"],
+    ["Order quantity", "lots × Angel's lotsize (M3a qtyUnit \"units\"; canary pending). P&L = Δ × order qty × ₹ per order unit"],
     ["Margin", `${c.marginPct}% of one lot's notional at entry; as of: ${c.marginAsOf}`],
     [
       "Engine",
@@ -429,7 +420,7 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
       "Data source",
       `Angel getCandleData (exchange MCX, ${c.timeframe}), the full session per date, ≤ ${c.maxRowsPerRequest} rows per request, ` +
         `paced ${c.fetchDelayMs} ms with one retry; expired contracts have no Angel history → recorded ` +
-        `(${c.recordedDir ?? "none given"})${c.contractsPath ? `; extra (expired) contracts: ${c.contractsPath}` : ""}`,
+        `(${c.recordedDir ?? "none given"}; sorted and trimmed to the session)${c.contractsPath ? `; extra (expired) contracts: ${c.contractsPath}` : ""}`,
     ],
     ["Capital", `₹${s.totalCapital} (re-confirmed every day)`],
     ["Max open positions", `${s.maxOpenPositions}`],
@@ -448,19 +439,40 @@ export function mcxSetupLines(c: McxRunConfig): [string, string][] {
         `SEBI ₹10/cr, stamp ${pct(x.stampBuyRate)} buy, GST ${pct(x.gstRate)}`,
     ).join("; ") + " (09-mcx.md §7; 02 §7)",
   ]);
-  rows.push(["Slippage", "not modelled (fills at the signal / candle open / exact level)"]);
+  rows.push(["Slippage", "not modelled (fills at the candle open / the exact level)"]);
   return rows;
 }
 
 /** Run-level warnings for the report's banners. */
 export function mcxRunWarnings(c: McxRunConfig): string[] {
   const out: string[] = [];
-  if (c.times.devolvement.length === 0) {
+  const times = mcxDayTimesFor(c);
+  const uncovered: string[] = [];
+  for (let ms = Date.parse(`${c.from}T00:00:00Z`); ms <= Date.parse(`${c.to}T00:00:00Z`); ms += DAY_MS) {
+    const d = new Date(ms).toISOString().slice(0, 10);
+    const t = times(d);
+    if (t && t.covered === false) uncovered.push(`${d}${t.devolvement === "assumed" ? " (devolvement assumed)" : ""}${t.closeVerified === false ? " (close inferred)" : ""}`);
+  }
+  if (uncovered.length > 0) {
+    const shown = uncovered.slice(0, 8).join(", ") + (uncovered.length > 8 ? `, … (${uncovered.length} in all)` : "");
     out.push(
-      "No --devolvement-days given: on MCX option-devolvement days Angel squares off intraday positions 45 min before the close " +
-        "(Dec 2026: 16, 23, 28, 29, 31; 09-mcx.md §5.5). This run assumes the normal 15-min cut-off on every date.",
+      `MCX trading days not fully covered by M2's calendar data: ${shown}. A devolvement-assumed day uses Angel's early (45-min) cut-off; ` +
+        "an unpublished holiday list may miss a closure (see the Days table).",
     );
   }
-  out.push("MCX session times come from flags (M2's MCX calendar is not merged): check each date's close against the US-DST switches.");
+  const gas = c.symbols.filter((x) => x.underlying === "NATURALGAS" || x.underlying === "NATGASMINI").map((x) => x.underlying);
+  if (gas.length > 0) {
+    out.push(
+      `${[...new Set(gas)].join(", ")}: natural-gas month spreads can exceed 2%. On days TradingView's 1! already shows another month than the ` +
+        "traded contract, the alert price differs from the traded price by that spread, and the signal skips outside_price_band.",
+    );
+  }
+  const delivery = [...new Set(c.symbols.map((x) => x.underlying))].filter((u) => mcxSpec(u).settlement === "delivery");
+  if (delivery.length > 0) {
+    out.push(
+      `${delivery.join(", ")}: compulsory delivery. M3a's resolver never enters a contract in its last tender + ${c.blockDaysBeforeTender} (Angel's block) + ` +
+        `${c.rollDays} (roll) MCX trading days; entries trade the next contract instead.`,
+    );
+  }
   return out;
 }

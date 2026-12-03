@@ -187,15 +187,20 @@ export function renderMcxReportMarkdown(r: McxReport): string {
   }
 
   L.push("## Days", "");
-  L.push("| Date | Session | Angel cut-off | Entries | Square-off | Signals | Candles | Gaps | Realised | Halted |", "|---|---|---|---|---|---|---|---|---|---|");
+  L.push(
+    "| Date | Session | Angel cut-off | Entries | Square-off | Covered | Close verified | Devolvement | Signals | Candles | Gaps | Realised | Halted |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+  );
+  const yn = (v: boolean | undefined) => (v === undefined ? "—" : v ? "yes" : "no");
   for (const d of r.days) {
     const t = d.times;
     const sources = d.sources.map((x) => `${x.contract}: ${MCX_SOURCE_LABEL[x.source]}`).join("; ") || "—";
     const gaps = d.dataGaps.map((x) => `${x.contract}: ${x.error}`).join("; ") || "—";
     L.push(
       t
-        ? `| ${d.date} | ${t.open}–${t.close} | ${t.brokerCutoff} | ${t.entryStart}–${t.lastEntry} | ${t.squareOffAt} | ${d.signals} | ${sources} | ${gaps} | ${money(d.realizedPnl)} | ${d.halted ? "yes" : "no"} |`
-        : `| ${d.date} | closed | — | — | — | ${d.signals} | — | — | — | — |`,
+        ? `| ${d.date} | ${t.open}–${t.close} | ${t.brokerCutoff} | ${t.entryStart}–${t.lastEntry} | ${t.squareOffAt} | ` +
+            `${yn(t.covered)} | ${yn(t.closeVerified)} | ${t.devolvement ?? "—"} | ${d.signals} | ${sources} | ${gaps} | ${money(d.realizedPnl)} | ${d.halted ? "yes" : "no"} |`
+        : `| ${d.date} | closed | — | — | — | — | — | — | ${d.signals} | — | — | — | — |`,
     );
   }
   L.push("");
@@ -208,12 +213,12 @@ export function renderMcxReportMarkdown(r: McxReport): string {
   r.trades.forEach((x, i) => {
     L.push(
       `| ${i + 1} | ${x.entryDate} | ${x.symbol} | ${x.contract}${x.rolled ? " (rolled)" : ""} | ${x.side} | ${x.lots} | ${x.brokerQty} | ${x.rupeesPerPoint} | ` +
-        `${hm(x.entryTime)} | ${px(x.entryPrice)}${x.fillFrom === "contract_candle" ? "*" : ""} | ${hm(x.exitTime)} | ${px(x.exitPrice)} | ${x.exitReason} | ` +
+        `${hm(x.entryTime)} | ${px(x.entryPrice)} | ${hm(x.exitTime)} | ${px(x.exitPrice)} | ${x.exitReason} | ` +
         `${x.points.toFixed(2)} | ${money(x.pnl)} | ${money(x.cost)} | ${money(x.netPnl)} | ${MCX_SOURCE_LABEL[x.source]} |`,
     );
   });
   if (r.trades.length === 0) L.push("| — | no trades | | | | | | | | | | | | | | | | |");
-  L.push("", "\\* filled from the traded contract's candle (not the signal price): the traded contract was not the chart's front contract.", "");
+  L.push("", "Fills are the traded contract's candle open at the signal minute, never the alert price. (rolled) = not the nearest contract (roll window or Angel's block).", "");
 
   if (r.noData.length > 0 || r.skipNotes.length > 0) {
     L.push("## Signals without a trade (data / spec)", "");

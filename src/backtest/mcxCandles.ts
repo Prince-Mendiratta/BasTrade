@@ -12,8 +12,8 @@
 //   • Rate-limit 403s (AB1021) are common: every request is paced, with one retry after a pause.
 //
 // The MCX session per date (open/close: 09:00–23:30 or 23:55 by US DST, 17:00 opens on evening-only
-// holidays) is a parameter (`sessionOf`): M2's MCX calendar provides it once merged; until then the
-// CLI builds it from flags (mcxRun.ts).
+// holidays, a 17:00 close on morning-only ones) is a parameter (`sessionOf`): the CLI passes M2's MCX
+// calendar with the run's overrides (mcxRun.ts:mcxDayTimesFor).
 
 import type { Candle, CandleDataRequest, CandleInterval } from "../broker/candles.ts";
 import type { DayCandleFetch } from "./multiday.ts";
@@ -173,6 +173,22 @@ const istMin = (ms: number) => {
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
+ * `date`'s bars only, inside its session, sorted by time (review LOW-5: recorded files get the same
+ * treatment as Angel's responses). A closed date keeps nothing.
+ */
+export function trimToSession(candles: readonly Candle[], date: string, sessionOf: McxSessionOf): Candle[] {
+  const s = sessionOf(date);
+  if (!s) return [];
+  const lo = hm(s.open);
+  const hi = hm(s.close);
+  return candles
+    .map((c) => ({ c, ms: parseTs(c.timestamp) }))
+    .filter(({ ms }) => Number.isFinite(ms) && istDate(ms) === date && istMin(ms) >= lo && istMin(ms) <= hi)
+    .sort((a, b) => a.ms - b.ms)
+    .map(({ c }) => c);
+}
+
+/**
  * Fetch `contract`'s candles for `dates` in as few paced requests as the row cap allows, split per
  * IST date and trimmed to each date's session. Never throws for data problems: every date gets a
  * DayCandleFetch (an error says why), so the runner logs and continues.
@@ -268,10 +284,12 @@ export async function fetchMcxCandles(o: FetchMcxCandlesOptions): Promise<Map<st
 // ── The replay's candle source ────────────────────────────────────────────────────────────────
 
 export interface McxCandleSourceOptions {
-  /** Angel candles already fetched (fetchMcxCandles), by contract and date; undefined = not fetched. */
+  /** Angel candles already fetched (fetchMcxCandles, already trimmed), by contract and date; undefined = not fetched. */
   live: (c: McxBacktestContract, date: string) => DayCandleFetch | undefined;
-  /** Our own recorded candles, if any. */
+  /** Our own recorded candles, if any (trimmed to the date's session here). */
   fetchRecorded?: (c: McxBacktestContract, date: string) => DayCandleFetch;
+  /** The date's MCX session (the same calendar the fetch planner uses). */
+  sessionOf: McxSessionOf;
 }
 
 /** The source chain: Angel (live contract) → recorded. MCX has no spot series to fall back on. */
@@ -284,9 +302,10 @@ export function makeMcxCandleSource(o: McxCandleSourceOptions) {
     if (usable(live)) return { ok: true, candles: live.candles, source: "live_contract" };
     errors.push(`live: ${live === undefined ? "not fetched" : live.ok ? "0 candles" : live.error}`);
     if (o.fetchRecorded) {
-      const rec = o.fetchRecorded(c, date);
+      const raw = o.fetchRecorded(c, date);
+      const rec: DayCandleFetch = raw.ok ? { ok: true, candles: trimToSession(raw.candles, date, o.sessionOf) } : raw;
       if (usable(rec)) return { ok: true, candles: rec.candles, source: "recorded" };
-      errors.push(`recorded: ${rec.ok ? "0 candles" : rec.error}`);
+      errors.push(`recorded: ${rec.ok ? "0 candles in the session" : rec.error}`);
     }
     return { ok: false, error: errors.join("; ") };
   };

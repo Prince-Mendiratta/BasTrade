@@ -5,36 +5,43 @@
 //
 // 1. The session runs into the evening and its end moves by date. Each date's times are a
 //    parameter (`dayTimes`): open, close, Angel's intraday cut-off, and the entry start, last entry
-//    and square-off derived from them (M2's mcxDayTimes once merged; flags until then). Per date the
+//    and square-off derived from them (the CLI passes M2's mcxDayTimes). Per date the
 //    engine settings get tradingStart = entryStart, futLastEntry = lastEntry and futSquareOffTime =
 //    squareOffAt, so decide() opens and closes the entry window on MCX time, and MIS positions
 //    square off at the close of the squareOffAt candle (the convention of both existing replays),
 //    before Angel's cut-off. A date with no session is reported `closed`.
 //
-// 2. ₹ per point is the commodity's point value, not the master lotsize (02 §1.4): GOLDM's lotsize
-//    is 100 (grams) but 1 lot moving ₹1 is ₹10. ONE form is used everywhere: rupeesPerPoint =
-//    lots × the contract's pointValue (M3a's McxFutureContract: ₹ per 1.0 move per LOT), which
-//    mcxContracts.ts:rupeesPerPointPerLot cross-checks against lotSize × pointValuePerQtyUnit. P&L,
-//    risk at the stop, notional, the margin charge and (in the report) costs all use it. The order
-//    quantity (lots × lotSize, what Angel's order counts) is reported separately and is never
-//    multiplied by pointValue.
+// 2. ₹ per point is the commodity's multiplier, not the master lotsize (02 §1.4): GOLDM's lotsize
+//    is 100 (grams) but 1 lot moving ₹1 is ₹10. ONE form is used everywhere: rupeesPerPoint = order
+//    qty × mcxSpec(u).pointValuePerQtyUnit = lots × (lotSize × per unit) — mcxContracts.ts reads it
+//    only through names that keep their meaning across M3a's rename. P&L, risk at the stop, notional,
+//    the margin charge and (in the report) costs all use it. The order quantity (lots × lotSize, what
+//    Angel's order counts) is reported separately.
 //
 // 3. ENGINE VIEW (until M1/M4 merge). Today's engine refuses any contract whose exchange is not NFO
-//    (contractResolved) and has no pointValue (sizeFutures computes lots × lotSize × price). So the
+//    (contractResolved) and has no multiplier (sizeFutures computes lots × lotSize × price). So the
 //    replay presents the MCX contract to decide() in "₹-per-point units": an NFO-shaped FUT snapshot
 //    whose lotSize is the ₹ per point per lot. With that, every engine figure is in correct rupees:
 //    units = lots × ₹/pt/lot, notional = units × LTP, risk = units × stop distance, the margin
 //    plausibility check compares against one lot's real notional, and open positions' notional and
 //    risk sum correctly. This is the backtest's private adapter (no order is ever placed). When M1
-//    (pointValue on snapshots) and M4 (contractResolved accepting MCX) land, `engineInstrument`
-//    becomes {exchange: "MCX", lotSize: contract.lotSize, pointValue: contract.pointValuePerQtyUnit
-//    (M1's snapshot field is per order-quantity unit), qtyUnit} and nothing else moves.
+//    (the multiplier on snapshots) and M4 (contractResolved accepting MCX) land, `engineInstrument`
+//    becomes {exchange: "MCX", lotSize: contract.lotSize, pointValue: ₹ per order unit (M1's
+//    snapshot meaning), qtyUnit} and nothing else moves.
+//
+// 4. THE FILL (review HIGH-1). TradingView's continuous 1! rolls by VOLUME, days before expiry
+//    (02 §8.5), so an alert's price can be the next month's while the traded contract is still the
+//    expiring one (or the reverse). The fill is therefore ALWAYS the traded contract's candle open at
+//    the signal minute, never the alert price, and the band compares the alert price with that
+//    traded contract (bandRef "traded"; chart_contract is refused: which month the chart showed is
+//    unknown until alerts carry syminfo.current_contract). A month spread beyond the band skips
+//    outside_price_band, which is the safe side.
 //
 // Intraday only (MCX carry-forward is out of scope: 03 §7): per IST date the day state is fresh and
-// no position survives the date. Prices follow futuresReplay.ts: the market LTP is the traded
-// contract's candle OPEN at the signal minute (else the latest earlier close); the fill is the
-// signal price when the traded contract is the front one (what CRUDEOIL1! shows) with real
-// candles, else that LTP; one candle spanning both levels resolves stop-first (pessimistic).
+// no position survives the date. The market LTP (and the fill) is the traded contract's candle OPEN at
+// the signal minute, else the latest earlier close. One candle spanning both levels resolves
+// stop-first (pessimistic). Exits are walked only on candles at or after the entry; with none, the
+// position squares off at its own entry time and price (review LOW-4).
 //
 // Pure apart from the injected candle fetcher; no clock, no network of its own.
 
@@ -53,7 +60,9 @@ import type {
 } from "../engine/types.ts";
 import type { Candle } from "../broker/candles.ts";
 import type { BacktestSignal } from "./replay.ts";
-import { brokerQtyOf, pickMcxContract, rupeesPerPointPerLot, type McxBacktestContract, type ResolvedMcxContract } from "./mcxContracts.ts";
+import { brokerQtyOf, makeMcxPicker, rupeesPerPointPerLot, type McxBacktestContract, type ResolvedMcxContract } from "./mcxContracts.ts";
+import { mcxSpec } from "../market/mcx/index.ts";
+import type { DevolvementStatus } from "../util/mcxCalendar.ts";
 
 // ── Types ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -81,10 +90,16 @@ export interface McxDayTimes {
   lastEntry: string;
   /** Our MIS square-off (before brokerCutoff). */
   squareOffAt: string;
+  /** M2: every piece of the day's calendar data is published and verified. */
+  covered?: boolean;
+  /** M2: false when the close comes from an inferred switch. */
+  closeVerified?: boolean;
+  /** M2: whether the day is an option-devolvement day ("assumed" = unknown, early cut-off used). */
+  devolvement?: DevolvementStatus;
 }
 
 export interface McxSymbolSetup {
-  /** kind FUT, the MCX underlying, lots, product MIS, exit mode, bandRef traded | chart_contract. */
+  /** kind FUT, the MCX underlying, lots, product MIS, exit mode, bandRef traded (the only one MCX accepts). */
   config: SymbolConfig;
 }
 
@@ -107,7 +122,7 @@ export interface McxReplayInput {
   /** M3a's blockDaysBeforeTender (delivery commodities); absent = M3a's default (5). */
   blockDaysBeforeTender?: number;
   /**
-   * Absent = pickMcxContract: M3a's resolveMcxFuture on the trading-day rule "dayTimes(date) is not
+   * Absent = makeMcxPicker: M3a's resolveMcxFuture on the trading-day rule "dayTimes(date) is not
    * null" (the same calendar the session uses).
    */
   pick?: (underlying: string, date: string) => ResolvedMcxContract | { error: string };
@@ -133,15 +148,16 @@ export interface McxTrade {
   lotSize: number;
   /** What Angel's order `quantity` would carry: lots × lotSize. */
   brokerQty: number;
-  /** M3a: ₹ per 1.0 move per lot. */
-  pointValue: number;
-  /** M3a: ₹ per 1.0 move per order unit (brokerQty × this = rupeesPerPoint). */
+  /** ₹ per 1.0 move per lot (= lotSize × pointValuePerQtyUnit). */
+  pointValuePerLot: number;
+  /** mcxSpec: ₹ per 1.0 move per order unit (brokerQty × this = rupeesPerPoint). */
   pointValuePerQtyUnit: number;
-  /** ₹ per 1.0 price move for the position: lots × pointValue. */
+  /** ₹ per 1.0 price move for the position: brokerQty × pointValuePerQtyUnit. */
   rupeesPerPoint: number;
   entryTime: string;
   entryPrice: number;
-  fillFrom: "signal" | "contract_candle";
+  /** Always the traded contract's candle (review HIGH-1). */
+  fillFrom: "contract_candle";
   slPrice: number;
   targetPrice: number;
   exitMode: "pct" | "points";
@@ -196,6 +212,8 @@ interface Live {
   contract: McxBacktestContract;
   /** Index of the next candle to walk. */
   cursor: number;
+  /** Index of the first candle at or after the entry (exits never use an earlier one). */
+  entryCursor: number;
   lastClose: number;
   lastTs: string;
 }
@@ -218,7 +236,6 @@ function engineInstrument(
   ltp: number,
   now: Date,
   marginPct: number,
-  chartContractLtp: number,
 ): InstrumentContext {
   return {
     exchange: "NFO", // ENGINE VIEW: the live engine accepts only NFO futures until M4.
@@ -231,7 +248,6 @@ function engineInstrument(
     tickSize: k.tickSize,
     marginPerLot: (marginPct / 100) * perLot * ltp,
     marginAsOf: now.getTime(),
-    ...(Number.isFinite(chartContractLtp) ? { chartContractLtp } : {}),
   };
 }
 
@@ -240,18 +256,21 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
     if (setup.config.product !== "MIS") {
       throw new Error(`MCX backtest is intraday (MIS) only: ${sym} has product ${setup.config.product} (MCX carry-forward is out of scope, 03 §7)`);
     }
+    if (setup.config.bandRef !== undefined && setup.config.bandRef !== "traded") {
+      throw new Error(
+        `MCX backtest band reference is traded only: ${sym} has ${setup.config.bandRef} (TradingView's 1! rolls by volume before expiry, so the chart's month is unknown)`,
+      );
+    }
   }
   const isTradingDay = (d: string) => input.dayTimes(d) !== null;
   const pick =
     input.pick ??
-    ((underlying: string, date: string) =>
-      pickMcxContract(input.contracts, {
-        underlying,
-        date,
-        isTradingDay,
-        rollDays: input.rollDays,
-        ...(input.blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender: input.blockDaysBeforeTender } : {}),
-      }));
+    makeMcxPicker({
+      contracts: input.contracts,
+      isTradingDay,
+      rollDays: input.rollDays,
+      ...(input.blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender: input.blockDaysBeforeTender } : {}),
+    });
 
   const byDay = new Map<string, BacktestSignal[]>();
   for (const sg of input.signals) {
@@ -332,7 +351,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
         time: c.timestamp,
         ms: parseTs(c.timestamp).getTime(),
       });
-      let lastInSession: Candle | undefined = l.cursor > 0 ? candles[l.cursor - 1] : undefined;
+      let lastInSession: Candle | undefined = l.cursor > l.entryCursor ? candles[l.cursor - 1] : undefined;
       for (let i = l.cursor; i < candles.length; i++) {
         const c = candles[i]!;
         const ms = parseTs(c.timestamp).getTime();
@@ -347,7 +366,8 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
         lastInSession = c;
       }
       if (endOfDay) {
-        const last = lastInSession ?? candles[candles.length - 1];
+        // Only a candle at or after the entry can close it (LOW-4); none → its own entry time and price.
+        const last = lastInSession;
         if (last) return mk("eod", last.close, last);
         return { live: l, reason: "eod", price: l.lastClose, time: l.lastTs, ms: parseTs(l.lastTs).getTime() };
       }
@@ -439,7 +459,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
           symbol: bs.symbol,
           barTime: bs.barTime,
           decision: { type: "SKIP", reason: "contract_unresolved" },
-          note: `${k.tradingsymbol}: no usable ₹ per point (pointValue ${k.pointValue}/lot, ${k.pointValuePerQtyUnit}/order unit, lotSize ${k.lotSize}, qtyUnit ${k.qtyUnit})`,
+          note: `${k.tradingsymbol}: no usable ₹ per point (lotSize ${k.lotSize}, qtyUnit ${k.qtyUnit}; mcxSpec(${k.underlying}) must agree)`,
         });
         continue;
       }
@@ -450,11 +470,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
         continue;
       }
       const ltp = priceAt(tradedF.candles, now);
-      const sameAsFront = resolved.front.tradingsymbol === k.tradingsymbol;
-      const frontF = sameAsFront ? tradedF : await candlesOf(resolved.front);
-      const chartContractLtp = frontF.ok ? priceAt(frontF.candles, now) : Number.NaN;
-
-      const instrument = engineInstrument(k, perLot, ltp, now, input.marginPct, chartContractLtp);
+      const instrument = engineInstrument(k, perLot, ltp, now, input.marginPct);
       const decision = decide(signal, { ltp, now, instrument }, cfg, s, positions, day);
       if (decision.type === "SKIP") {
         outcomes.push({ kind: "skip", symbol: bs.symbol, barTime: bs.barTime, decision });
@@ -463,8 +479,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
 
       const order = decision.order;
       const side = positionSideFor(order.side);
-      const fromSignal = sameAsFront;
-      const fill = fromSignal ? bs.price : ltp;
+      const fill = ltp; // HIGH-1: the traded contract's candle, never the alert price
       const exit = order.exit ?? { mode: "pct" as const, sl: order.slPct, target: order.targetPct };
       const { slLevel, targetLevel } = protectiveLevels(side, fill, exit, k.tickSize);
       const lots = order.lots ?? cfg.lots ?? 1;
@@ -496,12 +511,12 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
         lots,
         lotSize: k.lotSize,
         brokerQty: brokerQtyOf(k, lots),
-        pointValue: k.pointValue,
-        pointValuePerQtyUnit: k.pointValuePerQtyUnit,
+        pointValuePerLot: perLot,
+        pointValuePerQtyUnit: mcxSpec(k.underlying).pointValuePerQtyUnit,
         rupeesPerPoint,
         entryTime: bs.barTime,
         entryPrice: fill,
-        fillFrom: fromSignal ? "signal" : "contract_candle",
+        fillFrom: "contract_candle",
         slPrice: slLevel,
         targetPrice: targetLevel,
         exitMode: exit.mode,
@@ -526,6 +541,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
         position,
         contract: k,
         cursor: entryIdx === -1 ? tradedF.candles.length : entryIdx,
+        entryCursor: entryIdx === -1 ? tradedF.candles.length : entryIdx,
         lastClose: fill,
         lastTs: bs.barTime,
       });

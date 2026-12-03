@@ -68,17 +68,18 @@
 //   bun run scripts/backtest-run.ts --exchange MCX \
 //     --symbols CRUDEOIL1! --trades ./crude-trades.csv --qty-unit lots|units \   # one CSV per symbol
 //     --from 2026-12-01 --to 2026-12-31 \
-//     --mcx-close 23:55 | --mcx-close-switches 2026-03-09=23:30,2026-11-02=23:55 \   # until M2
 //     --fut-config ./fut-risk.json | [--leverage-cap 2 --max-risk-per-trade 20000 --margin-budget 500000 \
 //                                      --risk-budget daily|off --max-basis-pct 2 --margin-max-age-s 600] \
-//     [--lots 1 | --lots 1,2] [--sides both|long|short] [--band 0.5] [--band-ref chart_contract|traded] \
+//     [--lots 1 | --lots 1,2] [--sides both|long|short] [--band 0.5] \   # the band compares with the traded contract
 //     [--exit pct --sl 1 --target 2 | --exit points --sl-points 40 --target-points 80] \
 //     [--entry-start-after-open 15] [--last-entry-before-cutoff 70] [--square-off-before-cutoff 40] \
-//     [--devolvement-days 2026-12-16,...] [--evening-only-days ...] [--holidays 2026-12-25] [--mcx-open 09:00] \
+//     [--mcx-holidays 2027-01-26,2027-03-22:E] [--mcx-close-switches 2027-03-15=23:30] [--devolvement-days 2026-12-16] \   # override M2's calendar
 //     [--roll-days 1] [--block-days-before-tender 5] [--margin-pct 11] \
 //     [--recorded-dir ./data/recorded-candles] [--contracts ./mcx-contracts.json] \   # [{underlying,tradingsymbol,expiry}]
 //     [--max-rows-per-request 8000] [--fetch-delay-ms 1500] [--capital ...] [--max-open 5] [--max-daily-loss 10000]
-//   Intraday (MIS) only. Contracts, ₹ per point and the roll/tender rule come from M3a (src/market/mcx):
+//   Intraday (MIS) only. Times: M2's MCX calendar + mcxDayTimes (flags above override its data).
+//   Fills: the traded contract's candle open, never the alert price (TradingView's 1! rolls early).
+//   Contracts, ₹ per point and the roll/tender rule come from M3a (src/market/mcx):
 //   a commodity outside its spec table is refused. Candles: Angel getCandleData on MCX, the full session per date, chunked under
 //   the 8,000-row ONE_MINUTE cap, paced; expired contracts (no Angel history) → <recorded-dir>/<SYMBOL>/<date>.json.
 //   See src/backtest/mcxRun.ts, mcxReplay.ts, mcxCandles.ts.
