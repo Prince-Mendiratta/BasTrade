@@ -170,6 +170,11 @@ describe("futures_not_configured — the MCX settings fail closed", () => {
   it("an explicit exchange NFO decides exactly as an absent one", () => {
     expect(runFut({ config: { exchange: "NFO" } })).toStrictEqual(runFut());
   });
+
+  it("a null exchange (a NULL column mapped as-is) is an absent one: NFO unchanged, never MCX", () => {
+    expect(runFut({ config: { exchange: null as never } })).toStrictEqual(runFut());
+    expect(reason(runFut({ config: { exchange: null as never }, instrument: { exchange: "MCX" } }))).toBe("contract_unresolved");
+  });
 });
 
 describe("fut_carry_disabled / band_ref_invalid — MCX is intraday, and a commodity has no spot", () => {
