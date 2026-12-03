@@ -1,5 +1,5 @@
-// R5 — the ops CLIs as the timers run them, against a /tmp root and a directory target (never Azure,
-// never systemctl): backup → restore drill (full + structural) → decrypt → disk check → usage errors.
+// R5 — the ops CLIs against a /tmp root (never Azure, never systemctl): disk check, schedule, usage
+// errors; and the PARKED backup → restore drill → decrypt tools (kept working while parked).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { generateKeyPairSync } from "node:crypto";
@@ -99,15 +99,11 @@ describe("ops CLIs", () => {
     expect(run("backup.ts", ["--nope"]).code).toBe(2);
   });
 
-  test("schedule.ts prints the effective schedule and renders the timer drop-ins", () => {
+  test("schedule.ts prints the effective quiet windows and today's verdict", () => {
     const p = run("schedule.ts", []);
     expect(p.code).toBe(0);
     expect(p.out).toContain("08:40");
-    expect(p.out).toContain("00:30");
-    const out = join(root, "dropins");
-    const r = run("schedule.ts", ["--render-timers", out]);
-    expect(r.code).toBe(0);
-    expect(require("node:fs").readFileSync(join(out, "bastrade-backup.timer.d", "schedule.conf"), "utf8")).toContain("OnCalendar=*-*-* 00:30:00 Asia/Kolkata");
+    expect(p.out).toMatch(/now: (BLOCKED|open)/);
   });
 
   test("rollback.ts --list needs no services", () => {
