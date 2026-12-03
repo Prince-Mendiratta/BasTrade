@@ -242,6 +242,24 @@ describe("Notifier — failures", () => {
     n.stop();
   });
 
+  it("a burst larger than the buffer collapses instead of dropping (nothing is lost)", async () => {
+    const down: SendOutcome[] = Array.from({ length: 1_000 }, () => ({ ok: false as const, retry: true as const, why: "down" }));
+    const tx = fakeSender(down);
+    const n = new Notifier({ sender: tx, ...fast, queueMax: 20 });
+    n.notify({ level: "P1", kind: "ltp_no_ticks", payload: {} }); // the one in flight while the burst lands
+    await Bun.sleep(2);
+    for (let i = 0; i < 300; i += 1) n.notify({ level: "P1", kind: "ltp_symbol_stale", payload: { symbol: `S${i}` } });
+    expect(n.stats().dropped).toBe(0);
+    expect(n.stats().pending).toBeLessThanOrEqual(20); // bounded: collapsed into one summary each time it fills
+    down.length = 0;
+    await n.flush(5_000);
+    expect(n.stats().dropped).toBe(0);
+    const summary = tx.sent.find((m) => /alerts in a burst/.test(m.text));
+    expect(summary?.text).toMatch(/30\d alerts in a burst/);
+    expect(tx.sent.filter((m) => m.text.includes("No live prices"))).toHaveLength(1); // the in-flight one: not also in the summary
+    n.stop();
+  });
+
   it("with no sender (alerting off) notify is a counted no-op", async () => {
     const n = new Notifier({ sender: null, ...fast });
     n.notify({ level: "P1", kind: "no_session", payload: {} });
