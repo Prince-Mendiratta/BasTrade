@@ -14,8 +14,9 @@
 // 2. ₹ per point is the commodity's point value, not the master lotsize (02 §1.4): GOLDM's lotsize
 //    is 100 (grams) but 1 lot moving ₹1 is ₹10. P&L, risk at the stop, notional, the margin charge
 //    and (in the report) costs all use rupeesPerPoint = lots × ₹ per point per lot, from the spec
-//    (mcxSpec.ts, M3a's interface). The broker quantity (lots × lotsize, what Angel's order counts)
-//    is reported separately.
+//    (mcxSpec.ts: M3a's McxSpec fields, pointValue per LOT cross-checked against
+//    pointValuePerQtyUnit and the expected lotsize). The broker quantity (lots × lotsize, what
+//    Angel's order counts) is reported separately.
 //
 // 3. ENGINE VIEW (until M1/M4 merge). Today's engine refuses any contract whose exchange is not NFO
 //    (contractResolved) and has no pointValue (sizeFutures computes lots × lotSize × price). So the
@@ -25,7 +26,8 @@
 //    plausibility check compares against one lot's real notional, and open positions' notional and
 //    risk sum correctly. This is the backtest's private adapter (no order is ever placed). When M1
 //    (pointValue on snapshots) and M4 (contractResolved accepting MCX) land, `engineInstrument`
-//    becomes {exchange: "MCX", lotSize: master lotsize, pointValue, qtyUnit} and nothing else moves.
+//    becomes {exchange: "MCX", lotSize: master lotsize, pointValue: spec.pointValuePerQtyUnit (M1's
+//    snapshot field is per order-quantity unit), qtyUnit} and nothing else moves.
 //
 // Intraday only (MCX carry-forward is out of scope: 03 §7): per IST date the day state is fresh and
 // no position survives the date. Prices follow futuresReplay.ts: the market LTP is the traded
@@ -421,7 +423,7 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
           symbol: bs.symbol,
           barTime: bs.barTime,
           decision: { type: "SKIP", reason: "contract_unresolved" },
-          note: `${underlying}: no usable ₹ per point (pointValue ${setup.spec.pointValue}, qtyUnit ${setup.spec.qtyUnit}, lotsize ${k.lotSize})`,
+          note: `${underlying}: no usable ₹ per point (pointValue ${setup.spec.pointValue}/lot, ${setup.spec.pointValuePerQtyUnit}/qty unit, qtyUnit ${setup.spec.qtyUnit}, lotsize ${k.lotSize}${setup.spec.lotsizeExpected !== undefined ? `, expected ${setup.spec.lotsizeExpected}` : ""})`,
         });
         continue;
       }
