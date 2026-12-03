@@ -27,8 +27,8 @@ conditions** (KK v9 Condition 3 BUY / Condition 4 SELL), **never strategy order-
 above, unchanged; `docs/specs/trading-decisions-v3-signals.md`): GO LONG / GO SHORT / EXIT alerts ·
 an opposite alert closes the position (cancel-proven → flatten) and opens the other side only after
 the close is **booked** · EXIT closes only its own `strategyId`'s position from an earlier bar, even
-late · broker stop in **points** (default 30, per symbol), **no target** by default · a delayed chart
-(`{{exchange}}` `*_DLY`) is refused.
+late · broker stop in **points** (default 30, per symbol; stocks ≤ 10% of the price), **no target** by
+default · a delayed chart's (`{{exchange}}` `*_DLY`) entry is refused, its EXIT still closes.
 
 ## Architecture principle
 A **pure Decision Engine** (`src/engine`): `decide(signal, market, symbolConfig, settings, openPositions, day) -> Decision`
