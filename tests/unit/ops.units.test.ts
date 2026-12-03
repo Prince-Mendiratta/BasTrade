@@ -5,9 +5,9 @@
 // The rendered units are only written under the test's temp dir; nothing is installed.
 import { afterEach, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import { renderReleaseUnits, renderUnits, validateUnitRoot, validateUnitUser, writeUnits } from "../../scripts/ops/lib/units.ts";
+import { checkRootForUser, passwdHome, renderReleaseUnits, renderUnits, validateUnitRoot, validateUnitUser, writeUnits } from "../../scripts/ops/lib/units.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const TEMPLATES = join(REPO, "deploy", "systemd");
@@ -195,7 +195,7 @@ describe("render-units.ts (the operator's CLI)", () => {
 
   test("--user --root --out renders the committed templates and prints the install steps", () => {
     const out = join(tmp(), "units");
-    const r = run(["--user", USER, "--root", ROOT, "--out", out]);
+    const r = run(["--user", USER, "--root", ROOT, "--out", out, "--allow-foreign-root"]); // btfix exists on no host
     expect(r.code).toBe(0);
     const want = renderUnits(TEMPLATES, { user: USER, root: ROOT });
     for (const [name, text] of want) expect(readFileSync(join(out, name), "utf8"), name).toBe(text);
@@ -205,7 +205,7 @@ describe("render-units.ts (the operator's CLI)", () => {
 
   test("the rendered dir holds EVERY installed file (5 units, 2 timers, 2 drop-ins); grep finds no placeholder and no /home/prince/ in it", () => {
     const out = join(tmp(), "units");
-    expect(run(["--user", "prince-dev", "--root", "/home/prince-dev/bastrade", "--out", out]).code).toBe(0);
+    expect(run(["--user", "prince-dev", "--root", "/home/prince-dev/bastrade", "--out", out, "--allow-foreign-root"]).code).toBe(0); // any host
     const walk = (d: string, pre = ""): string[] =>
       readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name), `${pre}${e.name}/`) : [`${pre}${e.name}`]));
     expect(walk(out).sort()).toEqual([...SERVICES, ...VERBATIM].sort());
@@ -230,7 +230,60 @@ describe("render-units.ts (the operator's CLI)", () => {
   test("a non-empty --out is refused (no stale units mixed in)", () => {
     const out = tmp();
     writeFileSync(join(out, "old.service"), "x");
-    expect(run(["--user", USER, "--root", ROOT, "--out", out]).code).toBe(2);
+    expect(run(["--user", USER, "--root", ROOT, "--out", out, "--allow-foreign-root"]).code).toBe(2);
+  });
+});
+
+describe("the root must lie under the user's home (review-move LOW 4)", () => {
+  const homes: Record<string, string> = { "prince-dev": "/home/prince-dev", prince: "/home/prince" };
+  const home = (u: string): string | null => homes[u] ?? null;
+
+  test("checkRootForUser: under the home passes; another user's home, a look-alike prefix, the home itself or an unknown user is refused", () => {
+    expect(() => checkRootForUser("prince-dev", "/home/prince-dev/bastrade", { home })).not.toThrow();
+    expect(throwsMsg(() => checkRootForUser("prince-dev", "/home/prince/bastrade", { home }))).toMatch(/not under prince-dev's home \/home\/prince-dev/);
+    expect(() => checkRootForUser("prince-dev", "/home/prince-devil/bastrade", { home })).toThrow();
+    expect(() => checkRootForUser("prince-dev", "/home/prince-dev", { home })).toThrow();
+    expect(throwsMsg(() => checkRootForUser("nobody-here", "/home/nobody-here/bastrade", { home }))).toMatch(/passwd/);
+    expect(() => checkRootForUser("prince-dev", "/home/prince/bastrade", { home, allowForeignRoot: true })).not.toThrow();
+  });
+
+  test("passwdHome reads the passwd database (getent): this user's home, null for a user that does not exist", () => {
+    const me = userInfo();
+    expect(passwdHome(me.username)).toBe(me.homedir);
+    expect(passwdHome("bt-no-such-user-x9")).toBeNull();
+  });
+
+  const cli = (script: string, args: string[]): { code: number; out: string } => {
+    const p = Bun.spawnSync([process.execPath, join(REPO, "scripts", "ops", script), ...args], {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: p.exitCode ?? -1, out: `${p.stdout.toString()}${p.stderr.toString()}` };
+  };
+
+  test("render-units.ts --user prince-dev --root /home/prince/bastrade is refused (exit 2), nothing written", () => {
+    const out = join(tmp(), "units");
+    const r = cli("render-units.ts", ["--user", "prince-dev", "--root", "/home/prince/bastrade", "--out", out]);
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toContain("prince-dev");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("render-units.ts: the running user under their own home passes; elsewhere only with --allow-foreign-root", () => {
+    const me = userInfo();
+    expect(cli("render-units.ts", ["--user", me.username, "--root", join(me.homedir, "bastrade"), "--out", join(tmp(), "a")]).code).toBe(0);
+    expect(cli("render-units.ts", ["--user", me.username, "--root", "/srv/elsewhere/bastrade", "--out", join(tmp(), "b")]).code).toBe(2);
+    expect(cli("render-units.ts", ["--user", me.username, "--root", "/srv/elsewhere/bastrade", "--out", join(tmp(), "c"), "--allow-foreign-root"]).code).toBe(0);
+  });
+
+  test("deploy.ts --unit-user prince-dev into a root outside prince-dev's home is refused (exit 2) before anything runs", () => {
+    const root = tmp();
+    mkdirSync(join(root, "shared"));
+    const r = cli("deploy.ts", ["--ref", "x", "--root", root, "--unit-user", "prince-dev", "--no-fetch"]);
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toMatch(/prince-dev/);
+    expect(readdirSync(root)).toEqual(["shared"]); // no lock, no logs, no releases
   });
 });
 

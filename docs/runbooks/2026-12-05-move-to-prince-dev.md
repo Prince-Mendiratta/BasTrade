@@ -174,6 +174,9 @@ grep -h -E '^(User|WorkingDirectory|EnvironmentFile|Environment|ExecStart)=' $PR
 
   Any other line is a real problem: stop. The clean verify comes in step 6, after the `ln -s`.
 - `render-units.ts` refuses a non-empty `--out`. If you re-run M1, `rm -rf $PRE/rendered` first.
+- `render-units.ts` and `deploy.ts --unit-user` refuse a root that is not under the user's home
+  (`getent passwd`), unless `--allow-foreign-root` is given. `$R` is under `/home/prince-dev`, so
+  neither needs the flag.
 - `prince-dev`'s caches are empty, so this first build needs the network.
 - If the pre-flight fails on a test timeout, run the build again; it makes a fresh release.
 - **Rollback:** `chmod -R u+w $R && rm -rf $R` as `prince-dev`. Releases are read-only, and nothing
@@ -355,7 +358,13 @@ grep -nE '@(USER|ROOT)@|/home/prince/' /etc/systemd/system/bastrade.service /etc
 
 # [prince-dev] which flag does the watchdog obey? (it exits at once; it probes and restarts nothing)
 $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # /home/prince-dev/bastrade/shared/MAINTENANCE = $FLAG
+systemctl show -p Environment bastrade-watchdog     # Environment=BASTRADE_ROOT=/home/prince-dev/bastrade BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 ```
+
+The first line runs with `prince-dev`'s shell env (its `.profile` exports `BASTRADE_ROOT`). The
+second shows what the UNIT gives the watchdog: its `BASTRADE_ROOT` must be `$R` too. Step 3 checked
+that `shared/.env`, which the unit also loads, sets neither `BASTRADE_ROOT` nor
+`BASTRADE_MAINTENANCE_FILE`.
 
 Enable `bastrade-watchdog.timer` only **after step 7**. Until then the flag keeps the watchdog quiet.
 
@@ -364,7 +373,7 @@ Enable `bastrade-watchdog.timer` only **after step 7**. Until then the flag keep
      ```bash
      sudo systemctl stop bastrade
      sudo install -m 0644 $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service
-     sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf   # only if installed above
+     sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # BOTH drop-ins, if installed above
      sudo systemctl daemon-reload
      ```
   2. **[prince-dev]** `rm $R/current`.
@@ -411,8 +420,11 @@ sudo systemctl enable --now bastrade-watchdog.timer    # [sudo] only if installe
      ```bash
      sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
      sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
+     sudo rm -f /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # the old dashboard gets no OnFailure into the new layout
      sudo systemctl daemon-reload && sudo systemctl start bastrade-web
      ```
+     The `rm` matters: left in place, the restored dashboard would keep an `OnFailure=` pointing at
+     `bastrade-alert@`. That handler runs from `$R/current`, which step 6's rollback deletes.
   4. **[prince-dev]** `rm -f $FLAG`.
 
 ### Step 8 — prove a deploy and a rollback (as `prince-dev`)
@@ -457,7 +469,8 @@ curl -s -o /dev/null -w '%{http_code}\n' -L http://127.0.0.1:3000/login   # 200
 systemctl cat bastrade-web | grep -E '^# /'                            # no 20-prod-v2.conf
 stat -c '%a %U %n' $R/shared/.env $R/shared/web.env $R/shared/data/bastrade.db $R/shared/web-data/auth.db   # 600 prince-dev
 journalctl -u bastrade-disk-check -n 3 --no-pager                      # "ok; release: ok"
-$R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # $FLAG
+$R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # $FLAG (prince-dev's shell env)
+systemctl show -p Environment bastrade-watchdog     # BASTRADE_ROOT=/home/prince-dev/bastrade (the unit's env: what the timer runs with)
 ```
 
 - Log in through the public URL; the operator password is unchanged.

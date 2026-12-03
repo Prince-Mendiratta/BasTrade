@@ -283,16 +283,18 @@ systemctl show -p User -p Environment bastrade        # User=$U, … BASTRADE_RO
   sudo systemctl daemon-reload
   cd -
   BASTRADE_ROOT=$R $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # → $FLAG
+  systemctl show -p Environment bastrade-watchdog      # … BASTRADE_ROOT=$R … (the unit's own env)
   ```
-  The last line asks the watchdog which flag it obeys (it exits at once, probing nothing): it must
-  print `$FLAG`, the file the deploy tools use.
+  The `--print-maintenance-file` line asks the watchdog which flag it obeys. It exits at once,
+  probing nothing, and must print `$FLAG`, the file the deploy tools use. It runs with your shell's
+  env; `systemctl show` confirms the unit gives the watchdog the same `BASTRADE_ROOT`.
   Enable `bastrade-watchdog.timer` **after step 7**. Until then the flag keeps the watchdog quiet
   anyway.
 - **Rollback:**
   ```bash
   sudo systemctl stop bastrade
   sudo install -m 0644 $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service
-  sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf   # only if installed above
+  sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # BOTH, if installed above
   rm $R/current
   sudo systemctl daemon-reload
   ```
@@ -334,6 +336,7 @@ sudo systemctl enable --now bastrade-watchdog.timer    # only if R4's watchdog w
   for f in $AUTHDB $AUTHDB-wal $AUTHDB-shm $WEB/.env; do [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"; done   # its originals back
   sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
   sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
+  sudo rm -f /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # its OnFailure handler runs from $R/current
   sudo systemctl daemon-reload && sudo systemctl start bastrade-web      # back on .worktrees/prod/web
   rm -f $FLAG
   ```

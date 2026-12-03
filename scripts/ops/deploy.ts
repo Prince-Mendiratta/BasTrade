@@ -12,7 +12,9 @@
 //   --repo <path>            the git checkout to build from (default: the current directory's repo)
 //   --root <path>            release root (default $BASTRADE_ROOT, else ~/bastrade)
 //   --unit-user <login>      the Linux user the release's rendered units run as (<release>/units/,
-//                            User=); default $BASTRADE_USER, else the user running the deploy
+//                            User=); default $BASTRADE_USER, else the user running the deploy.
+//                            The root must lie under that user's home (getent passwd) …
+//   --allow-foreign-root     … unless this is given (a deliberate root elsewhere)
 //   --emergency --reason "…" override the no-deploy window (08:40–15:40 IST, trading days); logged
 //   --skip-tests --tests-reason "…"   skip the pre-flight tests (logged; not recommended)
 //   --with-sims              also run both simulated trading days in pre-flight
@@ -44,9 +46,9 @@ import { SystemdServices } from "./lib/services.ts";
 import { waitHealthy } from "./lib/health.ts";
 import { DEFAULT_STABILITY_MS } from "./lib/deployer.ts";
 import { UsageError, bool, fileLog, int, opsAlert, parseArgs, rejectUnknown, rootFrom, sharedEnv, str } from "./lib/cli.ts";
-import { validateUnitRoot, validateUnitUser } from "./lib/units.ts";
+import { checkRootForUser, validateUnitRoot, validateUnitUser } from "./lib/units.ts";
 
-const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "recover", "help"];
+const BOOLEANS = ["emergency", "skip-tests", "with-sims", "with-web-tests", "no-fetch", "build-only", "recover", "allow-foreign-root", "help"];
 const VALUES = ["ref", "repo", "root", "unit-user", "reason", "tests-reason", "keep", "bun", "node", "npm-cli", "health-timeout", "stability-s"];
 
 /** --unit-user, else $BASTRADE_USER, else the user running the deploy (the release root's owner). */
@@ -82,6 +84,7 @@ async function main(): Promise<number> {
   try {
     validateUnitUser(units.user);
     validateUnitRoot(units.root);
+    checkRootForUser(units.user, units.root, { allowForeignRoot: bool(a, "allow-foreign-root") });
   } catch (e) {
     throw new UsageError(`${(e as Error).message} (the release's units are rendered for it)`);
   }

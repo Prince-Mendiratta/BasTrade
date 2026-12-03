@@ -349,8 +349,14 @@ commit older than the templates has no `units/`; the build log says `units_not_r
 bun scripts/ops/render-units.ts --user <login> --root <absolute root> --out "$(mktemp -d)"
 ```
 
-It refuses (exit 2) a user that is not a safe login name, or `root`; a root that is not a clean
-absolute path (spaces, quotes, `%`, `$`, `\`, `@`, `..`, a trailing `/`); and a non-empty `--out`. It
+It refuses (exit 2):
+
+- a user that is not a safe login name, or `root`;
+- a root that is not a clean absolute path (spaces, quotes, `%`, `$`, `\`, `@`, `..`, a trailing `/`);
+- a root that is not under that user's home (`getent passwd <user>`), or a user unknown to this host,
+  unless `--allow-foreign-root` is given. `deploy.ts --unit-user` applies the same check, with the same
+  flag;
+- a non-empty `--out`. It
 refuses (exit 1) a template with an unreplaced `@PLACEHOLDER@`, a `/home/prince/` left over when the
 root is elsewhere, a service whose `User=` is not the given user or that lacks `BASTRADE_ROOT`.
 

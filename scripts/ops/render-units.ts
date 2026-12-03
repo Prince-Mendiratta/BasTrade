@@ -9,7 +9,8 @@
 // this CLI to render for another user or root, or before a release exists. It only writes --out:
 // installing is the operator's step (docs/runbooks/deploy.md §9), printed at the end.
 //
-// Refuses: a user that is not a safe login name (or root); a root that is not a clean absolute path
+// Refuses: a user that is not a safe login name (or root); a root that is not under that user's home
+// (getent passwd), unless --allow-foreign-root; a root that is not a clean absolute path
 // (no spaces, quotes, %, $, \, @); an unreplaced @PLACEHOLDER@; the old hard-coded home (units.ts
 // LEGACY_HOME) left over when the root is elsewhere; a service whose User= is not --user or that lacks Environment=BASTRADE_ROOT=<root>;
 // a non-empty --out.
@@ -17,15 +18,15 @@
 
 import { resolve } from "node:path";
 import { UsageError, bool, parseArgs, rejectUnknown, str } from "./lib/cli.ts";
-import { UnitRenderError, renderUnits, validateUnitRoot, validateUnitUser, writeUnits } from "./lib/units.ts";
+import { UnitRenderError, checkRootForUser, renderUnits, validateUnitRoot, validateUnitUser, writeUnits } from "./lib/units.ts";
 
 const DEFAULT_TEMPLATES = resolve(import.meta.dir, "..", "..", "deploy", "systemd");
 
 function main(): number {
-  const a = parseArgs(process.argv.slice(2), ["help"]);
-  rejectUnknown(a, ["help", "user", "root", "out", "templates"]);
+  const a = parseArgs(process.argv.slice(2), ["help", "allow-foreign-root"]);
+  rejectUnknown(a, ["help", "allow-foreign-root", "user", "root", "out", "templates"]);
   if (bool(a, "help")) {
-    console.log("usage: bun scripts/ops/render-units.ts --user <login> --root <absolute path> --out <new dir> [--templates <dir>]");
+    console.log("usage: bun scripts/ops/render-units.ts --user <login> --root <absolute path under the user's home> --out <new dir> [--templates <dir>] [--allow-foreign-root]");
     return 0;
   }
   const user = str(a, "user");
@@ -37,6 +38,7 @@ function main(): number {
   try {
     validateUnitUser(user);
     validateUnitRoot(root);
+    checkRootForUser(user, root, { allowForeignRoot: bool(a, "allow-foreign-root") });
   } catch (e) {
     throw new UsageError((e as Error).message);
   }

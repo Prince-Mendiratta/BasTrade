@@ -15,7 +15,7 @@
 // (LEGACY_HOME) left over when the root is elsewhere, a service whose User= is not the given user or that lacks
 // Environment=BASTRADE_ROOT=<root>, a missing template, or a rendered .service beside the templates.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Log } from "./deployer.ts";
 
@@ -58,6 +58,46 @@ export function validateUnitRoot(root: string): string {
     throw new UnitRenderError(`root ${JSON.stringify(root)} may only hold [A-Za-z0-9._-] between slashes (no spaces, quotes, %, $, \\ or @)`);
   }
   return root;
+}
+
+/**
+ * The user's home from the passwd database (`getent passwd`, so LDAP / NSS users count too); null when
+ * the user does not exist on this host (or getent is missing).
+ */
+export function passwdHome(user: string): string | null {
+  try {
+    const p = Bun.spawnSync(["getent", "passwd", user], { stdout: "pipe", stderr: "ignore" });
+    if (p.exitCode !== 0) return null;
+    const home = p.stdout.toString().split("\n")[0]?.split(":")[5]?.trim();
+    return home || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The root must lie strictly under the user's home. Otherwise the units could run one user's services
+ * out of another user's home (EACCES on a 750 home or, worse, state shared between users).
+ * Used by render-units.ts and deploy.ts (not by the build hook: dry runs build under /tmp). An unknown
+ * user is refused too (a typo in --user). `allowForeignRoot` skips the check, for a deliberate choice.
+ */
+export function checkRootForUser(user: string, root: string, o: { allowForeignRoot?: boolean; home?: (user: string) => string | null } = {}): void {
+  if (o.allowForeignRoot) return;
+  const home = (o.home ?? passwdHome)(user);
+  if (!home) {
+    throw new UnitRenderError(`user ${user} is not in this host's passwd database (getent passwd ${user}), so its home is unknown — is the name right? (--allow-foreign-root renders anyway)`);
+  }
+  const homes = [home.replace(/\/+$/, "")];
+  try {
+    homes.push(realpathSync(home));
+  } catch {
+    /* the home does not exist (yet): compare with the passwd entry only */
+  }
+  if (!homes.some((h) => h !== "" && root.startsWith(`${h}/`))) {
+    throw new UnitRenderError(
+      `root ${root} is not under ${user}'s home ${home}: the services would run as ${user} out of another place (another user's home?). Wrong --user or --root? (--allow-foreign-root if this is deliberate)`,
+    );
+  }
 }
 
 /** Every file under `dir`, as `/`-separated paths relative to it. */
