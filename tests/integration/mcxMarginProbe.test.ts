@@ -11,7 +11,7 @@ import { MOCK_CREDS, startMockAngel, type MockAngel } from "../../src/canary/moc
 import { makeCapturingRest } from "../../src/canary/io.ts";
 import { generateSession } from "../../src/broker/session.ts";
 import { REGISTERED_STATIC_IP } from "../../src/canary/canary.ts";
-import { probeExitCode, runMarginProbe, runProbeDryRun, type MarginProbeOptions } from "../../src/canary/marginProbe.ts";
+import { probeExitCode, probeRest, runMarginProbe, runProbeDryRun, type MarginProbeOptions } from "../../src/canary/marginProbe.ts";
 
 let out: string;
 const lines: string[] = [];
@@ -63,6 +63,35 @@ describe("runProbeDryRun — the verdict for each simulated Angel behaviour", ()
     const { report } = await runProbeDryRun({ simulate: "units", outDir: out, log, mockOptions: { mcx: { marginFails: true } } });
     expect(report.verdict.qtyUnit).toBe("inconclusive");
     expect(probeExitCode(report)).toBe(5);
+  });
+
+  // Review M1(a) — a calculator that ignores the quantity must not read as UNITS.
+  it("a margin answer that ignores the quantity (same ₹ at 10, 1, 20): inconclusive", async () => {
+    const { report } = await runProbeDryRun({ simulate: "lots", outDir: out, log, mockOptions: { mcx: { flatMargin: true } } });
+    expect(report.verdict.qtyUnit).toBe("inconclusive");
+    expect(probeExitCode(report)).toBe(5);
+  });
+
+  // Review M1(b) — LOTS truth with 4× INTRADAY leverage: INTRADAY alone reads "units"; CARRYFORWARD
+  // (no broker leverage) reads "lots"; they disagree → inconclusive, never UNITS.
+  it("LOTS with a leveraged INTRADAY margin: never units", async () => {
+    const { report } = await runProbeDryRun({ simulate: "lots", outDir: out, log, mockOptions: { mcx: { intradayLeverage: 4 } } });
+    expect(report.verdict.perProduct.INTRADAY?.qtyUnit).toBe("units");
+    expect(report.verdict.perProduct.CARRYFORWARD?.qtyUnit).toBe("lots");
+    expect(report.verdict.qtyUnit).toBe("inconclusive");
+  });
+
+  it("UNITS with a leveraged INTRADAY margin: CARRYFORWARD decides → units", async () => {
+    const { report } = await runProbeDryRun({ simulate: "units", outDir: out, log, mockOptions: { mcx: { intradayLeverage: 4 } } });
+    expect(report.verdict.perProduct.CARRYFORWARD?.qtyUnit).toBe("units");
+    expect(report.verdict.qtyUnit).toBe("units");
+  });
+
+  it("CARRYFORWARD not probed (--products INTRADAY): inconclusive, and it says why", async () => {
+    const { report } = await runProbeDryRun({ simulate: "units", outDir: out, log, probe: { products: ["INTRADAY"] } });
+    expect(report.verdict.perProduct.INTRADAY?.qtyUnit).toBe("units");
+    expect(report.verdict.qtyUnit).toBe("inconclusive");
+    expect(report.verdict.reasons.join(" ")).toMatch(/CARRYFORWARD/);
   });
 
   it("a lotsize-1 contract (GOLD) is inconclusive by construction", async () => {
@@ -203,6 +232,25 @@ describe("runMarginProbe — guards (all before any network call)", () => {
     expect(r.dryRun).toBe(false);
     expect(ipCalls()).toBe(1);
     expect(r.verdict.qtyUnit).toBe("units");
+  });
+
+  // Review L2 — an ALLOW-list: only the quote and the margin calculator.
+  it("probeRest allows only the quote and margin/v1/batch", async () => {
+    const seen: string[] = [];
+    const inner = { post: async <T>(p: string): Promise<T> => (seen.push(p), null as T) };
+    const r = probeRest(inner);
+    await r.post("/rest/secure/angelbroking/market/v1/quote/", {});
+    await r.post("/rest/secure/angelbroking/margin/v1/batch", {});
+    for (const p of [
+      "/rest/secure/angelbroking/order/v1/placeOrder",
+      "/rest/secure/angelbroking/order/v1/getOrderBook",
+      "/rest/secure/angelbroking/order/v1/getPosition",
+      "/rest/auth/angelbroking/user/v1/loginByPassword",
+      "/rest/secure/angelbroking/margin/v1/batch/../../order/v1/placeOrder",
+    ]) {
+      await expect(r.post(p, {})).rejects.toThrow(/never calls/);
+    }
+    expect(seen).toEqual(["/rest/secure/angelbroking/market/v1/quote/", "/rest/secure/angelbroking/margin/v1/batch"]);
   });
 
   it("the probe's REST is read-only: an order path is refused even if asked", async () => {

@@ -3,9 +3,11 @@
 // NO real network, no Angel.
 //
 // The flow under test: guards → MCX contract (exch_seg MCX, never NCO) → FULL quote with band →
-// order-book preflight → margin preflight (refuses an order costing more than one lot) →
-// lot-multiple check (units only: qty 1 must NOT rest) → far BUY LIMIT 1 lot → modify → cancel →
-// verify → far BUY SL-L → off-tick LIMIT → below-band LIMIT → getPosition / getTradeBook.
+// order-book preflight → margin preflight, INTRADAY and CARRYFORWARD (refuses an order costing
+// more than one lot) → lot-multiple check (units only: qty 1 must be rejected AS a lot-multiple
+// error, else STOP) → far BUY LIMIT 1 lot → modify → cancel → verify → far BUY SL-L → off-tick
+// LIMIT → below-band LIMIT → getPosition / getTradeBook (a position or a trade of ours = FILLED).
+// Every place is preceded by a fresh quote (≤ 10 s old) and a re-price (≥ 2% from LTP).
 
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
@@ -30,7 +32,7 @@ afterEach(() => rmSync(out, { recursive: true, force: true }));
 const IST = (local: string): Date => new Date(`${local}+05:30`);
 
 async function mcxRun(
-  o: { qtyUnit?: "units" | "lots"; mock?: MockAngelOptions; extra?: Partial<CanaryOptions>; now?: Date } = {},
+  o: { qtyUnit?: "units" | "lots"; mock?: MockAngelOptions; extra?: Partial<CanaryOptions>; now?: Date | undefined; clock?: () => Date } = {},
 ): Promise<{ r: CanaryReport; mock: MockAngel; places: Record<string, unknown>[]; cancels: Record<string, unknown>[] }> {
   const { reports, mock } = await runDryRun({
     modes: ["mcx"],
@@ -42,6 +44,7 @@ async function mcxRun(
     ...(o.mock ? { mockOptions: o.mock } : {}),
     ...(o.extra ? { extra: o.extra } : {}),
     ...(o.now ? { now: () => o.now! } : {}),
+    ...(o.clock ? { now: o.clock } : {}),
   });
   const places = mock.requests.filter((q) => q.path.endsWith("/placeOrder")).map((q) => q.body);
   const cancels = mock.requests.filter((q) => q.path.endsWith("/cancelOrder")).map((q) => q.body);
@@ -58,9 +61,12 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
       expect(r.steps.map((s) => s.name)).toEqual([
         "quote",
         "orderbook_preflight",
-        "margin_preflight",
+        "margin_preflight_intraday",
+        "margin_preflight_carryforward",
+        "lot_quote",
         "lot_place",
         "lot_orderbook_after_place",
+        "quote_before_place",
         "place",
         "orderbook_after_place",
         "quote_before_modify",
@@ -68,13 +74,15 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
         "orderbook_after_modify",
         "cancel",
         "orderbook_final",
-        "quote_before_extras",
+        "sl_quote",
         "sl_place",
         "sl_orderbook_after_place",
         "sl_cancel",
         "sl_orderbook_final",
+        "tick_quote",
         "tick_place",
         "tick_orderbook_final",
+        "band_quote",
         "band_place",
         "band_orderbook_after_place",
         "positions",
@@ -87,7 +95,7 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
     }
   });
 
-  it("main order: 1 lot of the near-month CRUDEOILM (MCX token, never NCO), qty = lotsize, INTRADAY LIMIT inside the band", async () => {
+  it("main order: 1 lot of the near-month CRUDEOILM (MCX token, never NCO), qty = lotsize, INTRADAY LIMIT at the bottom of the band", async () => {
     const { r, mock, places } = await mcxRun();
     try {
       const main = places.find((p) => String(p.ordertag).startsWith("BTCANARYM"))!;
@@ -102,11 +110,12 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
         duration: "DAY",
         quantity: "10",
       });
-      expect(main.price).toBe("7761"); // 2.5% under 7961, ₹1 tick
+      expect(main.price).toBe("7586"); // lower circuit 7584 + 2 ticks: 4.7% under LTP 7961
       expect(Number(main.price)).toBeGreaterThan(mock.mcx.lowerCircuit);
+      for (const p of places) if (p.ordertype === "LIMIT") expect((mock.mcx.ltp - Number(p.price)) / mock.mcx.ltp).toBeGreaterThanOrEqual(0.02);
       expect(r.instrument).toMatchObject({ exchange: "MCX", tradingsymbol: "CRUDEOILM18DEC26FUT", symboltoken: "576265", lotSize: 10, tickSize: 1 });
       const modify = mock.requests.find((q) => q.path.endsWith("/modifyOrder"))!.body;
-      expect(modify).toMatchObject({ exchange: "MCX", quantity: "10", price: "7722" });
+      expect(modify).toMatchObject({ exchange: "MCX", quantity: "10", price: "7585" }); // one tick lower, still inside the band
       // No order ever used the NCO token or an NCO-format symbol.
       for (const p of places) expect(p.symboltoken).toBe("576265");
     } finally {
@@ -114,18 +123,33 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
     }
   });
 
-  it("the margin preflight prices the exact order (MCX, qty 10, LIMIT) before anything is placed", async () => {
+  it("the margin preflight prices the exact order (MCX, qty 10, LIMIT) for INTRADAY AND CARRYFORWARD before anything is placed", async () => {
     const { r, mock } = await mcxRun();
     try {
-      const idx = mock.requests.findIndex((q) => q.path.endsWith("/margin/v1/batch"));
+      const calls = mock.requests.filter((q) => q.path.endsWith("/margin/v1/batch"));
+      const firstMargin = mock.requests.findIndex((q) => q.path.endsWith("/margin/v1/batch"));
       const firstPlace = mock.requests.findIndex((q) => q.path.endsWith("/placeOrder"));
-      expect(idx).toBeGreaterThan(-1);
-      expect(idx).toBeLessThan(firstPlace);
-      expect(mock.requests[idx]!.body).toEqual({
-        positions: [{ exchange: "MCX", qty: 10, price: 7761, productType: "INTRADAY", token: "576265", tradeType: "BUY", orderType: "LIMIT" }],
+      expect(firstMargin).toBeLessThan(firstPlace);
+      expect(calls.map((c) => c.body)).toEqual([
+        { positions: [{ exchange: "MCX", qty: 10, price: 7586, productType: "INTRADAY", token: "576265", tradeType: "BUY", orderType: "LIMIT" }] },
+        { positions: [{ exchange: "MCX", qty: 10, price: 7586, productType: "CARRYFORWARD", token: "576265", tradeType: "BUY", orderType: "LIMIT" }] },
+      ]);
+      expect(r.mcx?.marginPreflight).toMatchObject({ qty: 10, verdict: "ok" });
+      expect(r.mcx?.marginPreflight?.intraday).toMatchObject({ totalMarginRequired: 8800 });
+      expect(r.mcx?.marginPreflight?.carryforward).toMatchObject({ totalMarginRequired: 8800 });
+      expect(r.mcx?.marginPreflight?.carryforward?.fraction).toBeCloseTo(8800 / 79610, 4);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("every order is priced from a quote taken right before it is placed", async () => {
+    const { mock } = await mcxRun();
+    try {
+      const paths = mock.requests.map((q) => q.path.split("/").filter(Boolean).pop());
+      paths.forEach((p, i) => {
+        if (p === "placeOrder") expect(paths[i - 1]).toBe("quote");
       });
-      expect(r.mcx?.marginPreflight).toMatchObject({ qty: 10, totalMarginRequired: 8800, verdict: "ok" });
-      expect(r.mcx?.marginPreflight?.fraction).toBeCloseTo(8800 / 79610, 4);
     } finally {
       mock.close();
     }
@@ -149,9 +173,9 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
       const sl = places.find((p) => p.ordertype === "STOPLOSS_LIMIT")!;
       expect(sl).toMatchObject({ variety: "STOPLOSS", transactiontype: "BUY", producttype: "INTRADAY", exchange: "MCX", quantity: "10" });
       expect(String(sl.ordertag)).toMatch(/^BTCANARYS/);
-      const trig = Number(sl.triggerprice);
-      expect(trig).toBeGreaterThanOrEqual(mock.mcx.ltp * 1.01);
-      expect(Number(sl.price)).toBeGreaterThanOrEqual(trig);
+      // Just under the upper circuit 8216: limit 8215, trigger 8207 (3.1% above LTP).
+      expect(sl).toMatchObject({ price: "8215", triggerprice: "8207" });
+      expect(Number(sl.triggerprice)).toBeGreaterThanOrEqual(mock.mcx.ltp * 1.02);
       expect(Number(sl.price)).toBeLessThan(mock.mcx.upperCircuit);
       expect(cancels.some((c) => c.variety === "STOPLOSS")).toBe(true);
       expect(r.mcx?.checks.stopLossLimit).toMatchObject({ outcome: "accepted_resting", orderStatus: "trigger pending", cancelled: true });
@@ -164,7 +188,7 @@ describe("MCX canary — the happy path (quantity in UNITS, as the probe is expe
     const { r, mock, places } = await mcxRun();
     try {
       const t = places.find((p) => String(p.ordertag).startsWith("BTCANARYT"))!;
-      expect(t.price).toBe("7761.5");
+      expect(t.price).toBe("7586.5");
       expect(r.mcx?.checks.offTick).toMatchObject({ outcome: "rejected_rest", errorcode: "AB1007" });
     } finally {
       mock.close();
@@ -278,12 +302,94 @@ describe("MCX canary — the units/lots interlocks (the 10× order can never be 
     }
   });
 
+  // Review M1 — LOTS truth with 4× INTRADAY leverage passes an INTRADAY-only preflight (27.6%).
+  it("a leveraged INTRADAY margin cannot hide LOTS: the CARRYFORWARD preflight refuses", async () => {
+    const { r, mock, places } = await mcxRun({ mock: { mcx: { qtyUnit: "lots", intradayLeverage: 4 } } });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(places).toHaveLength(0);
+      expect(r.mcx?.marginPreflight?.intraday?.totalMarginRequired).toBe(22000);
+      expect(r.mcx?.marginPreflight?.carryforward?.totalMarginRequired).toBe(88000);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("the CARRYFORWARD preflight is unavailable: a units run (qty > 1) is refused", async () => {
+    const { r, mock, places } = await mcxRun({ mock: { mcx: { marginFailProduct: "CARRYFORWARD" } } });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(places).toHaveLength(0);
+      expect(r.mcx?.marginPreflight?.verdict).toBe("unavailable");
+    } finally {
+      mock.close();
+    }
+  });
+
   it("the margin preflight is unavailable: a units run (qty > 1) is refused", async () => {
     const { r, mock, places } = await mcxRun({ mock: { mcx: { marginFails: true } } });
     try {
       expect(r.outcome.status).toBe("refused");
       expect(places).toHaveLength(0);
       expect(r.mcx?.marginPreflight?.verdict).toBe("unavailable");
+    } finally {
+      mock.close();
+    }
+  });
+
+  // Review H1 — the margin API reads units, the order API reads LOTS, and the qty-1 order is rejected
+  // for some OTHER reason (a rate limit, an RMS rule, a blip). It proves nothing: STOP, exit ≠ 0.
+  it("qty 1 rejected at REST for a reason that is not the lot size: STOP before the 1-lot order", async () => {
+    const { r, mock, places } = await mcxRun({
+      mock: {
+        mcx: { orderQtyUnit: "lots", marginQtyUnit: "units" },
+        orderRule: (b) => (b.quantity === "1" ? { restFail: { message: "RMS: order rate exceeded, try again", errorcode: "AB2002" } } : null),
+      },
+    });
+    try {
+      expect(places).toHaveLength(1);
+      expect(places[0]).toMatchObject({ quantity: "1" });
+      expect(r.outcome.status).toBe("error");
+      expect(canaryExitCode(r.outcome.status)).not.toBe(0);
+      expect(r.outcome.errors.join(" ")).toMatch(/not the lot size|proves nothing/i);
+      expect(r.mcx?.checks.lotMultiple).toMatchObject({ outcome: "rejected_rest", errorcode: "AB2002" });
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("qty 1 rejected by the exchange for a reason that is not the lot size: STOP before the 1-lot order", async () => {
+    const { r, mock, places } = await mcxRun({
+      mock: { mcx: { orderQtyUnit: "lots", marginQtyUnit: "units" }, orderRule: (b) => (b.quantity === "1" ? { rejectText: "RMS:Margin Exceeds (mock)" } : null) },
+    });
+    try {
+      expect(places).toHaveLength(1);
+      expect(r.outcome.status).toBe("error");
+      expect(r.mcx?.checks.lotMultiple).toMatchObject({ outcome: "rejected_exchange" });
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("qty 1 with an ambiguous place error and nothing in the book: UNKNOWN (exit 3), the 1-lot order is not placed", async () => {
+    const { r, mock, places } = await mcxRun({
+      mock: { orderRule: (b) => (b.quantity === "1" ? { restFail: { message: "Something went wrong, please try after sometime", errorcode: "AB1004" } } : null) },
+    });
+    try {
+      expect(places).toHaveLength(1);
+      expect(r.outcome.status).toBe("open_order_remaining");
+      expect(canaryExitCode(r.outcome.status)).toBe(3);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("--mcx-skip lot with --qty-unit units is refused before anything is sent", async () => {
+    const { r, mock } = await mcxRun({ extra: { mcxSkip: ["lot"] } });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(r.outcome.errors.join(" ")).toMatch(/--mcx-skip lot/);
+      expect(mock.requests).toHaveLength(1); // only the dry run's own login
     } finally {
       mock.close();
     }
@@ -376,13 +482,123 @@ describe("MCX canary — probe orders that behave unexpectedly are still closed"
     }
   });
 
-  it("--mcx-skip leaves out the chosen probe orders", async () => {
-    const { r, mock, places } = await mcxRun({ extra: { mcxSkip: ["lot", "sl", "tick", "band", "positions"] } });
+  it("--mcx-skip leaves out the chosen probe orders (never the qty-1 check of a units run)", async () => {
+    const { r, mock, places } = await mcxRun({ extra: { mcxSkip: ["sl", "tick", "band", "positions"] } });
     try {
       expect(r.outcome.status).toBe("ok");
-      expect(places).toHaveLength(1);
+      expect(places).toHaveLength(2); // the qty-1 check and the 1-lot order
       expect(r.steps.map((s) => s.name)).not.toContain("positions");
-      expect(r.steps.map((s) => s.name)).not.toContain("quote_before_extras");
+      expect(r.steps.map((s) => s.name)).not.toContain("sl_quote");
+    } finally {
+      mock.close();
+    }
+  });
+
+  // Review L2 — a position or a trade of ours means something filled.
+  it("getPosition shows a non-zero netqty on the contract: FILLED (exit 3) with square-off text", async () => {
+    const { r, mock } = await mcxRun({
+      mock: { positions: [{ exchange: "MCX", tradingsymbol: "CRUDEOILM18DEC26FUT", symboltoken: "576265", netqty: "10", lotsize: "10", producttype: "INTRADAY" }] },
+    });
+    try {
+      expect(r.outcome.status).toBe("filled");
+      expect(canaryExitCode(r.outcome.status)).toBe(3);
+      expect(lines.join("\n")).toMatch(/FILLED/);
+      expect(lines.join("\n")).toMatch(/SQUARE IT OFF/);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("getTradeBook has a row for one of our orders: FILLED (exit 3)", async () => {
+    // Order ids are sequential in the mock: …0001 the qty-1 check, …0002 the 1-lot order.
+    const { r, mock } = await mcxRun({ mock: { trades: [{ exchange: "MCX", orderid: "261130000000002", tradingsymbol: "CRUDEOILM18DEC26FUT", fillsize: "10", fillprice: "7586" }] } });
+    try {
+      expect(r.outcome.status).toBe("filled");
+      expect(r.mcx?.tradeRows).toHaveLength(1);
+    } finally {
+      mock.close();
+    }
+  });
+});
+
+// Review M2 — fill risk: fresh quotes (≤ 10 s), re-priced before every place, news blackouts.
+describe("MCX canary — fill-risk guards", () => {
+  it("a quote older than 10 s is refused for MCX", async () => {
+    // The mock's quotes are 2 s old at its own clock; run the canary 9 s later than the mock.
+    const { reports, mock } = await runDryRun({
+      modes: ["mcx"],
+      outDir: out,
+      settleMs: 20,
+      log,
+      keepMock: true,
+      now: () => new Date(DRY_RUN_NOW.getTime() + 9_000),
+      mockOptions: { now: () => DRY_RUN_NOW },
+    });
+    try {
+      expect(reports[0]!.outcome.status).toBe("refused");
+      expect(reports[0]!.outcome.errors.join(" ")).toMatch(/old/);
+      expect(mock.requests.some((q) => q.path.endsWith("/placeOrder"))).toBe(false);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("the market moves towards the order before it is placed: the re-price refuses (nothing placed under 2%)", async () => {
+    // First quote 7961; from the 2nd quote on (the qty-1 check's) LTP is 7700: the band floor
+    // 7584 + 2 ticks = 7586 is then only 1.48% below LTP → refused, nothing placed.
+    let n = 0;
+    const { r, mock, places } = await mcxRun({ mock: { mcx: { ltpSequence: () => (++n === 1 ? 7961 : 7700) } } });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(r.outcome.errors.join(" ")).toMatch(/fill risk|below LTP/i);
+      expect(places).toHaveLength(0);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("a probe order whose fresh quote is too close is skipped, not placed", async () => {
+    // Quotes 1–4 (first, lot, main, modify) at 7961; from the SL-L's quote on, LTP 8190 (upper band 8216).
+    let n = 0;
+    const { r, mock, places } = await mcxRun({ mock: { mcx: { ltpSequence: () => (++n <= 4 ? 7961 : 8190) } } });
+    try {
+      expect(places.some((p) => p.ordertype === "STOPLOSS_LIMIT")).toBe(false);
+      expect(r.mcx?.checks.stopLossLimit).toMatchObject({ outcome: "skipped" });
+      expect(r.outcome.status).toBe("ok");
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("refuses inside the US-data blackout (Fri 4 Dec 2026, 19:00 IST: NFP)", async () => {
+    const { r, mock } = await mcxRun({ now: IST("2026-12-04T19:00:00") });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(r.outcome.errors.join(" ")).toMatch(/US data/);
+      expect(mock.requests.some((q) => q.path.endsWith("/placeOrder"))).toBe(false);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("refuses inside the Wednesday EIA blackout (21:00 IST)", async () => {
+    const { r, mock } = await mcxRun({ now: IST("2026-12-02T21:00:00") });
+    try {
+      expect(r.outcome.status).toBe("refused");
+      expect(r.outcome.errors.join(" ")).toMatch(/EIA/);
+    } finally {
+      mock.close();
+    }
+  });
+
+  it("a blackout that starts mid-run stops the next place (the clock is re-checked before every order)", async () => {
+    // 18:44:50 at the start; every read of the clock advances it 2 s → the blackout (18:45) begins mid-run.
+    let t = IST("2026-12-01T18:44:50").getTime();
+    const { r, mock, places } = await mcxRun({ now: undefined, clock: () => new Date((t += 2000)) });
+    try {
+      expect(r.outcome.status).not.toBe("ok");
+      expect(places.length).toBeLessThan(2);
+      expect(r.outcome.openCanaryOrdersRemaining).toBe(0);
     } finally {
       mock.close();
     }

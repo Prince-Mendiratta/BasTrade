@@ -68,6 +68,14 @@ describe("scripts/mcx-margin-probe.ts", () => {
     expect(r.stderr).toMatch(/ANGEL_API_KEY/);
   }, 20_000);
 
+  it("an unknown flag is refused (exit 2) — a typo never silently changes the run", async () => {
+    const r = await run("mcx-margin-probe.ts", ["--live", "--confirm-live", "--qty", "10"]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("--qty");
+    const r2 = await run("mcx-margin-probe.ts", ["stray"]);
+    expect(r2.code).toBe(2);
+  }, 20_000);
+
   it("an unknown --simulate value is refused", async () => {
     const r = await run("mcx-margin-probe.ts", ["--simulate", "kg"]);
     expect(r.code).toBe(2);
@@ -111,6 +119,21 @@ describe("scripts/live-canary.ts --mode mcx", () => {
     expect(r.code).toBe(2);
     expect(r.stderr).toContain("--confirm-live");
   }, 20_000);
+
+  it("an unknown flag is refused (exit 2), dry run or live", async () => {
+    const a = await run("live-canary.ts", ["--dry-run", "--mode", "mcx", "--qty-unit", "units", "--mcx-modify-offset-pct", "3"]);
+    expect(a.code).toBe(2);
+    expect(a.stderr).toContain("--mcx-modify-offset-pct");
+    const b = await run("live-canary.ts", ["--mode", "mcx", "--qty-units", "units", "--confirm-live"]);
+    expect(b.code).toBe(2);
+    expect(b.stderr).toContain("--qty-units");
+  }, 20_000);
+
+  it("--mcx-skip lot with --qty-unit units is refused (the qty-1 check is the second interlock)", async () => {
+    const r = await run("live-canary.ts", ["--dry-run", "--mode", "mcx", "--qty-unit", "units", "--mcx-skip", "lot", "--settle-ms", "20", "--out", out]);
+    expect(r.code).toBe(2);
+    expect(r.stdout + r.stderr).toMatch(/--mcx-skip lot/);
+  }, 30_000);
 
   it("--exchange and --mode must agree", async () => {
     const r = await run("live-canary.ts", ["--dry-run", "--mode", "nfo", "--exchange", "MCX"]);
