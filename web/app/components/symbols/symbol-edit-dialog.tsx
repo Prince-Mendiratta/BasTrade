@@ -42,6 +42,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { FuturesHints } from "@/components/symbols/futures-hints";
 import { BAND_REF_OPTIONS, UNDERLYINGS } from "@/lib/futures";
 import { cn } from "@/lib/utils";
+import { formatInr, formatNumber } from "@/lib/format";
 import type { BandRef, CoreSymbol, SignalMode } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
@@ -67,7 +68,12 @@ interface FormState {
   targetMode: "none" | "fixed";
   v3Stop: string;
   v3Target: string;
+  /** Review MED-2 — a price to show an equity stop as a % (not saved). */
+  v3RefPrice: string;
 }
+
+/** Review MED-2 — the dialog warns above this % (the core refuses more than 10% of the live price). */
+export const V3_STOP_WARN_PCT = 3;
 
 /** The broker stop of a v3 symbol when it sets none (the core's DEFAULT_V3_STOP_POINTS). */
 export const V3_DEFAULT_STOP_POINTS = 30;
@@ -95,6 +101,7 @@ const EMPTY: FormState = {
   targetMode: "none",
   v3Stop: String(V3_DEFAULT_STOP_POINTS),
   v3Target: "",
+  v3RefPrice: "",
 };
 
 function toForm(s: CoreSymbol | null): FormState {
@@ -119,6 +126,7 @@ function toForm(s: CoreSymbol | null): FormState {
     targetMode: s.targetMode === "fixed" ? "fixed" : "none",
     v3Stop: String(s.signalMode === "v3_long_short_exit" && s.slPoints !== undefined ? s.slPoints : V3_DEFAULT_STOP_POINTS),
     v3Target: s.signalMode === "v3_long_short_exit" && s.targetPoints !== undefined ? String(s.targetPoints) : "",
+    v3RefPrice: "",
   };
 }
 
@@ -529,6 +537,41 @@ function V3ExitFields({ form, errors, set }: { form: FormState; errors: Errors; 
       </Field>
       {form.targetMode === "fixed" ? (
         <NumberField id="v3-target" label="Target (points)" value={form.v3Target} error={errors.v3Target} step={1} onChange={(v) => set("v3Target", v)} />
+      ) : null}
+      {form.kind === "EQ" ? <EquityStopHint form={form} set={set} /> : null}
+    </>
+  );
+}
+
+/**
+ * Review MED-2 — an equity v3 stop in rupees (points × shares) and, given a price, as a % of it: a
+ * points stop that suits an index can be absurd on a cheap stock (the core refuses more than 10%).
+ */
+function EquityStopHint({ form, set }: { form: FormState; set: SetFn }) {
+  const stop = Number(form.v3Stop);
+  const qty = Number(form.qty);
+  const price = Number(form.v3RefPrice);
+  const known = Number.isFinite(stop) && stop > 0;
+  const pct = known && form.v3RefPrice.trim() !== "" && Number.isFinite(price) && price > 0 ? (stop / price) * 100 : null;
+  return (
+    <>
+      {known && Number.isInteger(qty) && qty > 0 ? (
+        <FieldDescription>{`Loss at the stop: ${formatInr(stop * qty)} (${formatNumber(stop)} points × ${formatNumber(qty)} shares)`}</FieldDescription>
+      ) : null}
+      <NumberField
+        id="v3-ref-price"
+        label="Reference price (₹)"
+        value={form.v3RefPrice}
+        help="Optional, not saved: the share's price, to see the stop as a % of it."
+        onChange={(v) => set("v3RefPrice", v)}
+      />
+      {pct !== null ? <FieldDescription>{`= ${pct.toFixed(1)}% of ${formatInr(price)}`}</FieldDescription> : null}
+      {pct !== null && pct > V3_STOP_WARN_PCT ? (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {`Wide stop: ${pct.toFixed(1)}% of the price. A points stop that suits an index can be far too wide for a share; the core refuses more than 10%.`}
+          </AlertDescription>
+        </Alert>
       ) : null}
     </>
   );

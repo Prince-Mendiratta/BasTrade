@@ -46,6 +46,7 @@ import type { Broker } from "../broker/types.ts";
 import { decide } from "../engine/decide.ts";
 import type { CloseTarget, DayState, EngineSettings, InstrumentContext, MarketContext, OrderIntent, PositionSide, Signal, SymbolConfig } from "../engine/types.ts";
 import { snapshotOf, type InstrumentResolver } from "../broker/instruments.ts";
+import { isDelayedExchange } from "../engine/signals.ts";
 import { feedLabel, SPOT_INDEX_TOKENS } from "../broker/feedPlan.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 import {
@@ -86,6 +87,11 @@ export type LiveReadiness = boolean | { ready: true } | { ready: false; reason: 
 export const DEFAULT_MAX_ALERT_AGE_S = 60;
 /** How often a held row is retried. */
 export const DEFAULT_HOLD_RETRY_MS = 1000;
+/**
+ * v3 (review MED-3) — a reversal waiting for its close re-reads the order book this often: a fill
+ * whose push was missed is booked well inside MAX_ALERT_AGE_S (the supervisor alone takes 30–45 s).
+ */
+export const DEFAULT_REVERSE_SETTLE_MS = 3000;
 
 /** A firedAt further than this from our clock is not a delivery lag (wrong clock): ignored. */
 const FIRED_AT_PLAUSIBLE_MS = 3_600_000;
@@ -137,6 +143,8 @@ export interface AlertWorkerDeps {
   authRequeueEntry?: boolean;
   /** TEST-ONLY crash hook (drills). Throwing SimulatedCrash kills the worker at that point. */
   fault?: (point: string) => void;
+  /** v3 (review MED-3) — order-book re-read cadence of a waiting reversal (ms). Default 3000. */
+  reverseSettleMs?: number;
   /**
    * R3b — the NSE calendar: an alert on a non-trading IST day (a holiday, a weekend, a read-only
    * special session) SKIPs `outside_hours`. Production wires src/util/calendar.ts; absent = no check.
@@ -225,8 +233,14 @@ export class AlertWorker {
   private firedOnlyStale = 0;
   /** v3 — inbox ids whose signal close is running in THIS process (skipped by the pass, symbol blocked). */
   private readonly closingIds = new Set<number>();
-  /** v3 — reversal rows that already sent their close: inbox id → the position it closes. */
-  private readonly reverseTried = new Map<number, number>();
+  /**
+   * v3 — reversal rows that already sent their close: inbox id → the position it closes, when the
+   * close started (epoch ms, the manager's clock) and when the order book was last read for it
+   * (performance.now()).
+   */
+  private readonly reverseTried = new Map<number, { posId: number; startedAt: number; settledAt: number }>();
+  /** v3 (review MED-3) — how often a waiting reversal re-reads the order book for its close (ms). */
+  private readonly reverseSettleMs: number;
   /** v3 — position id → the reversal row waiting for its close to settle. */
   private readonly reverseWaits = new Map<number, number>();
 
@@ -235,6 +249,7 @@ export class AlertWorker {
     this.maxAgeMs = Math.max(1, deps.maxAlertAgeS ?? DEFAULT_MAX_ALERT_AGE_S) * 1000;
     this.holdRetryMs = Math.max(10, deps.holdRetryMs ?? DEFAULT_HOLD_RETRY_MS);
     this.ltpWarmupMs = Math.max(0, deps.ltpWarmupMs ?? 0);
+    this.reverseSettleMs = Math.max(10, deps.reverseSettleMs ?? DEFAULT_REVERSE_SETTLE_MS);
   }
 
   /** Whether start() has run (the listen-first boot starts the worker only after recovery). */
@@ -489,7 +504,7 @@ export class AlertWorker {
 
   /** v3 — drop a finished row's reversal bookkeeping. */
   private forgetReverse(rowId: number): void {
-    const pos = this.reverseTried.get(rowId);
+    const pos = this.reverseTried.get(rowId)?.posId;
     this.reverseTried.delete(rowId);
     if (pos !== undefined && this.reverseWaits.get(pos) === rowId) this.reverseWaits.delete(pos);
   }
@@ -592,7 +607,12 @@ export class AlertWorker {
     // v3 — a late EXIT is still honoured (closing reduces risk): no staleness bound on an EXIT row
     // itself. (Its HOLD on a pending entry is bounded below; a reversal's new side stays bounded.)
     const isExit = row.action === "EXIT";
-    if (!isExit && staleNow(nowDate)) return "finished";
+    // Review HIGH-1 — a reversal whose close is still working (or ended unfilled, not yet settled) is
+    // NEVER stale-finished here: its close must settle first (booked → the staleness applies to the new
+    // side; failed → reverse_close_failed). Once the position is closed, the bound applies as usual.
+    const tried = this.reverseTried.get(row.id);
+    const closeOpen = tried !== undefined && positionsRepo.getById(db, tried.posId)?.status === "open";
+    if (!isExit && !closeOpen && staleNow(nowDate)) return "finished";
 
     const skip = (reason: string, mode: PositionMode | null = null): RowOutcome => {
       db.transaction(() => {
@@ -886,11 +906,27 @@ export class AlertWorker {
     const { db } = this.deps;
     const om = this.deps.orderManager;
     const posId = d.close.positionId;
-    if (d.type === "REVERSE" && this.reverseTried.get(row.id) === posId) {
-      if (om.closeInFlight(posId)) return this.holdReverse(row, posId, trace);
-      // The close ended without closing (rejected / cancelled after the ack): phase 2 never runs.
+    const tried = this.reverseTried.get(row.id);
+    if (d.type === "REVERSE" && tried?.posId === posId) {
+      if (om.closeInFlight(posId)) {
+        // Review MED-3 — re-read the order book every few seconds: a fill whose push was missed is
+        // booked from the book (never a second exit: settleSquareOffs never sends).
+        if (performance.now() - tried.settledAt < this.reverseSettleMs) return this.holdReverse(row, posId, trace);
+        tried.settledAt = performance.now();
+        this.closingIds.add(row.id);
+        const task = this.settleClose(row, posId, trace).finally(() => {
+          this.closingIds.delete(row.id);
+          this.sends.delete(task);
+          this.notify();
+        });
+        this.sends.add(task);
+        return "closing";
+      }
+      // The close ended without closing (rejected / cancelled after the ack): phase 2 never runs. The
+      // order manager already re-armed the stop and paged (review HIGH-1) — no second P1.
       this.closingIds.add(row.id);
-      const task = this.closeFailed(row, d, mode, "the close ended without closing the position", trace, sinceReceiptMs).finally(() => {
+      const paged = om.signalCloseFailedSince(posId, tried.startedAt);
+      const task = this.closeFailed(row, d, mode, "the close ended without closing the position", trace, sinceReceiptMs, !paged).finally(() => {
         this.closingIds.delete(row.id);
         this.sends.delete(task);
         this.notify();
@@ -899,6 +935,10 @@ export class AlertWorker {
       return "closing";
     }
     auditRepo.append(db, "decision", JSON.stringify({ inboxId: row.id, symbol: row.symbol, action: row.action, positionId: posId, side: d.close.side, ...(d.type === "REVERSE" ? { to: d.to } : {}) }), d.type, d.type === "EXIT" ? "exit_close_start" : "reverse_close_start");
+    // v3 (review) — a DELAYED chart's EXIT (or reversal close) is still honoured: closing reduces risk.
+    if (isDelayedExchange(row.exchange)) {
+      auditRepo.append(db, "error", JSON.stringify({ inboxId: row.id, symbol: row.symbol, action: row.action, exchange: row.exchange, positionId: posId }), "P2", "alert:P2:delayed_data_exit");
+    }
     trace.mark("signal.close.start", { id: row.id, decision: d.type, positionId: posId, side: d.close.side });
     this.closingIds.add(row.id);
     const task = this.runClose(row, d, mode, trace, sinceReceiptMs).finally(() => {
@@ -918,6 +958,7 @@ export class AlertWorker {
     // Registered BEFORE the round: a fill that settles the close while the round is returning wakes
     // this row (see the check after the hold below).
     if (d.type === "REVERSE") this.reverseWaits.set(posId, row.id);
+    const startedAt = now().getTime();
     let out: SquareOffOutcome;
     try {
       out = await om.closeOnSignal(posId, d.type === "EXIT" ? "signal_exit" : "reversal");
@@ -931,8 +972,25 @@ export class AlertWorker {
     if (this.crashed) return;
     trace.mark("signal.close.round", { id: row.id, positionId: posId, outcome: out.kind });
     if (d.type === "REVERSE") {
-      this.reverseTried.set(row.id, posId);
+      this.reverseTried.set(row.id, { posId, startedAt, settledAt: performance.now() });
       this.reverseWaits.set(posId, row.id);
+    }
+    // Review L4 — the broker was already flat (closed by hand): nothing was sent, nothing re-armed (P2
+    // from the order manager); the alert ends here (a reversal opens no new side on its own).
+    if (out.kind === "broker_flat") {
+      try {
+        db.transaction(() => {
+          inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason: "exit_broker_flat", at: now(), mode });
+          auditRepo.append(db, "decision", row.body, "SKIP", "exit_broker_flat", sinceReceiptMs());
+        })();
+      } catch (e) {
+        getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });
+      }
+      this.forgetReverse(row.id);
+      trace.setOutcome("SKIP", "exit_broker_flat");
+      trace.mark("inbox.done", { id: row.id, state: "done", decision: "SKIP", reason: "exit_broker_flat", positionId: posId });
+      getMetrics().incWebhook("exit_broker_flat");
+      return;
     }
     const sent = out.kind === "placed" || out.kind === "working";
     const settled = out.kind === "closed" || out.kind === "leg_filled";
@@ -976,6 +1034,32 @@ export class AlertWorker {
     }
   }
 
+  /**
+   * Review MED-3 — a waiting reversal re-reads the order book for its close (a missed fill push). The
+   * row stays held; a booked close wakes it through onExitSettled, an ended one fails it next pass.
+   */
+  private async settleClose(row: InboxRecord, posId: number, trace: Trace): Promise<void> {
+    let out: string;
+    try {
+      out = await this.deps.orderManager.settleSignalClose(posId);
+    } catch (e) {
+      if (e instanceof SimulatedCrash) {
+        this.crash();
+        return;
+      }
+      out = `error: ${errMsg(e)}`;
+    }
+    if (this.crashed) return;
+    trace.mark("signal.close.settled", { id: row.id, positionId: posId, outcome: out });
+    if (out === "working" || out === "unresolved" || out.startsWith("error")) {
+      this.holdReverse(row, posId, trace);
+      this.heldUntil.set(row.id, performance.now() + this.holdRetryMs);
+      this.scheduleRetry();
+    } else {
+      this.heldUntil.delete(row.id); // closed (booked) or ended: decide again now
+    }
+  }
+
   /** A reversal row waiting for its close to settle: held 'reverse_closing' (audited once). */
   private holdReverse(row: InboxRecord, positionId: number, trace: Trace): RowOutcome {
     const { db, now } = this.deps;
@@ -991,7 +1075,7 @@ export class AlertWorker {
    * A signal close that did not close the position: never leave it naked (the stop kept or
    * re-armed — OrderManager.endFailedSignalClose), P1, and the row ends WITHOUT the new side.
    */
-  private async closeFailed(row: InboxRecord, d: CloseDecision, mode: PositionMode, why: string, trace: Trace, sinceReceiptMs: () => number | null): Promise<void> {
+  private async closeFailed(row: InboxRecord, d: CloseDecision, mode: PositionMode, why: string, trace: Trace, sinceReceiptMs: () => number | null, page = true): Promise<void> {
     const { db, now } = this.deps;
     const posId = d.close.positionId;
     let after: Awaited<ReturnType<OrderManager["endFailedSignalClose"]>> | null = null;
@@ -1014,7 +1098,8 @@ export class AlertWorker {
         else inboxRepo.finish(db, row.id, { state: "done", decision: "SKIP", reason: kind, at: now(), mode });
         auditRepo.append(db, "decision", row.body, d.type === "EXIT" ? "EXIT" : "SKIP", kind, sinceReceiptMs());
         // Literal reasons (R4's alert catalogue scans for them; both are labelled in trader-labels.ts).
-        auditRepo.append(db, "error", payload, "P1", d.type === "EXIT" ? "alert:P1:exit_close_failed" : "alert:P1:reverse_close_failed");
+        // Not again when the order manager already paged this failed close (review HIGH-1).
+        if (page) auditRepo.append(db, "error", payload, "P1", d.type === "EXIT" ? "alert:P1:exit_close_failed" : "alert:P1:reverse_close_failed");
       })();
     } catch (e) {
       getLogger().error("inbox_close_finish_error", { id: row.id, message: errMsg(e) });

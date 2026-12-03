@@ -145,6 +145,8 @@ export interface AppDeps {
     /** MAX_ALERT_AGE_S (default config.maxAlertAgeS = 60). */
     maxAlertAgeS?: number;
     holdRetryMs?: number;
+    /** v3 (review MED-3) — how often a waiting reversal re-reads the order book (ms). Default 3000. */
+    reverseSettleMs?: number;
     ltpWarmupMs?: number;
     /** R3a — hold a LIVE alert with no fresh LTP instead of skipping it (see AlertWorkerDeps). */
     holdLiveOnMissingLtp?: boolean;
@@ -355,6 +357,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.ordertagEcho ? { ordertagEcho: deps.ordertagEcho } : {}),
     maxAlertAgeS: deps.inbox?.maxAlertAgeS ?? config.maxAlertAgeS,
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
+    ...(deps.inbox?.reverseSettleMs !== undefined ? { reverseSettleMs: deps.inbox.reverseSettleMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
     ...(deps.inbox?.holdLiveOnMissingLtp ? { holdLiveOnMissingLtp: true } : {}),
     ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
@@ -471,6 +474,15 @@ export function createApp(deps: AppDeps): App {
       return reject(400, "invalid_strategy_id");
     }
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
+
+    // v3 (review L5) — `exchange` fails closed: present but not a 1–32 char string → 400, nothing stored
+    // (a delayed chart must never slip through as an unreadable value).
+    const rawExchange = (body as Record<string, unknown> | null)?.exchange;
+    if (rawExchange !== undefined && rawExchange !== null && rawExchange !== "" && parseExchange(rawExchange) === null) {
+      trace.mark("webhook.parsed", { error: "invalid_exchange" });
+      log.warn("webhook_invalid_exchange", {});
+      return reject(400, "invalid_exchange");
+    }
 
     const signal = parseSignal(body, strategyId);
     const fired = parseFiredAt((body as Record<string, unknown> | null)?.firedAt);

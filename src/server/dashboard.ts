@@ -33,6 +33,7 @@ import {
 } from "../store/repositories.ts";
 import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
 import { parseFuturesSettings } from "./futuresSettings.ts";
+import { DEFAULT_V3_STOP_POINTS, MAX_V3_EQ_STOP_PCT } from "../engine/signals.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
 import { percentile } from "../util/percentile.ts";
@@ -190,6 +191,24 @@ function parseV3Fields(
     return { error: "targetMode fixed needs a positive targetPoints" };
   }
   return { fields };
+}
+
+/**
+ * v3 (review MED-2) — an equity v3 symbol's stop (slPoints, default 30) against the warm LTP: more than
+ * MAX_V3_EQ_STOP_PCT of it → the error to return. No LTP (cold / unknown symbol) → no verdict here.
+ */
+function v3StopTooWide(cfg: SymbolConfig, broker: Broker): string | null {
+  if (cfg.signalMode !== "v3_long_short_exit" || cfg.kind === "FUT") return null;
+  let ltp: number;
+  try {
+    ltp = broker.getLtp(cfg.symbol);
+  } catch {
+    return null;
+  }
+  if (!(Number.isFinite(ltp) && ltp > 0)) return null;
+  const stop = cfg.slPoints ?? DEFAULT_V3_STOP_POINTS;
+  if (stop <= (ltp * MAX_V3_EQ_STOP_PCT) / 100) return null;
+  return `slPoints ${stop} is more than ${MAX_V3_EQ_STOP_PCT}% of ${cfg.symbol}'s price (₹${ltp.toFixed(2)}): set a smaller stop in points`;
 }
 
 /** Wave 2 F6 — a stored FUT symbol's futures fields, as body keys (absent ones omitted). */
@@ -395,6 +414,10 @@ export async function handleDashboardApi(
       }
       const parsed = parseSymbolConfig(raw, (sym) => symbolsRepo.get(db, sym));
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      // v3 (review MED-2) — an EQUITY points stop wider than 10% of the live price is refused now,
+      // where the LTP is known (the engine refuses it at entry time either way).
+      const wide = v3StopTooWide(parsed.cfg, deps.broker);
+      if (wide) return Response.json({ ok: false, error: wide }, { status: 400 });
       const existed = symbolsRepo.get(db, parsed.cfg.symbol) !== undefined;
       if (raw.create === true && existed) {
         return Response.json({ ok: false, error: "symbol_exists", symbol: parsed.cfg.symbol }, { status: 409 });

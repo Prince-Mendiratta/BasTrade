@@ -72,6 +72,8 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   reverse_closing: L("Closing before reversing", "The open trade is being closed; the opposite trade opens once the close is confirmed."),
   reverse_close_failed: L("Reversal stopped", "The open trade could not be closed, so the opposite trade was NOT opened. The trade keeps its stop-loss.", CHECK_ANGEL, "urgent"),
   exit_close_failed: L("EXIT failed", "The trade could not be closed on the EXIT alert. It keeps its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_broker_flat: L("Already closed at Angel", "The EXIT (or reversal) found no position at Angel — it was closed by hand — so nothing was sold.", CHECK_ANGEL, "warn"),
+  bar_time_invalid: L("Unreadable candle time", "The alert's candle time ({{time}}) could not be read, so no trade was opened: no EXIT could ever be matched to it.", "Check the TradingView alert message (\"barTime\": \"{{time}}\").", "warn"),
   // Extra SKIP reasons the alert worker writes.
   stale: L("Alert too old", "The alert arrived too late to act on safely."),
   no_session: L("Not logged in to Angel", "There is no Angel session today.", "Generate the session on Setup.", "warn"),
@@ -137,6 +139,8 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   reverse_close_failed: L("Reversal failed", "A reversal could not close the open trade, so the new side was not opened. The old trade keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
   exit_close_failed: L("EXIT failed", "An EXIT alert could not close the trade. It keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
   delayed_data_alert: L("Delayed chart", "An alert came from a delayed TradingView chart (NSE_DLY): its signals are 15 minutes late. It was refused.", "Put the alerts on real-time charts.", "urgent"),
+  exit_broker_flat: L("EXIT: already flat at Angel", "An EXIT or reversal found the position already closed at Angel (by hand), so it sent nothing and put no stop back.", CHECK_ANGEL, "warn"),
+  delayed_data_exit: L("EXIT from a delayed chart", "An EXIT came from a delayed TradingView chart (NSE_DLY). It was still acted on (closing reduces risk), but the chart is 15 minutes late.", "Put the alerts on real-time charts.", "warn"),
   exit_position_pending: L("EXIT not applied", "An EXIT waited for its trade's entry to fill and gave up; the trade may still be open (it has its stop-loss).", CHECK_ANGEL, "warn"),
   entry_auth_requeued: L("Entry retried after login", "Angel refused an entry for the login token; it is retried once."),
   // Exit watchdog (docs/runbooks/exit-watchdog.md).
