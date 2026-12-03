@@ -261,7 +261,9 @@ export function replay(input: ReplayInput): ReplayResult {
     const config = input.configsBySymbol[bs.symbol];
     const decision = decide(signal, market, config, settings, openPositions, day);
 
-    if (decision.type === "SKIP") {
+    // v3 EXIT / REVERSE decisions are not replayed (this replay has entry signals only and no
+    // position ids): reported as skips with the decision as it came back.
+    if (decision.type !== "PLACE") {
       outcomes.push({ kind: "skip", symbol: bs.symbol, decision });
       continue;
     }

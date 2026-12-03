@@ -1,0 +1,102 @@
+// Trading rules v3 — pure helpers for GO LONG / GO SHORT / EXIT signals (docs/specs/trading-decisions-
+// v3-signals.md). No I/O, no clock: decide() passes everything in.
+//
+// A CLOSE — an EXIT, or the close half of a reversal — reduces risk, so none of the ENTRY gates apply
+// to it (kill switch, capital confirmation, daily-loss halt, lockout, the symbol's enabled flag, the
+// last-entry time, caps, the price band). It is refused only when it cannot be done safely:
+//   position_pending           the position's entry has not filled yet (nothing to close)
+//   exit_strategy_mismatch     another indicator (strategyId) opened the position
+//   exit_older_than_position   the position came from a LATER bar than the alert (a late EXIT must
+//                              never close a newer position) — or the order cannot be proven
+//   outside_hours              the exchange is closed (outside tradingStart..tradingEnd)
+
+import type { Action, CloseTarget, ExitSpec, OpenPosition, PositionSide, Signal, SignalMode, SkipReason, SymbolConfig } from "./types.ts";
+
+/** The broker stop of a v3 symbol, in points from the entry fill, unless the symbol sets slPoints. */
+export const DEFAULT_V3_STOP_POINTS = 30;
+
+const SIGNAL_MODES: readonly SignalMode[] = ["v2_entry_only", "v3_long_short_exit"];
+
+/** Is `mode` a value the engine knows (absent = v2)? Anything else is refused, never guessed. */
+export function knownSignalMode(mode: unknown): boolean {
+  return mode === undefined || (SIGNAL_MODES as readonly unknown[]).includes(mode);
+}
+
+/** Does this symbol trade the v3 rules (GO LONG / GO SHORT / EXIT with reversal)? */
+export function isV3(cfg: Pick<SymbolConfig, "signalMode">): boolean {
+  return cfg.signalMode === "v3_long_short_exit";
+}
+
+/** A wire action the engine accepts: BUY, SELL or EXIT. */
+export function isSignalAction(a: unknown): a is Signal["action"] {
+  return a === "BUY" || a === "SELL" || a === "EXIT";
+}
+
+/**
+ * TradingView's `{{exchange}}` of a DELAYED chart ends in "_DLY" (e.g. "NSE_DLY"): its signals are
+ * 15 minutes late. Case- and whitespace-insensitive; absent / non-string = not delayed.
+ */
+export function isDelayedExchange(exchange: unknown): boolean {
+  return typeof exchange === "string" && /_DLY$/i.test(exchange.trim());
+}
+
+const isPos = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/**
+ * A `{{time}}` bar time as epoch ms: ISO-8601 (TradingView's format), or epoch digits (13 = ms,
+ * 10 = seconds). NaN when unreadable.
+ */
+export function barTimeMs(v: string | null | undefined): number {
+  if (typeof v !== "string") return Number.NaN;
+  const t = v.trim();
+  if (/^\d{13}$/.test(t)) return Number(t);
+  if (/^\d{10}$/.test(t)) return Number(t) * 1000;
+  return Date.parse(t);
+}
+
+/**
+ * The exit spec of a v3 symbol, or null when unusable (→ invalid_exit_config): ALWAYS a points stop
+ * (slPoints, default 30) — the symbol's % exit mode is ignored — and no target unless targetMode is
+ * "fixed" (then targetPoints > 0 is required).
+ */
+export function v3ExitSpec(cfg: SymbolConfig): ExitSpec | null {
+  const sl = cfg.slPoints ?? DEFAULT_V3_STOP_POINTS;
+  if (!isPos(sl)) return null;
+  const targetMode = cfg.targetMode ?? "none";
+  if (targetMode === "none") return { mode: "points", sl, target: 0, noTarget: true };
+  if (targetMode === "fixed" && isPos(cfg.targetPoints)) return { mode: "points", sl, target: cfg.targetPoints };
+  return null;
+}
+
+/** The active (open or pending) position a symbol's alert acts on: by symbol, or (FUT) underlying. */
+export function positionFor(open: readonly OpenPosition[], cfg: SymbolConfig): OpenPosition | undefined {
+  const isFut = cfg.kind === "FUT";
+  const underlying = cfg.underlying ?? cfg.symbol;
+  return open.find((p) => p.symbol === cfg.symbol || (isFut && (p.underlying ?? p.symbol) === underlying));
+}
+
+/** The position side an entry action opens. */
+export function sideOfAction(action: Action): PositionSide {
+  return action === "SELL" ? "SHORT" : "LONG";
+}
+
+/**
+ * The guards of a close (an EXIT, or a reversal's close half), in order. Returns the SKIP reason,
+ * or the position to close. `windowOpen` = the exchange window (tradingStart..tradingEnd) is open.
+ */
+export function closeGate(
+  signal: Signal,
+  pos: OpenPosition | undefined,
+  windowOpen: boolean,
+): { skip: SkipReason } | { close: CloseTarget } {
+  if (pos === undefined || pos.id === undefined) return { skip: "exit_no_position" };
+  if (pos.pending === true) return { skip: "position_pending" };
+  if ((pos.strategyId ?? null) !== (signal.strategyId ?? null)) return { skip: "exit_strategy_mismatch" };
+  // A late EXIT never closes a position opened AFTER its bar: compare the alerts' bar times (the
+  // position's own, else its fill time). Equal bars close it. Unreadable → refused (the stop protects).
+  const alertBar = barTimeMs(signal.barTime);
+  const posBar = pos.signalBarTime ? barTimeMs(pos.signalBarTime) : pos.openedAt.getTime();
+  if (!Number.isFinite(alertBar) || !Number.isFinite(posBar) || posBar > alertBar) return { skip: "exit_older_than_position" };
+  if (!windowOpen) return { skip: "outside_hours" };
+  return { close: { positionId: pos.id, symbol: pos.symbol, side: pos.side ?? "LONG" } };
+}

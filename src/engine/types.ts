@@ -76,10 +76,31 @@ export interface ExitSpec {
   mode: ExitMode;
   sl: number;
   target: number;
+  /**
+   * v3 — NO profit target (targetMode "none"): only the stop is placed; `target` is 0 and ignored.
+   * protectiveLevels then returns a NaN target level (never a price to place).
+   */
+  noTarget?: true;
 }
 
 /** The entry action on the wire. BUY = open a LONG; SELL = open a SHORT. Never an exit. */
 export type Action = "BUY" | "SELL";
+
+/**
+ * Trading rules v3 — what an alert may say: an entry action, or EXIT (close the position this
+ * alert's indicator opened). EXIT is acted on only for a v3 symbol (signalMode v3_long_short_exit).
+ */
+export type SignalAction = Action | "EXIT";
+
+/**
+ * v3 — per symbol. "v2_entry_only" (the default when absent): BUY opens a long, SELL a short, an
+ * opposite alert is skipped, exits only via stop / target / EOD. "v3_long_short_exit": GO LONG / GO
+ * SHORT / EXIT with reversal (docs/specs/trading-decisions-v3-signals.md).
+ */
+export type SignalMode = "v2_entry_only" | "v3_long_short_exit";
+
+/** v3 — "none": no profit target (the default for a v3 symbol); "fixed": targetPoints. v2 ignores it. */
+export type TargetMode = "fixed" | "none";
 
 /** Which way a position faces. Persisted as positions.side (default 'LONG'). */
 export type PositionSide = "LONG" | "SHORT";
@@ -90,9 +111,9 @@ export interface Signal {
   symbol: string; // TradingView ticker, e.g. "RELIANCE"
   price: number; // reference price at signal time (for the band guard)
   barTime: string; // {{time}} — signal bar time; part of the idempotency key
-  // BUY = open a LONG, SELL = open a SHORT. The webhook upper-cases the wire value before the
-  // engine sees it (case-insensitive contract); the engine itself accepts exactly these two.
-  action: Action;
+  // BUY = open a LONG, SELL = open a SHORT, EXIT = close (v3 symbols only). The webhook upper-cases
+  // the wire value before the engine sees it (case-insensitive contract).
+  action: SignalAction;
   // Phase 4 / Batch J.1 — OPTIONAL attribution tag from the alert body. Persisted on
   // positions.strategy_id so the Reports tab can group P&L by strategy. NULL = "default"
   // bucket. Validated upstream in the webhook (length ≤ 32, [A-Za-z0-9_-]+); the engine
@@ -102,6 +123,9 @@ export interface Signal {
   // trace to measure TradingView → server delivery lag. SECOND resolution only. Metadata
   // only: the engine ignores it and it is NOT part of the idempotency key.
   firedAt?: string | null;
+  // v3 — OPTIONAL TradingView `{{exchange}}` of the chart that fired. A value ending "_DLY" (e.g.
+  // "NSE_DLY") is a DELAYED feed (15 min late): the engine refuses the alert (delayed_data_alert).
+  exchange?: string | null;
 }
 
 /** Per-symbol configuration (the dashboard's Symbols table). */
@@ -145,6 +169,14 @@ export interface SymbolConfig {
    * the feed plan and (F4) the caller that builds the snapshot read it.
    */
   rollDaysBeforeExpiry?: number;
+  /**
+   * v3 — absent = "v2_entry_only" (unchanged behaviour). "v3_long_short_exit": GO LONG / GO SHORT /
+   * EXIT with reversal; the broker stop is in POINTS (slPoints, default 30) for EQ and FUT alike, and
+   * there is no target unless targetMode is "fixed".
+   */
+  signalMode?: SignalMode;
+  /** v3 only — absent = "none" for a v3 symbol. "fixed" needs targetPoints > 0. */
+  targetMode?: TargetMode;
 }
 
 /** Global settings. */
@@ -234,6 +266,8 @@ export interface MarketContext {
 }
 
 export interface OpenPosition {
+  /** v3 — the positions row id (an EXIT / reversal closes THIS row). Absent = cannot be targeted. */
+  id?: number;
   symbol: string;
   qty: number;
   entryPrice: number;
@@ -253,6 +287,13 @@ export interface OpenPosition {
   capitalCharge?: number;
   /** ₹ loss if the stop fills (FUT NRML: including the overnight gap allowance). */
   riskAtStop?: number;
+  // ── v3 — what an EXIT / a reversal checks before closing this row.
+  /** The strategyId of the alert that opened it (null = the default bucket). */
+  strategyId?: string | null;
+  /** True while the entry has not filled (a pending row): it cannot be closed yet. */
+  pending?: boolean;
+  /** `{{time}}` (bar time) of the alert that opened it; null/absent = unknown (openedAt is used). */
+  signalBarTime?: string | null;
 }
 
 export interface DayState {
@@ -300,7 +341,14 @@ export type SkipReason =
   | "notional_cap" // Σ FUT notional would exceed futLeverageCap × confirmed capital
   | "risk_per_trade" // ₹ loss at the stop exceeds maxRiskPerTrade
   | "risk_budget" // realised loss + open risk + this risk would exceed maxDailyLoss
-  | "fut_carry_disabled"; // F3 review HIGH-1: NRML (carry-forward) futures are off until F7
+  | "fut_carry_disabled" // F3 review HIGH-1: NRML (carry-forward) futures are off until F7
+  // ── Trading rules v3 ──
+  | "delayed_data_alert" // {{exchange}} ends _DLY: the chart's data is 15 min late (any symbol)
+  | "exit_not_enabled" // an EXIT on a v2 (entry-only) symbol
+  | "exit_no_position" // an EXIT with no position to close (e.g. the stop already filled)
+  | "exit_strategy_mismatch" // an EXIT / reversal from another strategyId than the position's
+  | "exit_older_than_position" // the position came from a LATER bar than the EXIT / reversal (or unprovable)
+  | "position_pending"; // an EXIT / reversal while the position's entry has not filled yet
 
 export interface OrderIntent {
   symbol: string;
@@ -337,10 +385,26 @@ export interface OrderIntent {
   exit?: ExitSpec;
 }
 
-/** What the pure engine returns. */
+/** v3 — the open position an EXIT / a reversal closes. */
+export interface CloseTarget {
+  positionId: number;
+  symbol: string;
+  side: PositionSide;
+}
+
+/**
+ * What the pure engine returns.
+ *   SKIP     no order
+ *   PLACE    open a position (the full entry gauntlet passed)
+ *   EXIT     (v3) close `close` — the caller uses the cancel-proven → flatten path
+ *   REVERSE  (v3) close `close`; the new side (`to`) is NOT decided here: once the close is CONFIRMED
+ *            the caller decides the same alert again, and (now flat) the full gauntlet runs for it.
+ */
 export type Decision =
   | { type: "SKIP"; reason: SkipReason }
-  | { type: "PLACE"; order: OrderIntent };
+  | { type: "PLACE"; order: OrderIntent }
+  | { type: "EXIT"; close: CloseTarget }
+  | { type: "REVERSE"; close: CloseTarget; to: PositionSide };
 
 /**
  * The pure decision function (implemented + unit-tested during the build).

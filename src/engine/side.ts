@@ -67,6 +67,17 @@ export function protectiveLevels(
   targetOrTick?: number,
 ): { slLevel: number; targetLevel: number } {
   if (typeof slOrExit === "number") return pctLevels(side, fill, slOrExit, targetOrTick as number);
+  // v3 — no target: the stop as usual, and a NaN target level (never a price to place; never reached).
+  if (slOrExit.noTarget === true) {
+    const sl =
+      slOrExit.mode === "points"
+        ? pointsStop(side, fill, slOrExit.sl, targetOrTick)
+        : slOrExit.mode === "pct"
+          ? pctLevels(side, fill, slOrExit.sl, 0).slLevel
+          : Number.NaN;
+    if (Number.isNaN(sl)) throw new RangeError(`protectiveLevels: unknown exit mode ${String((slOrExit as ExitSpec).mode)}`);
+    return { slLevel: sl, targetLevel: Number.NaN };
+  }
   if (slOrExit.mode === "pct") return pctLevels(side, fill, slOrExit.sl, slOrExit.target);
   if (slOrExit.mode === "points") return pointsLevels(side, fill, slOrExit.sl, slOrExit.target, targetOrTick);
   throw new RangeError(`protectiveLevels: unknown exit mode ${String((slOrExit as ExitSpec).mode)}`);
@@ -111,6 +122,22 @@ function pointsLevels(
     );
   }
   return levels;
+}
+
+/** v3 — the points stop alone (no target): the same validation and snapping as pointsLevels. */
+function pointsStop(side: PositionSide, fill: number, slPoints: number, tick: number | undefined): number {
+  if (tick === undefined || !Number.isFinite(tick) || tick <= 0) {
+    throw new RangeError(`protectiveLevels: points mode needs a positive tick, got ${tick}`);
+  }
+  if (!Number.isFinite(fill) || fill <= 0) {
+    throw new RangeError(`protectiveLevels: fill must be a finite positive number, got ${fill}`);
+  }
+  if (!Number.isFinite(slPoints) || slPoints <= 0) {
+    throw new RangeError(`protectiveLevels: points must be positive, got sl=${slPoints}`);
+  }
+  const sl = side === "SHORT" ? snapToTick(fill + slPoints, tick, "down") : snapToTick(fill - slPoints, tick, "up");
+  if (!(sl > 0)) throw new RangeError(`protectiveLevels: the stop is at or below zero (sl=${sl})`);
+  return sl;
 }
 
 /**
