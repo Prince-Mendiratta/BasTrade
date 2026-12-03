@@ -194,6 +194,13 @@ export const DEFAULT_MCX_EOD_OFFSETS: Readonly<McxEodOffsets> = Object.freeze({ 
 export const MCX_ENTRY_START_MAX_MIN = 120;
 export const MCX_OFFSET_MAX_MIN = 300;
 
+/**
+ * Review F2 backstop: how much earlier Angel squares off on a devolvement day than on a normal one
+ * (45 − 15 = 30 min). The validator keeps our square-off at least this far (plus the margin) before
+ * the normal cut-off, so a devolvement day we failed to detect still sees our square-off first.
+ */
+export const MCX_UNDETECTED_DEVOLVEMENT_MIN = ANGEL_MCX_DEVOLVEMENT_SQUAREOFF_BEFORE_CLOSE_MIN - ANGEL_MCX_SQUAREOFF_BEFORE_CLOSE_MIN;
+
 export interface McxDayTimes {
   date: string;
   sessions: readonly DaySession[];
@@ -210,11 +217,11 @@ export interface McxDayTimes {
   deadline: string;
   /** deadline − margin, rounded down (the cap a configured square-off must respect). */
   latestSquareOff: string;
-  /** Our square-off: cut-off − offset, clamped to one minute before the deadline at the latest. */
+  /** Our square-off: cut-off − offset, never after latestSquareOff. */
   squareOffAt: string;
   /** Last new entry: cut-off − offset, never after squareOffAt. */
   lastEntry: string;
-  /** First new entry: first open + offset. */
+  /** First new entry: first open + offset, inside [open, close]. */
   entryStart: string;
   /** [entryStart, lastEntry], or null when that resolves empty. */
   entryWindow: { from: string; to: string } | null;
@@ -234,18 +241,23 @@ export function mcxDayTimes(
   const sessions = mcx.sessions(date);
   const regime = mcx.closeRegime(date);
   if (!sessions || !regime) return null;
-  // A non-finite offset (a corrupt row) falls back to that field's default: this runs on the
-  // square-off path and must never throw there (the validator refuses such values at entry).
-  const off = (k: keyof McxEodOffsets): number => (Number.isFinite(offsets[k]) ? Math.ceil(offsets[k]) : DEFAULT_MCX_EOD_OFFSETS[k]);
+  // A non-finite or negative offset (a corrupt row) falls back to that field's default: this runs on
+  // the square-off path and must never throw there (the validator refuses such values at entry).
+  const off = (k: keyof McxEodOffsets): number => {
+    const v = offsets[k];
+    return Number.isFinite(v) && v >= 0 ? Math.ceil(v) : DEFAULT_MCX_EOD_OFFSETS[k];
+  };
   const open = sessions[0]!.open;
   const close = sessions[sessions.length - 1]!.close;
   const cutoff = brokerCutoff("MCX_FUT", date, cals)!;
   const deadline = cutoff;
   const cutMin = hhmmToMinutes(cutoff);
   const closeMin = hhmmToMinutes(close);
-  const squareMin = clamp(cutMin - off("squareOffBeforeCutoffMin"), 0, hhmmToMinutes(deadline) - 1);
+  const latestSquareOff = latestBeforeDeadline(deadline, marginS);
+  const squareMin = clamp(cutMin - off("squareOffBeforeCutoffMin"), 0, hhmmToMinutes(latestSquareOff)); // review F3
   const lastMin = clamp(cutMin - off("lastEntryBeforeCutoffMin"), 0, squareMin);
-  const startMin = clamp(hhmmToMinutes(open) + off("entryStartAfterOpenMin"), 0, closeMin);
+  const openMin = hhmmToMinutes(open);
+  const startMin = clamp(openMin + off("entryStartAfterOpenMin"), openMin, closeMin);
   const entryStart = minutesToHhmm(startMin);
   const lastEntry = minutesToHhmm(lastMin);
   return {
@@ -258,7 +270,7 @@ export function mcxDayTimes(
     devolvement: mcx.devolvement(date),
     brokerCutoff: cutoff,
     deadline,
-    latestSquareOff: latestBeforeDeadline(deadline, marginS),
+    latestSquareOff,
     squareOffAt: minutesToHhmm(squareMin),
     lastEntry,
     entryStart,
@@ -299,8 +311,9 @@ export type SegmentEodInput =
 
 /**
  * The end-of-day checks per segment. NSE: exactly validateEodOrder. MCX: whole minutes within the
- * bounds; the square-off at least ceil((margin + 1) / 60) min before the cut-off (so it is never
- * past latestSquareOff); the last entry strictly before the square-off. Error message, or null.
+ * bounds; the square-off at least 30 + ceil((margin + 1) / 60) min before the cut-off, so it is
+ * never past latestSquareOff even on a devolvement day we failed to detect (Angel 30 min earlier);
+ * the last entry strictly before the square-off. Error message, or null.
  */
 export function validateSegmentEod(input: SegmentEodInput, marginS: number = DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S): string | null {
   if (input.segment === "NSE_EQ") return validateEodOrder({ lastEntryTime: input.lastEntryTime, squareOffTime: input.squareOffTime }, marginS);
@@ -314,9 +327,10 @@ export function validateSegmentEod(input: SegmentEodInput, marginS: number = DEF
   if (bad) return bad;
   const sq = input.squareOffBeforeCutoffMin;
   const le = input.lastEntryBeforeCutoffMin;
-  const minSq = Math.ceil((Math.max(0, marginS) + 1) / 60);
+  const margin = Number.isFinite(marginS) ? Math.max(0, marginS) : DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S; // review F5
+  const minSq = MCX_UNDETECTED_DEVOLVEMENT_MIN + Math.ceil((margin + 1) / 60);
   if (sq !== undefined && sq < minSq) {
-    return `squareOffBeforeCutoffMin must be at least ${minSq} min (Angel's MCX cut-off minus the ${marginS} s square-off margin; got ${sq})`;
+    return `squareOffBeforeCutoffMin must be at least ${minSq} min (${MCX_UNDETECTED_DEVOLVEMENT_MIN} min in case Angel squares off early for a devolvement day we did not detect, plus the ${margin} s square-off margin; got ${sq})`;
   }
   if (sq !== undefined && le !== undefined && le <= sq) {
     return `lastEntryBeforeCutoffMin (${le}) must be more than squareOffBeforeCutoffMin (${sq}): the last entry comes before the square-off`;

@@ -46,16 +46,24 @@
 //   MCX_HOLIDAYS                comma list of DATE (closed all day) | DATE:E (evening only: morning
 //                               closed, evening open from 17:00) | DATE:E@HH:MM (evening open time)
 //                               | DATE:M (morning only: evening closed). An entry replaces a built-in
-//                               entry of the same date.
-//   MCX_CALENDAR_COMPLETE_UNTIL declares how far the merged holiday list is complete (later dates
-//                               only, as NSE_CALENDAR_COMPLETE_UNTIL).
+//                               entry of the same date; one that REOPENS a built-in closed half is
+//                               applied but raises a config issue.
+//   MCX_CALENDAR_COMPLETE_UNTIL declares how far the merged HOLIDAY list is complete (later than the
+//                               built-in date and not past the data horizon; else refused). It
+//                               never touches devolvement coverage.
 //   MCX_CLOSE_SWITCHES          comma list of DATE=HH:MM (the non-agri close from DATE on), from an
 //                               MCX circular, so treated as verified; replaces a built-in switch of
-//                               the same date. A switch in a later year extends the data horizon.
-//   MCX_DEVOLVEMENT_DAYS        comma list of DATE; a listed day also declares its month known.
+//                               the same date. A switch in a later year extends the data horizon;
+//                               one more than a year past the last built-in switch is refused.
+//   MCX_DEVOLVEMENT_DAYS        comma list of DATE: each only ADDS a devolvement day ("yes"). It
+//                               never makes any other day known: coverage comes only from the
+//                               static list's range or the master hook (setMcxDevolvementFromMaster).
 // Malformed entries, and well-formed ones that would break a day's sessions (an evening opening
 // after the close, a close that empties a built-in evening-only day), are ignored and listed in
 // `configIssues` (for a P1 later), never thrown: mcxCalendar() is read on hot paths.
+//
+// THE RULE for every unknown: it must give the EARLY cut-off (an unknown devolvement status is
+// "assumed"), or no session at all (no close data → closed).
 
 import { addDays, istDate, istHHMM, parseHolidayList, type SpecialSession } from "./calendar.ts";
 import {
@@ -249,11 +257,12 @@ export interface McxCalendarOptions {
   extraCloseSwitches?: readonly McxCloseSwitch[];
   /** Replace the static devolvement list (e.g. with devolvementFromMaster's days). */
   devolvementDays?: readonly (string | McxDevolvementDay)[];
-  /** Merged on top; each declares its whole month known. */
+  /** Merged on top: each only ADDS a "yes"; it never extends the known range. */
   extraDevolvementDays?: readonly string[];
   /**
-   * The range over which `devolvementDays` is complete. Default: the static range for the static
-   * list; the months spanned by a replacing list.
+   * The range over which `devolvementDays` is complete (the master hook passes the master's).
+   * Default: the static range for the static list; NOTHING for a replacing list (every unlisted day
+   * is then "assumed").
    */
   devolvementKnown?: { from: string; until: string };
   specialSessions?: readonly SpecialSession[];
@@ -281,7 +290,7 @@ export class McxCalendar implements MarketCalendar {
   private readonly holidayMap: ReadonlyMap<string, McxHoliday>;
   private readonly switches: readonly McxCloseSwitch[];
   private readonly devolvementMap: ReadonlyMap<string, McxDevolvementDay>;
-  private readonly devolvementRanges: readonly { from: string; until: string }[];
+
   private readonly specials: ReadonlyMap<string, SpecialSession>;
   private readonly tradeSpecials: boolean;
 
@@ -302,8 +311,8 @@ export class McxCalendar implements MarketCalendar {
     this.closeVerifiedUntil = verifiedRunEnd(this.switches, this.dataUntil);
 
     // Devolvement days: the base list (static, or a replacement such as the master's) with its
-    // known range, plus extra days that each declare their month known. A date in any known range
-    // and not listed is a normal day; outside every range it is "assumed" (the early cut-off).
+    // known range, plus extra days that only add a "yes". A date in the known range and not listed
+    // is a normal day; outside it, it is "assumed" (the early cut-off).
     const base = (opts.devolvementDays ?? MCX_DEVOLVEMENT_DAY_LIST).map((d) =>
       typeof d === "string" ? { date: d, underlyings: [], verified: true, source: "devolvementDays option" } : d,
     );
@@ -312,20 +321,11 @@ export class McxCalendar implements MarketCalendar {
     const extra = [...(opts.extraDevolvementDays ?? [])].sort();
     for (const d of extra) if (!map.has(d)) map.set(d, { date: d, underlyings: [], verified: true, source: "added (env MCX_DEVOLVEMENT_DAYS or option)" });
     this.devolvementMap = map;
-    const sortedBase = base.map((d) => d.date).sort();
-    const baseRange =
+    const known =
       opts.devolvementKnown ??
-      (opts.devolvementDays
-        ? sortedBase.length
-          ? { from: monthStart(sortedBase[0]!), until: monthEnd(sortedBase[sortedBase.length - 1]!) }
-          : { from: "9999-12-31", until: "0000-01-01" }
-        : { from: MCX_DEVOLVEMENT_KNOWN_FROM, until: MCX_DEVOLVEMENT_KNOWN_UNTIL });
-    this.devolvementRanges = [baseRange, ...extra.map((d) => ({ from: monthStart(d), until: monthEnd(d) }))].filter((r) => r.from <= r.until);
-    // Coverage = the CONTIGUOUS known run that starts with the base range (a declared later month
-    // does not make the months between it and the base range known). A gap with no MCX trading day
-    // in it (a weekend) does not break the run.
-    this.devolvementKnownFrom = baseRange.from;
-    this.devolvementKnownUntil = contiguousEnd(baseRange, this.devolvementRanges, (d) => this.sessions(d) !== null);
+      (opts.devolvementDays ? { from: "9999-12-31", until: "0000-01-01" } : { from: MCX_DEVOLVEMENT_KNOWN_FROM, until: MCX_DEVOLVEMENT_KNOWN_UNTIL });
+    this.devolvementKnownFrom = known.from;
+    this.devolvementKnownUntil = known.until;
 
     this.holidaysCompleteUntil = opts.completeUntil ?? MCX_CALENDAR_COMPLETE_UNTIL;
     this.completeUntil = [this.holidaysCompleteUntil, this.closeVerifiedUntil, this.devolvementKnownUntil].sort()[0]!;
@@ -369,7 +369,7 @@ export class McxCalendar implements MarketCalendar {
   /** Is `date` an option-devolvement day? "assumed" outside every known range (the safe answer). */
   devolvement(date: string): DevolvementStatus {
     if (this.devolvementMap.has(date)) return "yes";
-    return this.devolvementRanges.some((r) => date >= r.from && date <= r.until) ? "no" : "assumed";
+    return date >= this.devolvementKnownFrom && date <= this.devolvementKnownUntil ? "no" : "assumed";
   }
 
   /** The listed devolvement day on `date` (its underlyings, verified flag and source), if any. */
@@ -487,38 +487,6 @@ function verifiedRunEnd(switches: readonly McxCloseSwitch[], dataUntil: string):
   if (first < 0) return switches[0] ? addDays(switches[0].from, -1) : "0000-01-01";
   for (let i = first + 1; i < switches.length; i++) if (!switches[i]!.verified) return addDays(switches[i]!.from, -1);
   return dataUntil;
-}
-
-/**
- * The end of the merged run of `ranges` that contains `base.from` (the day before it when none
- * does). Two ranges join when the days between them hold no trading day.
- */
-function contiguousEnd(base: { from: string; until: string }, ranges: readonly { from: string; until: string }[], isTradingDay: (d: string) => boolean): string {
-  const sorted = [...ranges].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
-  const joins = (until: string, from: string): boolean => {
-    for (let d = addDays(until, 1), i = 0; d < from; d = addDays(d, 1), i++) if (i > 31 || isTradingDay(d)) return false;
-    return true;
-  };
-  let run: { from: string; until: string } | null = null;
-  for (const r of sorted) {
-    if (run && (r.from <= run.until || joins(run.until, r.from))) {
-      if (r.until > run.until) run = { from: run.from, until: r.until };
-      continue;
-    }
-    if (run && run.from <= base.from && base.from <= run.until) break;
-    run = { ...r };
-  }
-  return run && run.from <= base.from && base.from <= run.until ? run.until : addDays(base.from, -1);
-}
-
-function monthStart(date: string): string {
-  return `${date.slice(0, 7)}-01`;
-}
-
-function monthEnd(date: string): string {
-  const y = Number(date.slice(0, 4));
-  const m = Number(date.slice(5, 7));
-  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
 }
 
 function realDate(d: string): boolean {
@@ -679,8 +647,12 @@ export function mcxCalendar(): McxCalendar {
         return e instanceof Error ? e.message : String(e);
       }
     };
+    // Review F4: an env switch may extend the close table by at most one year past the last
+    // built-in switch (a typo must not open years of trading on a guessed close).
+    const lastBuiltIn = MCX_CLOSE_SWITCHES[MCX_CLOSE_SWITCHES.length - 1]!.from;
+    const switchLimit = `${Number(lastBuiltIn.slice(0, 4)) + 1}${lastBuiltIn.slice(4)}`;
     const switches = sw.switches.filter((x) => {
-      const why = fits({ extraCloseSwitches: [x] });
+      const why = x.from > switchLimit ? `more than a year past the last built-in switch, ${lastBuiltIn}: update the code's table` : fits({ extraCloseSwitches: [x] });
       if (why) issues.push(`MCX_CLOSE_SWITCHES: ignored "${x.from}=${x.close}" (${why})`);
       return !why;
     });
@@ -689,6 +661,20 @@ export function mcxCalendar(): McxCalendar {
       if (why) issues.push(`MCX_HOLIDAYS: ignored "${x.date}" (${why})`);
       return !why;
     });
+    // Review F4: reopening a half that MCX's own list closes is applied (it may be a correction)
+    // but always raised.
+    for (const x of holidays) {
+      const b = MCX_HOLIDAY_LIST.find((h) => h.date === x.date);
+      const reopened = b ? [b.morning === "closed" && x.morning === "open" ? "morning" : null, b.evening === "closed" && x.evening === "open" ? "evening" : null].filter(Boolean) : [];
+      if (reopened.length) issues.push(`MCX_HOLIDAYS: "${x.date}" reopens the ${reopened.join(" and ")} that MCX's list closes (${b!.name}); applied, check it`);
+    }
+    // Review F4: holiday coverage cannot be declared past the data horizon (no close data there).
+    const horizon = `${[...MCX_CLOSE_SWITCHES.map((x) => x.from), ...switches.map((x) => x.from)].sort().pop()!.slice(0, 4)}-12-31`;
+    let completeUntil: string | undefined;
+    if (declared !== undefined && declared > MCX_CALENDAR_COMPLETE_UNTIL) {
+      if (declared > horizon) issues.push(`MCX_CALENDAR_COMPLETE_UNTIL: ignored "${declared}" (past the data horizon, ${horizon})`);
+      else completeUntil = declared;
+    }
     const opts: McxCalendarOptions = {
       extraHolidays: holidays,
       extraCloseSwitches: switches,
@@ -696,7 +682,7 @@ export function mcxCalendar(): McxCalendar {
       ...(fromMaster
         ? { devolvementDays: [...MCX_DEVOLVEMENT_DAY_LIST, ...fromMaster.days], devolvementKnown: { from: fromMaster.knownFrom, until: fromMaster.knownUntil } }
         : {}),
-      ...(declared !== undefined && declared > MCX_CALENDAR_COMPLETE_UNTIL ? { completeUntil: declared } : {}),
+      ...(completeUntil !== undefined ? { completeUntil } : {}),
       configIssues: issues,
     };
     const why = fits(opts);

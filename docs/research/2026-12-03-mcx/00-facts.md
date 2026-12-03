@@ -71,8 +71,8 @@ Each entry closes the morning half (09:00–17:00), the evening half (17:00–cl
 | A3 | Devolvement days are the scrip master's MCX `OPTFUT` and `OPTIDX` expiry dates | `devolvementFromMaster(rows, asOf)`; a later batch calls it after each scrip refresh and passes the result to `setMcxDevolvementFromMaster` | Angel policy [M3], 02 §1.9 | Y (rule) | n/a |
 | A3a | Static fallback, Dec 2026 – Feb 2027: 16, 23, 28, 29, **30**, 31 Dec; 15, 21, 25, 29 Jan; 17, 19, 26 Feb | `MCX_DEVOLVEMENT_DAY_LIST` (date, underlyings, verified, source) | The 3 Dec 2026 master [M1], 02 §1.9. `devolvementFromMaster` over `data/scripmaster.json` reproduces it exactly | Y, except 30 Dec | `MCX_DEVOLVEMENT_DAYS` (merge) |
 | A3b | Wed 30 Dec 2026: only MCXBULLDEX **index** options expire | Listed, so it gets the 45-min cut-off; `verified: false` | 02 §1.9. Whether Angel counts index-option expiries is unverified (09 U5; Angel question) | **N** | none needed (safe side) |
-| A4 | The static list is complete from 3 Dec 2026 to **29 Jan 2027**: GOLDM's last listed option expiry; its next one is not in the master yet | `MCX_DEVOLVEMENT_KNOWN_FROM` / `_UNTIL`. A derived list is complete up to the earliest last-listed expiry among the underlyings | [M1] | Y | a listed day declares its own month known; coverage is the contiguous run |
-| A5 | Outside every known range, a day is **assumed** a devolvement day (e.g. 1–28 Feb 2027 unless loaded, except the listed days) | `devolvement(date)` = "assumed" → the 45-min cut-off | Design: the early cut-off is the safe side (09 §12.2) | n/a | the master hook, or `MCX_DEVOLVEMENT_DAYS` |
+| A4 | The static list is complete from 3 Dec 2026 to **29 Jan 2027**: GOLDM's last listed option expiry; its next one is not in the master yet | `MCX_DEVOLVEMENT_KNOWN_FROM` / `_UNTIL`. A derived list is complete up to the earliest last-listed expiry among the underlyings | [M1] | Y | only the master hook (`setMcxDevolvementFromMaster`) extends it; an env day never does |
+| A5 | Outside the known range, a day is **assumed** a devolvement day (e.g. 30 Jan – 28 Feb 2027 until the master hook runs, except the listed days, which are "yes") | `devolvement(date)` = "assumed" → the 45-min cut-off | Design: every unknown gives the early cut-off (09 §12.2) | n/a | the master hook |
 | A6 | Angel's cut-off on a morning-only day (New Year): close − 15 = 16:45 | Derived from A1 | Derived; Angel's "Currency & Commodity Agro 16:45" line is for agri, not this case | **N** | none |
 | A7 | MCX has no order-entry block: SmartAPI's 15:15–15:20 block comes from NSE cash's closing auction | `orderBlocks("MCX_FUT")` = [] (NSE_EQ and NSE_FUT keep [15:15, 15:20)) | SmartAPI docs [M2], 09 §5.3 | Y | none |
 | A8 | After Angel's cut-off no fresh intraday order is accepted | MCX `squareOffDeadline` = the cut-off | [M3] | Y | none |
@@ -80,6 +80,7 @@ Each entry closes the morning half (09:00–17:00), the evening half (17:00–cl
 | A10 | Proposed: first entry = open + 15 min (09:15; 17:15 on evening-only days) | `DEFAULT_MCX_EOD_OFFSETS.entryStartAfterOpenMin` = 15 | 09 §12.2 recommendation **(T)** | trader's call | settings (M5/M8) |
 | A11 | Proposed: last entry = cut-off − 70 min (22:30 winter, 22:05 summer on a normal day) | `lastEntryBeforeCutoffMin` = 70 | 09 §12.2 **(T)** | trader's call | settings (M5/M8) |
 | A12 | Proposed: our square-off = cut-off − 40 min (23:00 winter, 22:35 summer on a normal day; 22:30 / 22:05 on a devolvement day) | `squareOffBeforeCutoffMin` = 40 | 09 §12.2 **(T)**. 09 proposed one fixed time 10 min before the earliest cut-off; an offset from the per-date cut-off gives the same times on normal days and 30 min earlier on devolvement days | trader's call | settings (M5/M8) |
+| A13 | Backstop: the validator refuses a square-off offset under 30 + ceil((margin + 1) / 60) min (32 at the default 60 s), so a devolvement day we failed to detect (Angel 30 min earlier) still sees our square-off before Angel's. The resolved square-off is never after `latestSquareOff`; a negative or non-numeric offset falls back to the default | `MCX_UNDETECTED_DEVOLVEMENT_MIN` = 30; `validateSegmentEod` | Derived from A1, A2 | n/a | none |
 
 ## 4. Summary
 
@@ -87,7 +88,7 @@ Each entry closes the morning half (09:00–17:00), the evening half (17:00–cl
 |---|---|---|
 | Verified (primary source) | 38 | S1–S5, S7, S8, S11, S12, S14; 16 holiday dates; H1–H4; A1, A2, A3, A4, A7, A8; the dates in A3a (all but 30 Dec) and the lapse time in A9 |
 | Not verified | 9 | S6 (Jan–Mar 2026 close), S9 (Mar 2027 switch), S10 (Nov 2027 switch), S15 (agri on holiday halves), S16 (Muhurat), 15 Jan 2026 holiday, A3b (30 Dec: index options only), A6 (morning-only cut-off), A9 (how a lapse is reported) |
-| Design choices (no fact) | 3 | S13 (fail-closed past the data), A5 (assume devolvement when unknown), A10–A12 (proposed offsets; the trader decides) |
+| Design choices (no fact) | 4 | S13 (fail-closed past the data), A5 (assume devolvement when unknown), A10–A12 (proposed offsets; the trader decides), A13 (the offset backstop) |
 
 How the unverified items can fail:
 - **S9 and S10** are dated switches that an `MCX_CLOSE_SWITCHES` entry corrects, and `coverageWarning` flags the close data (verified only to 14 Mar 2027) 30 days ahead.
@@ -100,14 +101,14 @@ How the unverified items can fail:
 
 | Variable | Format | Effect |
 |---|---|---|
-| `MCX_HOLIDAYS` | comma list: `YYYY-MM-DD` (closed) · `YYYY-MM-DD:E` (evening only, from 17:00) · `YYYY-MM-DD:E@HH:MM` (evening from HH:MM, after 09:00) · `YYYY-MM-DD:M` (morning only, to 17:00) | Adds holidays; an entry replaces a built-in entry of the same date |
-| `MCX_CALENDAR_COMPLETE_UNTIL` | `YYYY-MM-DD` (later than 2026-12-31) | Declares how far the merged holiday list is complete |
-| `MCX_CLOSE_SWITCHES` | comma list: `YYYY-MM-DD=HH:MM` | The non-agri close from that date; treated as verified (taken from a circular); a switch in a later year extends the data horizon to that year's end |
-| `MCX_DEVOLVEMENT_DAYS` | comma list: `YYYY-MM-DD` | Adds devolvement days; each declares its own month known (coverage is the contiguous run, so declare the months in order) |
+| `MCX_HOLIDAYS` | comma list: `YYYY-MM-DD` (closed) · `YYYY-MM-DD:E` (evening only, from 17:00) · `YYYY-MM-DD:E@HH:MM` (evening from HH:MM, after 09:00) · `YYYY-MM-DD:M` (morning only, to 17:00) | Adds holidays; an entry replaces a built-in entry of the same date. One that reopens a half MCX's list closes (e.g. `2026-12-25:E`) is applied but raises a config issue |
+| `MCX_CALENDAR_COMPLETE_UNTIL` | `YYYY-MM-DD` (later than 2026-12-31, not past the data horizon) | Declares how far the merged holiday list is complete; never touches devolvement coverage |
+| `MCX_CLOSE_SWITCHES` | comma list: `YYYY-MM-DD=HH:MM` | The non-agri close from that date; treated as verified (taken from a circular); a switch in a later year extends the data horizon to that year's end. An entry more than a year past the last built-in switch (8 Nov 2027) is refused |
+| `MCX_DEVOLVEMENT_DAYS` | comma list: `YYYY-MM-DD` | Adds devolvement days ("yes") only; never extends the known range |
 
-Malformed entries are ignored. So are well-formed entries that would break a day's sessions, such as an evening opening after the close. Both kinds are listed in `McxCalendar.configIssues` and never thrown. `coverageWarning(today)` names the first dataset to run out: `holidays`, `close_switches` or `devolvement_days`. As of 3 Dec 2026 it is the holiday list: 28 days left.
+Malformed entries are ignored. So are well-formed entries that would break a day's sessions, such as an evening opening after the close, and the widening entries refused above. Both kinds are listed in `McxCalendar.configIssues` and never thrown. `coverageWarning(today)` names the first dataset to run out: `holidays`, `close_switches` or `devolvement_days`. As of 3 Dec 2026 it is the holiday list: 28 days left.
 
 **Yearly and monthly upkeep:**
 1. MCX's 2027 holiday circular (mid-December): set `MCX_HOLIDAYS` and `MCX_CALENDAR_COMPLETE_UNTIL=2027-12-31`.
 2. The March 2027 timetable circular (expected February): set `MCX_CLOSE_SWITCHES=2027-03-15=23:30`, or the date it gives.
-3. Devolvement days: none, once a later batch calls `setMcxDevolvementFromMaster(devolvementFromMaster(rows, today))` after each scrip refresh. Until then, add each coming month's MCX `OPTFUT`/`OPTIDX` expiry dates to `MCX_DEVOLVEMENT_DAYS`. Without them, those days get the early cut-off, which is safe.
+3. Devolvement days: none, once a later batch calls `setMcxDevolvementFromMaster(devolvementFromMaster(rows, today))` after each scrip refresh. Until then, every day after 29 Jan 2027 that is not listed gets the early cut-off, which is safe. Adding a day to `MCX_DEVOLVEMENT_DAYS` makes that day a devolvement day but makes no other day known.
