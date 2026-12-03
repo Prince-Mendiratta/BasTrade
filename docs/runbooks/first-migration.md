@@ -99,6 +99,9 @@ export REL=$(ls $R/releases | grep -v '^\.' | tail -1); echo $REL
 head -40 $R/releases/$REL/RELEASE.json   # sha, runtimes (bun, node + ABI), lockfile hashes, pre-flight
 ```
 
+If the pre-flight fails on a test timeout while the shared VM is busy (it runs the whole suite
+serially, with a 20 s per-test limit), just run the same command again; it builds a fresh release.
+
 - **Rollback:**
   ```bash
   chmod -R u+w "$R/releases/${REL:?}" && rm -rf "$R/releases/${REL:?}"     # ${REL:?} never lets an empty REL widen the rm
@@ -119,9 +122,11 @@ $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $AUTHDB               $PRE/auth
 cp -p /etc/systemd/system/bastrade.service /etc/systemd/system/bastrade-web.service $PRE/etc/
 cp -p /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf $PRE/etc/
 
-# PREPARE the env files now (mode 600), so step 5 only has to move data:
+# PREPARE the env files now (mode 600), so step 5 only has to move data; record the ORIGINALS'
+# checksums, so step 5 can prove they did not change meanwhile without printing a single secret:
 install -m 600 $OLD/.env $R/shared/.env
 install -m 600 $WEB/.env $R/shared/web.env
+sha256sum $OLD/.env $WEB/.env > $PRE/env.sha256
 ```
 
 Each snapshot prints `integrity_check ok` and its row counts. Note the counts.
@@ -176,8 +181,9 @@ The core is stopped, so the DB is quiet. The copy is still made with `VACUUM INT
 self-contained file, never a half-copied WAL. The env files were prepared in step 3.
 
 ```bash
-# the env files must not have changed since step 3 (only the path lines you edited may differ)
-diff $OLD/.env $R/shared/.env; diff $WEB/.env $R/shared/web.env
+# the original env files must not have changed since step 3 (prints only OK / FAILED, never a value).
+# FAILED: someone edited them meanwhile; redo step 3's copy + edits before continuing.
+sha256sum -c $PRE/env.sha256
 
 # the core DB and the auth DB (snapshots of the now-quiet files), owner-only
 $BUN $R/releases/$REL/scripts/ops/snapshot-db.ts $OLD/data/bastrade.db $R/shared/data/bastrade.db
@@ -381,8 +387,18 @@ Disable the disk-check timer from step 9 if it was installed.
 `$R/shared/web-data/auth.db`. The old units read `$OLD/data/bastrade.db` and `$AUTHDB` again. If the
 new layout ran for a while (capital confirms, paper trades, a password change), decide before
 starting the old units:
-- copy the shared files back over the restored originals: stop first, delete the originals'
-  `-wal`/`-shm`, and use `snapshot-db.ts` (it refuses a stray WAL); or
+- copy the shared files back over the restored originals. Stop first. `snapshot-db.ts` refuses an
+  existing destination and a stray WAL, so first move each restored original aside together with its
+  `-wal`/`-shm`, for example:
+  ```bash
+  mv $OLD/data/bastrade.db $OLD/data/bastrade.db.pre-r5-original
+  rm -f $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm
+  ```
+  Then copy the shared file back:
+  ```bash
+  $BUN $R/current/scripts/ops/snapshot-db.ts $R/shared/data/bastrade.db $OLD/data/bastrade.db
+  ```
+  Do the same for `$AUTHDB`. Or
 - accept the pre-migration state.
 
 Both layouts run the same v2 schema, so either way the DB is compatible.

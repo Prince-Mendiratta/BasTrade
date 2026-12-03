@@ -25,7 +25,8 @@
 //                            no restart; the first migration uses this before the units exist)
 //   --recover                only finish an INTERRUPTED deploy / rollback (logs/inflight.json): re-run the
 //                            health gate on `current`, keep it if healthy, else roll back. (Every deploy
-//                            and rollback also does this first.) --ref is not needed.
+//                            and rollback also does this first.) --ref is not needed. Inside a quiet
+//                            window it needs --emergency --reason (else exit 3, nothing changed).
 // Exit: 0 deployed / built · 1 failed · 2 usage · 3 refused · 4 failed the health gate and rolled back.
 
 import { existsSync, realpathSync } from "node:fs";
@@ -109,9 +110,9 @@ async function main(): Promise<number> {
       alert: opsAlert(coreDb, "deploy"),
   });
   if (bool(a, "recover")) {
-    const r = await recoverInflight(deps());
+    const r = await recoverInflight(deps(), { emergency: bool(a, "emergency"), ...(str(a, "reason") ? { reason: str(a, "reason")! } : {}) });
     console.log(r ? `${r.status.toUpperCase()}: ${r.message}` : "nothing to recover (no interrupted deploy / rollback)");
-    return r === null || r.status === "completed" || r.status === "rolled_back" ? 0 : 1;
+    return r === null || r.status === "completed" || r.status === "rolled_back" ? 0 : r.status === "blocked" ? 3 : 1;
   }
   const out = await deploy(
     deps(),

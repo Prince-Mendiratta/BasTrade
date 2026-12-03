@@ -147,11 +147,20 @@ the end of the health gate would leave `current` on an UNVERIFIED release. To pr
   pid);
 - it removes the file once the outcome is settled;
 - the next `deploy.ts` or `rollback.ts` finds a left-behind file (whose pid is dead) and **finishes
-  the job first**: it re-runs the health gate and stability window on `current`, keeps it if healthy,
-  otherwise marks it FAILED and rolls back to the previous release (P1 `deploy_failed` /
-  `rollback_failed`).
-- To do only that: `deploy.ts --recover`. Recovery is not subject to the quiet windows: it is
-  finishing a switch that already happened.
+  the job first**:
+  1. It **restarts both units** (the killed run may have died after the flip but before the restart,
+     with the OLD processes still answering), holding the maintenance flag.
+  2. It re-runs the health gate and stability window on the code that now runs.
+  3. It keeps `current` if healthy. Otherwise it marks it FAILED and rolls back to the previous release
+     (P1 `deploy_failed` / `rollback_failed`).
+- **Recovery obeys the quiet windows,** because it restarts services. Inside a window it changes
+  nothing: the deploy or rollback is refused with exit 3, and the message says to run
+  `deploy.ts --recover --emergency --reason "<why>"` now, or `deploy.ts --recover` after the window.
+- To do only the recovery: `deploy.ts --recover`.
+- Pruning never deletes a release that a running core / web process was started from, even if it is
+  no longer `current`.
+- The pre-flight runs `bun test --timeout 20000`. On a busy shared VM a test can still time out; run
+  the deploy again.
 
 **The restart window.** During `systemctl restart bastrade` the core drains (≤ 20 s,
 `SHUTDOWN_DRAIN_MS`). The listener keeps accepting alerts into the inbox while it drains, and the new

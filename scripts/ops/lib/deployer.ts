@@ -21,7 +21,7 @@
 // rollback(): flip `current` to the previous healthy release (or --to), optionally restoring the
 // pre-deploy DB snapshot first (with a safety snapshot of the live DB), after an explicit confirmation.
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import type { TradingCalendar } from "../../../src/util/calendar.ts";
@@ -195,13 +195,17 @@ const pidAlive = (pid: number): boolean => {
 };
 
 export interface RecoverOutcome {
-  status: "completed" | "rolled_back" | "failed" | "busy";
+  status: "completed" | "rolled_back" | "failed" | "busy" | "blocked";
   release: string;
   message: string;
 }
 
-/** Recover an interrupted deploy / rollback (takes the deploy lock). null when there is nothing to do. */
-export async function recoverInflight(deps: DeployDeps): Promise<RecoverOutcome | null> {
+/**
+ * Recover an interrupted deploy / rollback (takes the deploy lock). null when there is nothing to do.
+ * It restarts services (and may roll back), so it obeys the quiet windows like a deploy: inside one,
+ * only with --emergency + a reason; otherwise it reports `blocked` and touches nothing.
+ */
+export async function recoverInflight(deps: DeployDeps, o: { emergency: boolean; reason?: string }): Promise<RecoverOutcome | null> {
   let unlock: (() => void) | null = null;
   try {
     unlock = acquireLock(deps.root);
@@ -209,13 +213,20 @@ export async function recoverInflight(deps: DeployDeps): Promise<RecoverOutcome 
     return { status: "busy", release: "", message: errText(e) };
   }
   try {
-    return await recoverLocked(deps);
+    return await recoverLocked(deps, mayAct(deps, o));
   } finally {
     unlock();
   }
 }
 
-async function recoverLocked(deps: DeployDeps): Promise<RecoverOutcome | null> {
+/** May recovery switch / restart now? (the quiet-window rule, with --emergency + a reason as the override) */
+function mayAct(deps: DeployDeps, o: { emergency: boolean; reason?: string | undefined }): boolean {
+  const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: o.emergency, reason: o.reason });
+  if (d.emergencyUsed) deps.log("emergency_override", { stage: "recovery", reason: o.reason?.trim(), user: whoami() });
+  return d.allow;
+}
+
+async function recoverLocked(deps: DeployDeps, act: boolean): Promise<RecoverOutcome | null> {
   const path = join(deps.root, INFLIGHT_FILE);
   if (!existsSync(path)) return null;
   let inf: Inflight;
@@ -230,9 +241,28 @@ async function recoverLocked(deps: DeployDeps): Promise<RecoverOutcome | null> {
   const user = whoami();
   const current = readCurrent(deps.root);
   deps.log("inflight_detected", { ...inf, current });
+  if (!act) {
+    // Review-r5 final MED (a): recovery switches / restarts, so never inside a quiet window unasked.
+    deps.log("inflight_blocked", { release: inf.release, current });
+    return {
+      status: "blocked",
+      release: inf.release,
+      message: `refused: an interrupted ${inf.action} of ${inf.release} must be recovered first (current ${current ?? "(none)"} is UNVERIFIED), and this is inside a quiet window. Run \`deploy.ts --recover --emergency --reason "<why>"\` now, or \`deploy.ts --recover\` after the window. Nothing was changed.`,
+    };
+  }
   const maint = holdMaintenance(deps.maintenanceFile ?? maintenancePath(deps.root, {}), `recover an interrupted ${inf.action} of ${inf.release}`);
   try {
-    const h = await deps.health.wait();
+    // Review-r5 final MED (b): the killed run may have died after the flip but before the restart, so
+    // the processes may still run the OLD code. Restart both units first: the gate then checks the
+    // code that will actually run.
+    let h: HealthResult;
+    try {
+      await restartAll(deps.services);
+      deps.log("inflight_restarted", { current });
+      h = await deps.health.wait();
+    } catch (e) {
+      h = { ok: false, core: { ok: false, via: null, detail: `restart failed: ${errText(e)}` }, web: null, ms: 0 };
+    }
     const unstable = h.ok ? await stabilityProblem(deps) : null;
     if (h.ok && !unstable) {
       deps.log("inflight_completed", { release: current });
@@ -396,8 +426,10 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
   const user = whoami();
   let buildDir: string | null = null;
   try {
-    // An interrupted deploy / rollback is finished (or rolled back) BEFORE anything new happens.
-    const recovered = await recoverLocked(deps);
+    // An interrupted deploy / rollback is finished (or rolled back) BEFORE anything new happens — but
+    // only where a deploy itself would be allowed (the quiet window, or --emergency).
+    const recovered = await recoverLocked(deps, mayAct(deps, opts));
+    if (recovered?.status === "blocked") return { status: "refused", message: recovered.message };
     if (recovered) deps.log("inflight_recovered", { ...recovered });
     const guard = (stage: string): DeployOutcome | null => {
       const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
@@ -502,7 +534,7 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
       appendHistory(deps.root, { at: deps.now().toISOString(), action: "deploy", from: previous, to: name, sha: src.sha, ok: h.ok, user, ...emergencyFields });
       if (h.ok) {
         clearInflight(deps.root);
-        prune(deps, name, previous);
+        await pruneReleases(deps, name, previous);
         return { status: "deployed", release: name, previous, message: `deployed ${name} (health ${h.ms} ms)`, health: h };
       }
 
@@ -564,13 +596,34 @@ export async function deploy(deps: DeployDeps, opts: DeployOptions): Promise<Dep
   }
 }
 
-function prune(deps: DeployDeps, current: string, previous: string | null): void {
+/** The releases the running core / web processes were started from (their cwd), best effort. */
+export async function releasesInUse(deps: DeployDeps): Promise<string[]> {
+  const dir = `${realpathSync(deployPaths(deps.root).releases)}/`;
+  const out = new Set<string>();
+  for (const u of ["core", "web"] as const) {
+    try {
+      const { pid } = await deps.services.identity(u);
+      if (!pid) continue;
+      const cwd = readlinkSync(`/proc/${pid}/cwd`);
+      if (cwd.startsWith(dir)) out.add(cwd.slice(dir.length).split("/")[0]!);
+    } catch {
+      /* unreadable: protect nothing extra for this unit */
+    }
+  }
+  return [...out].sort();
+}
+
+/** Keep the newest N releases + current, previous, the rollback target and any release still RUNNING. */
+export async function pruneReleases(deps: DeployDeps, current: string, previous: string | null): Promise<string[]> {
+  const pruned: string[] = [];
   try {
     const releases = listReleases(deps.root);
     const target = selectRollbackTarget({ releases, current });
-    const protect = [current, ...(previous ? [previous] : []), ...(target.ok ? [target.name] : [])];
+    const inUse = await releasesInUse(deps);
+    const protect = [current, ...(previous ? [previous] : []), ...(target.ok ? [target.name] : []), ...inUse];
     for (const n of selectPrunable(releases, { keep: deps.keep, protect })) {
       removeRelease(deps.root, n);
+      pruned.push(n);
       deps.log("release_pruned", { release: n });
     }
     const keptReleases = listReleases(deps.root).map((r) => r.name);
@@ -578,6 +631,7 @@ function prune(deps: DeployDeps, current: string, previous: string | null): void
   } catch (e) {
     deps.log("prune_failed", { error: errText(e) });
   }
+  return pruned;
 }
 
 // ── rollback ────────────────────────────────────────────────────────────────────────────────
@@ -616,9 +670,10 @@ export async function rollback(deps: DeployDeps, opts: RollbackOptions): Promise
   }
   const user = whoami();
   try {
-    const recovered = await recoverLocked(deps);
-    if (recovered) deps.log("inflight_recovered", { ...recovered });
     const d = guardDecision(deployWindow(deps.now(), deps.calendar, deps.schedule ? { schedule: deps.schedule } : {}), { emergency: opts.emergency, reason: opts.reason });
+    const recovered = await recoverLocked(deps, d.allow);
+    if (recovered?.status === "blocked") return { status: "refused", message: recovered.message };
+    if (recovered) deps.log("inflight_recovered", { ...recovered });
     if (!d.allow) return { status: "refused", message: d.message };
     if (d.emergencyUsed) deps.log("emergency_override", { stage: "rollback", reason: opts.reason?.trim(), user });
     const current = readCurrent(deps.root);

@@ -146,6 +146,12 @@ export function realBuilder(o: BuilderOptions): { build(releaseDir: string, log:
   };
 }
 
+/**
+ * `bun test` args for the pre-flight: a 20 s per-test timeout. Serial `bun test` on a loaded shared VM
+ * timed out at Bun's default 5 s (review-r5 final LOW); the tests themselves are unchanged.
+ */
+export const PREFLIGHT_TEST_ARGS = ["test", "--timeout", "20000"] as const;
+
 export interface PreflightOptions {
   withSims: boolean;
   withWebTests: boolean;
@@ -165,7 +171,7 @@ export function realPreflight(o: PreflightOptions): { run(releaseDir: string, lo
         const r = await runStep(argv, { cwd, env, timeoutMs, name, log });
         steps.push({ name, ms: r.ms });
       };
-      await step("core: bun test", [bun, "test"]);
+      await step("core: bun test", [bun, ...PREFLIGHT_TEST_ARGS]);
       await step("core: typecheck", [bun, "run", "typecheck"]);
       if (o.withSims) {
         await step("sim: equity golden day", [bun, "scripts/sim-run.ts"]);
