@@ -19,6 +19,17 @@ export interface CoreProcessOptions {
   env: Record<string, string>;
   /** Wall ms to wait for /health ready. Default 30 s. */
   readyTimeoutMs?: number;
+  /** Lifecycle hooks (the skip-idle clock holds its jumps while the core boots or drains). */
+  hooks?: {
+    /** Just before a start spawns the process. */
+    starting?: () => void;
+    /** After /health reports ready (or the start failed). */
+    ready?: () => void;
+    /** Before a SIGTERM drain. */
+    stopping?: () => void;
+    /** The process exited (any cause). */
+    exited?: () => void;
+  };
 }
 
 export class CoreProcess {
@@ -55,6 +66,7 @@ export class CoreProcess {
     };
     this.starts += 1;
     appendFileSync(this.logFile, `\n===== core start #${this.starts} (wall ${new Date().toISOString()}) =====\n`);
+    this.opts.hooks?.starting?.();
     const proc = Bun.spawn(
       [process.execPath, "--preload", join(REPO_ROOT, "src", "sim", "clockPreload.ts"), `--env-file=${envFile}`, join(REPO_ROOT, "src", "index.ts")],
       { cwd: this.opts.workDir, env, stdout: "pipe", stderr: "pipe" },
@@ -62,8 +74,15 @@ export class CoreProcess {
     this.proc = proc;
     void this.pump(proc.stdout as ReadableStream<Uint8Array>);
     void this.pump(proc.stderr as ReadableStream<Uint8Array>);
-    void proc.exited.then((code) => this.exits.push(proc.signalCode ? null : code));
-    await this.waitReady(this.opts.readyTimeoutMs ?? 30_000);
+    void proc.exited.then((code) => {
+      this.exits.push(proc.signalCode ? null : code);
+      this.opts.hooks?.exited?.();
+    });
+    try {
+      await this.waitReady(this.opts.readyTimeoutMs ?? 30_000);
+    } finally {
+      this.opts.hooks?.ready?.();
+    }
   }
 
   private async pump(s: ReadableStream<Uint8Array>): Promise<void> {
@@ -104,6 +123,7 @@ export class CoreProcess {
   /** A clean stop: SIGTERM → the core's bounded drain. */
   async stop(timeoutMs = 30_000): Promise<number | null> {
     if (!this.proc || this.proc.exitCode !== null) return this.proc?.exitCode ?? null;
+    this.opts.hooks?.stopping?.();
     this.proc.kill("SIGTERM");
     const t = setTimeout(() => this.proc?.kill("SIGKILL"), timeoutMs);
     const code = await this.proc.exited;

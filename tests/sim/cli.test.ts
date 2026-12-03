@@ -1,7 +1,8 @@
 // T1 — the practice-session CLIs: argument parsing and their refusals.
 
 import { describe, it, expect } from "bun:test";
-import { parseSimRunArgs } from "../../scripts/sim-run.ts";
+import { parseSimRunArgs, simRunMain, type SimRunDeps } from "../../scripts/sim-run.ts";
+import type { RunReport } from "../../src/sim/runner.ts";
 import { parseAngelSimArgs, buildSource } from "../../scripts/angel-sim.ts";
 import { goldenScenarios } from "../../src/sim/golden.ts";
 
@@ -87,5 +88,73 @@ describe("P1 verdict (review: an unexplained P1 fails the run; a scenario can RE
     // F-1 is fixed in R3 (f65936d): a P1 at the open is no longer allowed — it fails the run
     const open = p1Verdict([{ kind: "alert:P1:ltp_no_ticks", at: at("09:15:00.2") }, { kind: "alert:P1:ltp_symbol_stale", at: at("09:15:00.3") }], scenarios);
     expect(open.unexplained).toEqual(["alert:P1:ltp_no_ticks @ 09:15:00", "alert:P1:ltp_symbol_stale @ 09:15:00"]);
+  });
+});
+
+// review-ot saw `sim-run --day futures` print PASS and exit 1 (on another branch, under a wrapper).
+// Whatever the wrapper did, sim-run's own rule is pinned here: exit 0 if and only if it printed PASS.
+describe("sim-run exit code ⇔ printed verdict", () => {
+  const report = (ok: boolean): RunReport => ({
+    ok,
+    config: { date: "2026-11-30", speed: 10, warpSpeed: 100, seed: 1, orderUpdateShape: "nested", clockMode: "skip" },
+    scenarios: [],
+    invariants: [],
+    morning: [],
+    p1s: {},
+    coreErrors: {},
+    crashes: ok ? [] : ["the core is not running at the end"],
+    latencies: { note: "", stages: [], webhookClientMs: { stage: "webhook", n: 0, p50Ms: null, p95Ms: null, maxMs: null } },
+    p1Verdict: { unexplained: [], missingRequired: [] },
+    warnings: [],
+    counts: { alerts: 0, orders: 0, trades: 0, lostPushes: 0, logins: 0, coreStarts: 1 },
+    wallMs: 1000,
+    dir: "/tmp/x",
+  });
+  const run = async (argv: string[], over: Partial<SimRunDeps> & { ok?: boolean } = {}) => {
+    const out: string[] = [];
+    const events: string[] = [];
+    const code = await simRunMain(argv, {
+      runGoldenDay: async () => report(over.ok ?? true),
+      writeFile: (path) => void events.push(`write ${path}`),
+      out: (l) => {
+        out.push(l);
+        if (/practice session/.test(l)) events.push("verdict");
+      },
+      err: (l) => void out.push(l),
+      ...over,
+    });
+    const text = out.join("\n");
+    return { code, text, events, pass: /══ BasTrade practice session \(angel-sim\) — PASS ══/.test(text), fail: /— FAIL ══/.test(text) };
+  };
+
+  it("a PASS report exits 0; a FAIL report exits 1", async () => {
+    const a = await run(["--day", "futures"]);
+    expect({ code: a.code, pass: a.pass, fail: a.fail }).toEqual({ code: 0, pass: true, fail: false });
+    const b = await run(["--day", "futures"], { ok: false });
+    expect({ code: b.code, pass: b.pass, fail: b.fail }).toEqual({ code: 1, pass: false, fail: true });
+  });
+
+  it("the --report JSON is written BEFORE the verdict is printed; a failed write is a FAIL, never 'PASS then exit 1'", async () => {
+    const a = await run(["--day", "futures", "--report", "/tmp/r.json"]);
+    expect(a.events).toEqual(["write /tmp/r.json", "verdict"]);
+    expect(a.code).toBe(0);
+    const b = await run(["--day", "futures", "--report", "/nonexistent-dir/r.json"], {
+      writeFile: () => {
+        throw new Error("ENOENT: no such file or directory");
+      },
+    });
+    expect({ code: b.code, pass: b.pass, fail: b.fail }).toEqual({ code: 1, pass: false, fail: true });
+    expect(b.text).toContain("could not write the --report file /nonexistent-dir/r.json");
+  });
+
+  it("a run that throws prints no verdict and exits 1; a usage error exits 2; --list exits 0", async () => {
+    const a = await run(["--day", "futures"], {
+      runGoldenDay: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect({ code: a.code, pass: a.pass }).toEqual({ code: 1, pass: false });
+    expect((await run(["--bogus"])).code).toBe(2);
+    expect((await run(["--day", "futures", "--list"])).code).toBe(0);
   });
 });

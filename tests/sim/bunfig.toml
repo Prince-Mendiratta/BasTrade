@@ -1,4 +1,4 @@
 # Subdirectory runs: Bun reads bunfig.toml from the CURRENT directory only, so this directory
 # preloads the suite-wide network guard itself. Prefer running `bun test` from the repo root.
 [test]
-preload = ["../setup/networkGuard.ts"]
+preload = ["../setup/networkGuard.ts", "../setup/testEnv.ts"]
