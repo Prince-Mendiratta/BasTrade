@@ -60,8 +60,9 @@ export function futuresRiskGate(
   //    fail closed.
   let openNotional = 0;
   for (const p of openFut) {
-    if (!(p.entryPrice > 0) || !(p.qty > 0) || !Number.isFinite(p.entryPrice * p.qty)) return "notional_cap";
-    openNotional += p.qty * p.entryPrice * pointValueOf(p);
+    const pv = pointValueOf(p); // null = an open future of UNKNOWN value (MCX without its pair) → fail closed
+    if (pv === null || !(p.entryPrice > 0) || !(p.qty > 0) || !Number.isFinite(p.entryPrice * p.qty)) return "notional_cap";
+    openNotional += p.qty * p.entryPrice * pv;
   }
   if (openNotional + sizing.notional > (s.futLeverageCap as number) * s.totalCapital) return "notional_cap";
 

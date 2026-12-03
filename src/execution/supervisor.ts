@@ -56,7 +56,7 @@ import type { OrderManager } from "./orderManager.ts";
 import { istYYMMDD, parseOrdertag } from "./ordertag.ts";
 import { config } from "../config.ts";
 import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
-import { pointValueOf } from "../market/segment.ts";
+import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueOf, pointValueSql } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
 
 export interface SupervisorAlert {
@@ -181,6 +181,24 @@ export class PositionSupervisor {
     this.flatMaxMs = deps.flatUncorroboratedMaxMs ?? 5 * 60_000;
   }
 
+  /**
+   * MCX M1 — FAIL-SAFE: an open / pending row whose ₹ per point is UNKNOWN (an MCX row without its pair).
+   * Nothing here does ₹ math on it (its protection is handled like any row's); P1 once per position.
+   */
+  private unknownPointValues(lane: PositionMode): void {
+    const rows = this.db
+      .query<{ id: number; symbol: string; status: string }, [string]>(
+        `SELECT id, symbol, status FROM positions WHERE status IN ('open', 'pending') AND mode = ? AND ${pointValueSql()} IS NULL ORDER BY id`,
+      )
+      .all(lane);
+    for (const r of rows) {
+      this.alertOnce(pointValueMissingKey(r.id), "P1", POINT_VALUE_MISSING, {
+        positionId: r.id, symbol: r.symbol, lane, status: r.status, where: "supervisor",
+        message: "the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed — book them by hand and fix the row",
+      });
+    }
+  }
+
   /** Placement allowed in this pass? */
   private canAct(s: Snapshot): boolean {
     return this.windowFn(s.at);
@@ -195,6 +213,7 @@ export class PositionSupervisor {
     this.touched = new Set();
     for (const lane of this.lanes) {
       const snap = await this.snapshot(lane);
+      this.unknownPointValues(lane);
       this.resurrectWorking(snap); // R1 last pass (3): count late working legs from the START
       this.staleIntents(lane);
       await this.leftoverEntryIntents(snap);
@@ -768,8 +787,14 @@ export class PositionSupervisor {
         );
         continue;
       }
-      // M3 — the remainder at the flatten / manual price, plus any executed partial exits.
-      const pnl = this.mgr.exitPnl(pos, price) ?? realizedPnl(pos.side, pos.entryPrice, price, this.mgr.heldQty(pos), pointValueOf(pos.instrument));
+      // M3 — the remainder at the flatten / manual price, plus any executed partial exits. MCX M1 —
+      // FAIL-SAFE: an unknown point value settles nothing (no ₹ is computed; P1, once per position).
+      const pv = pointValueOf(pos.instrument);
+      if (pv === null) {
+        this.alertOnce(pointValueMissingKey(id), "P1", POINT_VALUE_MISSING, { positionId: id, symbol: pos.symbol, lane: s.lane, status: pos.status, where: "protect_failed settlement" });
+        continue;
+      }
+      const pnl = this.mgr.exitPnl(pos, price) ?? realizedPnl(pos.side, pos.entryPrice, price, this.mgr.heldQty(pos), pv);
       const exitFill = price;
       this.db.transaction(() => {
         this.db.query("UPDATE positions SET pnl = ? WHERE id = ? AND pnl IS NULL").run(pnl, id);

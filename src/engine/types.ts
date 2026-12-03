@@ -48,10 +48,11 @@ export interface ContractSnapshot extends InstrumentKey {
   /** Tick in RUPEES (the scrip master stores paise). */
   tickSize: number;
   /**
-   * MCX M1 (03 §3.9) — what the order quantity (and `qty` everywhere) counts. Absent = "units", which
-   * every EQ and NFO snapshot is. FUT only.
+   * MCX M1 (03 §3.9) — what the order quantity (and `qty` everywhere) counts. Absent = "units" on NSE /
+   * NFO (every EQ and NFO snapshot). FAIL-SAFE: absent on MCX, or null (an unusable stored value) =
+   * UNKNOWN — every ₹ computation refuses (src/market/segment.ts pointValueOf / qtyUnitOf). FUT only.
    */
-  qtyUnit?: QtyUnit;
+  qtyUnit?: QtyUnit | null;
   /**
    * MCX M1 (03 §3.9) — ₹ of P&L per 1.0 price move PER UNIT OF ORDER QUANTITY (per `qtyUnit`) — NOT
    * per lot. Absent = 1 (every EQ and NFO snapshot). On MCX the master's lotsize is not the rupee
@@ -59,8 +60,10 @@ export interface ContractSnapshot extends InstrumentKey {
    * 100 / 1 = 100; ZINC 5000 / 5 = 1000; CRUDEOIL 100 / 100 = 1. (Feeding the per-lot figure — M3a's
    * `pointValuePerLot` — would be a 100× error on GOLDM.) Every ₹ figure (P&L, notional, risk) is
    * price × qty × pointValue. FUT only; never inferred — the MCX contract-spec table (M3) supplies it.
+   * FAIL-SAFE: the absent = 1 default is NSE / NFO only. Absent on MCX (or without a known qtyUnit), or
+   * null (an unusable stored value) = UNKNOWN: every ₹ computation refuses, never assumes 1.
    */
-  pointValue?: number;
+  pointValue?: number | null;
 }
 
 /**
@@ -277,8 +280,12 @@ export interface OpenPosition {
   capitalCharge?: number;
   /** ₹ loss if the stop fills (FUT NRML: including the overnight gap allowance). */
   riskAtStop?: number;
-  /** MCX M1 — the snapshot's ₹ per point per unit of qty (ContractSnapshot.pointValue). Absent = 1. */
-  pointValue?: number;
+  /**
+   * MCX M1 — the snapshot's ₹ per point per unit of qty (ContractSnapshot.pointValue). Absent = 1 (NSE /
+   * NFO); null = UNKNOWN (an MCX row without a usable value): its open risk and notional are unknown, and
+   * the futures gates fail closed.
+   */
+  pointValue?: number | null;
 }
 
 export interface DayState {

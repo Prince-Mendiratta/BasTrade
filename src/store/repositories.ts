@@ -22,7 +22,7 @@ import type {
   ContractSnapshot,
   InstrumentExchange,
 } from "../engine/types.ts";
-import { isInstrumentExchange, isQtyUnit } from "../market/segment.ts";
+import { isInstrumentExchange, pointValueSql, storedPointValue, storedValuePair } from "../market/segment.ts";
 
 // ── Row shapes (snake_case, exactly as stored) ───────────────────────────────
 
@@ -601,13 +601,6 @@ function toSnapshot(row: PositionRow): ContractSnapshot | null {
   if (kind === "FUT" && !complete) {
     throw new Error(`positionsRepo: position id=${row.id} has a partial FUT snapshot (corrupt row)`);
   }
-  // MCX M1 — the multiplier is never guessed either: a stored qty unit / point value that is not
-  // usable makes the FUT row corrupt (NULL is fine: 'units' / 1).
-  const qtyUnit = row.inst_qty_unit ?? null;
-  const pointValue = row.inst_point_value ?? null;
-  if (kind === "FUT" && ((qtyUnit !== null && !isQtyUnit(qtyUnit)) || (pointValue !== null && !(Number.isFinite(pointValue) && pointValue > 0)))) {
-    throw new Error(`positionsRepo: position id=${row.id} has an unusable FUT qty unit / point value (corrupt row)`);
-  }
   if (
     (kind !== "EQ" && kind !== "FUT") ||
     !row.inst_exchange ||
@@ -632,9 +625,11 @@ function toSnapshot(row: PositionRow): ContractSnapshot | null {
     tickSize: row.inst_tick_size,
   };
   if (row.inst_expiry) s.expiry = row.inst_expiry;
-  // MCX M1 — FUT only, and only when stored (an EQ / NFO row reads back exactly as before).
-  if (kind === "FUT" && qtyUnit !== null && isQtyUnit(qtyUnit)) s.qtyUnit = qtyUnit;
-  if (kind === "FUT" && pointValue !== null) s.pointValue = pointValue;
+  // MCX M1 — the quantity unit / point value. Nothing for an EQ row or an NFO row with none stored (it
+  // reads back exactly as before: units / 1). FAIL-SAFE: an unusable stored value, or an MCX row with
+  // none, is attached as null = UNKNOWN — never thrown (every reader must still see the contract, so
+  // the position stays protected) and never 1: every ₹ computation over it refuses.
+  Object.assign(s, storedValuePair({ kind, exchange: row.inst_exchange, pointValue: row.inst_point_value ?? null, qtyUnit: row.inst_qty_unit ?? null }));
   return s;
 }
 
@@ -692,10 +687,11 @@ function f2Fields(row: PositionRow): Partial<OpenPosition> {
   if (typeof row.capital_charge === "number" && Number.isFinite(row.capital_charge)) out.capitalCharge = row.capital_charge;
   // F4 — the stored ₹ risk at the stop (F2's daily risk budget sees open FUT risk).
   if (typeof row.risk_at_stop === "number" && Number.isFinite(row.risk_at_stop)) out.riskAtStop = row.risk_at_stop;
-  // MCX M1 — the snapshot's ₹ per point per unit (the notional cap and open risk take it). FUT only.
-  if (row.inst_kind === "FUT" && typeof row.inst_point_value === "number" && Number.isFinite(row.inst_point_value) && row.inst_point_value > 0) {
-    out.pointValue = row.inst_point_value;
-  }
+  // MCX M1 — the snapshot's ₹ per point per unit (the notional cap and open risk take it): only when
+  // stored, or null when UNKNOWN (an MCX row without its pair: the futures gates fail closed).
+  const pv = storedPointValue({ kind: row.inst_kind ?? null, exchange: row.inst_exchange ?? null, pointValue: row.inst_point_value ?? null, qtyUnit: row.inst_qty_unit ?? null });
+  if (pv === null) out.pointValue = null;
+  else if (row.inst_point_value !== null && row.inst_point_value !== undefined) out.pointValue = pv;
   return out;
 }
 
@@ -744,7 +740,7 @@ function toOpenPosition(row: PositionRow): OpenPosition {
  * EXIT does not release capital either.
  */
 const FILL_CHARGE_SQL = `CASE WHEN inst_kind = 'FUT' AND capital_charge IS NOT NULL THEN capital_charge
-       ELSE MAX(COALESCE(capital_charge, 0), MAX(COALESCE(entry_qty, qty), COALESCE(?, qty)) * ? * COALESCE(inst_point_value, 1)) END`;
+       ELSE MAX(COALESCE(capital_charge, 0), MAX(COALESCE(entry_qty, qty), COALESCE(?, qty)) * ? * ${pointValueSql()}) END`;
 
 export const positionsRepo = {
   /** Insert one `open` row; returns the autoincrement id. */
@@ -1147,14 +1143,20 @@ export const positionsRepo = {
   },
 
   deployedCapital(db: Database, mode: PositionMode): number {
-    // MCX M1 — a row with no stored charge falls back to its notional: qty × entry × point value
-    // (NULL = 1: every EQ / NFO row, unchanged).
+    // MCX M1 — a row with no stored charge falls back to its notional: qty × entry × point value (1 for
+    // every EQ / NFO row, unchanged). FAIL-SAFE: a priced row of UNKNOWN point value (MCX without its
+    // pair) has an unknown notional → the lane's deployed capital is unknown → Infinity, so every entry
+    // in the lane fails its capital check (insufficient_capital) until a human fixes the row (P1
+    // mcx_point_value_missing).
+    const pv = pointValueSql();
     const row = db
-      .query<{ c: number | null }, [string]>(
-        `SELECT SUM(COALESCE(capital_charge, qty * entry_price * COALESCE(inst_point_value, 1), 0)) AS c
+      .query<{ c: number | null; unknown: number | null }, [string]>(
+        `SELECT SUM(COALESCE(capital_charge, qty * entry_price * ${pv}, 0)) AS c,
+                SUM(CASE WHEN capital_charge IS NULL AND entry_price IS NOT NULL AND ${pv} IS NULL THEN 1 ELSE 0 END) AS unknown
            FROM positions WHERE status IN ('open', 'pending') AND mode = ?`,
       )
       .get(mode);
+    if ((row?.unknown ?? 0) > 0) return Number.POSITIVE_INFINITY;
     return row?.c ?? 0;
   },
 
@@ -1190,7 +1192,8 @@ export const positionsRepo = {
     return row !== null;
   },
 
-  close(db: Database, id: number, exitReason: ExitReason, pnl: number, closedAt: Date): void {
+  /** MCX M1 — `pnl` null = UNKNOWN (an MCX row without its point value): the close is booked, the P&L is not. */
+  close(db: Database, id: number, exitReason: ExitReason, pnl: number | null, closedAt: Date): void {
     db.query(
       `UPDATE positions
          SET status = 'closed', exit_reason = ?, pnl = ?, closed_at = ?

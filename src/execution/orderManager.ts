@@ -62,7 +62,7 @@ import { isGatewayTokenRejection } from "../broker/authErrors.ts";
 import { UnknownOrderResolver, type Resolution, type UnresolvedReason } from "./orderResolver.ts";
 import { istDate } from "../util/calendar.ts";
 import { istYYMMDD } from "./ordertag.ts";
-import { pointValueOf, segmentOf } from "../market/segment.ts";
+import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueOf, segmentOf } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
 import { lockoutKeyFor } from "../engine/futures.ts";
 import type { ExitReason, OrderIntentRecord, PositionMode, PositionRecord } from "../store/repositories.ts";
@@ -1571,8 +1571,13 @@ export class OrderManager {
     if (pos.entryPrice === null) return null;
     const held = this.heldQty(pos);
     if (held > 0 && remainderPrice === null) return null;
-    // MCX M1 — × the contract's point value (absent = 1: EQ / NFO unchanged).
+    // MCX M1 — × the contract's point value (absent = 1: EQ / NFO unchanged). FAIL-SAFE: unknown (an
+    // MCX row without its pair) → the P&L is unknown (null), never computed with a guessed 1.
     const pv = pointValueOf(pos.instrument);
+    if (pv === null) {
+      this.notePointValueMissing(pos, "exit P&L");
+      return null;
+    }
     const legs = ordersRepo.exitFills(this.db, pos.id).reduce((v, f) => v + realizedPnl(pos.side, pos.entryPrice!, f.avgPrice, f.qty, pv), 0);
     return (held > 0 ? realizedPnl(pos.side, pos.entryPrice, remainderPrice!, held, pv) : 0) + legs;
   }
@@ -2599,10 +2604,16 @@ export class OrderManager {
     const others = ordersRepo.exitFills(this.db, pos.id).filter((f) => f.brokerOrderId !== filledOrderId);
     const otherFilled = others.reduce((n, f) => n + f.qty, 0);
     const entry = pos.entryPrice;
-    const pv = pointValueOf(pos.instrument); // MCX M1 — absent = 1 (EQ / NFO unchanged)
-    const pnl =
-      realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled, pv) +
-      others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty, pv), 0);
+    // MCX M1 — × the point value (absent = 1: EQ / NFO unchanged). FAIL-SAFE: unknown → the close is
+    // booked with NO P&L (NULL): the day's P&L and halt are left untouched (as for any unknown P&L,
+    // closeOpenRow), and P1 mcx_point_value_missing asks a human to book it.
+    const pv = pointValueOf(pos.instrument);
+    if (pv === null) this.notePointValueMissing(pos, "exit fill");
+    const pnl: number | null =
+      pv === null
+        ? null
+        : realizedPnl(pos.side, entry, exitFill, pos.qty - otherFilled, pv) +
+          others.reduce((v, f) => v + realizedPnl(pos.side, entry, f.avgPrice, f.qty, pv), 0);
     const cost = this.notional(pos, pos.entryPrice * pos.qty);
     const closedAt = this.now();
     const today = this.today();
@@ -2640,18 +2651,18 @@ export class OrderManager {
       // run-down trips halted only. The single cap is fine for v1 — a per-lane cap is a
       // configuration concern operators can add later via the settings repo if needed.
       if (mode === "paper") {
-        const newPnl = day.paperRealizedPnl + pnl;
+        const newPnl = day.paperRealizedPnl + (pnl ?? 0);
         const halted =
-          day.paperHalted || (settings.maxDailyLoss > 0 && newPnl <= -settings.maxDailyLoss);
+          day.paperHalted || (pnl !== null && settings.maxDailyLoss > 0 && newPnl <= -settings.maxDailyLoss);
         dayStateRepo.update(this.db, today, {
           paperDeployedCapital: day.paperDeployedCapital - cost,
           paperRealizedPnl: newPnl,
           paperHalted: halted,
         });
       } else {
-        const newRealizedPnl = day.realizedPnl + pnl;
+        const newRealizedPnl = day.realizedPnl + (pnl ?? 0);
         const halted =
-          day.halted || (settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
+          day.halted || (pnl !== null && settings.maxDailyLoss > 0 && newRealizedPnl <= -settings.maxDailyLoss);
         dayStateRepo.update(this.db, today, {
           deployedCapital: day.deployedCapital - cost,
           realizedPnl: newRealizedPnl,
@@ -3030,6 +3041,24 @@ export class OrderManager {
     if (cap === null) return true;
     const tick = pos.instrument!.tickSize > 0 ? pos.instrument!.tickSize : 0;
     return Math.abs(limit - trigger) + tick <= (trigger * cap) / 100;
+  }
+
+  /**
+   * MCX M1 — FAIL-SAFE: a ₹ computation was refused because the position's point value is unknown (an
+   * MCX row without its pair). P1 mcx_point_value_missing, once per position (the same marker the
+   * supervisor and the square-off use).
+   */
+  private notePointValueMissing(pos: PositionRecord, where: string): void {
+    const seen = `seen:${pointValueMissingKey(pos.id)}`;
+    if (this.db.query<{ id: number }, [string]>("SELECT id FROM audit_log WHERE reason = ? LIMIT 1").get(seen)) return;
+    const payload = {
+      positionId: pos.id, symbol: pos.symbol, mode: pos.mode, status: pos.status, where,
+      instrument: pos.instrument ? `${pos.instrument.exchange}:${pos.instrument.token}` : null,
+      pointValue: pos.instrument?.pointValue ?? null, qtyUnit: pos.instrument?.qtyUnit ?? null,
+      message: "the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed — book them by hand and fix the row",
+    };
+    auditRepo.append(this.db, "decision", JSON.stringify(payload), "SEEN", seen);
+    auditRepo.append(this.db, "error", JSON.stringify(payload), "P1", `alert:P1:${POINT_VALUE_MISSING}`);
   }
 
   /** The position's segment's SL-L gap cap (%), or null — always null without a stored contract. */

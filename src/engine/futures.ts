@@ -215,14 +215,16 @@ export function sizeFutures(
 ): FuturesSizing {
   const lots = cfg.lots as number;
   const lotSize = inst.lotSize;
-  const perLot = qtyPerLot(inst); // lotSize unless the quantity counts lots
-  const pv = pointValueOf(inst); // 1 unless the contract says otherwise (MCX)
+  // lotSize unless the quantity counts lots; 1 unless the contract says otherwise (MCX). FAIL-SAFE:
+  // either UNKNOWN (an MCX contract without its pair) → NaN: nothing is sized, the first gate refuses.
+  const perLot = qtyPerLot(inst) ?? NaN;
+  const pv = pointValueOf(inst) ?? NaN;
   const units = lots * perLot;
   const isCarry = cfg.product === "NRML";
   const bufferPct = isCarry ? (s.futCarryMarginBufferPct as number) : 0;
   const marginPerLot = isPos(inst.marginPerLot) ? inst.marginPerLot : NaN;
   // L4 — ₹ figures are rounded to paise once, here, so the gates and the intent agree.
-  const capitalCharge = toPaise(lots * marginPerLot * (1 + bufferPct / 100));
+  const capitalCharge = Number.isNaN(pv) || Number.isNaN(perLot) ? NaN : toPaise(lots * marginPerLot * (1 + bufferPct / 100));
   const stopDistance = exit.mode === "points" ? exit.sl : (ltp * exit.sl) / 100;
   const perUnit = isCarry ? Math.max(stopDistance, (ltp * (s.futOvernightGapPct as number)) / 100) : stopDistance;
   return {
@@ -253,12 +255,15 @@ export function marginUsable(inst: InstrumentContext, s: EngineSettings, now: Da
 
 /**
  * ₹ at risk on an open position: its stored riskAtStop, else qty × |entry − stop| × pointValue (MCX M1;
- * absent = 1); null = unknown.
+ * absent = 1); null = unknown — including a position whose point value is unknown (pointValue null),
+ * whose stored ₹ figure is not trusted either.
  */
 export function openRiskOf(p: OpenPosition): number | null {
+  const pv = pointValueOf(p);
+  if (pv === null) return null;
   if (p.riskAtStop !== undefined) return isNonNeg(p.riskAtStop) ? p.riskAtStop : null;
   if (!isPos(p.entryPrice) || !isPos(p.slPrice) || !isPos(p.qty)) return null; // e.g. a pending row
-  return p.qty * Math.abs(p.entryPrice - p.slPrice) * pointValueOf(p);
+  return p.qty * Math.abs(p.entryPrice - p.slPrice) * pv;
 }
 
 export const isFutPosition = (p: OpenPosition): boolean => p.kind === "FUT";

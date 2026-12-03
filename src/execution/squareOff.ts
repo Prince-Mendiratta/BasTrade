@@ -40,7 +40,7 @@ import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type Po
 import { getLogger } from "../observability/logger.ts";
 import { hhmmMinutes, istDate, istHHMM, istMidnight, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
 import type { SquareOffWindow } from "./eodTimes.ts";
-import { segmentOf, segmentSql, type Segment } from "../market/segment.ts";
+import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueSql, segmentOf, segmentSql, type Segment } from "../market/segment.ts";
 import { SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
@@ -130,6 +130,7 @@ export class SquareOffWatchdog {
       }
       try {
         this.unwired(lane, date);
+        this.unknownPointValues(lane);
       } catch (e) {
         this.alert("P1", "squareoff_error", { lane, segment: "unwired", message: errMsg(e) });
       }
@@ -342,6 +343,24 @@ export class SquareOffWatchdog {
       this.alertOnce(`squareoff_unwired:${r.id}:${date}`, "P1", "squareoff_segment_unwired", {
         positionId: r.id, symbol: r.symbol, status: r.status, lane, segment: seg, date,
         message: `no ${seg} square-off in this build: square this ${r.status} MIS position off by hand before the broker's cut-off`,
+      });
+    }
+  }
+
+  /**
+   * MCX M1 — FAIL-SAFE: an open / pending row (any product, BOTH lanes — the supervisor watches live only)
+   * whose ₹ per point is UNKNOWN (an MCX row without its pair): P1 once per position.
+   */
+  private unknownPointValues(lane: PositionMode): void {
+    const rows = this.db
+      .query<{ id: number; symbol: string; status: string }, [string]>(
+        `SELECT id, symbol, status FROM positions WHERE status IN ('open', 'pending') AND mode = ? AND ${pointValueSql()} IS NULL ORDER BY id`,
+      )
+      .all(lane);
+    for (const r of rows) {
+      this.alertOnce(pointValueMissingKey(r.id), "P1", POINT_VALUE_MISSING, {
+        positionId: r.id, symbol: r.symbol, lane, status: r.status, where: "square-off",
+        message: "the contract's ₹ per point is unknown: its P&L / risk / notional are NOT computed — book them by hand and fix the row",
       });
     }
   }
