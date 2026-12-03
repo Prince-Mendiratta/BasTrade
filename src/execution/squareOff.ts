@@ -43,6 +43,7 @@ import type { SquareOffWindow } from "./eodTimes.ts";
 import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueSql, segmentOf, segmentSql, type Segment } from "../market/segment.ts";
 import { SQUARE_OFF_SEGMENTS, segmentProfile, type EodLabel, type SegmentProfile } from "../market/segmentProfile.ts";
 import type { OrderManager, SquareOffOutcome } from "./orderManager.ts";
+import { isSegmentTradingDay } from "../util/segmentTimes.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
 export const DEFAULT_SQUAREOFF_ATTEMPTS = 3;
@@ -69,6 +70,11 @@ export interface SquareOffDeps {
   alert?: (a: SupervisorAlert) => void;
   /** Rounds per position per day before giving up (re-arming the stop). Default 3. */
   maxAttempts?: number;
+  /**
+   * MCX M7a — the segments this watchdog sweeps. Default SQUARE_OFF_SEGMENTS (production: NSE only
+   * until MCX M7 opens the gates). Tests inject MCX_FUT to pin its deadlines.
+   */
+  segments?: readonly Segment[];
 }
 
 export interface SquareOffReport {
@@ -99,6 +105,7 @@ export class SquareOffWatchdog {
   private readonly marginMs: number;
   private readonly alertSink: (a: SupervisorAlert) => void;
   private readonly maxAttempts: number;
+  private readonly segments: readonly Segment[];
 
   constructor(deps: SquareOffDeps) {
     this.db = deps.db;
@@ -110,6 +117,7 @@ export class SquareOffWatchdog {
     this.marginMs = Math.max(0, deps.deadlineMarginMs ?? DEFAULT_DEADLINE_MARGIN_MS);
     this.alertSink = deps.alert ?? defaultAlert(deps.db);
     this.maxAttempts = deps.maxAttempts ?? DEFAULT_SQUAREOFF_ATTEMPTS;
+    this.segments = deps.segments ?? SQUARE_OFF_SEGMENTS;
   }
 
   /** One pass. Never throws for a row (P1 instead) — except a drill's SimulatedCrash. */
@@ -119,7 +127,7 @@ export class SquareOffWatchdog {
     const date = istDate(at);
     this.coverage(date);
     for (const lane of this.lanes) {
-      for (const seg of SQUARE_OFF_SEGMENTS) {
+      for (const seg of this.segments) {
         const profile = segmentProfile(seg);
         try {
           await this.runSegment(lane, profile, at, report);
@@ -142,7 +150,8 @@ export class SquareOffWatchdog {
     const date = istDate(at);
     const hhmm = istHHMM(at);
     const settings = settingsRepo.get(this.db);
-    const tradingDay = this.cal.isTradingDay(date);
+    // MCX M7a — a segment's trading day comes from ITS calendar (MCX trades evenings on NSE holidays).
+    const tradingDay = profile.calendar === "MCX" ? isSegmentTradingDay(profile.segment, date) : this.cal.isTradingDay(date);
     const segment = profile.eodLabel;
     /** The segment's window today (`expiryToday`: that contract expires today). Wired segments always have one. */
     const windowOf = (expiryToday: boolean): SquareOffWindow => {
@@ -341,7 +350,7 @@ export class SquareOffWatchdog {
       .all(lane);
     for (const r of rows) {
       const seg = segmentOf({ kind: r.inst_kind, exchange: r.inst_exchange });
-      if (SQUARE_OFF_SEGMENTS.includes(seg)) continue;
+      if (this.segments.includes(seg)) continue;
       this.alertOnce(`squareoff_unwired:${r.id}:${date}`, "P1", "squareoff_segment_unwired", {
         positionId: r.id, symbol: r.symbol, status: r.status, lane, segment: seg, date,
         message: `no ${seg} square-off in this build: square this ${r.status} MIS position off by hand before the broker's cut-off`,

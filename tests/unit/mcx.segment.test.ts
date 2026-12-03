@@ -8,8 +8,9 @@
 //     windows (eodTimes.squareOffWindow), SmartAPI's 15:15–15:20 entry block, the futures-only re-arm
 //     hold, the F&O DAY lapse (nfoCloseTime) and NFO's SL-L gap cap. Checked against those functions
 //     directly, minute by minute — not against copied literals only.
-//   • The MCX_FUT profile is defined but unused: its per-date times are null hooks (M2), and it is
-//     not one of the segments our square-off runs.
+//   • The MCX_FUT profile is defined but not yet swept: MCX M7a wires its square-off window to M2's
+//     time model (its DAY lapse stays a null hook for M6), and it is not one of the segments our
+//     square-off runs.
 
 import { describe, it, expect } from "bun:test";
 import { openDb } from "../../src/store/db.ts";
@@ -303,12 +304,16 @@ describe("MCX M1 — the MCX_FUT profile is defined but unused (hooks for M2 / M
     expect(mcx).toMatchObject({ segment: "MCX_FUT", exchanges: ["MCX"], futures: true, eodLabel: "MCX", calendar: "MCX" });
   });
 
-  it("per-date times are not wired in M1 (null): M2 is the time source, M7 wires it — even when the caller passes MCX offsets", () => {
+  it("MCX M7a — the square-off window is wired to M2's squareOffWindowFor (the MCX day's times, the caller's offsets); the DAY lapse is still null (M6)", () => {
+    const tight = { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: 90 };
     for (const d of DATES) {
-      expect(mcx.squareOffWindow(d, {})).toBeNull();
-      expect(mcx.squareOffWindow(d, { mcx: DEFAULT_MCX_EOD_OFFSETS })).toBeNull();
+      expect(mcx.squareOffWindow(d, {})).toEqual(squareOffWindowFor("MCX_FUT", d, {}));
+      expect(mcx.squareOffWindow(d, { mcx: tight })).toEqual(squareOffWindowFor("MCX_FUT", d, { mcx: tight }));
       expect(mcx.dayOrderLapse(d)).toBeNull();
     }
+    expect(mcx.squareOffWindow("2026-12-04", {})).toEqual({ at: "23:00", deadline: "23:40" }); // winter, devolvement "no"
+    expect(mcx.squareOffWindow("2026-12-04", { mcx: tight })).toEqual({ at: "22:10", deadline: "23:40" });
+    expect(mcx.squareOffWindow("2026-12-25", {})).toBeNull(); // Christmas: MCX closed all day
   });
 
   it("no SmartAPI order block exists for MCX (02 §4; M2's orderBlocks): the NSE 15:15–15:20 block never holds an MCX row", () => {
