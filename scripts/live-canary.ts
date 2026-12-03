@@ -5,34 +5,47 @@
 // fills. Works without the trading server running: it reuses today's session from the DB if
 // there is one (read-only), otherwise mints its own (TOTP login, as scripts/backtest-run.ts does).
 //
+// MCX M0 — `--mode mcx` (or `--exchange MCX`): 1 lot of the near-month MCX future (default
+// CRUDEOILM), far LIMIT → modify → cancel, then a far SL-L, an off-tick and a below-band order, each
+// closed in turn. `--qty-unit units|lots` is REQUIRED (no default): run scripts/mcx-margin-probe.ts
+// first and pass its verdict. Window 09:15–22:30 IST Mon–Fri; run once by day and once after 20:00.
+//
 // Usage:
-//   bun run scripts/live-canary.ts --dry-run [--mode equity|nfo] [--settle-ms 300] [--out DIR]
+//   bun run scripts/live-canary.ts --dry-run [--mode equity|nfo|mcx] [--qty-unit units|lots] [--mock-unit units|lots] [--settle-ms 300] [--out DIR]
 //   bun run scripts/live-canary.ts --mode equity --symbol SBIN [--product DELIVERY|INTRADAY] \
 //       [--equity-pct 0.9] [--settle-ms 3000] [--out ./data/canary] [--mint-session] --confirm-live
 //   bun run scripts/live-canary.ts --mode nfo [--underlying NIFTY] [--nfo-offset-pct 1.5] \
 //       [--nfo-modify-offset-pct 1.75] [--settle-ms 3000] [--mint-session] --confirm-live
+//   bun run scripts/live-canary.ts --mode mcx [--underlying CRUDEOILM] --qty-unit units|lots \
+//       [--mcx-offset-pct 2.5] [--mcx-modify-offset-pct 3.0] [--mcx-sl-offset-pct 2.5] \
+//       [--mcx-skip lot,sl,tick,band,positions] [--allow-bullion] [--point-value N] \
+//       [--min-days-to-expiry 1] [--settle-ms 3000] [--mint-session] --confirm-live
 //
 // Exit codes: 0 ok · 1 error · 2 refused by a guard · 3 FILLED or an order left open (act now) ·
 // 4 rejected by the broker/exchange (captured; nothing open) · 130 aborted (SIGINT/SIGTERM/SIGHUP;
 // auto-cancelled and verified). Run it inside tmux: an SSH drop then cannot interrupt it.
 
-import { existsSync } from "node:fs";
-import { Database } from "bun:sqlite";
 import { config } from "../src/config.ts";
 import { generateSession } from "../src/broker/session.ts";
 import { totp } from "../src/broker/totp.ts";
 import { loadInstrumentResolver } from "../src/broker/instrumentMaster.ts";
-import { extractFuturesRows, type FuturesMasterRow } from "../src/broker/futuresContracts.ts";
-import { angelSessionRepo, type AngelSession } from "../src/store/repositories.ts";
+import { extractFuturesRows } from "../src/broker/futuresContracts.ts";
+import type { ScripMasterRow } from "../src/broker/instruments.ts";
+import type { AngelSession } from "../src/store/repositories.ts";
 import {
   CanaryRefused,
+  MCX_CHECK_NAMES,
   MIN_LIVE_SETTLE_MS,
   canaryExitCode,
   checkLiveGuards,
   runCanary,
   type CanaryMode,
+  type CanaryOptions,
   type CanaryReport,
+  type McxCheckName,
 } from "../src/canary/canary.ts";
+import { MCX_DEFAULT_UNDERLYING, extractMcxFuturesRows, type QtyUnit } from "../src/canary/mcx.ts";
+import { reuseTodaySession } from "../src/canary/liveSession.ts";
 import { lookupPublicIp, makeCapturingRest, wsOrderUpdateTap } from "../src/canary/io.ts";
 import { runDryRun } from "../src/canary/dryRun.ts";
 
@@ -103,34 +116,64 @@ function refuse(message: string): never {
   process.exit(2);
 }
 
-const IST_OFFSET_MS = 5.5 * 3600_000;
-const istDay = (ms: number): string => new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+const EXCHANGE_MODE: Record<string, CanaryMode> = { NSE: "equity", NFO: "nfo", MCX: "mcx" };
 
-/** Today's session from the trading DB (read-only), or undefined. */
-function reuseSession(dbPath: string): AngelSession | undefined {
-  if (!existsSync(dbPath)) return undefined;
-  let db: Database | null = null;
-  try {
-    db = new Database(dbPath, { readonly: true });
-    const s = angelSessionRepo.get(db);
-    if (s && istDay(Date.parse(s.generatedAt)) === istDay(Date.now())) return s;
-  } catch {
-    /* fall through to minting */
-  } finally {
-    db?.close();
+/** The MCX-only options, validated (refuses on a bad value). */
+function mcxOptions(args: Map<string, string>): Partial<CanaryOptions> {
+  const o: Partial<CanaryOptions> = {};
+  const pct = (flag: string, key: "mcxOffsetPct" | "mcxModifyOffsetPct" | "mcxStopOffsetPct"): void => {
+    if (!args.has(flag)) return;
+    const v = num(args.get(flag));
+    if (v === undefined) refuse(`--${flag} must be a number`);
+    o[key] = v;
+  };
+  pct("mcx-offset-pct", "mcxOffsetPct");
+  pct("mcx-modify-offset-pct", "mcxModifyOffsetPct");
+  pct("mcx-sl-offset-pct", "mcxStopOffsetPct");
+  const skip = args.get("mcx-skip");
+  if (skip !== undefined) {
+    const names = skip.split(",").map((x) => x.trim());
+    if (names.some((n) => !MCX_CHECK_NAMES.includes(n as McxCheckName))) refuse(`--mcx-skip takes a comma list of ${MCX_CHECK_NAMES.join(", ")}`);
+    o.mcxSkip = names as McxCheckName[];
   }
-  return undefined;
+  if (args.has("allow-bullion")) o.allowBullion = true;
+  if (args.has("point-value")) {
+    const v = num(args.get("point-value"));
+    if (!(v !== undefined && v > 0)) refuse("--point-value must be a positive number (₹ per ₹1 move per lot)");
+    o.pointValue = v;
+  }
+  if (args.has("min-days-to-expiry")) {
+    const v = num(args.get("min-days-to-expiry"));
+    if (!(v !== undefined && v >= 0)) refuse("--min-days-to-expiry must be ≥ 0");
+    o.minDaysToExpiry = v;
+  }
+  return o;
 }
 
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
   const log = safeOut;
-  const modeArg = args.get("mode");
-  if (modeArg !== undefined && modeArg !== "equity" && modeArg !== "nfo") refuse(`--mode must be equity or nfo (got "${modeArg}")`);
+  let modeArg = args.get("mode");
+  if (modeArg !== undefined && modeArg !== "equity" && modeArg !== "nfo" && modeArg !== "mcx") refuse(`--mode must be equity, nfo or mcx (got "${modeArg}")`);
+  const exchangeArg = args.get("exchange");
+  if (exchangeArg !== undefined) {
+    const m = EXCHANGE_MODE[exchangeArg.toUpperCase()];
+    if (!m) refuse(`--exchange must be NSE, NFO or MCX (got "${exchangeArg}")`);
+    if (modeArg !== undefined && modeArg !== m) refuse(`--exchange ${exchangeArg} and --mode ${modeArg} disagree`);
+    modeArg = m;
+  }
+  const qtyUnitArg = args.get("qty-unit");
+  if (qtyUnitArg !== undefined && qtyUnitArg !== "units" && qtyUnitArg !== "lots") {
+    refuse(`--qty-unit must be units or lots (got "${qtyUnitArg}"); take it from scripts/mcx-margin-probe.ts`);
+  }
   const settleMs = num(args.get("settle-ms"));
+  const mcx = mcxOptions(args);
+  const underlyingArg = args.get("underlying");
 
   if (args.has("dry-run")) {
-    const modes: CanaryMode[] = modeArg ? [modeArg as CanaryMode] : ["equity", "nfo"];
+    const modes: CanaryMode[] = modeArg ? [modeArg as CanaryMode] : ["equity", "nfo", "mcx"];
+    const mockUnit = args.get("mock-unit");
+    if (mockUnit !== undefined && mockUnit !== "units" && mockUnit !== "lots") refuse("--mock-unit must be units or lots");
     const dryAc = new AbortController();
     installAbortSignals(dryAc);
     const { reports } = await runDryRun({
@@ -139,6 +182,9 @@ async function main(): Promise<void> {
       ...(settleMs !== undefined ? { settleMs } : {}),
       log,
       signal: dryAc.signal,
+      qtyUnit: (qtyUnitArg as QtyUnit | undefined) ?? "units",
+      ...(mockUnit ? { mockOptions: { mcx: { qtyUnit: mockUnit as QtyUnit } } } : {}),
+      extra: { ...mcx, ...(underlyingArg && modes.length === 1 && modes[0] === "mcx" ? { underlying: underlyingArg } : {}) },
     });
     process.exit(worst(reports));
   }
@@ -146,29 +192,34 @@ async function main(): Promise<void> {
   // ── LIVE ── every refusal below happens before any network call.
   const confirmLive = args.has("confirm-live");
   if (!confirmLive) refuse("this places a REAL order. Re-run with --confirm-live (or use --dry-run). See docs/runbooks/live-canary.md");
-  if (!modeArg) refuse("--mode equity|nfo is required for a live run (one mode at a time)");
+  if (!modeArg) refuse("--mode equity|nfo|mcx is required for a live run (one mode at a time)");
   const mode = modeArg as CanaryMode;
+  if (mode === "mcx" && !qtyUnitArg) {
+    refuse("--qty-unit units|lots is required for --mode mcx (there is no default). Run scripts/mcx-margin-probe.ts first and pass its verdict");
+  }
   const symbol = args.get("symbol");
   if (mode === "equity" && !symbol) refuse("--symbol is required in equity mode (a cheap, liquid NSE stock with a 20% band)");
   if (settleMs !== undefined && settleMs < MIN_LIVE_SETTLE_MS) {
     refuse(`--settle-ms must be ≥ ${MIN_LIVE_SETTLE_MS} for a live run (getOrderBook allows 1 request/s)`);
   }
-  const product = (args.get("product") ?? "DELIVERY").toUpperCase();
+  const product = (args.get("product") ?? (mode === "mcx" ? "INTRADAY" : "DELIVERY")).toUpperCase();
   if (product !== "DELIVERY" && product !== "INTRADAY") refuse("--product must be DELIVERY or INTRADAY");
+  if (mode === "mcx" && product !== "INTRADAY") refuse("the MCX canary is INTRADAY only (carry-forward stays disabled)");
+  const underlying = (underlyingArg ?? (mode === "mcx" ? MCX_DEFAULT_UNDERLYING : "NIFTY")).toUpperCase();
 
   const { apiKey, clientCode, mpin, totpSecret } = config.angel;
   if (!apiKey || !clientCode) refuse("ANGEL_API_KEY / ANGEL_CLIENT_CODE are not set (run from the deployed checkout so .env is loaded)");
 
   // Window + static IP before touching Angel at all.
   try {
-    await checkLiveGuards({ confirmLive, now: () => new Date(), publicIp: () => lookupPublicIp() });
+    await checkLiveGuards({ confirmLive, mode, now: () => new Date(), publicIp: () => lookupPublicIp() });
   } catch (e) {
     if (e instanceof CanaryRefused) refuse(e.message);
     throw e;
   }
 
   // Session: reuse today's (read-only DB), else mint.
-  let session = args.has("mint-session") ? undefined : reuseSession(config.dbPath);
+  let session: AngelSession | undefined = args.has("mint-session") ? undefined : reuseTodaySession(config.dbPath);
   if (session) {
     log(`[canary] reusing today's session from ${config.dbPath} (generated ${session.generatedAt})`);
   } else {
@@ -179,12 +230,13 @@ async function main(): Promise<void> {
   }
   const s = session;
 
-  let futuresRows: FuturesMasterRow[] = [];
+  let futuresRows: ScripMasterRow[] = [];
   const resolver = await loadInstrumentResolver({
     url: config.angel.instrumentMasterUrl,
     cachePath: config.angel.instrumentMasterCachePath,
     onRows: (rows) => {
-      futuresRows = extractFuturesRows(rows, [args.get("underlying") ?? "NIFTY"]);
+      // MCX: exch_seg "MCX" futures only (never the NCO rows that share the name).
+      futuresRows = mode === "mcx" ? extractMcxFuturesRows(rows, [underlying]) : extractFuturesRows(rows, [underlying]);
     },
   });
 
@@ -203,11 +255,12 @@ async function main(): Promise<void> {
       symbol,
       product: product as "DELIVERY" | "INTRADAY",
       ...(equityPct !== undefined ? { equityPct } : {}),
-      underlying: args.get("underlying") ?? "NIFTY",
+      underlying,
       ...(nfoOffset !== undefined ? { nfoOffsetPct: nfoOffset } : {}),
       ...(nfoModify !== undefined ? { nfoModifyOffsetPct: nfoModify } : {}),
       settleMs: settleMs ?? 3000,
       outDir: args.get("out") ?? "./data/canary",
+      ...(mode === "mcx" ? { qtyUnit: qtyUnitArg as QtyUnit, ...mcx } : {}),
     },
     {
       rest,
