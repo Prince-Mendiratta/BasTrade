@@ -30,6 +30,7 @@ import { angelSessionRepo, auditRepo, symbolsRepo } from "./store/repositories.t
 import { closeDb } from "./store/db.ts";
 import { OrderPoller } from "./broker/orderPoller.ts";
 import { ReconcilerLoop, supervisorInterval } from "./execution/reconcilerLoop.ts";
+import { fastStopsInterval } from "./execution/exitWatchdog.ts"; // equity order-type swap — the 2 s stop pass
 import { redactTokens } from "./util/redact.ts";
 import { getLogger } from "./observability/logger.ts";
 import { startObservabilityMaintenance } from "./observability/maintenance.ts";
@@ -435,7 +436,7 @@ await listenFirstBoot({
             reconcilerLoop.start();
             // Equity order-type swap (review) — the stop gap-through check on its own 2 s timer: under
             // SL-L the watchdog is the exit of a gapped stop, so it must not wait for the 15 s pass.
-            wired.exitWatchdog.startFastStops();
+            wired.exitWatchdog.startFastStops((now) => fastStopsInterval(now));
             // A feed reconnect may have hidden fills or exits: converge now, not at the next tick.
             wired.setReconnectHandler(() => reconcilerLoop.kick());
           },

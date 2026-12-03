@@ -1,7 +1,8 @@
 # Runbook: the exit watchdog's alerts (stop gap-through, exit reprice, entry TTL)
 
 `src/execution/exitWatchdog.ts` runs on every supervisor-loop tick (15 s in market hours), both lanes.
-The stop gap-through check also runs on its own **2 s** timer (since the equity order-type swap, an
+The stop gap-through check also runs on its own **2 s** timer in market hours (09:00–15:35 IST on a
+trading day; every 5 min otherwise) (since the equity order-type swap, an
 SL-L gap is exited by this watchdog, not by the exchange). That pass reads only the in-memory price
 and calls the broker only when it acts. Rows already mid-escalation, the entry TTL and the exit
 reprice stay on the 15 s tick. So a gapped stop is:

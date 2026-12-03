@@ -21,7 +21,7 @@ The exit watchdog (`docs/runbooks/exit-watchdog.md`) covers what a LIMIT can lea
 timings below use the defaults:
 
 - **The price jumps past the stop's limit.** The stop has triggered but cannot fill. Under SL-M the
-  exchange exited at once; under SL-L the watchdog does it. It checks every **2 s** on its own timer:
+  exchange exited at once; under SL-L the watchdog does it. It checks every **2 s** on its own timer during market hours:
   - It sees the gap within 2 s.
   - Once the price has stayed beyond the trigger for 5 s, it moves the limit to the market (about
     5–7 s after the gap).

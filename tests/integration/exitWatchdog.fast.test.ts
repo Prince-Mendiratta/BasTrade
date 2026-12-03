@@ -9,7 +9,7 @@
 //   • startFastStops / stopFastStops / idleFastStops: no overlapping passes; stop is final; idle waits.
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
-import { DEFAULT_FAST_STOPS_MS, ExitWatchdog } from "../../src/execution/exitWatchdog.ts";
+import { DEFAULT_FAST_STOPS_MS, ExitWatchdog, fastStopsInterval } from "../../src/execution/exitWatchdog.ts";
 import { buildOrderPolicy } from "../../src/execution/orderPolicy.ts";
 import { positionsRepo } from "../../src/store/repositories.ts";
 import { MockSmartApi } from "../helpers/mockSmartApi.ts";
@@ -148,6 +148,30 @@ describe("review nit — the fast pass backs off book reads that find nothing to
     // move → backed off: 22 s, then every 30 s.
     expect(readsAt).toEqual([6, 12, 22, 52].filter((x) => x <= 50));
     expect(modifies()).toHaveLength(1);
+  });
+});
+
+describe("the fast pass cadence — 2 s in market hours only (skip-idle sims, nights and holidays stay cheap)", () => {
+  const all = () => true;
+  it("2 s on a trading day 09:00–15:35 IST; 5 min otherwise (the supervisor's own off-hours cadence)", () => {
+    expect(fastStopsInterval(new Date(at("10:30")), all)).toBe(2_000);
+    expect(fastStopsInterval(new Date(at("09:00")), all)).toBe(2_000);
+    expect(fastStopsInterval(new Date(at("15:35")), all)).toBe(2_000);
+    expect(fastStopsInterval(new Date(at("08:40")), all)).toBe(300_000);
+    expect(fastStopsInterval(new Date(at("15:40")), all)).toBe(300_000);
+    expect(fastStopsInterval(new Date(at("10:30")), () => false)).toBe(300_000); // a holiday
+  });
+  it("startFastStops takes an interval FUNCTION: an off-hours interval runs no pass meanwhile", async () => {
+    let calls = 0;
+    wd.tickStops = async () => {
+      calls += 1;
+      return { entriesExpired: 0, stopsRepriced: 0, stopsFlattened: 0, exitsRepriced: 0 };
+    };
+    wd.startFastStops(() => 60_000);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(calls).toBe(0);
+    wd.stopFastStops();
+    await wd.idleFastStops();
   });
 });
 

@@ -42,6 +42,10 @@ import { hhmmMinutes, istDate, istMidnight } from "../util/calendar.ts";
 import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S } from "./eodTimes.ts";
 import { profileOf } from "../market/segmentProfile.ts";
 import { segmentOf } from "../market/segment.ts";
+import { supervisorInterval } from "./reconcilerLoop.ts";
+
+/** supervisorInterval's market-hours value (its off-hours one is 5 min). */
+const MARKET_SUPERVISOR_MS = 15_000;
 import { DEFAULT_STOP_FLATTEN_ATTEMPTS, type GapStep, type OrderManager } from "./orderManager.ts";
 import type { SupervisorAlert } from "./supervisor.ts";
 
@@ -49,6 +53,17 @@ import type { SupervisorAlert } from "./supervisor.ts";
 export const DEFAULT_EQ_ENTRY_TTL_S = 30;
 /** Review — the stop gap-through step's own timer (ms): a gapped SL-L is seen within 2 s. */
 export const DEFAULT_FAST_STOPS_MS = 2_000;
+/** Off-hours cadence of the fast pass (the supervisor's own): nothing trades, so nothing gaps. */
+export const FAST_STOPS_OFF_HOURS_MS = 5 * 60_000;
+
+/**
+ * The fast pass's cadence: 2 s in the supervisor's market window (a trading day, 09:00–15:35 IST),
+ * else 5 min — a 2 s timer around the clock would also cut every idle stretch of a skip-idle sim
+ * (src/sim/skipClock.ts jumps only up to the earliest pending timer) into 2 s slices.
+ */
+export function fastStopsInterval(now: Date, isTradingDay?: (istDate: string) => boolean): number {
+  return supervisorInterval(now, ...(isTradingDay ? [isTradingDay] : [])) === MARKET_SUPERVISOR_MS ? DEFAULT_FAST_STOPS_MS : FAST_STOPS_OFF_HOURS_MS;
+}
 /**
  * Review nit — a fast pass that READ the book and found nothing to do for a stop (its order is not
  * working, or a kept stop's limit cannot move) waits these delays before reading again for the same
@@ -176,30 +191,47 @@ export class ExitWatchdog {
 
   /** Review nit — per position: the stop it read for, the outcome, the backoff step and when to read again. */
   private readonly fastBackoff = new Map<number, { lane: PositionMode; sl: string | null; key: string; step: number; nextAt: number }>();
-  private fastTimer: ReturnType<typeof setInterval> | null = null;
+  private fastTimer: ReturnType<typeof setTimeout> | null = null;
   private fastPass: Promise<void> | null = null;
+  private fastStarted = false;
   private fastRetired = false;
 
-  /** Review — run tickStops every `intervalMs` (no overlapping passes). Idempotent; never after stopFastStops. */
-  startFastStops(intervalMs: number = DEFAULT_FAST_STOPS_MS): void {
-    if (this.fastTimer || this.fastRetired) return;
-    this.fastTimer = setInterval(() => {
-      if (this.fastPass) return; // the previous pass is still running
-      this.fastPass = this.tickStops()
-        .then(() => undefined)
-        .catch((e) => {
-          this.alertOnce(`exit_watchdog_fast_error:${istDate(this.now())}`, "P1", "exit_watchdog_error", { fast: true, message: e instanceof Error ? e.message : String(e) });
-        })
-        .finally(() => {
-          this.fastPass = null;
-        });
-    }, intervalMs);
+  /**
+   * Review — run tickStops repeatedly, the next pass `interval` after the previous one ENDS (never
+   * overlapping). `interval` may be a function of now (production: fastStopsInterval — 2 s in market
+   * hours, 5 min otherwise, so nights, holidays and a skip-idle sim's idle stretches are not cut into
+   * 2 s slices). Idempotent; never after stopFastStops.
+   */
+  startFastStops(interval: number | ((now: Date) => number) = DEFAULT_FAST_STOPS_MS): void {
+    if (this.fastStarted || this.fastRetired) return;
+    this.fastStarted = true;
+    const delay = (): number => {
+      const ms = typeof interval === "function" ? interval(this.now()) : interval;
+      return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_FAST_STOPS_MS;
+    };
+    const schedule = (): void => {
+      if (this.fastRetired) return;
+      this.fastTimer = setTimeout(() => {
+        this.fastTimer = null;
+        if (this.fastRetired) return;
+        this.fastPass = this.tickStops()
+          .then(() => undefined)
+          .catch((e) => {
+            this.alertOnce(`exit_watchdog_fast_error:${istDate(this.now())}`, "P1", "exit_watchdog_error", { fast: true, message: e instanceof Error ? e.message : String(e) });
+          })
+          .finally(() => {
+            this.fastPass = null;
+            schedule();
+          });
+      }, delay());
+    };
+    schedule();
   }
 
   /** Stop the fast timer for good (the drain). A pass in flight runs to completion (idleFastStops). */
   stopFastStops(): void {
     this.fastRetired = true;
-    if (this.fastTimer) clearInterval(this.fastTimer);
+    if (this.fastTimer) clearTimeout(this.fastTimer);
     this.fastTimer = null;
   }
 
