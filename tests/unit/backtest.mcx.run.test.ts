@@ -89,6 +89,12 @@ describe("parseMcxArgs (--exchange MCX)", () => {
     expect(parse(["--margin-pct", "5"]).marginPct).toBe(5);
   });
 
+  it("--roll-days 0 is refused for delivery commodities (bullion, base metals): M3a's resolver would skip every signal", () => {
+    expect(() => parse(["--symbols", "GOLDM1!", "--roll-days", "0"])).toThrow(/--roll-days 0.*GOLDM.*delivery/);
+    expect(() => parse(["--symbols", "CRUDEOIL1!,ZINC1!", "--trades", "a.csv,b.csv", "--roll-days", "0"])).toThrow(/ZINC/);
+    expect(parse(["--roll-days", "0"]).rollDays).toBe(0); // CRUDEOIL is cash-settled: allowed
+  });
+
   it("--block-days-before-tender below Angel's five days is refused", () => {
     expect(() => parse(["--block-days-before-tender", "4"])).toThrow(/block-days-before-tender/);
   });
