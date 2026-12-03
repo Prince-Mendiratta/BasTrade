@@ -42,6 +42,13 @@ export interface SymbolConfigInput {
   slPoints?: number;
   targetPoints?: number;
   rollDaysBeforeExpiry?: number;
+  /**
+   * Trading rules v3 — sent only when set: the core keeps the stored mode when it is omitted, so a
+   * switch back to entry-only must say v2_entry_only. A v3 save also sends its stop in points (absent
+   * = the core's 30) and targetMode (none | fixed + targetPoints).
+   */
+  signalMode?: "v2_entry_only" | "v3_long_short_exit";
+  targetMode?: "fixed" | "none";
   /** F6 review — the dashboard's Add: the core refuses (409 symbol_exists) to overwrite a symbol. */
   create?: boolean;
 }
@@ -86,6 +93,11 @@ export async function saveSymbolConfig(
   };
   if (cfg.kind === "FUT") {
     for (const k of FUT_SYMBOL_KEYS) if (cfg[k] !== undefined) body[k] = cfg[k];
+  }
+  // v3 — the signal mode when set; the v3 exits only for a v3 symbol.
+  if (cfg.signalMode !== undefined) body.signalMode = cfg.signalMode;
+  if (cfg.signalMode === "v3_long_short_exit") {
+    for (const k of ["slPoints", "targetMode", "targetPoints"] as const) if (cfg[k] !== undefined) body[k] = cfg[k];
   }
   if (cfg.create === true) body.create = true;
   return client.post("/api/symbols", body);

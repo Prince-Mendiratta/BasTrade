@@ -251,8 +251,25 @@ export const saveSymbol = createServerFn({ method: "POST" })
       if (!isFiniteNumber(v) || v < 0) throw new Error(`${key} must be a number >= 0`);
     }
     if (o.create !== undefined && typeof o.create !== "boolean") throw new Error("create must be a boolean");
+    // Trading rules v3 — the signal mode and its exits (the core is the authority on combinations).
+    if (o.signalMode !== undefined && o.signalMode !== "v2_entry_only" && o.signalMode !== "v3_long_short_exit") {
+      throw new Error("signalMode must be v2_entry_only or v3_long_short_exit");
+    }
+    const v3: Partial<SymbolConfigInput> = {};
+    if (o.signalMode !== undefined) v3.signalMode = o.signalMode;
+    if (o.signalMode === "v3_long_short_exit") {
+      if (o.targetMode !== undefined && o.targetMode !== "none" && o.targetMode !== "fixed") throw new Error("targetMode must be none or fixed");
+      if (o.targetMode !== undefined) v3.targetMode = o.targetMode;
+      for (const key of ["slPoints", "targetPoints"] as const) {
+        const v = o[key];
+        if (v === undefined) continue;
+        if (!isFiniteNumber(v) || v <= 0) throw new Error(`${key} must be a positive number of points`);
+        v3[key] = v;
+      }
+    }
     const base: SymbolConfigInput = {
       ...(o.create === true ? { create: true } : {}),
+      ...v3,
       symbol: o.symbol.trim(),
       enabled: o.enabled === undefined ? true : Boolean(o.enabled),
       product: o.product,
@@ -270,7 +287,7 @@ export const saveSymbol = createServerFn({ method: "POST" })
     if (o.bandRef !== "traded" && o.bandRef !== "chart_contract" && o.bandRef !== "spot") throw new Error("bandRef is required for futures");
     if (o.exitMode !== "pct" && o.exitMode !== "points") throw new Error("exitMode must be pct or points");
     const fut: SymbolConfigInput = { ...base, kind: "FUT", underlying: o.underlying, lots: o.lots, bandRef: o.bandRef, exitMode: o.exitMode };
-    if (o.exitMode === "points") {
+    if (o.exitMode === "points" && o.signalMode !== "v3_long_short_exit") {
       for (const key of ["slPoints", "targetPoints"] as const) {
         const v = o[key];
         if (!isFiniteNumber(v) || v <= 0) throw new Error(`${key} must be a positive number of points`);

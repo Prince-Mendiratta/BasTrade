@@ -35,7 +35,7 @@ const TELL_DEV = "Tell Prince.";
 export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   // The engine's rules (src/engine/types.ts SkipReason).
   bad_secret: L("Wrong webhook secret", "The alert did not carry the right secret, so it was ignored.", "Check the secret in the TradingView alert matches Settings.", "warn"),
-  bad_action: L("Not BUY or SELL", "The alert said something other than BUY or SELL.", "Check the TradingView alert message.", "warn"),
+  bad_action: L("Not BUY, SELL or EXIT", "The alert said something other than BUY, SELL or EXIT.", "Check the TradingView alert message.", "warn"),
   duplicate: L("Duplicate alert", "The same alert (symbol, side and bar) already arrived once."),
   symbol_not_allowed: L("Symbol not set up", "This symbol is not on the Symbols page, or it is switched off.", "Add or enable it on Symbols if you want it traded."),
   short_requires_mis: L("Shorts are MIS only", "A SELL on a delivery (CNC) symbol. Shorts are intraday only."),
@@ -62,6 +62,16 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   risk_per_trade: L("Too much risk per trade", "The loss at the stop would be more than the max ₹ risk per trade.", "Use fewer lots or a tighter stop, or raise the limit on Futures."),
   risk_budget: L("Daily risk budget used", "Today's losses plus the risk of open trades plus this one would pass the daily max-loss."),
   fut_carry_disabled: L("Carry-forward is off", "Overnight (NRML) futures are not built yet; only intraday (MIS) futures trade."),
+  // Trading rules v3 (GO LONG / GO SHORT / EXIT).
+  delayed_data_alert: L("Delayed chart refused", "The alert came from a delayed TradingView chart (e.g. NSE_DLY), 15 minutes late, so it was not traded.", "Put the alert on a real-time chart.", "warn"),
+  exit_not_enabled: L("EXIT not used here", "An EXIT alert came for a symbol on the entry-only rules; it was ignored.", "Switch the symbol to Long / short / exit on Symbols, or remove the EXIT alert."),
+  exit_no_position: L("Nothing to exit", "An EXIT came but there was no open trade (for example, the stop-loss had already closed it)."),
+  exit_strategy_mismatch: L("Other indicator's alert", "The trade was opened by a different indicator (strategyId), so this EXIT or reversal left it alone.", "Check the strategyId in the TradingView alerts.", "warn"),
+  exit_older_than_position: L("Alert older than the trade", "The trade was opened on the same or a later candle than this alert, so the alert did not close it."),
+  position_pending: L("Entry still filling", "The trade's entry had not filled yet, so it could not be closed."),
+  reverse_closing: L("Closing before reversing", "The open trade is being closed; the opposite trade opens once the close is confirmed."),
+  reverse_close_failed: L("Reversal stopped", "The open trade could not be closed, so the opposite trade was NOT opened. The trade keeps its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_close_failed: L("EXIT failed", "The trade could not be closed on the EXIT alert. It keeps its stop-loss.", CHECK_ANGEL, "urgent"),
   // Extra SKIP reasons the alert worker writes.
   stale: L("Alert too old", "The alert arrived too late to act on safely."),
   no_session: L("Not logged in to Angel", "There is no Angel session today.", "Generate the session on Setup.", "warn"),
@@ -118,6 +128,11 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   fut_margin_unavailable: L("Futures skipped: no margin", "A futures alert was skipped because the margin per lot was missing or old.", "Check Home → System health (margin).", "warn"),
   fut_margin_fallback_live_blocked: L("Estimated margin refused for live", "The paper-only margin estimate reached a live entry; it was refused.", TELL_DEV, "urgent"),
   live_blocked_echo_unverified: L("Live blocked (safety check)", "Live orders stay off until the order-tag check is proven.", TELL_DEV, "warn"),
+  // Trading rules v3.
+  reverse_close_failed: L("Reversal failed", "A reversal could not close the open trade, so the new side was not opened. The old trade keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_close_failed: L("EXIT failed", "An EXIT alert could not close the trade. It keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
+  delayed_data_alert: L("Delayed chart", "An alert came from a delayed TradingView chart (NSE_DLY): its signals are 15 minutes late. It was refused.", "Put the alerts on real-time charts.", "urgent"),
+  exit_position_pending: L("EXIT not applied", "An EXIT waited for its trade's entry to fill and gave up; the trade may still be open (it has its stop-loss).", CHECK_ANGEL, "warn"),
   entry_auth_requeued: L("Entry retried after login", "Angel refused an entry for the login token; it is retried once."),
   // Exit watchdog (docs/runbooks/exit-watchdog.md).
   exit_watchdog_error: L("Exit watchdog error", "One exit-watchdog step failed.", TELL_DEV, "urgent"),
