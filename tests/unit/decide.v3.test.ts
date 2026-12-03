@@ -300,8 +300,10 @@ describe("v3 — EXIT", () => {
     expect(reason(run({ signal: { action: "EXIT", barTime: "t1" }, open: [open("LONG")] }))).toBe("exit_older_than_position");
   });
 
-  it("an EXIT while the entry is still pending is position_pending", () => {
-    expect(reason(run({ signal: { action: "EXIT" }, open: [open("LONG", { pending: true })] }))).toBe("position_pending");
+  it("after the order-types batch: an EXIT against a still-PENDING (LIMIT) entry is an EXIT — the caller cancels the entry", () => {
+    expect(run({ signal: { action: "EXIT" }, open: [open("LONG", { pending: true })] })).toEqual({ type: "EXIT", close: { positionId: 7, symbol: "RELIANCE", side: "LONG" } });
+    // The guards still apply to a pending row.
+    expect(reason(run({ signal: { action: "EXIT", strategyId: "other" }, open: [open("LONG", { pending: true })] }))).toBe("exit_strategy_mismatch");
   });
 
   it("an EXIT is honoured whatever the ENTRY gates say (closing reduces risk)", () => {
@@ -356,7 +358,7 @@ describe("v3 — GO LONG / GO SHORT against an open position", () => {
 
   it("the reversal's close has the EXIT's guards (strategy, order of bars, pending, hours)", () => {
     expect(reason(run({ signal: { action: "SELL", strategyId: "other" }, open: [open("LONG")] }))).toBe("exit_strategy_mismatch");
-    expect(reason(run({ signal: { action: "SELL" }, open: [open("LONG", { pending: true })] }))).toBe("position_pending");
+    expect(reason(run({ signal: { action: "SELL" }, open: [open("LONG", { pending: true })] }))).toBe("REVERSE"); // the pending entry is cancelled first
     const later = open("LONG", { signalBarTime: "2026-05-23T04:35:00Z", openedAt: ist("10:10") });
     expect(reason(run({ signal: { action: "SELL" }, open: [later], market: { now: ist("10:15") } }))).toBe("exit_older_than_position");
     expect(reason(run({ signal: { action: "SELL" }, open: [open("LONG")], market: { now: ist("15:20") } }))).toBe("outside_hours");

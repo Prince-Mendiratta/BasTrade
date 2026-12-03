@@ -393,25 +393,51 @@ describe("v3 signals — MockBroker", () => {
     expect(flattens()).toHaveLength(1);
   });
 
-  it("an EXIT while the entry is still pending waits for the fill, then closes", async () => {
+  // ── After the order-types batch: an entry may still be a WORKING LIMIT when the EXIT / reversal comes ──
+
+  it("an EXIT against a still-working (unfilled) LIMIT entry CANCELS it: closed 'unfilled', no close order, EXIT done entry_cancelled", async () => {
     const r0 = await alert({ action: "BUY", barTime: bar("09:55") });
     clock = ist("10:05:00");
     const r = await alert({ action: "EXIT", barTime: bar("10:00") });
-    expect(r).toMatchObject({ inbox: "received", held: "position_pending" });
-    await broker.markFilled(r0.entryOrderId!, 2500);
-    await retry();
-    expect(flattens()).toHaveLength(1);
-    expect(inboxRepo.recent(db, 1)[0]).toMatchObject({ state: "done", decision: "EXIT" });
+    expect(r).toMatchObject({ decision: "EXIT", reason: "entry_cancelled", inbox: "done" });
+    expect(broker.getOrders().find((o) => o.id === r0.entryOrderId)!.status).toBe("CANCELLED");
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "unfilled" });
+    expect(flattens()).toHaveLength(0);
+    expect(broker.getOrders().some((o) => o.purpose === "stop")).toBe(false);
   });
 
-  it("an EXIT still facing a pending entry after MAX_ALERT_AGE_S gives up: SKIP position_pending + P1", async () => {
-    await alert({ action: "BUY", barTime: bar("09:55") });
+  it("a GO SHORT against a still-working long LIMIT entry cancels it, then opens the short", async () => {
+    const r0 = await alert({ action: "BUY", barTime: bar("09:55") });
     clock = ist("10:05:00");
-    expect((await alert({ action: "EXIT", barTime: bar("10:00") })).held).toBe("position_pending");
-    clock = ist("10:06:30");
-    await retry();
-    expect(inboxRepo.recent(db, 1)[0]).toMatchObject({ state: "done", decision: "SKIP", reason: "position_pending" });
-    expect(p1s(db)).toContain("alert:P1:exit_position_pending");
+    expect((await alert({ action: "SELL", barTime: bar("10:00") })).decision).toBe("PLACE");
+    expect(broker.getOrders().find((o) => o.id === r0.entryOrderId)!.status).toBe("CANCELLED");
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "unfilled" });
+    expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(1);
+  });
+
+  it("an EXIT against a PART-filled working entry cancels the rest, protects what filled, then closes exactly that", async () => {
+    const r0 = await alert({ action: "BUY", barTime: bar("09:55") });
+    broker.fillSilently(r0.entryOrderId!, 2500, 4); // 4 of 10 executed, the rest still working
+    clock = ist("10:05:00");
+    expect((await alert({ action: "EXIT", barTime: bar("10:00") })).decision).toBe("EXIT");
+    expect(broker.getOrders().find((o) => o.id === r0.entryOrderId)!.status).toBe("CANCELLED");
+    const q = flattens();
+    expect(q).toHaveLength(1);
+    expect(q[0]!.qty).toBe(4);
+    await broker.markFilled(q[0]!.id, 2500);
+    expect(rows(db)[0]).toMatchObject({ status: "closed", exit_reason: "signal_exit" });
+    expect(checkMockExitQty(db, broker)).toEqual([]);
+  });
+
+  it("an EXIT whose cancel of the working entry is not proven: P1 exit_close_failed, nothing else sent", async () => {
+    const r0 = await alert({ action: "BUY", barTime: bar("09:55") });
+    clock = ist("10:05:00");
+    broker.hideNextOrderBookReads(10); // the cancel's read-back proves nothing
+    const r = await alert({ action: "EXIT", barTime: bar("10:00") });
+    expect(r).toMatchObject({ decision: "EXIT", reason: "exit_close_failed" });
+    expect(p1s(db)).toContain("alert:P1:exit_close_failed");
+    expect(flattens()).toHaveLength(0);
+    void r0;
   });
 
   it("an EXIT on a v2 (entry-only) symbol is exit_not_enabled; a v2 opposite alert is still position_exists", async () => {
