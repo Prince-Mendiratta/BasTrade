@@ -43,12 +43,23 @@ describe("GATE 1 — the resolver loads NSE + NFO only", () => {
     expect(index).not.toMatch(/"MCX"/);
   });
 
-  it("even asked for MCX, the resolver keeps no MCX futures contract (FUTCOM rows are dropped)", () => {
-    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], ["NSE", "NFO", "MCX"]);
+  it("the resolver built from TRADED_EXCHANGES keeps no MCX futures contract (FUTCOM rows are dropped)", () => {
+    // MCX M3b — buildResolver loads MCX FUTCOM rows when "MCX" is asked for; the gate is that the
+    // production resolver is built from TRADED_EXCHANGES, which does not ask for it (M7 opens it).
+    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], TRADED_EXCHANGES);
     expect(() => r.resolveFuture("GOLDM", "2026-12-04", 0)).toThrow();
     expect(() => r.resolveFuture("ZINC", "2026-12-04", 0)).toThrow();
     expect(() => r.byKey({ exchange: "MCX", token: "578779" })).toThrow();
+    expect(() => r.resolveMcxFuture("GOLDM", "2026-12-04")).toThrow();
+    expect(r.mcxMaster()).toBeNull();
     expect(r.resolveFuture("NIFTY", "2026-12-04", 0).symboltoken).toBe("58875"); // NFO unchanged
+  });
+
+  it("even with MCX loaded, the NFO name-only futures lookup never sees an MCX contract", () => {
+    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], ["NSE", "NFO", "MCX"]);
+    expect(() => r.resolveFuture("GOLDM", "2026-12-04", 0)).toThrow();
+    expect(() => r.resolveFuture("ZINC", "2026-12-04", 0)).toThrow();
+    expect(r.resolveFuture("NIFTY", "2026-12-04", 0).symboltoken).toBe("58875");
   });
 });
 
