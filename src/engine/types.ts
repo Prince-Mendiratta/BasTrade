@@ -108,6 +108,17 @@ export interface McxDayContext {
   entryStart: string;
   /** M2's last entry: Angel's cut-off − the trader's offset (22:30 winter, 22:05 summer; 30 min earlier on a devolvement day). */
   lastEntry: string;
+  /**
+   * M2's last minute an order of ours may go out: Angel's cut-off − the square-off margin, rounded down
+   * (23:38 on a winter day). A v3 CLOSE is allowed up to it; Angel refuses AT the cut-off.
+   */
+  latestSquareOff: string;
+  /**
+   * M2's `covered`: every piece of the date's data (holidays, the close, devolvement days) is published
+   * and verified. Not true → no NEW entry (outside_hours): never trade on a guessed calendar. A v3 close
+   * does not need it (closing reduces risk).
+   */
+  covered: boolean;
 }
 
 /** Which price the band guard compares the alert price against (per symbol). */

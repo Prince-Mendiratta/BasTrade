@@ -20,7 +20,7 @@
 import { describe, it, expect } from "bun:test";
 import { decide } from "../../src/engine/decide.ts";
 import { contractResolved, lockoutKeyFor } from "../../src/engine/futures.ts";
-import { MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN, DEFAULT_MCX_ENTRY_START, DEFAULT_MCX_LAST_ENTRY } from "../../src/engine/mcx.ts";
+import { MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN, DEFAULT_MCX_ENTRY_START, DEFAULT_MCX_LAST_ENTRY, mcxCloseWindowOpen } from "../../src/engine/mcx.ts";
 import type { Decision, EngineSettings, InstrumentContext, McxDayContext, SymbolConfig } from "../../src/engine/types.ts";
 import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S } from "../../src/execution/eodTimes.ts";
 import { DEFAULT_MCX_EOD_OFFSETS, MCX_UNDETECTED_DEVOLVEMENT_MIN, mcxDayTimes, validateSegmentEod } from "../../src/util/segmentTimes.ts";
@@ -30,6 +30,7 @@ import { NOW, SECRET, futSettings, openFut, reason, runFut } from "../helpers/fu
 import {
   CRUDE_JAN,
   CRUDE_JAN_SNAPSHOT,
+  HOLIDAY_CAL,
   MCX_CAL,
   MCX_DATE,
   MCX_NOW,
@@ -80,12 +81,9 @@ describe("MCX happy path", () => {
     expect(d.type).toBe("PLACE");
   });
 
-  it("qtyUnit 'lots': the broker quantity counts lots (qty = lots), ₹ figures from the per-lot pointValue", () => {
-    const o = placed(runMcx({ config: { lots: 2 }, instrument: { qtyUnit: "lots", pointValue: 100 } }));
-    expect(o.qty).toBe(2);
-    expect(o.lots).toBe(2);
-    expect(o.riskAtStop).toBe(11_000); // 2 × 55 × 100
-    expect(o.capitalCharge).toBe(160_000);
+  it("2 lots: qty 200, ₹ figures doubled", () => {
+    const o = placed(runMcx({ config: { lots: 2 }, settings: { mcxMarginBudget: 160_000 } }));
+    expect([o.qty, o.lots, o.riskAtStop, o.capitalCharge]).toEqual([200, 2, 11_000, 160_000]);
   });
 
   it("points exits size the risk × pointValue", () => {
@@ -239,12 +237,23 @@ describe("contract_unresolved — MCX needs a confirmed qtyUnit / pointValue and
     ["an equity snapshot", { kind: "EQ" }],
     ["no token", { token: "" }],
     ["no expiry", { expiry: undefined }],
+    // Review — defence in depth: the snapshot must agree with the reviewed spec table (src/market/mcx/specs.ts).
+    ["pointValue 10× too low (understates every ₹ gate)", { pointValue: 0.1 }],
+    ["pointValue 10× too high", { pointValue: 10 }],
+    ["the per-LOT point value fed as per unit (100)", { pointValue: 100 }],
+    ["lot size ≠ the spec's lotsize (100 bbl)", { lotSize: 10 }],
+    ["qtyUnit 'lots' (the spec table says units)", { qtyUnit: "lots", pointValue: 100 }],
   ];
   for (const [name, inst] of cases) {
     it(name, () => {
       expect(reason(runMcx({ instrument: inst }))).toBe("contract_unresolved");
     });
   }
+
+  it("an underlying outside the reviewed table (MCX_UNDERLYINGS) is refused, however consistent the snapshot", () => {
+    const d = runMcx({ config: { symbol: "MCX:MENTHAOIL1!", underlying: "MENTHAOIL" }, instrument: { underlying: "MENTHAOIL" } });
+    expect(reason(d)).toBe("contract_unresolved");
+  });
 
   it("the day before noEntryFrom is the last day a new entry opens in the contract", () => {
     expect(runMcx({ instrument: { noEntryFrom: "2026-12-10" } }).type).toBe("PLACE");
@@ -305,8 +314,8 @@ const HOURS: HoursRow[] = [
   { name: "US winter, devolvement day (Wed 16 Dec 2026)", date: "2026-12-16", cal: MCX_CAL, close: "23:55", cutoff: "23:10", squareOff: "22:30", entryStart: "09:15", lastEntry: "22:00" },
   { name: "US summer, normal day (Wed 10 Jun 2026)", date: "2026-06-10", cal: SUMMER_CAL, close: "23:30", cutoff: "23:15", squareOff: "22:35", entryStart: "09:15", lastEntry: "22:05" },
   { name: "US summer, devolvement day (Wed 24 Jun 2026)", date: "2026-06-24", cal: SUMMER_CAL, close: "23:30", cutoff: "22:45", squareOff: "22:05", entryStart: "09:15", lastEntry: "21:35" },
-  { name: "evening-only NSE holiday (Guru Nanak, Tue 24 Nov 2026; devolvement assumed)", date: "2026-11-24", cal: MCX_CAL, close: "23:55", cutoff: "23:10", squareOff: "22:30", entryStart: "17:15", lastEntry: "22:00" },
-  { name: "morning-only MCX day (New Year, Thu 1 Jan 2026; devolvement assumed)", date: "2026-01-01", cal: MCX_CAL, close: "17:00", cutoff: "16:15", squareOff: "15:35", entryStart: "09:15", lastEntry: "15:05" },
+  { name: "evening-only day (17:00 open; Thu 17 Dec 2026, a declared test holiday)", date: "2026-12-17", cal: HOLIDAY_CAL, close: "23:55", cutoff: "23:40", squareOff: "23:00", entryStart: "17:15", lastEntry: "22:30" },
+  { name: "morning-only day (17:00 close; Fri 18 Dec 2026, a declared test holiday)", date: "2026-12-18", cal: HOLIDAY_CAL, close: "17:00", cutoff: "16:45", squareOff: "16:05", entryStart: "09:15", lastEntry: "15:35" },
 ];
 
 describe("outside_hours — the MCX entry window of the date (table: winter 23:55, summer 23:30, devolvement)", () => {
@@ -350,7 +359,8 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
       const t = mcxDayOf(d);
       const run = (hhmm: string) =>
         reason(runMcx({ at: { date: d, hhmm }, instrument: { expiry: "2027-03-19", noEntryFrom: "2027-03-18" } }));
-      if (t === null) {
+      if (t === null || !t.covered) {
+        // Closed, or not covered (from 1 Jan 2027 MCX's holiday list is unpublished): no new entry.
         expect(run("12:00")).toBe("outside_hours");
         expect(run("20:00")).toBe("outside_hours");
         continue;
@@ -360,7 +370,19 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
       expect(run(last)).toBe("PLACE");
       expect(run(hhmmPlus(last, 1))).toBe("outside_hours");
     }
-    expect(traded).toBeGreaterThan(30);
+    expect(traded).toBeGreaterThan(15);
+  });
+
+  it("an UNCOVERED day (M2 covered false) takes no new entry at any minute: never trade on a guessed calendar", () => {
+    // 24 Nov 2026 and New Year 2026: devolvement status unknown ("assumed"); 4 Jan 2027: MCX's 2027
+    // holiday list is not published yet.
+    for (const date of ["2026-11-24", "2026-01-01", "2027-01-04"]) {
+      const t = mcxDayOf(date)!;
+      expect(t.covered).toBe(false);
+      for (const hhmm of [t.entryStart, "12:00", "17:30", "20:00", t.lastEntry]) {
+        expect([date, hhmm, reason(runMcx({ at: { date, hhmm } }))]).toEqual([date, hhmm, "outside_hours"]);
+      }
+    }
   });
 
   it("closed days: a full MCX holiday (25 Dec 2026) and a Saturday", () => {
@@ -387,7 +409,7 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
   });
 
   it(`a caller's lastEntry past the cut-off − ${MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN} min is capped there`, () => {
-    const day: McxDayContext = { date: MCX_DATE, sessions: [{ open: "09:00", close: "23:55" }], brokerCutoff: "23:40", entryStart: "09:15", lastEntry: "23:39" };
+    const day: McxDayContext = { date: MCX_DATE, sessions: [{ open: "09:00", close: "23:55" }], brokerCutoff: "23:40", latestSquareOff: "23:38", entryStart: "09:15", lastEntry: "23:39", covered: true };
     const at = (hhmm: string) => reason(runMcx({ market: { now: istAt(MCX_DATE, hhmm), mcxDay: day }, settings: { mcxLastEntry: "23:50" } }));
     expect(at("23:07")).toBe("PLACE");
     expect(at("23:08")).toBe("outside_hours");
@@ -403,13 +425,13 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
   });
 
   it("the trader's mcxEntryStart, and the later of it and the session's start on an evening-only day", () => {
-    const at = (date: string, hhmm: string) => reason(runMcx({ settings: { mcxEntryStart: "10:00" }, at: { date, hhmm } }));
+    const at = (date: string, hhmm: string, start = "10:00") => reason(runMcx({ settings: { mcxEntryStart: start }, at: { date, hhmm, cal: HOLIDAY_CAL } }));
     expect(at(MCX_DATE, "09:59")).toBe("outside_hours");
     expect(at(MCX_DATE, "10:00")).toBe("PLACE");
-    expect(at("2026-11-24", "17:14")).toBe("outside_hours");
-    expect(at("2026-11-24", "17:15")).toBe("PLACE");
-    expect(reason(runMcx({ settings: { mcxEntryStart: "18:00" }, at: { date: "2026-11-24", hhmm: "17:59" } }))).toBe("outside_hours");
-    expect(reason(runMcx({ settings: { mcxEntryStart: "18:00" }, at: { date: "2026-11-24", hhmm: "18:00" } }))).toBe("PLACE");
+    expect(at("2026-12-17", "17:14")).toBe("outside_hours");
+    expect(at("2026-12-17", "17:15")).toBe("PLACE");
+    expect(at("2026-12-17", "17:59", "18:00")).toBe("outside_hours");
+    expect(at("2026-12-17", "18:00", "18:00")).toBe("PLACE");
   });
 
   it("NSE's tradingStart / tradingEnd / futLastEntry never bound an MCX entry", () => {
@@ -430,6 +452,10 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
       ["a malformed session", { ...base, sessions: [{ open: "9", close: "23:55" }] }],
       ["a malformed entry start", { ...base, entryStart: "" }],
       ["a malformed last entry", { ...base, lastEntry: "late" }],
+      ["a malformed latest square-off", { ...base, latestSquareOff: "23:3" }],
+      ["a latest square-off AT the cut-off", { ...base, latestSquareOff: "23:40" }],
+      ["not covered", { ...base, covered: false }],
+      ["no covered flag", { ...base, covered: undefined as never }],
     ];
     for (const [name, mcxDay] of bad) {
       expect([name, reason(runMcx({ market: { mcxDay } }))]).toEqual([name, "outside_hours"]);
@@ -437,12 +463,42 @@ describe("outside_hours — the MCX entry window of the date (table: winter 23:5
   });
 
   it("outside a session even inside [entry start, last entry] → outside_hours (a split day's gap)", () => {
-    const day: McxDayContext = { date: MCX_DATE, sessions: [{ open: "09:00", close: "13:00" }, { open: "17:00", close: "23:55" }], brokerCutoff: "23:40", entryStart: "09:15", lastEntry: "22:30" };
+    const day: McxDayContext = { date: MCX_DATE, sessions: [{ open: "09:00", close: "13:00" }, { open: "17:00", close: "23:55" }], brokerCutoff: "23:40", latestSquareOff: "23:38", entryStart: "09:15", lastEntry: "22:30", covered: true };
     const at = (hhmm: string) => reason(runMcx({ market: { now: istAt(MCX_DATE, hhmm), mcxDay: day } }));
     expect(at("13:00")).toBe("PLACE");
     expect(at("13:01")).toBe("outside_hours");
     expect(at("16:59")).toBe("outside_hours");
     expect(at("17:00")).toBe("PLACE");
+  });
+});
+
+describe("mcxCloseWindowOpen — when our own order may CLOSE an MCX position (v3 EXIT / reversal)", () => {
+  const open = (date: string, hhmm: string, cal = MCX_CAL) => mcxCloseWindowOpen(istAt(date, hhmm), mcxDayOf(date, cal));
+
+  it("from the session open to M2's latestSquareOff (cut-off − the 60 s margin, rounded down): never AT Angel's cut-off", () => {
+    expect(mcxDayOf(MCX_DATE)!.latestSquareOff).toBe("23:38");
+    expect(open(MCX_DATE, "08:59")).toBe(false);
+    expect(open(MCX_DATE, "09:00")).toBe(true); // before the 09:15 entry start: a close needs no entry setting
+    expect(open(MCX_DATE, "23:38")).toBe(true);
+    expect(open(MCX_DATE, "23:39")).toBe(false);
+    expect(open(MCX_DATE, "23:40")).toBe(false); // Angel's cut-off: Angel refuses
+    expect(open(MCX_DATE, "23:55")).toBe(false);
+  });
+
+  it("a devolvement day (cut-off 23:10 → 23:08), a summer day (23:15 → 23:13), a morning-only day (16:45 → 16:43)", () => {
+    expect([open("2026-12-16", "23:08"), open("2026-12-16", "23:09")]).toEqual([true, false]);
+    expect([open("2026-06-10", "23:13", SUMMER_CAL), open("2026-06-10", "23:14", SUMMER_CAL)]).toEqual([true, false]);
+    expect([open("2026-12-18", "16:43", HOLIDAY_CAL), open("2026-12-18", "16:44", HOLIDAY_CAL)]).toEqual([true, false]);
+    expect([open("2026-12-17", "16:59", HOLIDAY_CAL), open("2026-12-17", "17:00", HOLIDAY_CAL)]).toEqual([false, true]);
+  });
+
+  it("an uncovered day still allows a close (closing reduces risk); a closed day, no day or another day's does not", () => {
+    expect(mcxDayOf("2026-11-24")!.covered).toBe(false);
+    expect(open("2026-11-24", "20:00")).toBe(true);
+    expect(open("2026-12-25", "12:00")).toBe(false);
+    expect(mcxCloseWindowOpen(MCX_NOW, undefined)).toBe(false);
+    expect(mcxCloseWindowOpen(MCX_NOW, null)).toBe(false);
+    expect(mcxCloseWindowOpen(MCX_NOW, mcxDayOf("2026-12-08"))).toBe(false);
   });
 });
 

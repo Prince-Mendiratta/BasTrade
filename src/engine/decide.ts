@@ -55,6 +55,7 @@ import {
   exitSpecOf,
   futuresConfigured,
   istDate,
+  istMinutesOfDay,
   knownKind,
   knownSymbolExchange,
   mcxConfigured,
@@ -67,24 +68,6 @@ import {
 } from "./futures.ts";
 import { futuresRiskGate } from "./futuresRisk.ts";
 import { mcxEntryWindowOpen } from "./mcx.ts";
-
-/**
- * Time-of-day in the Asia/Kolkata (IST) timezone, as minutes since midnight.
- * We must NOT assume the server runs in IST, so we project the injected Date into IST
- * explicitly via Intl. This stays deterministic: given the same Date, same result.
- */
-function istMinutesOfDay(now: Date): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Kolkata",
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-  }).formatToParts(now);
-  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
-  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
-  // Intl can emit "24" for midnight in hour12:false; normalize to 0.
-  return (hour % 24) * 60 + minute;
-}
 
 /** Parse "HH:MM" into minutes since midnight. */
 function hhmmToMinutes(hhmm: string): number {

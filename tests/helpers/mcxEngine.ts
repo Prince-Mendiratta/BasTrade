@@ -29,6 +29,18 @@ export const MCX_CAL = new McxCalendar();
  */
 export const SUMMER_CAL = new McxCalendar({ devolvementDays: ["2026-06-24"], devolvementKnown: { from: "2026-06-01", until: "2026-06-30" } });
 
+/**
+ * A calendar with two declared holiday halves inside the COVERED range (the built-in list has none left
+ * there): Thu 17 Dec 2026 evening-only (17:00 open), Fri 18 Dec 2026 morning-only (17:00 close). The
+ * real ones (24 Nov, New Year) are before the devolvement data begins, so M2 does not cover them.
+ */
+export const HOLIDAY_CAL = new McxCalendar({
+  extraHolidays: [
+    { date: "2026-12-17", name: "test: evening only", morning: "closed", evening: "open", verified: true, source: "test" },
+    { date: "2026-12-18", name: "test: morning only", morning: "open", evening: "closed", verified: true, source: "test" },
+  ],
+});
+
 /** M2's resolved MCX times for `date` (null = MCX does not trade that day), with the default offsets. */
 export function mcxDayOf(date: string, cal: McxCalendar = MCX_CAL): McxDayTimes | null {
   return mcxDayTimes(date, undefined, undefined, { nse: nseCalendar(), mcx: cal });

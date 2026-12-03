@@ -8,6 +8,8 @@
 //
 // An MCX entry is allowed at minute `now` (both ends inclusive) when ALL hold:
 //   • the day is the decision's IST date and its data is well-formed (else fail closed);
+//   • the day is COVERED (M2: its holidays, close and devolvement status are published and verified) —
+//     never a new entry on a guessed calendar (e.g. from 1 Jan 2027 until MCX's 2027 holiday list is set);
 //   • now ≥ the LATER of the trader's mcxEntryStart (default 09:15) and the day's entryStart (M2: the
 //     first open + 15 min — 09:15, or 17:15 on an evening-only day);
 //   • now ≤ the EARLIEST of the trader's mcxLastEntry (default 22:30), the day's lastEntry (M2: Angel's
@@ -18,7 +20,7 @@
 // NSE's tradingStart / tradingEnd / futLastEntry / futExpiryCutoff are never read for MCX.
 
 import type { EngineSettings, McxDayContext } from "./types.ts";
-import { istDate, strictHhmm } from "./futures.ts";
+import { istDate, istMinutesOfDay, strictHhmm } from "./futures.ts";
 
 /** Default first MCX entry (mcxEntryStart absent): MCX's 09:00 open + 15 min. THE TRADER CONFIRMS. */
 export const DEFAULT_MCX_ENTRY_START = "09:15";
@@ -31,17 +33,10 @@ export const DEFAULT_MCX_LAST_ENTRY = "22:30";
  */
 export const MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN = 33;
 
-/** Minutes since midnight in IST (deterministic for a given Date; the server need not run in IST). */
-export function istMinutes(now: Date): number {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Kolkata", hour12: false, hour: "2-digit", minute: "2-digit" }).formatToParts(now);
-  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
-  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
-  return (hour % 24) * 60 + minute;
-}
-
 interface ParsedDay {
   sessions: { open: number; close: number }[];
   cutoff: number;
+  latestSquareOff: number;
   entryStart: number;
   lastEntry: number;
 }
@@ -57,12 +52,15 @@ function parseDay(day: McxDayContext | null | undefined, now: Date): ParsedDay |
     sessions.push({ open, close });
   }
   const cutoff = strictHhmm(day.brokerCutoff);
+  const latestSquareOff = strictHhmm(day.latestSquareOff);
   const entryStart = strictHhmm(day.entryStart);
   const lastEntry = strictHhmm(day.lastEntry);
-  if (cutoff === null || entryStart === null || lastEntry === null) return null;
+  if (cutoff === null || latestSquareOff === null || entryStart === null || lastEntry === null) return null;
   // Angel's cut-off falls inside the trading day; one after the last close is not a real day's data.
   if (cutoff > Math.max(...sessions.map((s) => s.close))) return null;
-  return { sessions, cutoff, entryStart, lastEntry };
+  // Our last order minute is strictly before Angel's cut-off (Angel refuses AT it).
+  if (latestSquareOff >= cutoff) return null;
+  return { sessions, cutoff, latestSquareOff, entryStart, lastEntry };
 }
 
 const inSession = (min: number, d: ParsedDay) => d.sessions.some((s) => min >= s.open && min <= s.close);
@@ -72,21 +70,23 @@ export function mcxEntryWindowOpen(now: Date, day: McxDayContext | null | undefi
   const d = parseDay(day, now);
   const startSetting = strictHhmm(s.mcxEntryStart ?? DEFAULT_MCX_ENTRY_START);
   const lastSetting = strictHhmm(s.mcxLastEntry ?? DEFAULT_MCX_LAST_ENTRY);
-  if (d === null || startSetting === null || lastSetting === null) return false;
+  if (d === null || day?.covered !== true || startSetting === null || lastSetting === null) return false;
   const start = Math.max(startSetting, d.entryStart);
   const last = Math.min(lastSetting, d.lastEntry, d.cutoff - MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN);
-  const min = istMinutes(now);
+  const min = istMinutesOfDay(now);
   return min >= start && min <= last && inSession(min, d);
 }
 
 /**
  * Can an MCX position be CLOSED by our own order at `now` (a v3 EXIT / the close half of a reversal)?
- * Inside one of the day's sessions and not after Angel's cut-off (after it Angel accepts no fresh
- * intraday order and its RMS owns the position: 00-facts A8). No entry setting applies to a close.
+ * Inside one of the day's sessions and no later than M2's `latestSquareOff` (Angel's cut-off − the
+ * square-off margin, rounded down: 23:38 on a winter day). From the cut-off Angel accepts no fresh
+ * intraday order and its RMS owns the position (00-facts A8). No entry setting applies to a close, and
+ * an uncovered day still allows it (closing reduces risk).
  */
 export function mcxCloseWindowOpen(now: Date, day: McxDayContext | null | undefined): boolean {
   const d = parseDay(day, now);
   if (d === null) return false;
-  const min = istMinutes(now);
-  return min <= d.cutoff && inSession(min, d);
+  const min = istMinutesOfDay(now);
+  return min <= d.latestSquareOff && inSession(min, d);
 }

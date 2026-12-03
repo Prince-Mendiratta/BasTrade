@@ -16,6 +16,7 @@ import type {
   SymbolConfig,
 } from "./types.ts";
 import { isQtyUnit, pointValueOf, qtyPerLot, segmentOf, type Segment } from "../market/segment.ts";
+import { isMcxUnderlying, mcxSpec } from "../market/mcx/specs.ts";
 
 /**
  * F4 review low 3 — the day-lockout key of a futures UNDERLYING: namespaced ("FUT:NIFTY"), so it can
@@ -94,6 +95,24 @@ export function strictHhmm(v: unknown): number | null {
   if (typeof v !== "string") return null;
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(v);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+/**
+ * Time-of-day in the Asia/Kolkata (IST) timezone, as minutes since midnight.
+ * We must NOT assume the server runs in IST, so we project the injected Date into IST
+ * explicitly via Intl. This stays deterministic: given the same Date, same result.
+ */
+export function istMinutesOfDay(now: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(now);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+  // Intl can emit "24" for midnight in hour12:false; normalize to 0.
+  return (hour % 24) * 60 + minute;
 }
 
 /** The IST calendar date (YYYY-MM-DD) of an instant. Deterministic for a given Date. */
@@ -188,6 +207,9 @@ export function exitSpecOf(cfg: SymbolConfig, isFut: boolean): ExitSpec | null {
  * before M4), MCX for an MCX symbol. MCX M4 — an MCX contract is accepted ONLY when (03 §4 M4 item 3):
  *   • MCX is enabled (`s.mcxEnabled === true`; the pre-M4 3-argument call never resolves MCX);
  *   • the snapshot carries an explicit, usable qtyUnit / pointValue pair (never the NFO default of 1);
+ *   • DEFENCE IN DEPTH (review): the underlying is in the reviewed spec table (MCX_UNDERLYINGS), and the
+ *     snapshot agrees with its spec — qtyUnit, pointValue === pointValuePerQtyUnit, lotSize ===
+ *     lotsizeExpected. A point value 10× too low would otherwise understate every ₹ gate 10×;
  *   • `noEntryFrom` is a real date, not after the expiry, and today is BEFORE it — so never inside the
  *     contract's roll window or Angel's pre-tender block, and never on its expiry day.
  */
@@ -208,6 +230,9 @@ export function contractResolved(
   if (mcx) {
     if (s?.mcxEnabled !== true) return false;
     if (!isQtyUnit(inst.qtyUnit) || pointValueOf(inst) === null) return false;
+    if (!isMcxUnderlying(inst.underlying)) return false;
+    const spec = mcxSpec(inst.underlying);
+    if (inst.qtyUnit !== spec.qtyUnit || inst.pointValue !== spec.pointValuePerQtyUnit || inst.lotSize !== spec.lotsizeExpected) return false;
     if (!isCalendarDate(inst.noEntryFrom) || inst.noEntryFrom > inst.expiry || today >= inst.noEntryFrom) return false;
   }
   return true;
