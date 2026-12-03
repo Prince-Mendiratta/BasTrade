@@ -75,6 +75,20 @@ describe("MCX M1 — Segment and segmentOf", () => {
     expect(segmentOf({})).toBe("NSE_EQ");
   });
 
+  it("documented: the two IMPOSSIBLE shapes — exchange NFO with kind NULL or 'EQ' — are futures (NSE_FUT), where today's SQL put them in the EQ lane", () => {
+    // No writer produces them (insertPending stores kind and exchange from one snapshot); an NFO token is
+    // a derivative whatever the kind column says, so it is never swept at the equity time.
+    expect(segmentOf({ exchange: "NFO" })).toBe("NSE_FUT");
+    expect(segmentOf({ kind: null, exchange: "NFO" })).toBe("NSE_FUT");
+    expect(segmentOf({ kind: "EQ", exchange: "NFO" })).toBe("NSE_FUT");
+    const db = openDb(":memory:");
+    db.exec("CREATE TEMP TABLE seg (id INTEGER PRIMARY KEY, inst_kind TEXT, inst_exchange TEXT)");
+    db.exec("INSERT INTO seg VALUES (1, NULL, 'NFO'), (2, 'EQ', 'NFO')");
+    expect(db.query<{ id: number }, []>(`SELECT id FROM seg WHERE ${segmentSql("NSE_FUT")} ORDER BY id`).all().map((r) => r.id)).toEqual([1, 2]);
+    expect(db.query<{ id: number }, []>(`SELECT id FROM seg WHERE ${segmentSql("NSE_EQ")}`).all()).toEqual([]);
+    db.close();
+  });
+
   it("agrees with today's kind === 'FUT' split for every NSE / BSE / NFO snapshot", () => {
     for (const kind of [undefined, "EQ", "FUT"] as const) {
       for (const exchange of ["NSE", "BSE", "NFO"] as const) {
