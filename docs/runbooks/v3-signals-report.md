@@ -64,7 +64,7 @@ closing a NEWER position. Both orders are tested (integration) and the rule is u
 | `reverse_closing` | HOLD | a reversal waiting for its close to be booked |
 | `reverse_close_failed` | SKIP + **P1** | the reversal's close failed / ended unfilled: no new side, the stop kept or re-armed |
 | `exit_close_failed` | failed + **P1** | an EXIT's close failed, or the exchange acked then rejected / cancelled it (stop re-armed at once) |
-| `exit_broker_flat` | SKIP + **P2** | (L4) Angel no longer holds the position (closed by hand): nothing sent, nothing re-armed |
+| `exit_broker_flat` | SKIP + **P1** | (L4) a readable book shows Angel no longer holds it (positions, + holdings for a carried CNC long): nothing sent, the legs left untouched; the supervisor's two-pass rule settles the row. A data:null / unreadable read is unknown → the normal close runs |
 | `delayed_data_alert` | SKIP + **P1** | an ENTRY from a delayed chart (`{{exchange}}` ending `_DLY`), any symbol; a delayed reversal's new side |
 | `delayed_data_exit` | **P2** | a delayed chart's EXIT / reversal close — still acted on (closing reduces risk) |
 | `exit_position_pending` | **P1** | an EXIT gave up waiting for its position's entry to fill |
@@ -102,7 +102,8 @@ Data: `symbols.signal_mode / target_mode`, `positions.target_mode / exit_signal`
   first); a waiting reversal that sees the close failed SKIPs `reverse_close_failed` without a second P1.
 - **MED-2** — equity stop cap 10% of the LTP (engine `invalid_exit_config`, the API at save time, the UI ₹/%).
 - **MED-3** — the hold loop re-reads the order book every 3 s (`settleSignalClose`: never sends).
-- **L4** — broker-flat check before the close order. **L5** — `invalid_exchange`. **L6** — `bar_time_invalid`.
+- **L4** — broker-holds check (re-review HIGH fixed: it runs BEFORE any leg is cancelled; data:null is
+  unknown; carried CNC holdings count; a flat book → P1, legs untouched). **L5** — `invalid_exchange`. **L6** — `bar_time_invalid`.
 - **`_DLY`** (lead's decision) — a delayed EXIT is honoured + P2; delayed entries / new sides refused.
 - **L7** (documented only) — an EXIT followed at once by a GO LONG while the EXIT's close still works:
   the GO LONG is skipped `position_exists` and not retried.

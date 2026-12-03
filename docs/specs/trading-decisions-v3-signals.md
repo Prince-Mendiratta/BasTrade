@@ -74,8 +74,10 @@ keeps **one position per symbol** (plus the global max-open cap).
   a delayed reversal closes the old side and opens nothing.
 - **A stock's stop in points may not be wider than 10% of its price** (30 points suits NIFTY, not a
   ₹25 share): the alert is skipped and the Symbols page refuses to save it while it knows the price.
-- **An EXIT never sells a position Angel no longer holds.** Before closing, BasTrade checks Angel's
-  positions: if the trader already closed it by hand, nothing is sent and Prince gets a warning.
+- **An EXIT never sells a position Angel no longer holds.** Before touching anything, BasTrade checks
+  Angel's positions (and holdings, for a share carried from an earlier day): if the trader already closed
+  it by hand, nothing is sent, the old stop is left as it is, and Prince is alerted. If Angel's answer
+  cannot be read, the EXIT goes ahead as normal.
 - **If Angel accepts the close and then rejects it,** the old position gets its stop back at once and
   the trader is alerted; for a reversal, nothing new opens.
 - **Known limit:** an EXIT followed at once by a GO LONG on the same symbol (while the EXIT's close is
