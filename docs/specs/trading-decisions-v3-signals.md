@@ -69,7 +69,19 @@ keeps **one position per symbol** (plus the global max-open cap).
 - **Closing ignores the entry switches.** An EXIT or a reversal's close still runs when the kill
   switch is off, the symbol is switched off, the day's loss limit was hit, or after the last-entry
   time (14:55) — it only reduces risk. It needs the market open (trading start to trading end).
-- **A delayed chart** (`{{exchange}}` ending `_DLY`, e.g. `NSE_DLY`) is refused for every symbol.
+- **A delayed chart** (`{{exchange}}` ending `_DLY`, e.g. `NSE_DLY`): its GO LONG / GO SHORT never
+  opens a position, on any symbol. Its EXIT is still acted on (closing reduces risk), with a warning;
+  a delayed reversal closes the old side and opens nothing.
+- **A stock's stop in points may not be wider than 10% of its price** (30 points suits NIFTY, not a
+  ₹25 share): the alert is skipped and the Symbols page refuses to save it while it knows the price.
+- **An EXIT never sells a position Angel no longer holds.** Before closing, BasTrade checks Angel's
+  positions: if the trader already closed it by hand, nothing is sent and Prince gets a warning.
+- **If Angel accepts the close and then rejects it,** the old position gets its stop back at once and
+  the trader is alerted; for a reversal, nothing new opens.
+- **Known limit:** an EXIT followed at once by a GO LONG on the same symbol (while the EXIT's close is
+  still working) skips the GO LONG as "already in a position"; it is not retried.
+- An entry whose candle time (`{{time}}`) cannot be read is refused: no EXIT could ever be matched to
+  it.
 - **The alert format:** `"action": "EXIT"` (no EXIT_LONG / EXIT_SHORT); all three alerts carry
   `"exchange": "{{exchange}}"`. See `docs/specs/tradingview-alert-setup.md`.
 

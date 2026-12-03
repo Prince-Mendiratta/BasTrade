@@ -138,8 +138,9 @@ by an alert with the same `strategyId`.
   - `{{time}}` is the candle time;
   - `{{timenow}}` is the time the alert fired;
   - `{{exchange}}` is the chart's exchange, for example `NSE`. On a **delayed** chart TradingView
-    sends `NSE_DLY`: those signals are 15 minutes late, so BasTrade **refuses** them
-    (`delayed_data_alert`) and alerts Prince. Use a real-time chart.
+    sends `NSE_DLY`: those signals are 15 minutes late, so BasTrade **refuses** a GO LONG / GO
+    SHORT from it (`delayed_data_alert`) and alerts Prince. An EXIT from it is still acted on
+    (closing reduces risk), with a warning. Use a real-time chart.
 - **Leave `{{close}}` without quote marks.** It must stay `"price": {{close}},`. The others keep
   their quotes.
 - Extra fields some indicators add (`sl`, `reason`, `interval`) are accepted and ignored.
