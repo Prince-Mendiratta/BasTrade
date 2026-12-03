@@ -205,13 +205,15 @@ describe("(e) v3 — the EXIT template and {{exchange}}", () => {
     expect(d).toEqual({ type: "EXIT", close: { positionId: 1, symbol: "SBIN", side: "LONG" } });
   });
 
-  it("a delayed chart ({{exchange}} = NSE_DLY) is refused for every template", () => {
-    for (const action of ["BUY", "SELL", "EXIT"] as const) {
+  it("a delayed chart ({{exchange}} = NSE_DLY): an entry is refused; an EXIT still closes (review: closing reduces risk)", () => {
+    for (const action of ["BUY", "SELL"] as const) {
       const body = JSON.parse(render(action, "SBIN", 99.05, SECRET, "NSE_DLY")) as Record<string, unknown>;
       const signal = parseSignal(body, body.strategyId as string);
       expect(signal.exchange).toBe("NSE_DLY");
-      expect(decide(signal, { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [openLong("SBIN")], day)).toEqual({ type: "SKIP", reason: "delayed_data_alert" });
+      expect(decide(signal, { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [], day)).toEqual({ type: "SKIP", reason: "delayed_data_alert" });
     }
+    const exit = JSON.parse(render("EXIT", "SBIN", 99.05, SECRET, "NSE_DLY")) as Record<string, unknown>;
+    expect(decide(parseSignal(exit, "kk-v9"), { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [openLong("SBIN")], day).type).toBe("EXIT");
   });
 });
 
