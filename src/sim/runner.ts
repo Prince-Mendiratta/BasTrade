@@ -6,7 +6,7 @@
 
 import { readFileSync, existsSync } from "node:fs";
 import { SimWorld, IST_DATE } from "./world.ts";
-import { goldenScenarios, resetShared, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type Scenario, type ScenarioCtx } from "./golden.ts";
+import { goldenScenarios, resetShared, GOLDEN_DATE, GOLDEN_SETTINGS, GOLDEN_CAPITAL, type P1Allowance, type Scenario, type ScenarioCtx } from "./golden.ts";
 import type { Settings } from "../engine/types.ts";
 import type { FuturesSettingsUpdate } from "../store/repositories.ts";
 
@@ -28,7 +28,30 @@ export interface SimDay {
   /** Default 15:05:00. */
   endAt?: string;
   reset?: () => void;
+  /** MCX M7 Part B — IST "HH:MM" the core boots (default 08:40; an evening-only day boots later). */
+  start?: string;
+  /**
+   * MCX M7 Part B — the morning (or evening) clicks: when the session must be minted by, when the trader
+   * confirms the capital, and when every enabled symbol must hold a fresh tick. Default 09:00 / 09:05 /
+   * 09:16:00 (an NSE day: auto-mint 08:45, the open 09:15).
+   */
+  morning?: { mintedBy: string; capitalAt: string; freshTickBy: string };
+  /** MCX M7 Part B — angel-sim's NSE session (null = an NSE holiday). Default 09:15–15:30. */
+  nseSession?: { open: string; close: string } | null;
+  /** MCX M7 Part B — angel-sim's MCX session (absent / null = MCX does not trade that day). */
+  mcxSession?: { open: string; close: string } | null;
+  /** MCX M7 Part B — Angel's MCX cut-off (its RMS square-off of MCX intraday), IST "HH:MM". */
+  mcxRmsAt?: string;
+  /** MCX M7 Part B — the stored MCX settings (mcxEnabled, mcxMarginBudget, …), seeded where the build stores them. */
+  mcxSettings?: Record<string, unknown>;
+  /** MCX M7 Part B — the day's own core env (e.g. MCX_HOLIDAYS for a configured MCX holiday); --poller etc. still apply. */
+  coreEnv?: Record<string, string>;
+  /** MCX M7 Part B — P1s the DAY itself explains (e.g. calendar_coverage_low at boot on a December date). */
+  allowsP1?: P1Allowance[];
 }
+
+/** MCX M7 Part B — the default morning of an NSE trading day. */
+const NSE_MORNING = { mintedBy: "09:00:00", capitalAt: "09:05:00", freshTickBy: "09:16:00" } as const;
 
 export const EQUITY_GOLDEN_DAY: SimDay = {
   name: "equity",
@@ -93,6 +116,8 @@ export interface RunReport {
   ok: boolean;
   config: Record<string, unknown>;
   scenarios: ScenarioResult[];
+  /** MCX M7 Part B — selected scenarios that did not run (their `pending` note). */
+  pending?: { id: string; title: string; note: string }[];
   invariants: string[];
   morning: Check[];
   p1s: Record<string, number>;
@@ -107,8 +132,6 @@ export interface RunReport {
 }
 
 const END = "15:05:00";
-/** Reviewer hardening: the core must hold a fresh tick for every enabled symbol by this time. */
-const FRESH_TICK_BY = "09:16:00";
 /** LIVE_FRESH_TICK_MS (the core's default). */
 const FRESH_TICK_MS = 10_000;
 
@@ -162,23 +185,34 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const day = o.day ?? EQUITY_GOLDEN_DAY;
   day.reset?.();
   const all = day.scenarios();
-  const scenarios = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
-  const focus = [["09:14", "09:16"] as [string, string], ...scenarios.flatMap((s) => s.focus)];
+  const selected = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
+  // MCX M7 Part B — a pending scenario is reported, never run, and its symbols are not seeded.
+  const scenarios = selected.filter((s) => s.pending === undefined);
+  const pending = selected.filter((s) => s.pending !== undefined).map((s) => ({ id: s.id, title: s.title, note: s.pending! }));
+  if (scenarios.length === 0) return nothingRan(o, day, pending, wall0);
+  const morningAt = day.morning ?? NSE_MORNING;
+  const freshBy = morningAt.freshTickBy;
+  const focus = [[hmsShift(freshBy, -120), freshBy.slice(0, 5)] as [string, string], ...scenarios.flatMap((s) => s.focus)];
   /** The fastest speed sim time FLOWS at (skip clock: idle time is jumped, so only the focus speed). */
   const flowSpeed = o.clock === "skip" ? o.speed : Math.max(o.speed, o.warpSpeed);
+  const coreEnv = day.coreEnv || o.coreEnv ? { ...(day.coreEnv ?? {}), ...(o.coreEnv ?? {}) } : undefined;
   const w = new SimWorld({
     date: day.date,
-    start: "08:40",
+    start: day.start ?? "08:40",
     speed: o.speed,
     warpSpeed: o.warpSpeed,
     focus,
     seed: o.seed,
-    symbols: all.flatMap((s) => s.symbols), // every symbol exists, even when a subset runs
+    symbols: all.filter((s) => s.pending === undefined).flatMap((s) => s.symbols), // every runnable symbol exists, even when a subset runs
     settings: day.settings,
     ...(day.futuresSettings ? { futuresSettings: day.futuresSettings } : {}),
+    ...(day.nseSession !== undefined ? { nseSession: day.nseSession } : {}),
+    ...(day.mcxSession ? { mcxSession: day.mcxSession } : {}),
+    ...(day.mcxRmsAt ? { mcxRmsAt: day.mcxRmsAt } : {}),
+    ...(day.mcxSettings ? { mcxSettings: day.mcxSettings } : {}),
     ...(o.fill ? { fill: o.fill } : {}),
     orderUpdateShape: o.orderUpdateShape,
-    ...(o.coreEnv ? { coreEnv: o.coreEnv } : {}),
+    ...(coreEnv ? { coreEnv } : {}),
     ...(o.keepDir ? { keepDir: true } : {}),
     ...(o.clock === "skip" ? { clock: "skip" as const } : {}),
   });
@@ -203,8 +237,10 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / flowSpeed, read: REST_READ_TIMEOUT_MS / flowSpeed },
     timerResolutionSimMs: o.clock === "skip" ? { flow: o.speed } : { focus: o.speed, warp: o.warpSpeed },
     capitalConfirmed: day.capital,
-    coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
+    coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(coreEnv ?? {}) },
     scenarios: scenarios.map((s) => s.id),
+    ...(day.mcxSession !== undefined || day.mcxSettings ? { mcx: { session: day.mcxSession ?? null, rmsAt: day.mcxRmsAt ?? null, nseSession: day.nseSession === undefined ? "09:15-15:30" : day.nseSession, settings: day.mcxSettings ?? null, switchOn: w.mcxOn } } : {}),
+    ...(pending.length ? { pending: pending.map((p) => p.id) } : {}),
   };
   let invariants: string[] = [];
   const warnings: string[] = [];
@@ -233,37 +269,56 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   }
 
   async function runDay(): Promise<void> {
-    log(`[sim-run] booting angel-sim + the core in ${w.dir} (${day.name} day, sim ${day.date} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
+    log(`[sim-run] booting angel-sim + the core in ${w.dir} (${day.name} day, sim ${day.date} ${day.start ?? "08:40"} IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
     await w.boot();
     log(`[sim-run] core ready at ${w.hhmmss()} IST (wall +${((performance.now() - wall0) / 1000).toFixed(1)} s)`);
+    if (config.mcx) (config.mcx as Record<string, unknown>).switchOn = w.mcxOn;
 
-    // ── the morning: auto-mint at 08:45, the trader's one click (capital) at 09:05 ──
-    await w.sleepUntil("09:00:00");
-    morning.push({ label: "auto-mint at 08:45 minted today's session", ok: w.sim.logins === 1, detail: { logins: w.sim.logins } });
-    await w.sleepUntil("09:05:00");
-    await w.confirmCapital(day.capital, day.futMarginBudget);
+    // ── the morning: auto-mint (08:45 on an NSE day), the trader's one click (capital) at 09:05 ──
+    await w.sleepUntil(morningAt.mintedBy);
     morning.push({
-      label: day === EQUITY_GOLDEN_DAY ? "capital confirmed (₹5 L) at 09:05" : `capital confirmed (₹${day.capital.toLocaleString("en-IN")}${day.futMarginBudget !== undefined ? `, futures margin budget ₹${day.futMarginBudget.toLocaleString("en-IN")}` : ""}) at 09:05`,
+      label: morningAt === NSE_MORNING ? "auto-mint at 08:45 minted today's session" : `auto-mint minted today's session by ${morningAt.mintedBy.slice(0, 5)}`,
+      ok: w.sim.logins === 1,
+      detail: { logins: w.sim.logins },
+    });
+    await w.sleepUntil(morningAt.capitalAt);
+    await w.confirmCapital(day.capital, day.futMarginBudget);
+    const capAt = morningAt.capitalAt.slice(0, 5);
+    morning.push({
+      label: day === EQUITY_GOLDEN_DAY ? "capital confirmed (₹5 L) at 09:05" : `capital confirmed (₹${day.capital.toLocaleString("en-IN")}${day.futMarginBudget !== undefined ? `, futures margin budget ₹${day.futMarginBudget.toLocaleString("en-IN")}` : ""}) at ${capAt}`,
       ok: true,
     });
     log(`[sim-run] ${w.hhmmss()} session minted, capital confirmed; ${scenarios.length} scenarios armed`);
 
     // ── the open (reviewer hardening): by 09:16 the core holds a FRESH tick for every enabled symbol ──
     const openCheck = (async () => {
-      await w.sleepUntil(FRESH_TICK_BY);
+      await w.sleepUntil(freshBy);
       type Tick = { tickAgeMs: number | null; stale: boolean };
       const m = (await (await w.api("/api/metrics")).json()) as { health?: { feeds?: { ltp?: { symbols?: Record<string, Tick>; bySymbol?: Record<string, Tick & { label: string | null }> } } } };
       // F4 — by the trader's ENABLED symbols: the core's `bySymbol` resolves a FUT symbol ("NIFTY1!") to
       // its active contract's feed label; equity falls back to the per-label map (the same key).
       const seen = { ...(m.health?.feeds?.ltp?.symbols ?? {}), ...(m.health?.feeds?.ltp?.bySymbol ?? {}) };
+      // MCX M7 Part B — an MCX symbol ("MCX:CRUDEOIL1!") only while the MCX switch is on: with it off the
+      // core plans no MCX feed at all (nothing to be fresh). An NSE symbol not on an NSE trading day.
+      const nseTrades = day.nseSession !== null;
       const enabled = w.opts.symbols.flatMap((s) =>
-        s.nfo ? [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])] : s.config?.enabled === false ? [] : [s.symbol],
+        s.mcx
+          ? w.mcxOn && day.mcxSession && s.mcx.alertSymbol && s.config?.enabled !== false
+            ? [s.mcx.alertSymbol, ...(s.mcx.alsoAlertAs ?? [])].map((a) => `MCX:${a}`)
+            : []
+          : !nseTrades
+            ? []
+            : s.nfo
+              ? [s.nfo.alertSymbol, ...(s.nfo.alsoAlertAs ?? [])]
+              : s.config?.enabled === false
+                ? []
+                : [s.symbol],
       );
       const notFresh = enabled.filter((sym) => {
         const x = seen[sym];
         return !x || x.tickAgeMs === null || x.tickAgeMs > FRESH_TICK_MS || x.stale;
       });
-      morning.push({ label: `a fresh tick (≤ ${FRESH_TICK_MS / 1000} s) for every enabled symbol by ${FRESH_TICK_BY}`, ok: notFresh.length === 0, detail: { notFresh, seen } });
+      morning.push({ label: `a fresh tick (≤ ${FRESH_TICK_MS / 1000} s) for every enabled symbol by ${freshBy}`, ok: notFresh.length === 0, detail: { notFresh, seen } });
     })();
 
     // ── the scenarios, concurrently, each on its own script ──
@@ -355,7 +410,8 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   if (w.skip) (config as Record<string, unknown>).skip = w.skip.stats();
   await w.shutdown().catch((e) => crashes.push(`teardown: ${e instanceof Error ? e.message : String(e)}`));
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
-  const verdict = p1Verdict(p1Rows, scenarios);
+  const dayAllows: Scenario[] = day.allowsP1?.length ? [{ id: "(day)", title: "", golden: "", symbols: [], focus: [], allowsP1: day.allowsP1, run: async () => {} }] : [];
+  const verdict = p1Verdict(p1Rows, [...scenarios, ...dayAllows]);
   const ok =
     results.every((r) => r.ok) &&
     morning.every((c) => c.ok) &&
@@ -364,7 +420,54 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     results.length === scenarios.length &&
     verdict.unexplained.length === 0 &&
     verdict.missingRequired.length === 0;
-  return { ok, config, scenarios: results, invariants, morning, p1s, p1Verdict: verdict, warnings, coreErrors, crashes, latencies, counts, wallMs: performance.now() - wall0, dir: w.dir };
+  return {
+    ok,
+    config,
+    scenarios: results,
+    ...(pending.length ? { pending } : {}),
+    invariants,
+    morning,
+    p1s,
+    p1Verdict: verdict,
+    warnings,
+    coreErrors,
+    crashes,
+    latencies,
+    counts,
+    wallMs: performance.now() - wall0,
+    dir: w.dir,
+  };
+}
+
+/** IST "HH:MM[:SS]" shifted by `s` seconds → "HH:MM". */
+function hmsShift(hms: string, s: number): string {
+  const t = hmsMs(hms.length === 5 ? `${hms}:00` : hms) / 1000 + s;
+  return `${String(Math.floor(t / 3600)).padStart(2, "0")}:${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}`;
+}
+
+/**
+ * MCX M7 Part B — every selected scenario is pending: nothing is booted. The verdict is PASS (nothing
+ * failed) with a loud warning that NOTHING RAN, and every pending scenario is listed with its note.
+ */
+function nothingRan(o: RunOptions, day: SimDay, pending: NonNullable<RunReport["pending"]>, wall0: number): RunReport {
+  const empty = stats("—", []);
+  return {
+    ok: true,
+    config: { day: day.name, date: day.date, clockMode: o.clock ?? "warp", speed: o.speed, warpSpeed: o.warpSpeed, seed: o.seed, settings: day.settings, scenarios: [], pending: pending.map((p) => p.id) },
+    scenarios: [],
+    pending,
+    invariants: [],
+    morning: [],
+    p1s: {},
+    p1Verdict: { unexplained: [], missingRequired: [] },
+    warnings: [`NOTHING RAN: every selected scenario of the ${day.name} day is pending (${pending.map((p) => p.id).join(", ")}); the core was not booted`],
+    coreErrors: {},
+    crashes: [],
+    latencies: { note: "nothing ran", stages: [], webhookClientMs: empty },
+    counts: { alerts: 0, orders: 0, trades: 0, lostPushes: 0, logins: 0, coreStarts: 0 },
+    wallMs: performance.now() - wall0,
+    dir: "",
+  };
 }
 
 /** The human report. */
@@ -393,6 +496,7 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
     for (const c of failed) L.push(`          ✗ ${c.label} — ${JSON.stringify(c.detail)}`);
     if (s.error) L.push(`          ✗ error: ${s.error}`);
   }
+  for (const p of r.pending ?? []) L.push(`  PEND  ${p.id.padEnd(4)} ${p.title}  (${p.note})`);
   L.push("");
   L.push(`invariants I1–I8 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
   for (const v of r.invariants) L.push(`  ✗ ${v}`);

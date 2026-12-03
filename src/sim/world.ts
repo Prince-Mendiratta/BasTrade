@@ -660,6 +660,20 @@ export class SimWorld {
 
   // ── read-only DB views (the temp DB; never the production one) ───────────────────────────
 
+  /**
+   * MCX M7 Part B — a write to the temp DB (a drill changing the world, e.g. the trader disabling a
+   * symbol while the core is down). Never the production DB.
+   */
+  writeDb<T>(fn: (db: Database) => T): T {
+    const db = new Database(this.dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 2000");
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+
   readDb<T>(fn: (db: Database) => T): T {
     const db = new Database(this.dbPath, { readonly: true });
     try {
