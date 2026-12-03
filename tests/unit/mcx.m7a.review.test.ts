@@ -12,7 +12,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { mcxSpec, type McxFutureContract, type McxMaster, type McxUnderlying } from "../../src/market/mcx/index.ts";
-import { MCX_REVIEW_HORIZON_TRADING_DAYS, mcxReviewFindings, mcxWatchedUnderlyings } from "../../src/market/mcx/reviewWatch.ts";
+import { MCX_REVIEW_HORIZON_TRADING_DAYS, mcxReviewFindings, mcxWatchedUnderlyings, type McxWatchedUnderlying } from "../../src/market/mcx/reviewWatch.ts";
 import { mcxTestCalendar } from "../helpers/mcx.ts";
 
 function contract(underlying: McxUnderlying, expiry: string, token: string): McxFutureContract {
@@ -45,7 +45,7 @@ const NICKEL = [contract("NICKEL", "2027-03-17", "1"), contract("NICKEL", "2027-
 const CRUDE = [contract("CRUDEOIL", "2027-03-19", "11"), contract("CRUDEOIL", "2027-04-20", "12"), contract("CRUDEOIL", "2027-05-19", "13")];
 const MASTER = masterOf({ NICKEL, CRUDEOIL: CRUDE });
 
-const run = (today: string, watched = [{ underlying: "NICKEL" as McxUnderlying, nth: 1 as const }]) =>
+const run = (today: string, watched: McxWatchedUnderlying[] = [{ underlying: "NICKEL", nth: 1 }]) =>
   mcxReviewFindings({ watched, master: MASTER, today, calendar: mcxTestCalendar });
 
 describe("MCX M7a — mcxReviewFindings (pure)", () => {

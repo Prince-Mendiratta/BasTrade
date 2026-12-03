@@ -59,6 +59,8 @@ export interface MaintenanceEval {
   overdue: boolean;
   onMin: number;
   reason: string;
+  /** MCX M7a — the file exists but could not be read: obeyed, aged by its mtime, and the page says so. */
+  unreadable?: boolean;
 }
 
 /**
@@ -71,6 +73,43 @@ export function evaluateMaintenance(flag: MaintenanceFlag, o: { now: number; hos
   const checkable = flag.pid !== null && (flag.host === null || flag.host === o.hostname);
   const deadPid = checkable && !o.isAlive(flag.pid!);
   return { honour: !deadPid, deadPid, overdue: !deadPid && onMin > o.maxMin, onMin, reason: flag.reason };
+}
+
+/** The file operations readMaintenanceFile needs (injectable for tests; the script passes node:fs). */
+export interface MaintenanceFs {
+  exists(path: string): boolean;
+  read(path: string): string;
+  mtimeMs(path: string): number;
+}
+
+/**
+ * MCX M7a (carried from R4/R5) — the watchdog's read of the flag file. null = no flag. A readable
+ * flag is parsed and judged (evaluateMaintenance). An UNREADABLE one (it exists; reading it throws)
+ * is still OBEYED — never restart during a maintenance we cannot read — but never silently: it is
+ * aged by its mtime and goes overdue after `maxMin`, exactly like a readable one (maintenance_stale),
+ * and the page says it is unreadable. If even its mtime cannot be read its age is unknown: obeyed,
+ * not called overdue.
+ */
+export function readMaintenanceFile(
+  path: string,
+  o: { now: number; hostname: string; isAlive: (pid: number) => boolean; maxMin: number; fs: MaintenanceFs },
+): MaintenanceEval | null {
+  if (!o.fs.exists(path)) return null;
+  let mtime: number | null;
+  try {
+    mtime = o.fs.mtimeMs(path);
+  } catch {
+    mtime = null;
+  }
+  let text: string;
+  try {
+    text = o.fs.read(path);
+  } catch (e) {
+    const why = (e instanceof Error ? e.message : String(e)).slice(0, 120);
+    const onMin = mtime === null ? 0 : Math.max(0, Math.floor((o.now - mtime) / 60_000));
+    return { honour: true, deadPid: false, overdue: mtime !== null && onMin > o.maxMin, onMin, reason: `unreadable flag file (${why})`, unreadable: true };
+  }
+  return evaluateMaintenance(parseMaintenanceFlag(text, mtime ?? o.now), o);
 }
 
 export interface WatchdogProbe {
@@ -137,7 +176,10 @@ export function decideWatchdog(prev: WatchdogState, p: WatchdogProbe, o: Watchdo
       const last = st.lastMaintenancePageAt ?? null;
       if (last === null || p.now - last >= repage) {
         st.lastMaintenancePageAt = p.now;
-        return { restart: false, page: { kind: "maintenance_stale", urgent: true, text: `The maintenance flag has been on for ${m.onMin} min (${m.reason}): the watchdog is muted. If no deploy or migration is running, remove it.` }, state: st };
+        const text = m.unreadable
+          ? `The maintenance flag file has been on for ${m.onMin} min and is UNREADABLE (${m.reason}): the watchdog is muted. If no deploy or migration is running, fix its permissions or remove it.`
+          : `The maintenance flag has been on for ${m.onMin} min (${m.reason}): the watchdog is muted. If no deploy or migration is running, remove it.`;
+        return { restart: false, page: { kind: "maintenance_stale", urgent: true, text }, state: st };
       }
     }
     return { restart: false, page: null, state: st };

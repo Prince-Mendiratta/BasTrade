@@ -96,11 +96,14 @@ describe("MCX M7a — McxDailyChecks", () => {
     expect(codes()).toEqual(["P1:mcx_review_expired", "P1:mcx_review_expired"]);
   });
 
-  it("enabled: P2 mcx_review_expiring 10 trading days ahead (26 Mar 2027 → stops 9 Apr)", () => {
-    clock = at("2027-03-26");
+  // The REAL MCX calendar's holiday list ends 31 Dec 2026, so M3a's resolver adds its buffer day to a
+  // 2027 contract's windows: NICKEL APR is in its roll window from 8 Apr (not 9 Apr as on the
+  // complete test calendar of tests/unit/mcx.m7a.review.test.ts) — the warning follows the resolver.
+  it("enabled: P2 mcx_review_expiring 10 trading days ahead (25 Mar 2027 → stops 8 Apr on the real calendar)", () => {
+    clock = at("2027-03-25");
     checks().tick();
     expect(codes()).toEqual(["P2:mcx_review_expiring"]);
-    expect(alerts[0]!.payload).toMatchObject({ underlying: "NICKEL", date: "2027-04-09", tradingDaysLeft: 10 });
+    expect(alerts[0]!.payload).toMatchObject({ underlying: "NICKEL", date: "2027-04-08", tradingDaysLeft: 10 });
   });
 
   it("SILENT when MCX is disabled: no review page, no devolvement page (only the config issues, as P2)", () => {
