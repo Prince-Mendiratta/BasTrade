@@ -162,7 +162,8 @@ describe("mcxLimitPrice — a far BUY LIMIT inside the band (DPR)", () => {
 
 describe("mcxStopLossPrices — a BUY SL-L far ABOVE the market (cannot trigger)", () => {
   it("trigger 2.5% above LTP rounded UP; limit a small gap above; both inside the upper band", () => {
-    expect(mcxStopLossPrices({ ltp: 7961, tick: 1, upperCircuit: 8216 })).toEqual({ trigger: 8160, limit: 8168 });
+    // 7961 × 1.025 = 8160.025 → up → 8161; gap max(₹1, 0.1% of 7961 → 8) → 8169.
+    expect(mcxStopLossPrices({ ltp: 7961, tick: 1, upperCircuit: 8216 })).toEqual({ trigger: 8161, limit: 8169 });
   });
   it("clamps under the upper circuit when the band is close, if the trigger stays ≥ 1% above LTP", () => {
     expect(mcxStopLossPrices({ ltp: 7961, tick: 1, upperCircuit: 8100 })).toEqual({ trigger: 8091, limit: 8099 });

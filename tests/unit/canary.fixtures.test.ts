@@ -47,8 +47,8 @@ describe("canary fixtures", () => {
 
       if (fx.mode === "mcx") {
         it("an MCX capture records its session (day / evening) and the quantity unit it ran with", () => {
-          expect(["day", "evening"]).toContain(fx.session?.name);
-          expect(["units", "lots"]).toContain(fx.mcx?.qtyUnit);
+          expect(["day", "evening"]).toContain(fx.session?.name ?? "");
+          expect(["units", "lots"]).toContain(fx.mcx?.qtyUnit ?? "");
           expect(Number.isInteger(fx.mcx?.lotSize)).toBe(true);
         });
       }
