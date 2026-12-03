@@ -490,7 +490,7 @@ export const MCX_NSE_HOLIDAY_DAY: SimDay = mcxDay({
     {
       id: "M09",
       golden: "evening-only days",
-      title: "NSE closed, MCX 17:00–23:55: no NSE activity; auto-mint by 16:45; capital before the open; MCX:CRUDEOIL1! BUY 17:30 trades; squared off at 23:00",
+      title: "NSE closed, MCX 17:00–23:55: no NSE activity; the session auto-minted before the open (by 16:50); capital confirmed at 16:50; MCX:CRUDEOIL1! BUY 17:30 trades; squared off at 23:00",
       symbols: [CRUDE_H, CRUDE_JAN, { symbol: "RELIANCE", token: "2885", price: 1000 }],
       focus: [["17:09", "17:12"], ["17:29", "17:33"], ["22:58", "23:04"]],
       async run(ctx) {
