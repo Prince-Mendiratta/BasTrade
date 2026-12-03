@@ -12,7 +12,9 @@
 // (MCX_CLOSE_SWITCHES), never computed from a time-zone library:
 //   • 9 Mar 2026 → 23:30 (MCX/TRD/068/2026, verified);
 //   • 2 Nov 2026 → 23:55 until 12 Mar 2027 (MCX/TRD/550/2026, verified);
-//   • 15 Mar 2027 → 23:30 and 8 Nov 2027 → 23:55: INFERRED from the US dates (circulars not out);
+//   • 15 Mar 2027 → 23:30 and 8 Nov 2027 → 23:55: INFERRED from the US dates, which are statutory
+//     (15 U.S.C. §260a: 2nd Sunday of March, 1st Sunday of November; 14 Mar / 7 Nov 2027), MCX's
+//     own circulars are not out (docs/research/2026-12-03-mcx/04-calendar-2027.md);
 //   • 1 Jan – 8 Mar 2026 → 23:55: inferred (the summer timetable only began on 9 Mar 2026).
 // Past the table's horizon (31 Dec of the year of its last switch) and before its first row there
 // is NO DATA, and a date with no data is CLOSED (fail-closed: MCX is never traded on a guess).
@@ -22,8 +24,9 @@
 // ── Holidays (09 §3) ─────────────────────────────────────────────────────────────────────────
 // Each holiday closes the morning half (09:00–17:00), the evening half (17:00–close), or both. Most
 // MCX holidays (11 of 2026's 16) close the MORNING only: trading starts at 17:00. New Year closes
-// the EVENING (morning only, to 17:00). The 2027 list is NOT published (MCX issues it mid-
-// December), so the list is complete only through MCX_CALENDAR_COMPLETE_UNTIL.
+// the EVENING (morning only, to 17:00). The 2027 list is NOT published (checked 3 Dec 2026; MCX
+// issued 2026's on 15 Dec 2025), so the list is complete only through MCX_CALENDAR_COMPLETE_UNTIL;
+// what to do when it is out: docs/research/2026-12-03-mcx/04-calendar-2027.md §4.
 //
 // ── Option-devolvement days (09 §5.5, 02 §1.9) ───────────────────────────────────────────────
 // On a day any MCX option expires (devolves into futures), Angel squares off ALL commodity
@@ -171,9 +174,16 @@ export const MCX_CLOSE_SWITCHES: readonly McxCloseSwitch[] = [
     close: MCX_US_SUMMER_CLOSE,
     regime: "us_summer",
     verified: false,
-    source: "inferred: US DST starts Sun 14 Mar 2027 [09 M25]; MCX/TRD/550/2026 ends winter hours 12 Mar 2027; the new circular is not issued",
+    source:
+      "inferred: US DST starts Sun 14 Mar 2027 (2nd Sunday of March, 15 U.S.C. §260a) [09 M25; 04-calendar-2027 C3]; MCX/TRD/550/2026 ends winter hours Fri 12 Mar 2027 [04-calendar-2027 C4]; MCX's summer circular is not issued (expected Feb 2027)",
   },
-  { from: "2027-11-08", close: MCX_US_WINTER_CLOSE, regime: "us_winter", verified: false, source: "projected: US DST ends Sun 7 Nov 2027 [09 M25]; MCX switches the Monday after" },
+  {
+    from: "2027-11-08",
+    close: MCX_US_WINTER_CLOSE,
+    regime: "us_winter",
+    verified: false,
+    source: "projected: US DST ends Sun 7 Nov 2027 (1st Sunday of November, 15 U.S.C. §260a) [09 M25; 04-calendar-2027 C3]; MCX switches the Monday after; its circular is not issued (expected Sep–Oct 2027)",
+  },
 ];
 
 export type McxSessionGroup = "non_agri" | "select_agri" | "other_agri";
@@ -455,13 +465,20 @@ export class McxCalendar implements MarketCalendar {
     return !!r && r.verified && date <= this.holidaysCompleteUntil && this.devolvement(date) !== "assumed";
   }
 
-  /** The P1 for data about to run out: the earliest of holidays, verified closes, devolvement days. */
-  coverageWarning(today: string, withinDays = 30): McxCoverageWarning | null {
-    const dims: [McxCoverageWarning["limitedBy"], string][] = [
-      ["holidays", this.holidaysCompleteUntil],
-      ["close_switches", this.closeVerifiedUntil],
-      ["devolvement_days", this.devolvementKnownUntil],
-    ];
+  /**
+   * Data about to run out: the earliest of holidays, verified closes, devolvement days, within
+   * `withinDays` of `today` (≤ 0 days left = already past it). `ignore` leaves datasets out (M7a's
+   * daily check ignores the devolvement range while MCX is off: only the master hook extends it).
+   */
+  coverageWarning(today: string, withinDays = 30, ignore: readonly McxCoverageWarning["limitedBy"][] = []): McxCoverageWarning | null {
+    const dims = (
+      [
+        ["holidays", this.holidaysCompleteUntil],
+        ["close_switches", this.closeVerifiedUntil],
+        ["devolvement_days", this.devolvementKnownUntil],
+      ] as [McxCoverageWarning["limitedBy"], string][]
+    ).filter(([k]) => !ignore.includes(k));
+    if (dims.length === 0) return null;
     let [limitedBy, until] = dims[0]!;
     for (const [k, u] of dims) if (u < until) [limitedBy, until] = [k, u];
     const daysLeft = daysBetween(today, until);
