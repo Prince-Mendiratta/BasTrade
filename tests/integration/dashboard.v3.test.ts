@@ -27,7 +27,7 @@ describe("POST /api/symbols — v3 fields", () => {
     const l = await f(new Request("http://x/api/login", { method: "POST", body: JSON.stringify({ password: "pw" }) }));
     const cookie = (l.headers.get("set-cookie") ?? "").split(";")[0]!;
     post = (body) => f(new Request("http://x/api/symbols", { method: "POST", headers: { cookie }, body: JSON.stringify(body) }));
-    get = async () => (await (await f(new Request("http://x/api/symbols", { headers: { cookie } }))).json()) as Record<string, unknown>[];
+    get = async () => ((await (await f(new Request("http://x/api/symbols", { headers: { cookie } }))).json()) as { symbols: Record<string, unknown>[] }).symbols;
   });
   afterEach(() => db.close());
 
