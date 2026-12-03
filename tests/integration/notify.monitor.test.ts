@@ -18,7 +18,7 @@ afterEach(() => {
   while (dbs.length) dbs.pop()!.close();
 });
 
-function setup(startIso: string, opts: { tradingDay?: boolean } = {}) {
+function setup(startIso: string, opts: { tradingDay?: boolean; capitalAlertAt?: string; capitalAlertUntil?: string } = {}) {
   const db = openDb(":memory:");
   dbs.push(db);
   let now = new Date(startIso);
@@ -39,7 +39,8 @@ function setup(startIso: string, opts: { tradingDay?: boolean } = {}) {
     alert: (kind, payload) => p1s.push({ kind, payload }),
     notify: (ev) => direct.push(ev),
     isTradingDay: () => opts.tradingDay ?? true,
-    capitalAlertAt: "09:05",
+    capitalAlertAt: opts.capitalAlertAt ?? "09:05",
+    ...(opts.capitalAlertUntil ? { dayEndAt: opts.capitalAlertUntil } : {}),
     realertMs: 10 * 60_000,
   });
   return {
@@ -135,6 +136,23 @@ describe("HealthMonitor — capital not confirmed by 09:05", () => {
     enable(late.db);
     late.mon.tick();
     expect(late.p1s).toHaveLength(0);
+  });
+});
+
+describe("HealthMonitor — configured hours (MCX readiness)", () => {
+  it("a configured capital window is honoured: 17:00–23:30 pages at 18:00, where the NSE default would not", () => {
+    const enable = (db: Db) => symbolsRepo.upsert(db, { symbol: "TCS", enabled: true, product: "MIS", qty: 1, slPct: 1, targetPct: 2, bandLowerPct: 0, bandUpperPct: 50 });
+    const nse = setup("2026-12-03T12:30:00.000Z"); // 18:00 IST
+    enable(nse.db);
+    nse.mon.tick();
+    expect(nse.p1s).toHaveLength(0);
+    const late = setup("2026-12-03T11:00:00.000Z", { capitalAlertAt: "17:00", capitalAlertUntil: "23:30" }); // 16:30 IST
+    enable(late.db);
+    late.mon.tick();
+    expect(late.p1s).toHaveLength(0); // before the configured start
+    late.advance(90 * 60_000); // 18:00 IST
+    late.mon.tick();
+    expect(late.p1s.map((p) => p.kind)).toEqual(["capital_not_confirmed"]);
   });
 });
 

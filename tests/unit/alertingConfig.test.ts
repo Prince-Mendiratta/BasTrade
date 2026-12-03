@@ -4,7 +4,7 @@
 // loopback mock). No real token appears here: the values are shaped like real ones but invented.
 
 import { describe, it, expect } from "bun:test";
-import { alertingConfigFromEnv } from "../../src/config.ts";
+import { alertingConfigFromEnv, maintenanceScheduleFromEnv } from "../../src/config.ts";
 
 const TOKEN = "123456789:AAFakeFakeFakeFakeFakeFakeFakeFake00"; // invented, the Bot API's shape
 
@@ -24,6 +24,8 @@ describe("alertingConfigFromEnv", () => {
     expect(c.feedFreshMs).toBe(60_000);
     expect(c.digestAt).toBe("15:45");
     expect(c.capitalAlertAt).toBe("09:10"); // with no_session: one morning moment, after the 09:05 ritual
+    expect(c.capitalAlertUntil).toBe("15:30");
+    expect(c.feedGraceMs).toBe(120_000);
   });
 
   it("token + chat id → Telegram on (default API base)", () => {
@@ -88,5 +90,24 @@ describe("alertingConfigFromEnv", () => {
     expect(d.digestAt).toBe("16:05");
     expect(d.capitalAlertAt).toBe("09:00");
     expect(alertingConfigFromEnv({ DIGEST_AT: "25:99" }).digestAt).toBe("15:45");
+  });
+});
+
+// MCX readiness: every exchange-hour constant R4 uses is configurable; the NSE values are only the
+// defaults (an MCX batch passes its own, e.g. a session to 23:30).
+describe("exchange-hour settings (NSE defaults, configurable)", () => {
+  it("capital window end and feed grace", () => {
+    const c = alertingConfigFromEnv({ CAPITAL_ALERT_UNTIL: "23:30", HEALTH_FEED_GRACE_S: "300", DIGEST_AT: "23:45" });
+    expect(c.capitalAlertUntil).toBe("23:30");
+    expect(c.feedGraceMs).toBe(300_000);
+    expect(c.digestAt).toBe("23:45");
+    expect(alertingConfigFromEnv({ CAPITAL_ALERT_UNTIL: "nope", HEALTH_FEED_GRACE_S: "-1" })).toMatchObject({ capitalAlertUntil: "15:30", feedGraceMs: 120_000 });
+  });
+
+  it("trace prune time and its no-prune-at-boot window", () => {
+    expect(maintenanceScheduleFromEnv({})).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "23:59", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" })).toEqual({ pruneAtIst: "23:59", marketWindowIst: ["09:00", "23:55"] });
+    // Malformed or backwards → the NSE defaults.
+    expect(maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "25:00", TRACE_PRUNE_BLOCKED_IST: "16:00-09:00" })).toEqual({ pruneAtIst: "16:00", marketWindowIst: ["09:00", "16:00"] });
   });
 });

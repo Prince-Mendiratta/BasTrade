@@ -71,6 +71,15 @@ describe("buildDigest", () => {
     expect(html.length).toBeLessThan(4_000);
   });
 
+  it("the checklist uses the CONFIGURED reminder times, not NSE constants", () => {
+    const db = seed();
+    const html = buildDigest(db, { date: DATE, calendar: cal, autoMint: false, instance: "prod", loginBy: "08:50", capitalBy: "08:55" });
+    expect(html).toMatch(/Generate Session before 08:50/);
+    expect(html).toMatch(/Confirm the capital before 08:55/);
+    const auto = buildDigest(db, { date: DATE, calendar: cal, autoMint: true, instance: "prod", autoMintAt: "08:30", loginBy: "08:50" });
+    expect(auto).toMatch(/auto-login runs at 08:30; check the dashboard shows a session by 08:50/);
+  });
+
   it("an auto-login day says so instead; a quiet day still sends a short digest", () => {
     const db = openDb(":memory:");
     dbs.push(db);
@@ -128,6 +137,18 @@ describe("DigestScheduler", () => {
     const late = sched(db, "2026-12-03T11:00:00.000Z"); // 16:30 boot
     late.s.tick();
     expect(late.events).toHaveLength(1);
+  });
+
+  it("a configured digest time is honoured (23:45 for a late session; MCX readiness)", () => {
+    const db = seed();
+    let now = new Date("2026-12-03T10:20:00.000Z"); // 15:50 IST: past the NSE default
+    const events: NotifyEvent[] = [];
+    const s = new DigestScheduler({ db, notifier: { notify: (e) => events.push(e), enabled: () => true }, now: () => now, isTradingDay: () => true, digestAt: "23:45", build: (d) => d });
+    s.tick();
+    expect(events).toHaveLength(0);
+    now = new Date("2026-12-03T18:15:00.000Z"); // 23:45 IST
+    s.tick();
+    expect(events).toHaveLength(1);
   });
 
   it("not on a holiday / weekend", () => {

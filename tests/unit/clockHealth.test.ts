@@ -4,6 +4,7 @@
 // fails soft: a missing tool (null from the runner) never throws. Maintenance runs the clock
 // check + prune at start and then on its intervals, and stop() halts it.
 
+import { maintenanceScheduleFromEnv } from "../../src/config.ts";
 import { describe, it, expect, afterEach, beforeEach } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
@@ -193,6 +194,21 @@ describe("startObservabilityMaintenance", () => {
     await m.ready;
     m.stop();
     expect(ancient()).toBe(0);
+  });
+
+  it("a CONFIGURED prune time and window are honoured (MCX readiness: TRACE_PRUNE_AT / TRACE_PRUNE_BLOCKED_IST)", async () => {
+    const rec = seededRecorder();
+    const m = startObservabilityMaintenance({
+      tracer: rec,
+      retentionDays: 30,
+      probe: async () => probeClock(runner({})),
+      ...maintenanceScheduleFromEnv({ TRACE_PRUNE_AT: "23:59", TRACE_PRUNE_BLOCKED_IST: "09:00-23:55" }),
+      now: () => new Date("2026-05-23T12:30:00.000Z"), // 18:00 IST: inside the configured window
+    });
+    await m.ready;
+    expect(ancient()).toBe(1); // no boot prune inside the configured window (the NSE default would prune)
+    expect(m.nextPruneInMs()).toBe(5 * 3_600_000 + 59 * 60_000); // 18:00 → 23:59
+    m.stop();
   });
 
   it("boot DURING market hours (10:00 IST) does NOT prune; the prune is scheduled for 16:00 IST", async () => {
