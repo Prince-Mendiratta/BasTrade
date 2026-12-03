@@ -185,19 +185,24 @@ export class SimWorld {
             strike: "-1.000000",
           },
     );
-    // Angel's real master always carries NFO index futures, and the core's daily refresh refuses a
-    // download without any (src/broker/scripMasterRefresh.ts, F4 review low 1). A day with no futures
-    // symbol (the equity golden day) gets one unconfigured, unquoted FUTIDX row so the refresh passes.
+    // Angel's real scrip master ALWAYS carries NFO index futures, and since F4 the core (traded
+    // exchanges NSE+NFO) refuses a refreshed master with none (P1 scrip_master_refresh_failed). An
+    // equity-only day therefore gets one inert FUTIDX row: an unused token, expiring a year after
+    // the sim day, never subscribed or configured.
     if (!this.rows.some((r) => r.exch_seg === "NFO" && r.instrumenttype === "FUTIDX")) {
+      const exp = new Date(Date.parse(`${opts.date}T00:00:00Z`) + 365 * 86_400_000);
+      const mon = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][exp.getUTCMonth()]!;
+      const dd = String(exp.getUTCDate()).padStart(2, "0");
+      const yyyy = String(exp.getUTCFullYear());
       this.rows.push({
-        token: "99999901",
-        symbol: "SIMDUMMY29DEC26FUT",
-        name: "SIMDUMMY",
+        token: "99990001",
+        symbol: `SIMIDX${dd}${mon}${yyyy.slice(2)}FUT`,
+        name: "SIMIDX",
         exch_seg: "NFO",
-        tick_size: "10",
-        lotsize: "50",
+        tick_size: "10.000000",
+        lotsize: "1",
         instrumenttype: "FUTIDX",
-        expiry: "29DEC2026",
+        expiry: `${dd}${mon}${yyyy}`,
         strike: "-1.000000",
         freeze_qty: "1801",
       });
