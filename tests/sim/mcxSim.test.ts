@@ -86,7 +86,7 @@ afterEach(async () => {
   sim = null;
 });
 
-async function start(from: string, o: { speed?: number; mcxSession?: { open: string; close: string } | null; session?: { open: string; close: string } | null; mcxRmsAt?: string } = {}) {
+async function start(from: string, o: { speed?: number; mcxSession?: { open: string; close: string } | null; session?: { open: string; close: string } | null; mcxRmsAt?: string; postClose?: { from: string; to: string } } = {}) {
   const clock = new SimClock({ wallEpochMs: Date.now(), segments: [{ at: at(from), speed: o.speed ?? 20 }] });
   const paths = new ScriptedPaths(
     {
@@ -106,6 +106,7 @@ async function start(from: string, o: { speed?: number; mcxSession?: { open: str
     mcxSession: o.mcxSession === undefined ? { open: "09:00", close: "23:55" } : o.mcxSession,
     ...(o.session !== undefined ? { session: o.session } : {}),
     ...(o.mcxRmsAt ? { mcxRmsAt: o.mcxRmsAt } : {}),
+    ...(o.postClose ? { postClose: o.postClose } : {}),
   });
   const urls = await sim.serve();
   const r = await fetch(`${urls.rest}/rest/auth/angelbroking/user/v1/loginByPassword`, { method: "POST", body: "{}" });
@@ -260,5 +261,23 @@ describe("angel-sim MCX", () => {
     // the exchange still knows the contract (the master is Angel's file, not the exchange)
     const id = await placeMcx(s.urls, s.jwt, { price: "6010" });
     await waitFor(() => s.sim.get(id).status === "complete", WAIT, "still trades");
+  }, T);
+
+  it("a post-close window keeps NSE / NFO tokens ticking (never matching) after the continuous session, as the core's inclusive 15:30 minute and NFO's 15:45 close expect", async () => {
+    const s = await start("15:29:55", { postClose: { from: "15:30", to: "15:45" } });
+    const frames = await ltpSocket(s.urls, s, [{ exchangeType: 1, tokens: ["2885"] }]);
+    await waitFor(() => s.clock.now() > at("15:30:30"), WAIT, "inside the post-close window");
+    frames.length = 0;
+    await waitFor(() => frames.length >= 3, WAIT, "post-close NSE frames");
+    expect(frames.every((f) => parseLtpTick(f)?.token === "2885")).toBe(true);
+    // without the window (the default) NSE falls silent at the close (the existing days' behaviour)
+    s.sim.stop();
+    sim = null;
+    const t = await start("15:29:55");
+    const quiet = await ltpSocket(t.urls, t, [{ exchangeType: 1, tokens: ["2885"] }]);
+    await waitFor(() => t.clock.now() > at("15:30:10"), WAIT, "past the close");
+    quiet.length = 0;
+    await Bun.sleep(300);
+    expect(quiet.length).toBe(0);
   }, T);
 });
