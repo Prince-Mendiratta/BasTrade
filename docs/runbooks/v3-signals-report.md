@@ -1,6 +1,6 @@
 # Trading rules v3 — GO LONG / GO SHORT / EXIT with reversal: build report
 
-Branch `feat/v2-v3` (from `feat/v2` 0c5a66b; `feat/v2` merged in up to 75a9068). Spec:
+Branch `feat/v2-v3` (from `feat/v2` 0c5a66b; `feat/v2` merged in up to 12e26d5, order types included). Spec:
 `docs/specs/trading-decisions-v3-signals.md` (decided by the trader via Prince, 3 Dec 2026). Alert
 setup: `docs/specs/tradingview-alert-setup.md`. This report covers the build and the review-v3 fixes.
 
