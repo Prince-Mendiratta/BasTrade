@@ -33,15 +33,26 @@ downtime (steps 4–7) is about 10 minutes.
 are all left in place (the drop-in is renamed, not deleted), so every step can be undone. Each step
 has its own **Rollback**. The **Full rollback** at the end undoes everything.
 
-**Who types what:** commands starting with `sudo` change the system. Prince runs them, or approves
-them one by one. Everything else is ordinary user work.
+**Who types what.**
+
+- **`[prince]` marks every `sudo` command.** That covers `install`, `cp`, `mv` and `rm` in `/etc`;
+  `systemctl daemon-reload`, `enable` and `disable --now`; and `visudo`. They run as the sudoer,
+  user `prince`: Prince types them, or approves them one by one.
+- **A production user's sudo rule never covers them.** `prince-dev`'s rule allows only
+  `systemctl start|stop|restart` of single BasTrade units (`sudo -l -U prince-dev`).
+- **Everything else is ordinary user work, as `$U`** (see the conventions below).
+- **When `$U` is `prince`,** it is all one shell.
+- **When `$U` is another user** (`prince-dev`, 5 Dec 2026), run the `[prince]` lines in a second
+  shell, as `prince`. Set `U`, `R`, `REL`, `PRE` and `FLAG` there to the values `$U`'s shell prints
+  (`echo $U $R $REL`), because `$HOME` and `id -un` differ there. The move runbook
+  (`docs/runbooks/2026-12-05-move-to-prince-dev.md`) already splits every step this way.
 
 **Run everything in tmux** (`tmux new -s migrate`), so an SSH drop cannot kill a step midway.
 
 **The maintenance flag.** Step 4 creates `$R/shared/MAINTENANCE` before anything is stopped, and
 step 7 removes it once both services pass their checks. While it exists, R4's watchdog does not
 restart or page. If R4's watchdog timer is already installed, you may instead
-`sudo systemctl stop bastrade-watchdog.timer` for the duration. **Never leave the flag behind:** while
+**[prince]** `sudo systemctl stop bastrade-watchdog.timer` for the duration. **Never leave the flag behind:** while
 it exists, a crashed core is not restarted (R4's watchdog pages after 30 min). Every rollback below
 removes it too.
 
@@ -200,14 +211,14 @@ grep -c '^NSE_HOLIDAYS=' $R/shared/.env          # 1
 
 ```bash
 printf 'reason=first migration to the release layout\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
-sudo systemctl stop bastrade-web
-sudo systemctl stop bastrade            # the core drains (≤ 20 s), flushes the recorder, checkpoints the WAL
+sudo systemctl stop bastrade-web   # [prince]
+sudo systemctl stop bastrade            # [prince] the core drains (≤ 20 s), flushes the recorder, checkpoints the WAL
 systemctl is-active bastrade bastrade-web   # → inactive inactive
 ```
 
 - **Rollback:**
   ```bash
-  sudo systemctl start bastrade && sudo systemctl start bastrade-web
+  sudo systemctl start bastrade && sudo systemctl start bastrade-web   # [prince]
   rm -f $FLAG
   ```
 
@@ -262,9 +273,9 @@ ln -s releases/$REL $R/current                       # first time: a plain symli
 (cd $R/current/units && systemd-analyze verify --man=no *.service *.timer && echo VERIFIED)   # silent + VERIFIED, else stop
 diff $PRE/etc/bastrade.service $R/current/units/bastrade.service   # only User= (if $U is not prince), WorkingDirectory,
                                                                   # EnvironmentFile, ExecStart, Environment=BASTRADE_ROOT (+ comments)
-sudo install -m 0644 $R/current/units/bastrade.service /etc/systemd/system/bastrade.service
-sudo systemctl daemon-reload
-sudo systemctl start bastrade
+sudo install -m 0644 $R/current/units/bastrade.service /etc/systemd/system/bastrade.service   # [prince]
+sudo systemctl daemon-reload   # [prince]
+sudo systemctl start bastrade   # [prince]
 journalctl -u bastrade -n 60 --no-pager              # boot_listening_first … the worker started
 curl -s http://127.0.0.1:8080/health                 # {"ok":true,"service":"bastrade",…,"ready":true}
 readlink /proc/$(systemctl show -p MainPID --value bastrade)/cwd   # → $R/releases/$REL
@@ -277,10 +288,10 @@ systemctl show -p User -p Environment bastrade        # User=$U, … BASTRADE_RO
   `docs/runbooks/alerts.md`:
   ```bash
   cd $R/current/units
-  sudo install -m 0644 -t /etc/systemd/system bastrade-alert@.service bastrade-watchdog.service bastrade-watchdog.timer
-  sudo install -D -m 0644 bastrade.service.d/r4-alerting.conf     /etc/systemd/system/bastrade.service.d/r4-alerting.conf
-  sudo install -D -m 0644 bastrade-web.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
-  sudo systemctl daemon-reload
+  sudo install -m 0644 -t /etc/systemd/system bastrade-alert@.service bastrade-watchdog.service bastrade-watchdog.timer   # [prince]
+  sudo install -D -m 0644 bastrade.service.d/r4-alerting.conf     /etc/systemd/system/bastrade.service.d/r4-alerting.conf   # [prince]
+  sudo install -D -m 0644 bastrade-web.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # [prince]
+  sudo systemctl daemon-reload   # [prince]
   cd -
   BASTRADE_ROOT=$R $R/current/runtime/bun $R/current/scripts/health-watchdog.ts --print-maintenance-file   # → $FLAG
   systemctl show -p Environment bastrade-watchdog      # … BASTRADE_ROOT=$R … (the unit's own env)
@@ -292,11 +303,11 @@ systemctl show -p User -p Environment bastrade        # User=$U, … BASTRADE_RO
   anyway.
 - **Rollback:**
   ```bash
-  sudo systemctl stop bastrade
-  sudo install -m 0644 $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service
-  sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # BOTH, if installed above
+  sudo systemctl stop bastrade   # [prince]
+  sudo install -m 0644 $PRE/etc/bastrade.service /etc/systemd/system/bastrade.service   # [prince]
+  sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # [prince] BOTH, if installed above
   rm $R/current
-  sudo systemctl daemon-reload
+  sudo systemctl daemon-reload   # [prince]
   ```
   Then do step 5's rollback (which renames the originals back), and step 4's (which starts the old
   units and removes the flag).
@@ -308,14 +319,14 @@ would keep the dashboard on `.worktrees/prod/web` even with the new unit.** Rena
 reads `*.conf` there, and renaming keeps it for the rollback.
 
 ```bash
-sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5
-sudo install -m 0644 $R/current/units/bastrade-web.service /etc/systemd/system/bastrade-web.service
-sudo systemctl daemon-reload
+sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5   # [prince]
+sudo install -m 0644 $R/current/units/bastrade-web.service /etc/systemd/system/bastrade-web.service   # [prince]
+sudo systemctl daemon-reload   # [prince]
 systemctl cat bastrade-web | grep -E '^# /|^User=|^WorkingDirectory=|^Environment|^ExecStart='
 #   must show ONLY /etc/systemd/system/bastrade-web.service (plus R4's r4-alerting.conf if installed),
 #   User=$U, WorkingDirectory=$R/current/web, EnvironmentFile=$R/shared/web.env,
 #   Environment=BASTRADE_ROOT=$R, ExecStart=$R/current/runtime/node server.mjs
-sudo systemctl start bastrade-web
+sudo systemctl start bastrade-web   # [prince]
 journalctl -u bastrade-web -n 30 --no-pager           # "[bastrade-web] listening on http://127.0.0.1:3000"
 curl -s -o /dev/null -w '%{http_code}\n' -L http://127.0.0.1:3000/login     # 200
 readlink /proc/$(systemctl show -p MainPID --value bastrade-web)/cwd       # → $R/releases/$REL/web
@@ -326,18 +337,18 @@ the operator password is unchanged. When both services pass:
 
 ```bash
 rm -f $FLAG                                            # the watchdog may act again
-sudo systemctl enable --now bastrade-watchdog.timer    # only if R4's watchdog was installed in step 6
+sudo systemctl enable --now bastrade-watchdog.timer    # [prince] only if R4's watchdog was installed in step 6
 ```
 
 - **Rollback** (the dashboard only; the core stays on the release):
   ```bash
-  sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # if this step enabled it
-  sudo systemctl stop bastrade-web
+  sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # [prince] if this step enabled it
+  sudo systemctl stop bastrade-web   # [prince]
   for f in $AUTHDB $AUTHDB-wal $AUTHDB-shm $WEB/.env; do [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"; done   # its originals back
-  sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
-  sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
-  sudo rm -f /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # its OnFailure handler runs from $R/current
-  sudo systemctl daemon-reload && sudo systemctl start bastrade-web      # back on .worktrees/prod/web
+  sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service   # [prince]
+  sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf   # [prince]
+  sudo rm -f /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # [prince] its OnFailure handler runs from $R/current
+  sudo systemctl daemon-reload && sudo systemctl start bastrade-web      # [prince] back on .worktrees/prod/web
   rm -f $FLAG
   ```
 
@@ -346,7 +357,7 @@ DOWNTIME ENDS here: the core and the dashboard both run from the release.
 ## Step 8 — Prove a deploy and a rollback on the new layout (optional, recommended)
 
 ```bash
-sudo -v
+sudo -v                                     # as $U, and only if $U's sudo rule asks for a password (step 10 makes it NOPASSWD)
 # From now on the deploy TOOL runs from the current release; the SOURCE is the $R/src worktree.
 $R/current/runtime/bun $R/current/scripts/ops/deploy.ts --root $R --repo $R/src --unit-user $U --ref $TAG   # a 2nd release of the same tag
 $R/current/runtime/bun $R/current/scripts/ops/rollback.ts --root $R --list
@@ -362,10 +373,10 @@ ls $FLAG 2>/dev/null || echo "no flag left behind"
 ## Step 9 — The disk-free alert (monitoring)
 
 ```bash
-sudo install -m 0644 $R/current/units/bastrade-disk-check.service $R/current/units/bastrade-disk-check.timer /etc/systemd/system/
+sudo install -m 0644 $R/current/units/bastrade-disk-check.service $R/current/units/bastrade-disk-check.timer /etc/systemd/system/   # [prince]
 grep -E '^(User|Environment|ExecStart)=' /etc/systemd/system/bastrade-disk-check.service   # User=$U, BASTRADE_ROOT=$R, … --root $R
-sudo systemctl daemon-reload && sudo systemctl enable --now bastrade-disk-check.timer
-sudo systemctl start bastrade-disk-check.service && journalctl -u bastrade-disk-check -n 5 --no-pager
+sudo systemctl daemon-reload && sudo systemctl enable --now bastrade-disk-check.timer   # [prince]
+sudo systemctl start bastrade-disk-check.service && journalctl -u bastrade-disk-check -n 5 --no-pager   # [prince]
 #   "disk N GB free (floor 50 GB …): ok; release: ok"
 #   "usage: …/shared does not exist — wrong root?" (exit 2, the unit FAILS) means the unit names the wrong root
 ```
@@ -376,9 +387,9 @@ runtime, its build or a shared link.
 
 - **Rollback:**
   ```bash
-  sudo systemctl disable --now bastrade-disk-check.timer
-  sudo rm /etc/systemd/system/bastrade-disk-check.{service,timer}
-  sudo systemctl daemon-reload
+  sudo systemctl disable --now bastrade-disk-check.timer   # [prince]
+  sudo rm /etc/systemd/system/bastrade-disk-check.{service,timer}   # [prince]
+  sudo systemctl daemon-reload   # [prince]
   ```
 
 ## Step 10 — Optional: deploy without a sudo password
@@ -387,7 +398,7 @@ runtime, its build or a shared link.
 read `systemctl show`, which needs no sudo. R4's watchdog runs `sudo -n systemctl restart bastrade.service`.
 
 Either run `sudo -v` before each deploy (the watchdog then cannot restart anything), or allow exactly
-those commands with `sudo visudo -f /etc/sudoers.d/bastrade-deploy`, with `<user>` replaced by `$U`
+those commands with **[prince]** `sudo visudo -f /etc/sudoers.d/bastrade-deploy`, with `<user>` replaced by `$U`
 (sudoers does not expand variables):
 
 ```
@@ -396,7 +407,7 @@ those commands with `sudo visudo -f /etc/sudoers.d/bastrade-deploy`, with `<user
 
 When production later moves to another user, this rule must name the new user.
 
-- **Rollback:** `sudo rm /etc/sudoers.d/bastrade-deploy`.
+- **Rollback:** **[prince]** `sudo rm /etc/sudoers.d/bastrade-deploy`.
 
 ## After a week
 
@@ -404,7 +415,7 @@ When production later moves to another user, this rule must name the new user.
   pruning `.worktrees/prod` and `.worktrees/tanstack-control-plane` cannot affect production. Remove
   those two worktrees whenever Prince likes; the auth DB now lives in `shared/web-data`.
 - Delete the disabled drop-in once you are sure:
-  `sudo rm /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5`.
+  **[prince]** `sudo rm /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5`.
 - The `*.pre-r5` originals (the old DBs, both old `.env` files) and `$PRE` are stale. Archive or delete
   them once you are sure; the old `.env` holds live credentials. **Never** copy the old DB back over
   the shared one: it predates everything since the migration.
@@ -416,20 +427,20 @@ In tmux. **The watchdog goes FIRST**, so it cannot restart anything mid-way. Its
 new layout, so it stays off afterwards.
 
 ```bash
-sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # FIRST, incl. if step 7 enabled it
+sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true   # [prince] FIRST, incl. if step 7 enabled it
 printf 'reason=full rollback of the release-layout migration\nstarted=%s\nuser=%s\n' "$(date -u +%FT%TZ)" "$USER" > $FLAG
-sudo systemctl stop bastrade-web bastrade
-sudo install -m 0644 $PRE/etc/bastrade.service     /etc/systemd/system/bastrade.service
-sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service
-sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf
-sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf
+sudo systemctl stop bastrade-web bastrade   # [prince]
+sudo install -m 0644 $PRE/etc/bastrade.service     /etc/systemd/system/bastrade.service   # [prince]
+sudo install -m 0644 $PRE/etc/bastrade-web.service /etc/systemd/system/bastrade-web.service   # [prince]
+sudo mv /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf.disabled-r5 /etc/systemd/system/bastrade-web.service.d/20-prod-v2.conf   # [prince]
+sudo rm -f /etc/systemd/system/bastrade.service.d/r4-alerting.conf /etc/systemd/system/bastrade-web.service.d/r4-alerting.conf   # [prince]
 [ -d $R/shared/data/recordings ] && mv $R/shared/data/recordings $OLD/data/recordings
 for f in $OLD/data/bastrade.db $OLD/data/bastrade.db-wal $OLD/data/bastrade.db-shm \
          $AUTHDB $AUTHDB-wal $AUTHDB-shm $OLD/.env $WEB/.env; do
   [ -e "$f.pre-r5" ] && mv "$f.pre-r5" "$f"        # the originals back (see the data note below FIRST)
 done
-sudo systemctl daemon-reload
-sudo systemctl start bastrade bastrade-web
+sudo systemctl daemon-reload   # [prince]
+sudo systemctl start bastrade bastrade-web   # [prince]
 curl -s http://127.0.0.1:8080/health && curl -s -o /dev/null -w '%{http_code}\n' -L http://127.0.0.1:3000/login
 rm -f $FLAG
 ```
