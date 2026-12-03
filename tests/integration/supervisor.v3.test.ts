@@ -52,4 +52,27 @@ describe("supervisor — a no-target (v3) position", () => {
     expect(positionsRepo.getById(db, id)!.status).toBe("open");
     expect(auditRepo.getAll(db).some((r) => (r.reason ?? "").includes("rearm"))).toBe(false);
   });
+
+  it("a re-arm asked from an OLDER snapshot does not stack a second stop on one placed since (v3: the order manager re-arms a failed signal close itself)", async () => {
+    const snapshotAt = new Date(clock.getTime());
+    clock = new Date(clock.getTime() + 1_000);
+    // A no-target row whose stop was cancelled (a signal close) …
+    const id = positionsRepo.insertOpen(db, {
+      symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2470, targetPrice: 2550, product: "MIS",
+      openedAt: new Date(clock.getTime() - 600_000), entryOrderId: "e2", slOrderId: "gone", targetOrderId: "t-none", mode: "live",
+    });
+    db.query("UPDATE positions SET sl_order_id = NULL, target_order_id = NULL, target_mode = 'none' WHERE id = ?").run(id);
+    // … gets its stop re-armed AFTER the supervisor's snapshot (by the failed close's handler):
+    broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
+    const first = await mgr.rearm(id, { stop: true, target: false });
+    expect(first.rearmed).toBe(1);
+    const stops = () => broker.getOrders().filter((o) => o.purpose === "stop" && o.status === "OPEN");
+    expect(stops()).toHaveLength(1);
+    // The supervisor's pass read the book BEFORE that stop existed: its re-arm must not stack another.
+    const second = await mgr.rearm(id, { stop: true, target: false }, { book: [], snapshotAt });
+    expect(second).toMatchObject({ rearmed: 0, held: null, flattened: false });
+    expect(stops()).toHaveLength(1);
+    expect(auditRepo.getAll(db).some((r) => r.reason === "alert:P1:exit_capacity_refused")).toBe(false);
+  });
 });
+
