@@ -59,6 +59,18 @@ describe("the sim world's MCX scrip master", () => {
     await w.shutdown();
   });
 
+  it("an MCX-only day carries one inert NSE equity row (Angel's master always has equity; the refresh refuses a master without)", async () => {
+    const w = new SimWorld({ ...base, symbols: [CRUDE] });
+    const eq = w.rows.filter((r) => r.exch_seg === "NSE");
+    expect(eq.length).toBe(1);
+    expect(eq[0]!.symbol.endsWith("-EQ")).toBe(true);
+    expect(eq[0]!.token).not.toBe(CRUDE.token);
+    await w.shutdown();
+    const v = new SimWorld({ ...base, symbols: [CRUDE, { symbol: "RELIANCE", token: "2885", price: 1000 }] });
+    expect(v.rows.filter((r) => r.exch_seg === "NSE").map((r) => r.token)).toEqual(["2885"]);
+    await v.shutdown();
+  });
+
   it("a day with no MCX symbol is unchanged: no option rows", async () => {
     const w = new SimWorld({ ...base, symbols: [{ symbol: "RELIANCE", token: "2885", price: 1000 }] });
     expect(w.rows.filter((r) => r.instrumenttype === "OPTFUT" || r.instrumenttype === "OPTIDX")).toEqual([]);
