@@ -15,8 +15,12 @@ scenarios are asserted through the trace API, and the §6 invariants I1–I7 mus
 ```bash
 cd /home/prince/BasTrade            # any checkout; nothing is read from .env
 
-# The golden day (≈ 7 min wall): 10× in the action windows, 100× in the quiet stretches between
+# The golden day: 10× in the action windows, 100× in the quiet stretches between, and idle time
+# SKIPPED (--clock skip, the default; see docs/testing.md)
 bun scripts/sim-run.ts
+bun scripts/sim-run.ts --day futures              # the futures day
+bun scripts/sim-run.ts --days equity,futures      # both days concurrently (= bun run test:sims)
+bun scripts/sim-run.ts --clock warp               # the old mode: fast-forward only (≈ 7 min / ≈ 9 min)
 
 # Variations
 bun scripts/sim-run.ts --list                     # the scenarios
@@ -76,9 +80,17 @@ trader-facing results always state their configuration). It also shows:
 1. **The simulated clock** (`src/sim/clock.ts`). One spec, `{wallEpochMs, segments:[{at, speed}]}`,
    is computed by every process independently: angel-sim, the driver, and the core through its
    preload. A core restarted mid-run picks the day up exactly where it is. Focus windows run at
-   `--speed` and the stretches between them at `--warp`. Time **never jumps**, so every rate-based
-   check in the core keeps working: feed staleness, the watchdogs, the supervisor's cadence, and
-   alert age.
+   `--speed` and the stretches between them at `--warp`. With `--clock warp`, time **never jumps**,
+   so every rate-based check in the core keeps working: feed staleness, the watchdogs, the
+   supervisor's cadence, and alert age. With `--clock skip` (the default), a shared offset
+   (`src/sim/skipClock.ts`) JUMPS the time over idle stretches. It jumps only when nothing is in
+   flight in either process (requests, response bodies, socket handshakes and messages, child
+   processes, file writes), and only up to the earliest pending timer of either process. So every
+   timer still fires at its due sim time, in order: the rate-based checks see the same time line.
+   While anything is in flight, time flows at ONE speed, `--speed` (10×) all day. The warp speed
+   only paces angel-sim's price loop. A stall of either process FREEZES the time: a shared lease
+   is extended only while both are responsive. So a loaded machine slows the day down, but it
+   does not make it fail with no-tick or REST-timeout P1s.
 2. **The guard** (`src/sim/guard.ts`). Sim time is switched on ONLY by the preload. The preload
    refuses to start (exit 78) unless:
    - all four Angel URLs (`ANGEL_REST_BASE_URL`, `ANGEL_WS_URL`, `ANGEL_ORDER_UPDATE_URL`,

@@ -5,4 +5,4 @@ root = "tests"
 # for every test (see tests/setup/networkGuard.ts). ALWAYS run `bun test` from the repo root: Bun
 # reads bunfig.toml from the current directory only. tests/ and each test directory carry their
 # own bunfig.toml as a backstop, and tests/unit/networkGuard.test.ts enforces that.
-preload = ["./tests/setup/networkGuard.ts"]
+preload = ["./tests/setup/networkGuard.ts", "./tests/setup/testEnv.ts"]

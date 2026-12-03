@@ -1,0 +1,72 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
+# BasTrade dashboard — TanStack Start on Node. RELEASE-FOLDER LAYOUT (Wave 2 R5).
+#
+# TEMPLATE ONLY: not installed by any script. Install per docs/runbooks/first-migration.md.
+#
+# Runs <current>/web/server.mjs with the release's OWN pinned node (runtime/node, copied at build
+# time; better-sqlite3 in web/node_modules was installed and load-checked with that same binary).
+# The Better Auth store (auth.db) lives in shared/web-data (web/data is a link to it).
+
+[Unit]
+Description=BasTrade dashboard (TanStack Start / Node)
+Documentation=file:///home/prince/bastrade/current/docs/runbooks/deploy.md
+After=network-online.target bastrade.service
+Wants=network-online.target bastrade.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+# R4 — install deploy/systemd/bastrade-web.service.d/r4-alerting.conf, or uncomment (one of the two).
+#OnFailure=bastrade-alert@%n.service
+
+[Service]
+Type=simple
+User=prince
+Group=prince
+WorkingDirectory=/home/prince/bastrade/current/web
+EnvironmentFile=/home/prince/bastrade/shared/web.env
+Environment=NODE_ENV=production
+ExecStart=/home/prince/bastrade/current/runtime/node server.mjs
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+KillMode=mixed
+
+# The dashboard matters less than trading on this shared box.
+CPUWeight=200
+Nice=0
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=256
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/prince/bastrade/shared/web-data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+# NOT set on purpose: MemoryDenyWriteExecute (V8's JIT).
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastrade-web
+
+[Install]
+WantedBy=multi-user.target

@@ -38,8 +38,12 @@ describe("HealthchecksPinger", () => {
     const fail = hc.pings.find((p) => p.path.endsWith("/fail"))!;
     expect(fail.body).toBe("no_session\nfeed_stale");
     healthy = true;
+    // A /fail ping already in flight (heartbeat read while unhealthy) may land after the flip, so
+    // wait for the first SUCCESS ping after it rather than assuming the very next ping is one.
     const n = hc.pings.length;
-    await hc.waitFor(n + 1);
+    const deadline = Date.now() + 2_000;
+    while (!hc.kinds().slice(n).includes("") && Date.now() < deadline) await Bun.sleep(5);
+    expect(hc.kinds().slice(n)).toContain("");
     expect(hc.kinds().at(-1)).toBe("");
     expect(pinger.stats().lastResult).toBe("ok");
   });

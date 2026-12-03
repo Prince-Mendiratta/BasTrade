@@ -1,0 +1,11 @@
+# TEMPLATE ONLY.
+[Unit]
+Description=BasTrade disk-free and release-integrity check (every 10 min)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Unit=bastrade-disk-check.service
+
+[Install]
+WantedBy=timers.target

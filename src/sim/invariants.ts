@@ -18,6 +18,7 @@
 
 import type { Database } from "bun:sqlite";
 import { parseOrdertag } from "../execution/ordertag.ts";
+import { isDerivativeExchange } from "../market/segment.ts";
 import { dayStateRepo, lockoutRepo, ordersRepo } from "../store/repositories.ts";
 import type { MockSmartApi } from "./mockSmartApi.ts";
 
@@ -136,7 +137,7 @@ export function checkInvariants(db: Database, api: MockSmartApi, today: string):
   // I8 — every tagged NSE MARKET / SL-M the broker ever saw belongs to a 'market_slm' row
   const policy = new Map(db.query<{ id: number; p: string | null }, []>("SELECT id, order_policy AS p FROM positions").all().map((r) => [r.id, r.p]));
   for (const o of api.orders) {
-    if (o.exchange === "NFO" || (o.ordertype !== "MARKET" && o.ordertype !== "STOPLOSS_MARKET")) continue;
+    if (isDerivativeExchange(o.exchange) || (o.ordertype !== "MARKET" && o.ordertype !== "STOPLOSS_MARKET")) continue;
     const t = o.ordertag ? parseOrdertag(o.ordertag) : null;
     if (!t) continue; // not ours (a manual order, a canary)
     const p = policy.get(t.seq) ?? null;

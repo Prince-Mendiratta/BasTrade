@@ -51,7 +51,7 @@ import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity orde
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
 import { snapshotOf } from "./broker/instruments.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
-import { EXCHANGE_TYPE, planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
+import { planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 import { HealthModel, withHealthRoutes, type HealthThresholds } from "./notify/health.ts";
 import { Throttle } from "./notify/failureStreak.ts";
 
@@ -880,7 +880,9 @@ export function feedSubscriptions(
     .all();
   const held: HeldInstrument[] = [];
   for (const r of rows) {
-    if (r.inst_token && r.inst_exchange && EXCHANGE_TYPE[r.inst_exchange] !== undefined) {
+    // MCX M1 — a stored contract is planned by its snapshot WHATEVER its exchange: one the feed cannot
+    // subscribe is a P1 alarm (feed_held_unsubscribed), never re-resolved as an NSE equity symbol.
+    if (r.inst_token && r.inst_exchange) {
       held.push({ symbol: r.symbol, exchange: r.inst_exchange, token: r.inst_token });
       continue;
     }
@@ -899,6 +901,7 @@ export function feedSubscriptions(
     ...(opts.isTradingDay ? { resolveOptions: { isTradingDay: opts.isTradingDay } } : {}),
   });
   reportFeedProblems(db, plan.problems);
+  reportFeedProblems(db, plan.alarms, "P1", "feed_held_unsubscribed");
   return plan.subscriptions;
 }
 
@@ -945,17 +948,20 @@ export function enabledSymbolLabels(db: Database, resolver: InstrumentResolver, 
 /** F3 review LOW-10 — feed-plan problems already reported, per DB, by this process (the plan re-runs every 5 s). */
 const reportedFeedProblems = new WeakMap<Database, Set<string>>();
 
-/** Log each NEW feed-plan problem once, with one P2 (an unsubscribed contract or reference price). */
-function reportFeedProblems(db: Database, problems: readonly string[]): void {
+/**
+ * Log each NEW feed-plan problem once, with one alert row: P2 feed_subscription_problem (an unsubscribed
+ * contract or reference price); MCX M1 — P1 feed_held_unsubscribed for a HELD position with no price.
+ */
+function reportFeedProblems(db: Database, problems: readonly string[], level: "P1" | "P2" = "P2", code = "feed_subscription_problem"): void {
   if (problems.length === 0) return;
   let seen = reportedFeedProblems.get(db);
   if (!seen) reportedFeedProblems.set(db, (seen = new Set()));
   for (const p of problems) {
     if (seen.has(p)) continue;
     seen.add(p);
-    getLogger().warn("feed_subscription_problem", { problem: p });
+    getLogger().warn(code, { problem: p });
     try {
-      auditRepo.append(db, "error", JSON.stringify({ problem: p }), "P2", "alert:P2:feed_subscription_problem");
+      auditRepo.append(db, "error", JSON.stringify({ problem: p }), level, `alert:${level}:${code}`);
     } catch {
       /* the log line stands */
     }

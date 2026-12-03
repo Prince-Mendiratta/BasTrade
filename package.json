@@ -9,9 +9,17 @@
     "start": "bun run src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "test:unit": "bun test tests/unit",
+    "test:unit": "bun scripts/test-core.ts --no-typecheck tests/unit",
     "test:integration": "bun test tests/integration",
-    "test:e2e": "bun test tests/e2e"
+    "test:e2e": "bun test tests/e2e",
+    "test:quick": "bun scripts/test-affected.ts",
+    "test:core": "bun scripts/test-core.ts",
+    "test:web": "bun scripts/test-web.ts",
+    "test:sims": "bun scripts/test-sims.ts",
+    "test:sims:stress": "bun scripts/test-sims.ts --stress",
+    "test:release": "bun scripts/test-release.ts",
+    "test:nightly": "bun scripts/test-release.ts --nightly",
+    "test:timings": "bun scripts/test-timings.ts"
   },
   "dependencies": {
     "binary-parser": "^2.2.1",

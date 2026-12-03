@@ -100,7 +100,7 @@ export async function openProtected(ctx: ScenarioCtx, a: AlertResult, waitSim = 
   const working = (p: Record<string, unknown> | null) => (p?.sl_order_id ? ctx.w.sim.orders.find((o) => o.orderid === p.sl_order_id) : undefined);
   let p = await ctx.w.position(a);
   while (!(p?.status === "open" && working(p)?.status === "open") && ctx.w.now() < until) {
-    await new Promise((r) => setTimeout(r, 50));
+    await ctx.w.pollPause();
     p = await ctx.w.position(a);
   }
   const sl = working(p);

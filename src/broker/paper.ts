@@ -99,7 +99,8 @@ import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExi
 import { BrokerError } from "./smartApiRest.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { istDate, istHHMM } from "../util/calendar.ts";
-import { nfoCloseTime } from "../execution/eodTimes.ts";
+import { isDerivativeExchange, isInstrumentExchange, segmentOf } from "../market/segment.ts";
+import { DAY_ORDER_SEGMENTS, segmentProfile } from "../market/segmentProfile.ts";
 
 /** The feed label of an NFO contract ("NFO:58875" — src/broker/feedPlan.ts). */
 const NFO_LABEL_RE = /^NFO:(\d+)$/;
@@ -177,10 +178,14 @@ export class PaperBroker implements Broker {
    */
   async placeOrder(spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
-    if (spec.instrument?.exchange === "NFO") return this.placeNfo(spec);
+    // MCX M1 — routed by the spec's SEGMENT: NSE_FUT is today's NFO path; MCX is refused until MCX M6
+    // (no MCX checks, tick or fills yet: it used to fall onto the equity path and never fill).
+    const seg = segmentOf(spec.instrument);
+    if (seg === "MCX_FUT") throw mcxNotEnabled(spec);
+    if (seg === "NSE_FUT") return this.placeNfo(spec);
     // Equity order-type swap — a LIMIT crossed when placed (an equity limit_sll entry, flatten or
     // square-off) is MARKETABLE: it takes the market (± slippage, capped at its limit) on the next
-    // tick, as on NFO. Anything else (a target above the market; a cold feed) rests AT its limit.
+    // tick, as on NFO. A target never is; anything else on a cold feed rests AT its limit.
     const marketable = spec.kind === "LIMIT" ? spec.purpose !== "target" && this.crossedNow(spec.side, spec.limitPrice!, spec.symbol) : null;
     const id = this.allocateId();
     paperOrdersRepo.insert(this.db, {
@@ -272,15 +277,27 @@ export class PaperBroker implements Broker {
   }
 
   /**
-   * Wave 2 F3 — lapse every working NFO DAY order whose session is over (an earlier IST trade date,
-   * or today's once the F&O close has passed). Idempotent; returns how many lapsed. No order update
-   * is emitted — the lapse shows in the book as cancelled (the supervisor reads it there).
+   * Wave 2 F3 — lapse every working DAY order whose session is over (an earlier IST trade date, or
+   * today's once its segment's close has passed: NFO at nfoCloseTime). Idempotent; returns how many
+   * lapsed. No order update is emitted — the lapse shows in the book as cancelled (the supervisor
+   * reads it there). MCX M1 — per segment (src/market/segmentProfile.ts DAY_ORDER_SEGMENTS); a segment
+   * whose close is not known here (MCX until M2) lapses only earlier days' orders.
    */
   lapseDayOrders(now: Date = this.now()): number {
     const today = istDate(now);
-    const closed = istHHMM(now) >= nfoCloseTime(today);
+    const hhmm = istHHMM(now);
     let n = 0;
-    for (const o of paperOrdersRepo.listExpiredDay(this.db, today, closed)) {
+    for (const seg of DAY_ORDER_SEGMENTS) {
+      const profile = segmentProfile(seg);
+      const close = profile.dayOrderLapse(today);
+      for (const exchange of profile.exchanges) n += this.lapseExpired(today, close !== null && hhmm >= close, exchange);
+    }
+    return n;
+  }
+
+  private lapseExpired(today: string, closed: boolean, exchange: string): number {
+    let n = 0;
+    for (const o of paperOrdersRepo.listExpiredDay(this.db, today, closed, exchange)) {
       if (!paperOrdersRepo.markLapsed(this.db, o.id)) continue;
       n += 1;
       auditRepo.append(
@@ -327,7 +344,9 @@ export class PaperBroker implements Broker {
   /** Wave 2 R1b — modify a working paper order in place (qty / prices). */
   async modifyOrder(orderId: OrderId, spec: OrderSpec): Promise<PlacedOrder> {
     assertWellFormedSpec(spec);
-    if (spec.instrument?.exchange === "NFO") {
+    const seg = segmentOf(spec.instrument);
+    if (seg === "MCX_FUT") throw mcxNotEnabled(spec); // MCX M1 — as placeOrder
+    if (seg === "NSE_FUT") {
       // F3 — the same checks and snapshot-tick rounding as a placement.
       const { trigger, limit } = this.checkNfo(spec);
       if (!paperOrdersRepo.modifyOpen(this.db, orderId, spec.qty, trigger ?? null, limit ?? null)) {
@@ -390,8 +409,9 @@ export class PaperBroker implements Broker {
     return rows.map((r) => {
       const p: BrokerPosition = { symbol: r.symbol, qty: r.qty, product: r.product as Product };
       if (r.side === "SHORT") p.side = "SHORT"; // Batch B — absent side means LONG
-      // F3 — a futures position carries its contract key (equity rows keep the pre-F3 shape).
-      if (r.inst_exchange === "NFO" && r.inst_token) p.instrument = { exchange: "NFO", token: r.inst_token };
+      // F3 — a futures position carries its contract key (equity rows keep the pre-F3 shape). MCX M1 —
+      // every derivative exchange (NFO, MCX).
+      if (isDerivativeExchange(r.inst_exchange) && r.inst_token) p.instrument = { exchange: r.inst_exchange as "NFO" | "MCX", token: r.inst_token };
       return p;
     });
   }
@@ -411,7 +431,7 @@ export class PaperBroker implements Broker {
         status,
       };
       if (o.fillPrice !== null) out.avgPrice = o.fillPrice;
-      if (o.exchange && o.symboltoken && (o.exchange === "NSE" || o.exchange === "BSE" || o.exchange === "NFO")) {
+      if (o.symboltoken && isInstrumentExchange(o.exchange)) {
         out.instrument = { exchange: o.exchange, token: o.symboltoken };
       }
       if (o.ordertag !== null) out.ordertag = o.ordertag;
@@ -611,3 +631,11 @@ function formatHHMMUtcAsIst(d: Date): string {
   return `${hh}:${mm}`;
 }
 
+
+/** MCX M1 — paper refuses MCX like the live adapter (no MCX checks, tick or fills until MCX M6). */
+function mcxNotEnabled(spec: OrderSpec): BrokerError {
+  return new BrokerError(
+    "MCX_NOT_ENABLED",
+    `PaperBroker: MCX orders are not enabled yet (MCX M6); refused ${spec.purpose} ${spec.side} ${spec.qty} ${spec.symbol}`,
+  );
+}

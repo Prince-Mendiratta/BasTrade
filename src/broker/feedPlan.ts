@@ -15,14 +15,21 @@
 //     unexpired contract (what NIFTY1! shows); traded / absent → the active contract itself.
 // Plus every contract an open / pending position HOLDS, by its stored snapshot — even one the master
 // no longer lists. Deduplicated by exchangeType:token (first wins): equities, futures, then held.
-// Nothing here throws: an unresolvable symbol is skipped and reported in `problems`.
+// Nothing here throws: an unresolvable symbol is skipped and reported in `problems` (P2). MCX M1 — a
+// HELD contract on an exchange the feed cannot subscribe is never skipped silently: it is an `alarm`
+// (P1 — an open position with no price has no software stop, no exit reprice, no paper fill).
 
 import type { FeedSubscription } from "./feed.ts";
 import type { InstrumentResolver, ResolveFutureOptions } from "./instruments.ts";
 import type { BandRef, InstrumentKey } from "../engine/types.ts";
+import { isDerivativeExchange } from "../market/segment.ts";
 
-/** SmartAPI WebSocket 2.0 exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm). */
-export const EXCHANGE_TYPE: Readonly<Record<string, number>> = Object.freeze({ NSE: 1, NFO: 2, BSE: 3 });
+/**
+ * SmartAPI WebSocket 2.0 exchangeType per exchange (1 nse_cm, 2 nse_fo, 3 bse_cm, 5 mcx_fo — MCX M1;
+ * docs/research/2026-12-03-mcx/02-angel-tradingview-mcx.md §2: the docs, the official SDK and the
+ * forum agree; the M0 canary confirms the ticks).
+ */
+export const EXCHANGE_TYPE: Readonly<Record<string, number>> = Object.freeze({ NSE: 1, NFO: 2, BSE: 3, MCX: 5 });
 
 /**
  * NSE spot index tokens (exchangeType 1, scrip master `AMXIDX` rows; 06 §2.2 [F1]). Only the two the
@@ -65,7 +72,10 @@ export interface FeedPlanInput {
 
 export interface FeedPlan {
   subscriptions: FeedSubscription[];
+  /** P2: an enabled symbol (or its reference) that cannot be subscribed. */
   problems: string[];
+  /** P1 (MCX M1): a HELD position whose contract cannot be subscribed (an exchange the feed does not know). */
+  alarms: string[];
 }
 
 /** The day after an ISO date (UTC-calendar arithmetic, like the resolver). */
@@ -76,6 +86,7 @@ function dayAfter(iso: string): string {
 export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
   const subscriptions: FeedSubscription[] = [];
   const problems: string[] = [];
+  const alarms: string[] = [];
   const seen = new Set<string>();
   const add = (s: FeedSubscription): void => {
     const k = `${s.exchangeType ?? 1}:${s.token}`;
@@ -129,10 +140,14 @@ export function planFeedSubscriptions(input: FeedPlanInput): FeedPlan {
   }
 
   for (const h of input.held) {
-    if (!h.token || !h.exchange || EXCHANGE_TYPE[h.exchange] === undefined) continue;
-    // Equity keeps its symbol label (pre-F3 behaviour); a contract its key label.
-    if (h.exchange === "NFO") addKey({ exchange: "NFO", token: h.token });
+    if (!h.token || !h.exchange) continue; // no stored contract: the caller resolves the symbol
+    if (EXCHANGE_TYPE[h.exchange] === undefined) {
+      alarms.push(`${h.symbol}: held on ${h.exchange}:${h.token}, an exchange the feed cannot subscribe — the open position has NO price`);
+      continue;
+    }
+    // Equity keeps its symbol label (pre-F3 behaviour); a contract (NFO, MCX) its key label.
+    if (isDerivativeExchange(h.exchange)) addKey({ exchange: h.exchange as InstrumentKey["exchange"], token: h.token });
     else add({ symbol: h.symbol, token: h.token, exchangeType: EXCHANGE_TYPE[h.exchange]! });
   }
-  return { subscriptions, problems };
+  return { subscriptions, problems, alarms };
 }
