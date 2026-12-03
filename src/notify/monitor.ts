@@ -1,0 +1,132 @@
+// Wave 2 R4 — the health monitor: the pages no existing emitter raises (audit 05 §4.6, R2 review).
+//
+//   • inbox_backlog_stale (P1): the oldest 'received' row older than INBOX_BACKLOG_ALERT_S (the
+//     worker is not draining it) or the oldest 'processing' row older than INBOX_PROCESSING_ALERT_S.
+//     Once per episode, re-raised every `realertMs` while it lasts; a silent "resolved" when it clears.
+//   • capital_not_confirmed (P1): on a trading day from CAPITAL_ALERT_AT (09:05 IST) until the close,
+//     with an enabled symbol and today's capital not confirmed. Once a day.
+//   • db_unwritable (P1, DIRECT to the notifier — no audit row can be written): the write probe fails.
+//     A "writable again" message when it recovers.
+//
+// The P1s go through the same `alert` sink as every other P1 (an `alert:P1:<kind>` audit row + a log
+// line), so the dashboard shows them and the audit tail sends them. Runs on its own timer (15 s).
+
+import type { Database } from "bun:sqlite";
+import type { HealthModel } from "./health.ts";
+import type { NotifyEvent } from "./notifier.ts";
+import { istDate, istMinutes, parseHhmm } from "../util/calendar.ts";
+import { getLogger, type Logger } from "../observability/logger.ts";
+
+export interface HealthMonitorDeps {
+  health: HealthModel;
+  db: Database;
+  now: () => Date;
+  /** The P1 sink (index.ts: an `alert:P1:<kind>` audit row + an error log line). */
+  alert: (kind: string, payload: Record<string, unknown>) => void;
+  /** Direct to the notifier (info messages, and the P1 that cannot be audited). */
+  notify: (ev: NotifyEvent) => void;
+  isTradingDay: (istDate: string) => boolean;
+  capitalAlertAt: string;
+  /** No capital page at or after this IST time (default 15:30). */
+  dayEndAt?: string;
+  realertMs?: number;
+  intervalMs?: number;
+  log?: Logger;
+}
+
+export class HealthMonitor {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private backlogSince: number | null = null;
+  private backlogLastPage = 0;
+  private dbBad = false;
+  private capitalPagedFor: string | null = null;
+  private readonly realertMs: number;
+  private readonly capitalAt: number;
+  private readonly dayEnd: number;
+  private readonly log: Logger;
+
+  constructor(private readonly deps: HealthMonitorDeps) {
+    this.realertMs = deps.realertMs ?? 10 * 60_000;
+    this.capitalAt = parseHhmm(deps.capitalAlertAt);
+    this.dayEnd = parseHhmm(deps.dayEndAt ?? "15:30");
+    this.log = deps.log ?? getLogger();
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.tick();
+    this.timer = setInterval(() => this.tick(), this.deps.intervalMs ?? 15_000);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** One pass. Never throws. */
+  tick(): void {
+    for (const step of [() => this.dbProbe(), () => this.backlog(), () => this.capital()]) {
+      try {
+        step();
+      } catch (e) {
+        this.log.warn("health_monitor_error", { message: e instanceof Error ? e.message : String(e) });
+      }
+    }
+  }
+
+  private dbProbe(): void {
+    const ok = this.deps.health.writeProbe();
+    if (!ok && !this.dbBad) {
+      this.dbBad = true;
+      this.log.error("db_unwritable", {});
+      this.deps.notify({ level: "P1", kind: "db_unwritable", payload: {} });
+    } else if (ok && this.dbBad) {
+      this.dbBad = false;
+      this.log.info("db_writable_again", {});
+      this.deps.notify({ level: "INFO", kind: "db_writable_again", html: "<b>Database writable again</b>\nThe core's database is taking writes again." });
+    }
+  }
+
+  private backlog(): void {
+    const t = this.deps.health.ready().checks.inbox as
+      | { received: number; processing: number; oldestReceivedS: number | null; oldestProcessingS: number | null; backlogAlertS: number; processingAlertS: number }
+      | null;
+    if (!t) return;
+    const nowMs = this.deps.now().getTime();
+    const stale = (t.oldestReceivedS !== null && t.oldestReceivedS > t.backlogAlertS) || (t.oldestProcessingS !== null && t.oldestProcessingS > t.processingAlertS);
+    if (stale) {
+      const first = this.backlogSince === null;
+      if (first) this.backlogSince = nowMs;
+      if (first || nowMs - this.backlogLastPage >= this.realertMs) {
+        this.backlogLastPage = nowMs;
+        this.deps.alert("inbox_backlog_stale", {
+          received: t.received,
+          processing: t.processing,
+          oldestReceivedS: t.oldestReceivedS,
+          oldestProcessingS: t.oldestProcessingS,
+          sinceS: Math.round((nowMs - this.backlogSince!) / 1000),
+        });
+      }
+    } else if (this.backlogSince !== null) {
+      const lastedS = Math.round((nowMs - this.backlogSince) / 1000);
+      this.backlogSince = null;
+      this.log.info("inbox_backlog_resolved", { lastedS });
+      this.deps.notify({ level: "INFO", kind: "inbox_backlog_resolved", html: `<b>Alert backlog cleared</b>\nThe alert inbox is moving again (it was stuck for about ${Math.max(1, Math.round(lastedS / 60))} min).` });
+    }
+  }
+
+  private capital(): void {
+    const now = this.deps.now();
+    const date = istDate(now);
+    if (this.capitalPagedFor === date) return;
+    const minute = istMinutes(now);
+    if (minute < this.capitalAt || minute >= this.dayEnd || !this.deps.isTradingDay(date)) return;
+    const enabled = this.deps.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM symbols WHERE enabled = 1").get()?.n ?? 0;
+    if (enabled === 0) return;
+    const day = this.deps.db.query<{ capital_confirmed: number }, [string]>("SELECT capital_confirmed FROM day_state WHERE date = ?").get(date);
+    if (day?.capital_confirmed === 1) return;
+    this.capitalPagedFor = date;
+    this.deps.alert("capital_not_confirmed", { date, enabledSymbols: enabled });
+  }
+}
