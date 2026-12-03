@@ -322,3 +322,55 @@ Do these outside market hours; a core restart is needed. The detail is in `alert
   - two-way Telegram (`/status`, `/flatten`);
   - Azure Scheduled Events polling;
   - disk and backup alerts (R5).
+
+## 10. Review round 1 (FIX_REQUIRED at 4a7eb41)
+
+Fixed in `82302ac` (tests) and `4e3fd27` (fixes). Results: `bun test` 2548 pass / 0 fail; typecheck
+clean; golden day PASS (20/20, P1s `order_updates_down` + `squareoff_cancel_unproven`, both expected;
+none unexplained).
+
+### Sweep of log-only failure paths in `src/` (HIGH-1)
+
+**Converted to P1:**
+
+| Path | Now |
+|---|---|
+| `index.ts` `reconciler_error` | `supervisor_failing`: 3 in a row or > 60 s without a good pass, market hours, once per episode, re-paged every 10 min |
+| hung or failing pass | `supervisor_stale` (monitor P1, `/health/ready` and the heartbeat), market hours with a session |
+| `bootstrap` `squareoff_error` / `exit_watchdog_error` / `paper_day_lapse_error` | P1 at most once per 10 min per kind |
+| `lifecycle` `boot_optional_step_failed` | P1 |
+| `lifecycle` drain worker / background timeout | `drain_timeout`, raised before the final flush |
+| `orderPoller` `order_poller_error` | `order_poller_failing` (the same pager) |
+| `webhook` `webhook_inbox_unavailable` / `webhook_settings_missing` | a direct, sampled P1 `webhook_inbox_unavailable` |
+
+**Left as they are (already covered):**
+
+| Path | Covered by |
+|---|---|
+| alertWorker `inbox_resolve_error`, `inbox_read_error`, `inbox_process_error`, `inbox_finish_error` | `inbox_backlog_stale` and `db_unwritable` |
+| `webhook_place_failed` | the audit outcome rows, plus the supervisor's `entry_unresolved*` P1s |
+| `session_mint_failed` | its own P1 |
+| `session_swap_failed`, `boot_ltp_feed_failed`, `boot_order_updates_failed`, the `feed_*` warnings | the feed watchdog P1s and `feed_down` |
+| `scrip_master_cache_write_failed`, `reject_tally_flush_failed`, `trace_flush_error` | the DB write probe, and R5's `disk_low` |
+| `drain_step_error`, `drain_server_timeout` | not pages: shutdown housekeeping |
+| `clock_*` | `fired_at_skew` covers the effect; an NTP P2 is deferred |
+| recorder warnings | the recorders are optional and not on the trading path |
+
+### Other findings
+
+| Finding | Fix |
+|---|---|
+| MED-2 | The dedupe key falls back to lane / segment / stream / step / position ids, and uses `intentId` / `ordertag` / `brokerOrderId`. The subject lists the position symbols and ids; `deadline` is shown. |
+| MED-3 | The watchdog acts only when the unit is active / activating / reloading, and does nothing while `/home/prince/bastrade/shared/MAINTENANCE` exists (path sent to R5). |
+| LOW-1 | Day-level kinds key on the event's IST date. |
+| LOW-2 | Windows compare event times (30 s slack). |
+| LOW-3 | New reason `feed_down`: market hours, a session, symbols enabled, the feed not open and no fresh tick, past the grace. |
+| LOW-4 | Healthchecks grace is 2 min; the first check is ≤ 10 s after `/start`. |
+| LOW-5 | `INBOX_BACKLOG_ALERT_S` ≤ `MAX_ALERT_AGE_S` raises a problem and uses 2 × `MAX_ALERT_AGE_S`. |
+| nit: catalogue | The scan also matches `this.alert("P1", …)`. |
+| nit: labels | `capital_not_confirmed` / `db_unwritable` wording fixed; 7 new labels. |
+| nit: bursts | `no_session` and `capital_not_confirmed` are never folded into a summary. |
+| nit: crash loops | `core_started` is deduped (30 min, persisted). |
+| nit: crash hook | e2e test on the real core (`tests/e2e/crashHook.e2e.test.ts`). |
+
+New setting: `SUPERVISOR_STALE_S` (default 60).
