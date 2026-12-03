@@ -311,6 +311,35 @@ describe("v3 signals — MockBroker", () => {
     expect(stale).toMatchObject({ decision: "SKIP", reason: "stale" });
   });
 
+  it("same bar, GO SHORT first then EXIT (opposite signal): the reversal runs; the EXIT never closes the new short", async () => {
+    await openLong();
+    clock = ist("10:05:00");
+    expect((await alert({ action: "SELL", barTime: bar("10:00") })).held).toBe("reverse_closing");
+    // The EXIT waits behind the reversal (same symbol, arrival order)…
+    const exit = (await alert({ action: "EXIT", barTime: bar("10:00") })) as Alert & { id: number };
+    expect(exit.inbox).toBe("received");
+    // …the close fills, the short is sent, and only then is the EXIT decided: refused.
+    await broker.markFilled(flattens()[0]!.id, 2490);
+    await app.worker.idle();
+    expect(inboxRepo.get(db, exit.id)).toMatchObject({ state: "done", decision: "SKIP", reason: "exit_older_than_position" });
+    const short = rows(db).find((x) => x.status !== "closed")!;
+    expect(short).toMatchObject({ side: "SHORT", status: "pending" });
+    expect(flattens()).toHaveLength(1);
+  });
+
+  it("same bar, EXIT first then GO SHORT: the EXIT closes the long, then the short opens", async () => {
+    const long = await openLong();
+    clock = ist("10:05:00");
+    expect((await alert({ action: "EXIT", barTime: bar("10:00") })).decision).toBe("EXIT");
+    // The GO SHORT finds the EXIT's close already executed in the book (MockBroker fills a flatten
+    // at once): the reversal's close round books it — no second close — and the short opens.
+    const sell = await alert({ action: "SELL", barTime: bar("10:00") });
+    expect(sell.decision).toBe("PLACE");
+    expect(flattens()).toHaveLength(1);
+    expect(rows(db).find((x) => x.id === long.id)).toMatchObject({ status: "closed", exit_reason: "signal_exit" });
+    expect(broker.getOrders().filter((o) => o.purpose === "entry" && o.side === "SELL")).toHaveLength(1);
+  });
+
   it("a late EXIT never closes a position opened by a later bar (exit_older_than_position)", async () => {
     clock = ist("10:20:00");
     const r0 = await alert({ action: "BUY", barTime: bar("10:15") });

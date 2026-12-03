@@ -255,12 +255,16 @@ describe("v3 — EXIT", () => {
     expect(reason(run({ signal: { action: "EXIT" }, open: [later], market: { now: ist("10:15") } }))).toBe("exit_older_than_position");
   });
 
-  it("an EXIT on the same bar as the entry, or a later one, closes it", () => {
-    const same = open("LONG", { signalBarTime: signal.barTime });
-    expect(reason(run({ signal: { action: "EXIT" }, open: [same] }))).toBe("EXIT");
+  it("an EXIT closes only a position from an EARLIER bar: on the entry's own bar it is for the previous position", () => {
+    // The indicator fires "EXIT (opposite signal)" and "GO SHORT" on the SAME bar close. If the GO SHORT
+    // arrives first, the reversal opens the short with that bar's time: the EXIT must not close it.
+    const same = open("SHORT", { signalBarTime: signal.barTime });
+    expect(reason(run({ signal: { action: "EXIT" }, open: [same] }))).toBe("exit_older_than_position");
+    const earlier = open("LONG", { signalBarTime: "2026-05-23T04:20:00Z" });
+    expect(reason(run({ signal: { action: "EXIT" }, open: [earlier] }))).toBe("EXIT");
   });
 
-  it("without the entry's bar time the fill time is compared (a position filled after the EXIT's bar is kept)", () => {
+  it("without the entry's bar time its fill time must be BEFORE the EXIT's bar opened (a fill during or after it is kept)", () => {
     const noBar = (openedAt: Date) => open("LONG", { signalBarTime: null, openedAt });
     expect(reason(run({ signal: { action: "EXIT" }, open: [noBar(ist("09:50"))] }))).toBe("EXIT");
     expect(reason(run({ signal: { action: "EXIT" }, open: [noBar(ist("09:56"))] }))).toBe("exit_older_than_position");
