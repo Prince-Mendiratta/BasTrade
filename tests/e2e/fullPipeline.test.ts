@@ -324,12 +324,14 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const whJson = (await wh.json()) as { decision: string; entryOrderId?: string };
     expect(whJson.decision).toBe("PLACE");
     expect(whJson.entryOrderId).toBeDefined();
-    // A real MARKET BUY went to the mock SmartAPI.
+    // A real BUY went to the mock SmartAPI — since the equity order-type swap a marketable LIMIT at
+    // LTP 2,500 × 1.002 (was MARKET).
     const placeAfter = httpCaptured.filter((c) => c.path.endsWith("/placeOrder"));
     expect(placeAfter.length).toBe(buysBefore + 1);
     const buyBody = placeAfter[placeAfter.length - 1]!.body;
     expect(buyBody.transactiontype).toBe("BUY");
-    expect(buyBody.ordertype).toBe("MARKET");
+    expect(buyBody.ordertype).toBe("LIMIT");
+    expect(buyBody.price).toBe("2505");
     expect(buyBody.tradingsymbol).toBe("RELIANCE-EQ");
     expect(buyBody.quantity).toBe("10");
 
@@ -339,12 +341,12 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const entryOrderId = whJson.entryOrderId!;
     await wired.live.emitOrderUpdate({ orderId: entryOrderId, status: "FILLED", avgPrice: 2500 });
 
-    // Protective orders went to the mock SmartAPI (SL-M + LIMIT target).
+    // Protective orders went to the mock SmartAPI (SL-L + LIMIT target — the stop was SL-M before the swap).
     const sellLegs = httpCaptured
       .filter((c) => c.path.endsWith("/placeOrder"))
       .map((c) => c.body);
     const sl = sellLegs.find(
-      (b) => b.variety === "STOPLOSS" && b.ordertype === "STOPLOSS_MARKET" && b.transactiontype === "SELL",
+      (b) => b.variety === "STOPLOSS" && b.ordertype === "STOPLOSS_LIMIT" && b.transactiontype === "SELL",
     );
     const target = sellLegs.find(
       (b) => b.variety === "NORMAL" && b.ordertype === "LIMIT" && b.transactiontype === "SELL",
@@ -353,6 +355,7 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     expect(target).toBeDefined();
     // SL = 2500 × 0.99 = 2475 → already on-tick (0.05). Target = 2500 × 1.02 = 2550 → on-tick.
     expect(sl!.triggerprice).toBe("2475");
+    expect(sl!.price).toBe("2462.6"); // 2475 × 0.995 = 2462.625 → rounded DOWN to the tick
     expect(target!.price).toBe("2550");
 
     // /api/status counts 1 open position.
@@ -499,7 +502,7 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const placeOrdersAfterWebhook = httpCaptured.filter((c) => c.path.endsWith("/placeOrder")).length;
     expect(placeOrdersAfterWebhook).toBe(placeOrdersBefore);
 
-    // Push another tick — PaperBroker fills the MARKET BUY (avgPrice = 2500 + slippage).
+    // Push another tick — PaperBroker fills the marketable LIMIT BUY (avgPrice = 2500 + slippage, ≤ its limit).
     wsServer.pushLtp("2885", 250000);
     await waitFor(() => {
       const positions = wired.db
@@ -512,8 +515,9 @@ describe("full pipeline e2e (mock SmartAPI HTTP + WS)", () => {
     const paperOrders = wired.db
       .query<{ type: string; status: string }, []>("SELECT type, status FROM paper_orders")
       .all();
-    const slCount = paperOrders.filter((o) => o.type === "STOPLOSS_MARKET").length;
-    const targetCount = paperOrders.filter((o) => o.type === "LIMIT").length;
+    // Equity order-type swap: the stop is an SL-L; the (filled) entry is a LIMIT too, so count the open one.
+    const slCount = paperOrders.filter((o) => o.type === "STOPLOSS_LIMIT").length;
+    const targetCount = paperOrders.filter((o) => o.type === "LIMIT" && o.status === "open").length;
     expect(slCount).toBe(1);
     expect(targetCount).toBe(1);
 

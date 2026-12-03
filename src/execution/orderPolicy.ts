@@ -583,8 +583,8 @@ export function buildOrderPolicy(src: OrderPolicySources = {}): OrderTypePolicy 
 }
 
 /**
- * The policy an OrderManager uses when none is injected. Swapping order types = pointing this
- * elsewhere. (Still the legacy equity policy here; the default flips to limit_sll once the order
- * manager records each position's policy.)
+ * The policy an OrderManager uses when none is injected (the webhook wires the stored settings
+ * instead — src/server/webhook.ts): equity limit_sll (the code default) with market_slm on request,
+ * futures LIMIT / SL-L. Swapping order types = pointing this elsewhere.
  */
-export const CURRENT_ORDER_POLICY: OrderTypePolicy = buildOrderPolicy({ equityPolicy: () => "market_slm" });
+export const CURRENT_ORDER_POLICY: OrderTypePolicy = buildOrderPolicy();

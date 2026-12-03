@@ -27,6 +27,7 @@ describe("R24 — IST day keys on a UTC host", () => {
     settingsRepo.ensureDefault(db);
     settingsRepo.update(db, { killSwitch: true, totalCapital: 1_000_000, webhookSecret: "s", globalPaperMode: false });
     broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     mgr = new OrderManager(broker, db, () => NOW);
     broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
   });

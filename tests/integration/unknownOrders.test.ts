@@ -50,6 +50,7 @@ function build(b: MockBroker = new MockBroker()): void {
   settingsRepo.ensureDefault(db);
   dayStateRepo.ensureToday(db, TODAY);
   broker = b;
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   slept = [];
   mgr = new OrderManager(broker, db, () => NOW, undefined, undefined, {
     // R1a review H1: these scenarios are about absent/found semantics once the order book is
@@ -132,7 +133,9 @@ describe("UnknownOrderResolver", () => {
 
   it("queries only the intent's lane", async () => {
     const paper = new MockBroker();
+    paper.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     paper.failNextOrderBookReads(99); // a broken paper book must not block a live lookup
     const intent = unknownEntryIntent();
     const routing = new RoutingBroker({ db, paper, live });

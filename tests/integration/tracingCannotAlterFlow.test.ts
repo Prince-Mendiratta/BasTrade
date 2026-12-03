@@ -27,6 +27,7 @@ function setup(opts: { tracer?: TraceRecorder; policy?: OrderTypePolicy } = {}):
   settingsRepo.ensureDefault(db);
   dayStateRepo.ensureToday(db, "2026-11-30");
   const broker = new MockBroker();
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   const tracer = opts.tracer ?? new TraceRecorder({ db, flushIntervalMs: 0 });
   const mgr = new OrderManager(broker, db, () => NOW, opts.policy, tracer);
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));

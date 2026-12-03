@@ -15,7 +15,9 @@ import type { Database } from "bun:sqlite";
 import { openDb } from "../../src/store/db.ts";
 import { PaperBroker } from "../../src/broker/paper.ts";
 import { OrderManager } from "../../src/execution/orderManager.ts";
-import { CURRENT_ORDER_POLICY as P } from "../../src/execution/orderPolicy.ts";
+// The fill-model tests below pin the paper model of the LEGACY order types (SL-M stops), so they build
+// specs with the legacy policy; the limit_sll model is pinned in tests/integration/paperEqLimit.test.ts.
+import { MARKET_SLM_LIMIT_POLICY as P } from "../../src/execution/orderPolicy.ts";
 import { dayStateRepo, lockoutRepo, paperOrdersRepo, settingsRepo } from "../../src/store/repositories.ts";
 import type { LtpSource, OrderUpdate } from "../../src/broker/types.ts";
 import type { PositionSide } from "../../src/engine/types.ts";
@@ -80,8 +82,12 @@ describe("paper EOD square-off — exit 'eod', no lockout, sibling cancelled, P&
   });
 
   async function runEod(side: PositionSide, squareOffLtp: number) {
+    // Equity order-type swap: a warm feed when the (now LIMIT) entry is placed — it is marketable, so it
+    // fills on the next tick at the market ± slippage exactly as the MARKET entry did.
+    ltp.setLtp("RELIANCE", 2500);
+    await flush();
     await mgr.placeEntry({ symbol: "RELIANCE", side: side === "LONG" ? "BUY" : "SELL", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "paper" });
-    ltp.setLtp("RELIANCE", 2500); // entry fills (MARKET: long 2500.05, short 2499.95)
+    ltp.setLtp("RELIANCE", 2500); // entry fills (marketable LIMIT: long 2500.05, short 2499.95 — as MARKET did)
     await flush();
     const pos = db
       .query<{ entry_price: number; sl_order_id: string; target_order_id: string }, []>(

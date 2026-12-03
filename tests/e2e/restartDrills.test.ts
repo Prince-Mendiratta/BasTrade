@@ -22,6 +22,7 @@ import { dayStateRepo, lockoutRepo, positionsRepo, settingsRepo } from "../../sr
 import type { OrderUpdate } from "../../src/broker/types.ts";
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
 import { checkInvariants } from "../helpers/invariants.ts";
 
 const TODAY = "2026-11-30";
@@ -118,10 +119,18 @@ afterEach(() => {
   }
 });
 
-const of = (type: string, side?: "BUY" | "SELL") =>
-  api.orders.filter((o) => o.ordertype === type && (side === undefined || o.transactiontype === side));
-const workingOf = (type: string) => of(type).filter((o) => o.status === "open");
-const entries = () => of("MARKET", "BUY");
+// Equity order-type swap — the drills select orders by their ROLE (the ordertag's role char), not
+// their type: under the limit_sll default the entry, the target and every flatten are LIMITs and the
+// stop is an SL-L (the legacy market_slm used MARKET / STOPLOSS_MARKET / LIMIT / MARKET).
+const roleOf = (o: { ordertag?: string | undefined }) => (o.ordertag ? parseOrdertag(o.ordertag)?.role : undefined);
+const byRole = (roles: string, side?: "BUY" | "SELL") =>
+  api.orders.filter((o) => roles.includes(roleOf(o) ?? "?") && (side === undefined || o.transactiontype === side));
+const open = (os: MockOrder[]) => os.filter((o) => o.status === "open");
+const entries = () => byRole("E", "BUY");
+const stops = () => byRole("S");
+const workingStops = () => open(stops());
+const workingTargets = () => open(byRole("T"));
+const flattens = () => byRole("FQX", "SELL");
 function invariants(core: Core): void {
   expect(checkInvariants(core.db, api, TODAY)).toEqual([]);
 }
@@ -184,8 +193,8 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     expect(entries()).toHaveLength(1);
     api.fill(entryOrderId, 2500);
     await c.push(api.get(entryOrderId));
-    expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
-    expect(workingOf("LIMIT")).toHaveLength(1); // R1a review: protection exists, not just "placed"
+    expect(workingStops()).toHaveLength(1);
+    expect(workingTargets()).toHaveLength(1); // R1a review: protection exists, not just "placed"
     invariants(c);
     c.kill();
   });
@@ -200,8 +209,8 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     const report = await c2.supervise();
     expect(report.promoted).toBe(1);
     expect(positionsRepo.getById(c2.db, positionId)!.status).toBe("open");
-    expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
-    expect(workingOf("LIMIT")).toHaveLength(1);
+    expect(workingStops()).toHaveLength(1);
+    expect(workingTargets()).toHaveLength(1);
     invariants(c2);
     c2.kill();
   });
@@ -209,14 +218,14 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("K7 — the fill is pushed BEFORE the placeOrder response → matched by tag, protected within the call", async () => {
     const c = new Core();
     api.onPlaced(async (o) => {
-      if (o.ordertype !== "MARKET" || o.transactiontype !== "BUY") return;
+      if (roleOf(o) !== "E") return;
       api.fill(o.orderid, 2500);
       await c.push(o);
     });
     const { positionId } = await c.mgr.placeEntry(INTENT);
     api.onPlaced(null);
     expect(positionsRepo.getById(c.db, positionId)!.status).toBe("open");
-    expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
+    expect(workingStops()).toHaveLength(1);
     invariants(c);
     c.kill();
   });
@@ -230,8 +239,8 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
-    expect(of("STOPLOSS_MARKET")).toHaveLength(1);
-    expect(workingOf("LIMIT")).toHaveLength(1);
+    expect(stops()).toHaveLength(1);
+    expect(workingTargets()).toHaveLength(1);
     expect(positionsRepo.getById(c2.db, positionId)!.status).toBe("open");
     invariants(c2);
     c2.kill();
@@ -255,13 +264,13 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     const c1 = new Core();
     await protectedPosition(c1);
     c1.kill();
-    api.fill(workingOf("STOPLOSS_MARKET")[0]!.orderid, 2475);
+    api.fill(workingStops()[0]!.orderid, 2475);
     clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
     await c2.supervise();
     const row = c2.db.query<{ status: string; exit_reason: string; pnl: number }, []>("SELECT status, exit_reason, pnl FROM positions").get()!;
     expect(row).toEqual({ status: "closed", exit_reason: "stop_loss", pnl: -250 });
-    expect(workingOf("LIMIT")).toHaveLength(0);
+    expect(workingTargets()).toHaveLength(0);
     expect(lockoutRepo.listSymbols(c2.db, TODAY)).toEqual(["RELIANCE"]);
     invariants(c2);
     c2.kill();
@@ -270,7 +279,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("K11 — killed after receiving the stop fill, before the sibling cancel → same as K10", async () => {
     const c1 = new Core("exit.after_fill");
     await protectedPosition(c1);
-    const stop = workingOf("STOPLOSS_MARKET")[0]!;
+    const stop = workingStops()[0]!;
     api.fill(stop.orderid, 2475);
     await expect(c1.push(api.get(stop.orderid))).rejects.toThrow(SimulatedCrash);
     c1.kill();
@@ -278,7 +287,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     const c2 = new Core();
     await c2.supervise();
     expect(c2.db.query<{ exit_reason: string }, []>("SELECT exit_reason FROM positions").get()!.exit_reason).toBe("stop_loss");
-    expect(workingOf("LIMIT")).toHaveLength(0);
+    expect(workingTargets()).toHaveLength(0);
     invariants(c2);
     c2.kill();
   });
@@ -286,10 +295,10 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("K12 — killed after the sibling cancel, before the DB close → booked from the order book, lockout present", async () => {
     const c1 = new Core("exit.after_cancel");
     await protectedPosition(c1);
-    const stop = workingOf("STOPLOSS_MARKET")[0]!;
+    const stop = workingStops()[0]!;
     api.fill(stop.orderid, 2475);
     await expect(c1.push(api.get(stop.orderid))).rejects.toThrow(SimulatedCrash);
-    expect(workingOf("LIMIT")).toHaveLength(0); // the cancel went out before the "kill"
+    expect(workingTargets()).toHaveLength(0); // the cancel went out before the "kill"
     c1.kill();
     clock += 60_000; // a restart takes time (and the supervisor skips rows touched just now)
     const c2 = new Core();
@@ -320,18 +329,18 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("partial exit drill — the target fills 4/10 while down; boot shrinks the stop to 6; RMS cancels it; re-armed for 6 (I7)", async () => {
     const c1 = new Core();
     await protectedPosition(c1);
-    const tg = workingOf("LIMIT")[0]!;
+    const tg = workingTargets()[0]!;
     api.fill(tg.orderid, 2550, 4);
     c1.kill();
     clock += 60_000;
     const c2 = new Core();
     await c2.supervise();
-    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity)).toEqual([6]);
+    expect(workingStops().map((o) => o.quantity)).toEqual([6]);
     invariants(c2);
-    workingOf("STOPLOSS_MARKET")[0]!.status = "cancelled"; // RMS / operator cancels it
+    workingStops()[0]!.status = "cancelled"; // RMS / operator cancels it
     clock += 60_000;
     await c2.supervise();
-    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity - o.filled)).toEqual([6]);
+    expect(workingStops().map((o) => o.quantity - o.filled)).toEqual([6]);
     expect(positionsRepo.getById(c2.db, 1)!.status).toBe("open");
     invariants(c2);
     c2.kill();
@@ -354,8 +363,8 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     clock += 60_000;
     await c.supervise();
     expect(positionsRepo.getById(c.db, 1)!.status).toBe("open");
-    expect(workingOf("STOPLOSS_MARKET")).toHaveLength(1);
-    expect(workingOf("LIMIT")).toHaveLength(1);
+    expect(workingStops()).toHaveLength(1);
+    expect(workingTargets()).toHaveLength(1);
     invariants(c);
     c.kill();
   });
@@ -363,8 +372,8 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("cancel-race drill — the target part-fills (3/10); shrinking the stop fails, its cancel fails once and the stop part-fills during the retry → recorded, a correctly sized stop, I7", async () => {
     const c = new Core();
     await protectedPosition(c);
-    const tg = workingOf("LIMIT")[0]!;
-    const st = workingOf("STOPLOSS_MARKET")[0]!;
+    const tg = workingTargets()[0]!;
+    const st = workingStops()[0]!;
     // The modify of the stop is rejected (the mock's modifyOrder rejects a wrong variety? no: force it).
     const realModify = c.angel.modifyOrder.bind(c.angel);
     c.angel.modifyOrder = async () => {
@@ -379,7 +388,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     c.angel.modifyOrder = realModify;
     api.onCancel(null);
     const held = 10 - 3 - 2;
-    expect(workingOf("STOPLOSS_MARKET").map((o) => o.quantity - o.filled)).toEqual([held]);
+    expect(workingStops().map((o) => o.quantity - o.filled)).toEqual([held]);
     invariants(c);
     c.kill();
   });
@@ -387,7 +396,7 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
   it("partial-entry drill — 4/10 fill, the stop is rejected → the entry is cancelled and 4 flattened; the rest fills anyway → flattened too", async () => {
     const c = new Core();
     const { entryOrderId, positionId } = await c.mgr.placeEntry(INTENT);
-    api.rejectPlaces((b) => b.ordertype === "STOPLOSS_MARKET");
+    api.rejectPlaces((b) => roleOf({ ordertag: typeof b.ordertag === "string" ? b.ordertag : undefined }) === "S");
     api.failNextCancels(2); // the entry cancel (and its retry) lose the race
     api.fill(entryOrderId, 2500, 4);
     await c.push(api.get(entryOrderId));
@@ -395,9 +404,9 @@ describe("restart drills K3–K12 (+ invariants I1, I2, I4–I6)", () => {
     expect(positionsRepo.getById(c.db, positionId)!.status).toBe("closed");
     api.fill(entryOrderId, 2500); // the remaining 6 fill after the flatten
     await c.push(api.get(entryOrderId));
-    const flattens = of("MARKET", "SELL").map((o) => o.quantity).sort((a, b) => a - b);
-    expect(flattens).toEqual([4, 6]);
-    for (const f of of("MARKET", "SELL").filter((o) => o.status === "open")) api.fill(f.orderid, 2499); // the market exits execute
+    const qtys = flattens().map((o) => o.quantity).sort((a, b) => a - b);
+    expect(qtys).toEqual([4, 6]);
+    for (const f of flattens().filter((o) => o.status === "open")) api.fill(f.orderid, 2499); // the market exits execute
     expect([...api.net().values()].reduce((n, x) => n + x.qty, 0)).toBe(0); // flat
     invariants(c);
     c.kill();

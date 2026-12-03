@@ -290,8 +290,8 @@ describe("WSOrderUpdates end-to-end with OrderManager (G.2)", () => {
       targetPct: 2,
     };
     // Seed a `pending` position via placeEntry — the broker mints the entry order id.
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: set BEFORE the (now LIMIT) entry, which reads it
     const { entryOrderId } = await mgr.placeEntry(intent);
-    broker.setLtp("RELIANCE", 2500);
 
     client = new WSOrderUpdates({
       url: server.url,

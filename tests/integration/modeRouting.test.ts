@@ -59,6 +59,7 @@ describe("protective + flatten orders follow the POSITION's mode", () => {
     const db = openDb(":memory:");
     seed(db, false);
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const paper = new PaperIdMock();
     const routing = new RoutingBroker({ db, paper, live });
     const om = new OrderManager(routing, db, () => NOW);
@@ -78,6 +79,7 @@ describe("protective + flatten orders follow the POSITION's mode", () => {
     const db = openDb(":memory:");
     seed(db, true);
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const paper = new PaperIdMock();
     const routing = new RoutingBroker({ db, paper, live });
     const om = new OrderManager(routing, db, () => NOW);
@@ -96,6 +98,7 @@ describe("protective + flatten orders follow the POSITION's mode", () => {
     const db = openDb(":memory:");
     seed(db, false);
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const paper = new PaperIdMock();
     const routing = new RoutingBroker({ db, paper, live });
     const om = new OrderManager(routing, db, () => NOW);
@@ -114,6 +117,7 @@ describe("protective + flatten orders follow the POSITION's mode", () => {
     const db = openDb(":memory:");
     seed(db, true);
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const paper = new PaperIdMock();
     const routing = new RoutingBroker({ db, paper, live });
     const om = new OrderManager(routing, db, () => NOW);
@@ -151,10 +155,14 @@ describe("protective + flatten orders follow the POSITION's mode", () => {
     let clock = NOW;
     const paper = new PaperBroker({ db, ltpSource: feed, slippageTicksFor: () => 0, tickSizeFor: () => 0.05, now: () => clock });
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const routing = new RoutingBroker({ db, paper, live });
     const om = new OrderManager(routing, db, () => clock);
     routing.onOrderUpdate((u) => om.handleOrderUpdate(u));
 
+    // Equity order-type swap: the paper feed is warm when the LIMIT entry is placed, so paper sees it as
+    // marketable and fills it at the market (2,500) on the next tick, as before with a MARKET entry.
+    prices.set("RELIANCE", 2500);
     await om.placeEntry({ symbol: "RELIANCE", side: "SELL", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "paper" });
     settingsRepo.update(db, { globalPaperMode: false }); // flip to live before the entry fills
     await tick(2500); // paper entry fills → protective BUYs must be placed on PAPER
@@ -181,7 +189,7 @@ describe("order-type policy copies the request's mode onto stop / target / flatt
   it("stop, target and flatten carry req.mode when given (and omit it when not)", () => {
     expect(P.stop({ ...base, positionSide: "SHORT", level: 2525, mode: "live" }).mode).toBe("live");
     expect(P.target({ ...base, positionSide: "SHORT", level: 2450, mode: "paper" }).mode).toBe("paper");
-    expect(P.flatten({ ...base, positionSide: "LONG", mode: "live" }).mode).toBe("live");
+    expect(P.flatten({ ...base, positionSide: "LONG", mode: "live", quote: () => 2500 }).mode).toBe("live"); // the limit_sll flatten needs a quote
     expect("mode" in P.stop({ ...base, positionSide: "LONG", level: 2475 })).toBe(false);
   });
 });

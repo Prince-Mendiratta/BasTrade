@@ -24,10 +24,11 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
-import { futuresOrderPolicy, kindAwarePolicy, MARKET_SLM_LIMIT_POLICY } from "../execution/orderPolicy.ts";
+import { buildOrderPolicy } from "../execution/orderPolicy.ts";
 import { orderSettingsOf } from "./futuresSettings.ts";
+import { equityOrderPolicyOf, equityOrderSettingsOf } from "./orderSettings.ts";
 import { RejectTally } from "./rejectTally.ts";
-import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo } from "../store/repositories.ts";
+import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo, orderSettingsRepo } from "../store/repositories.ts";
 import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
@@ -308,9 +309,14 @@ export function createApp(deps: AppDeps): App {
   };
   const tracer = deps.tracer ?? getTracer();
   const instance: Instance = deps.instance ?? config.instance;
-  // Wave 2 F4 — equity: the v1 policy, unchanged; futures: the trader's STORED buffers / SL-L gap
-  // (re-read on every futures order; unset → the code defaults).
-  const policy = kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, futuresOrderPolicy(() => orderSettingsOf(futuresSettingsRepo.get(db))));
+  // Equity order-type swap — equity through the ONE stored switch (settings.eq_order_policy: NULL →
+  // limit_sll; market_slm = the legacy rollback) and the stored equity buffers / SL-L gap; futures
+  // (F4): the trader's STORED buffers / SL-L gap. All re-read on every order; unset → code defaults.
+  const policy = buildOrderPolicy({
+    equityPolicy: () => equityOrderPolicyOf(orderSettingsRepo.get(db)),
+    equitySettings: () => equityOrderSettingsOf(orderSettingsRepo.get(db)),
+    futuresSettings: () => orderSettingsOf(futuresSettingsRepo.get(db)),
+  });
   const orderManager = new OrderManager(broker, db, now, policy, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),

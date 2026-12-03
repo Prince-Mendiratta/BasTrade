@@ -10,6 +10,7 @@
 
 import { describe, it, expect } from "bun:test";
 import {
+  CURRENT_ORDER_POLICY,
   DEFAULT_EQUITY_ORDER_POLICY,
   DEFAULT_EQUITY_ORDER_SETTINGS,
   EQ_LIMIT_BUFFER_MAX_PCT,
@@ -278,5 +279,13 @@ describe("buildOrderPolicy — equity defaults to limit_sll; futures unchanged",
     name = "market_slm";
     expect(p.stop({ ...eq, positionSide: "LONG", level: 1000 }).kind).toBe("STOPLOSS_MARKET");
     expect(p.entry({ symbol: "NIFTY1!", qty: 65, product: "MIS", kind: "FUT", positionSide: "LONG", quote: () => 10_000 }).limitPrice).toBeCloseTo(10_010, 9);
+  });
+});
+
+describe("CURRENT_ORDER_POLICY — the default an un-injected OrderManager uses", () => {
+  it("is the switchable policy at its default: equity limit_sll", () => {
+    expect(CURRENT_ORDER_POLICY.equityVariant!()).toBe("limit_sll");
+    expect(CURRENT_ORDER_POLICY.entry({ ...eq, positionSide: "LONG", quote: () => 2500 })).toEqual(buildOrderPolicy().entry({ ...eq, positionSide: "LONG", quote: () => 2500 }));
+    expect(CURRENT_ORDER_POLICY.stop({ ...eq, positionSide: "LONG", level: 2475 }).kind).toBe("STOPLOSS_LIMIT");
   });
 });
