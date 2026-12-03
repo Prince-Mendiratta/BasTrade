@@ -25,7 +25,11 @@ function liveDb(path: string): Database {
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA wal_autocheckpoint = 0;");
   db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY);");
   const ins = db.prepare("INSERT INTO t (v) VALUES (?)");
-  for (let i = 0; i < 100; i++) ins.run(`row-${i}`);
+  // One committed transaction (one fsync): the rows still sit in the WAL (autocheckpoint is off),
+  // and the fixture stays fast on a loaded, shared disk.
+  db.transaction(() => {
+    for (let i = 0; i < 100; i++) ins.run(`row-${i}`);
+  })();
   db.exec("INSERT INTO u DEFAULT VALUES");
   return db;
 }
@@ -52,7 +56,7 @@ describe("snapshotSqlite", () => {
     writer.exec("INSERT INTO t (v) VALUES ('uncommitted')");
     const t0 = performance.now();
     snapshotSqlite(src, join(d, "snap.db"));
-    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(performance.now() - t0).toBeLessThan(4500); // a blocked snapshot would wait busy_timeout (5 s)
     writer.exec("COMMIT"); // the writer was never blocked by the snapshot
     expect(tableCounts(join(d, "snap.db")).t).toBe(100); // the uncommitted row is not in it
   });
