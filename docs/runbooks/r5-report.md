@@ -20,7 +20,10 @@ was merged in at 23a91b2 and again at 806c47a. Not pushed.
    if it fails, and **`rollback.ts`** (optionally restoring the pre-deploy DB snapshot).
 5. **The maintenance flag** `/home/prince/bastrade/shared/MAINTENANCE`, agreed with R4. Deploy and
    rollback hold it while they stop or restart services, so R4's watchdog never restarts a core
-   stopped on purpose.
+   stopped on purpose. The file is `key=value` lines (`reason`, `pid`, `started`, `host`, `user`,
+   `token`). It is released on exit and on SIGINT / SIGTERM / SIGHUP. Requested from R4 for the cases
+   that cannot be caught (`kill -9`, OOM): ignore a flag whose pid is dead, and page if any flag is
+   older than 30 min.
 6. **The first-migration runbook,** simplified: the units change **only their paths**.
 7. **The disk-free alert** (P1 `disk_low` below 50 GB; the disk is ~76 % full) plus a
    current-release integrity check (P1 `release_damaged`).
@@ -42,11 +45,11 @@ their libs. Their tests still run in `bun test`, so they do not rot.
 
 | Check | Result |
 |---|---|
-| `bun test` from the root | **2520 pass, 1 skip, 0 fail** (2521 tests, 215 files), at 150977f |
+| `bun test` from the root | **2527 pass, 1 skip, 0 fail** (2528 tests, 215 files), at a7b0dfe |
 | Typecheck (`tsc --noEmit`) | clean |
-| Web vitest (`web/`: `npm ci` with fnm's node 24.16.0, then `vitest run`) for the label change | 45 files, **388 passed** |
-| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 147 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 148 tests, 16 files |
-| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at 150977f, 311 s: deploy 1 `DEPLOYED` (pre-flight `bun test` 169 s + typecheck 7 s, health 1.3 s); deploy 2 `ROLLED_BACK`; the flag held for both restarts and gone afterwards |
+| Web vitest (`web/`: `npm ci` with fnm's node 24.16.0, then `vitest run`) for the label change | 45 files, **388 passed** (final commit) |
+| The R5 tests alone (`tests/unit/ops.*`, `tests/integration/ops.*`) | 154 pass, 1 skip (the age round trip: `age` is not installed), 0 fail — 155 tests, 16 files |
+| Full dry-run deploy under /tmp (`bun scripts/ops/dry-run-deploy.ts`) | **PASS** at a7b0dfe, 384 s. Deploy 1 `DEPLOYED`: pre-flight `bun test` 173 s + typecheck 8 s, health 1.1 s, then a 30 s stability window. Deploy 2 `ROLLED_BACK`, and the rollback passed its own 30 s stability window. The maintenance flag was held for both restarts and gone at the end |
 
 ### 1.1 The dry run
 
@@ -70,7 +73,21 @@ the real paths or Azure.
 4. The first dry run (an earlier commit) caught a real bug: the dashboard answers `/login` with
    `307 → /login?redirect=%2F`, and the health gate now follows same-origin redirects.
 
-### 1.2 Test table
+### 1.2 Review findings (review-r5) → fix → test
+
+| Finding | Fix | Test |
+|---|---|---|
+| CRITICAL-1: in the parked Caddy template, `handle` sorting ran `/webhook*` (403) before `@tradingview`, so every alert would have been refused | the blocks are wrapped in `route { }` (written order); each ends in a responder; the README notes the bug and that the template was never run on real traffic | `ops.templates`: the TradingView route precedes the 403 in the **adapted JSON** (and `/health/live` precedes `/health/*`) |
+| HIGH: R4's watchdog restarts a core stopped on purpose | the maintenance flag `shared/MAINTENANCE` (agreed with R4): deploy and rollback hold it across stop / restart / health / stability; every manual runbook step sets it first; the full rollback disables the watchdog FIRST | `ops.maintenance`; `ops.deploy` "the maintenance flag" (5 tests) |
+| HIGH: SIGHUP / `kill -9` / OOM leaves the flag behind | released on SIGINT / SIGTERM / **SIGHUP** and on exit; the flag is `key=value` with `pid=` and `started=` so R4's watchdog can ignore a dead pid and page after 30 min (requested from R4); runbooks say run deploys in tmux | `ops.maintenance`: the format, plus a real child process killed with SIGHUP / SIGINT / SIGTERM leaves no flag |
+| HIGH: a failed `rollback --restore-db` left both services stopped, silently | a failure after the stop restarts both services on the release that was running, waits for health, raises P1 `rollback_failed` (`why` / `fix`), returns `failed` | `ops.deploy` "HIGH: a --restore-db that fails after stopping…" (sabotaged snapshot → services back, alert, flag gone) |
+| MED: the first migration left the originals usable (old DB, old `.env` with live credentials) | step 5 renames `bastrade.db{,-wal,-shm}`, `auth.db{,-wal,-shm}` and both old `.env` to `*.pre-r5` after the snapshots; the step rollbacks (5, 7) and the full rollback rename them back | runbook (manual procedure) |
+| MED: step 5's rollback left `-wal`/`-shm`, so a retry could corrupt | the rollback removes `{,-wal,-shm}` and checks for strays; `snapshotSqlite` refuses a destination with a stray `-wal`/`-shm` | `ops.snapshot` "refuses a destination with a stray -wal / -shm" |
+| MED: the health gate checked once | a 30 s stability window (`--stability-s`): health every few seconds, the SAME MainPID and NRestarts (systemd), or the same child pid (dry run) | `ops.deploy` "MED-5: … crashes within the stability window is rolled back" |
+| MED: a `DB_PATH` typo would start on an empty DB | with a previous release, a missing core DB refuses the deploy before building (a first deploy may start empty) | `ops.deploy` "MED-6" (2 tests) |
+| MED: "TradingView resends" a 502 | the runbooks now say a 502 during a restart may LOSE an alert; deploy only outside the quiet windows; check the inbox after an emergency deploy | (docs) |
+
+### 1.3 Test table
 
 **Active scope:**
 
@@ -79,20 +96,20 @@ the real paths or Azure.
 | `tests/unit/ops.marketGuard.test.ts` | the guard: the 08:40 / 15:40 edges; IST vs UTC dates; weekends; NSE holidays (built-in + `NSE_HOLIDAYS`); the provisional 2027 Republic Day; muhurat / budget special sessions; past-coverage fail-safe; the `--emergency` + `--reason` decision |
 | `tests/unit/ops.schedule.test.ts` | the quiet windows are config: the file = the NSE default; an MCX window from the file or `OPS_QUIET_WINDOWS` (20:00 blocked on weekdays incl. an NSE holiday, open on Saturday, `24:00` end); `daily` windows; invalid config refused loudly |
 | `tests/unit/ops.releases.test.ts` | release names; listing; the atomic relative-symlink flip; refusing incomplete releases; **rollback selection** (skips FAILED / ROLLED_BACK / incomplete, never "undoes", `--to`, `--allow-failed`); pruning (keep N + protected, never < 2) |
-| `tests/unit/ops.maintenance.test.ts` | the flag path (`<root>/shared/MAINTENANCE` or `BASTRADE_MAINTENANCE_FILE`); hold / release; never replaces or removes someone else's flag |
-| `tests/unit/ops.snapshot.test.ts`, `tests/unit/ops.snapshotCli.test.ts` | `VACUUM INTO` captures committed WAL rows into one file, neither blocks nor is blocked by a writer, never overwrites; the CLI |
+| `tests/unit/ops.maintenance.test.ts` | the flag path (`<root>/shared/MAINTENANCE` or `BASTRADE_MAINTENANCE_FILE`); the `key=value` format (`reason`, `pid`, `started`, `token`); hold / release; never replaces or removes someone else's flag; a real child process killed with SIGHUP / SIGINT / SIGTERM leaves no flag |
+| `tests/unit/ops.snapshot.test.ts`, `tests/unit/ops.snapshotCli.test.ts` | `VACUUM INTO` captures committed WAL rows into one file, neither blocks nor is blocked by a writer, never overwrites, refuses a destination with a stray `-wal`/`-shm`; the CLI |
 | `tests/unit/ops.health.test.ts` | the health gate: R4's `/health/ready` (200 iff ready, 503 reasons); a 403 / 404 falls back to `/health`; listen-first waits; a non-BasTrade `/health`; the deadline; the dashboard's same-origin 307; off-site redirects and loops; the instance check |
 | `tests/unit/ops.diskCheck.test.ts` | the disk-free alarm (6 h re-alert, recovery, unreadable = low); release integrity (deleted `node_modules`, dangling shared links) |
-| `tests/unit/ops.templates.test.ts` | the units carry exactly the release-layout paths (WorkingDirectory / ExecStart / EnvironmentFile = the deployer's START / ENV_FILES) and **no hardening directives**; the disk-check unit; parked material is marked PARKED and never referenced by the active runbooks or the deployer; trader labels exist for every active ops alert kind, and none for the parked ones |
+| `tests/unit/ops.templates.test.ts` | the units carry exactly the release-layout paths (WorkingDirectory / ExecStart / EnvironmentFile = the deployer's START / ENV_FILES) and **no hardening directives**; the disk-check unit; parked material is marked PARKED and never referenced by the active runbooks or the deployer; trader labels exist for every active ops alert kind, and none for the parked ones; the parked Caddy template's route order in the adapted JSON (TradingView before the 403) |
 | `tests/integration/ops.gitSource.test.ts` | the deploy source: a pushed commit / tag is accepted; an unpushed commit, a local-only tag, a moved tag or tracked changes are refused; untracked files only warn; the `git archive` export |
-| `tests/integration/ops.deploy.test.ts` | the deployer with real child processes started from `current`: the happy path (shared links, read-only release, manifest, pre-deploy snapshot, migration on a copy, history); **health-gate failure → automatic rollback** (FAILED marker, P1 with `why`/`fix`); the guard + logged emergency override; the schedule (an MCX window refuses 20:00 for deploy and rollback); a pre-flight failure; a migration failure on the copy; `--skip-tests` needs a reason; `--build-only`; keep N; **the maintenance flag** (held across restart + health gate and through an automatic rollback, never for build-only / refused runs, someone else's flag untouched, held by rollback); manual rollback (confirm, ROLLED_BACK, `--restore-db` with a safety snapshot), the guard on rollback |
+| `tests/integration/ops.deploy.test.ts` | the deployer with real child processes started from `current`: the happy path (shared links, read-only release, manifest, pre-deploy snapshot, migration on a copy, history); **health-gate failure → automatic rollback** (FAILED marker, P1 with `why`/`fix`); the guard + logged emergency override; the schedule (an MCX window refuses 20:00 for deploy and rollback); a pre-flight failure; a migration failure on the copy; `--skip-tests` needs a reason; `--build-only`; keep N; **the maintenance flag** (held across restart + health gate and through an automatic rollback, never for build-only / refused runs, someone else's flag untouched, held by rollback); **the stability window** (a release that crashes after the gate is rolled back); **a missing core DB** refused when a release runs; manual rollback (confirm, ROLLED_BACK, `--restore-db` with a safety snapshot; **a failed restore restarts the services and raises `rollback_failed`**), the guard on rollback |
 | `tests/integration/ops.cli.test.ts` | the CLIs on a /tmp root: disk-check writes ONE P1 audit row with `why`/`fix`; `schedule.ts`; usage errors exit 2 before touching anything; `rollback.ts --list` (plus the parked backup / drill / decrypt CLIs) |
 | `tests/sim/world.test.ts` (fixed) | `repoRoot` is compared with the real checkout path. It used to require a path containing "BasTrade", and release folders live under lower-case `/home/prince/bastrade/`, so every production pre-flight would have failed |
 
 **Parked scope (kept running):** `tests/unit/ops.crypto.test.ts`, `ops.retention.test.ts`,
 `ops.targets.test.ts`, `tests/integration/ops.backup.test.ts`, `tests/helpers/fakeBlob.ts`.
 
-## 2. The commits (38, excluding the two `feat/v2` merges and this report's own commit)
+## 2. The commits (excluding the `feat/v2` merges)
 
 | Commit | Subject |
 |---|---|
@@ -134,6 +151,11 @@ the real paths or Azure.
 | `1068431` | feat(ops): the maintenance flag (shared/MAINTENANCE, BASTRADE_MAINTENANCE_FILE) held by deploy and rollback across stops, restarts and health gates; released in finally, on exit and on SIGINT/SIGTERM; never touches someone else's flag |
 | `0206c72` | test(ops): reduced scope — path-only units, parked material marked and unreferenced, labels only for active kinds, schedule = quiet windows only (failing) |
 | `150977f` | chore(ops): reduced scope (Prince) — park backups/restore drill, hardened units, Caddy, journald/host and Azure templates under deploy/parked + PARKED headers; path-only units; schedule = quiet windows only; labels only for active kinds; runbooks without parked material, first migration with the maintenance flag |
+| `526ddb0` | docs(r5): the report for the reduced scope — results, test table, commits, files (active vs parked), the first-migration summary, what Prince must create, open points |
+| `6f04cab` | test(ops): review-r5 — Caddy route order in the adapted JSON, flag key=value + SIGHUP, snapshot refuses stray -wal/-shm, stability window, missing core DB refused, failed --restore-db restarts services + alerts (failing) |
+| `53cfc78` | fix(ops): review-r5 — Caddy blocks in route{} (TradingView before the 403); flag as key=value with pid/started + SIGHUP release; snapshot refuses stray -wal/-shm; 30 s stability window (same pid/restarts, still healthy); refuse a deploy on a missing core DB; a failed --restore-db restarts the services and raises rollback_failed |
+| `a7b0dfe` | docs(runbooks): review-r5 — tmux; flag key=value format and R4's stale-pid / 30-min rules; a 502 during a restart may LOSE an alert; stability window; MED-6 refusal; failed --restore-db restarts; first migration moves (renames) the originals to *.pre-r5, rollbacks rename back and clear -wal/-shm; the full rollback disables the watchdog first |
+| (this commit) | docs(r5): report for review-r5 round 2 |
 
 ## 3. Files
 
@@ -214,10 +236,12 @@ the real paths or Azure.
   7. a `VACUUM INTO` snapshot of both DBs, then the NEW code migrates a COPY;
   8. **the maintenance flag on**;
   9. the `current` flip and restart (core, then web);
-  10. the health gate;
+  10. the health gate, then a **30 s stability window** (still healthy, same pid and restart count);
   11. on failure: FAILED, P1, flip back, restart, re-check;
-  12. **the flag off** (finally / exit / signals);
+  12. **the flag off** (finally / exit / SIGINT / SIGTERM / SIGHUP);
   13. prune.
+  Before building, a deploy is refused if a release runs and the core DB file is missing (a `DB_PATH`
+  typo would start on an empty DB).
 - **The quiet windows** come from `deploy/ops-schedule.json`, overridden by `OPS_QUIET_WINDOWS` in
   `shared/ops.env`.
   - The default is NSE 08:40–15:40 on NSE trading days (the core's calendar + `NSE_HOLIDAYS`); weekend
@@ -230,7 +254,8 @@ the real paths or Azure.
   dashboard must serve `/login` as 200 HTML (its same-origin 307 is followed).
 - **Rollback** goes to the newest healthy release older than current (or `--to`), after a typed
   confirmation. `--restore-db` stops the core, takes a safety snapshot, removes the stale `-wal`/`-shm`
-  and swaps in the pre-deploy snapshot.
+  and swaps in the pre-deploy snapshot. If anything fails after the stop, both services restart on
+  the release that was running and P1 `rollback_failed` fires.
 - **Alerts** reach the phone through R4's Notifier: `deploy_failed`, `rollback_failed`, `disk_low` and
   `release_damaged` are `alert:P1` audit rows with `why` + `fix`, and they have trader labels.
 
@@ -258,7 +283,7 @@ exact commands and its own rollback; nothing is deleted.
 | 2 | A clean deploy-source worktree `$R/src`; `deploy.ts --build-only` (builds, tests, finalizes; no switch) | none |
 | 3 | Snapshot both DBs (`snapshot-db.ts`, read-only); copy the units and the drop-in to `shared/backups/pre-migration/` | none |
 | 4 | **Write `shared/MAINTENANCE`**, then stop `bastrade-web` and `bastrade` | **downtime starts** |
-| 5 | Move the state: both `.env`s, both DBs (`VACUUM INTO`), the scrip cache, `mv` the recordings (same disk); absolute paths in `shared/.env`; `AUTH_DB_PATH` → `shared/web-data/auth.db` | |
+| 5 | Move the state: both `.env`s, both DBs (`VACUUM INTO`), the scrip cache, `mv` the recordings (same disk); then **rename the originals** (`bastrade.db{,-wal,-shm}`, `auth.db{,-wal,-shm}`, both old `.env`) to `*.pre-r5` — moved, not copied; absolute paths in `shared/.env`; `AUTH_DB_PATH` → `shared/web-data/auth.db`. Its rollback renames them back and clears `-wal`/`-shm` | |
 | 6 | Install the core unit (paths only; `diff` shows exactly that); `current` → the release; start; `/health`, the cwd; R4's alerting drop-ins + watchdog if R4 has merged | |
 | 7 | **Rename `20-prod-v2.conf` to `.disabled-r5`** (left in place it would keep the dashboard on the old worktree); install the web unit; `systemctl cat`; start; login 200; **remove `MAINTENANCE`**; enable R4's watchdog timer | **downtime ends** (~10 min) |
 | 8 | Prove one deploy + one rollback on the new layout (both hold and release the flag) | brief restarts |
@@ -266,8 +291,10 @@ exact commands and its own rollback; nothing is deleted.
 | 10 | Optional sudoers for deploy, rollback and R4's watchdog | |
 
 Also in the runbook:
-- **Full rollback** to the 3 Dec layout, raising the flag around it, with notes on data written since
-  the migration (both layouts run the same v2 schema).
+- **Run everything in tmux.**
+- **Full rollback** to the 3 Dec layout: R4's watchdog timer is disabled FIRST, the flag is raised
+  around it, and the `*.pre-r5` originals are renamed back. It has notes on data written since the
+  migration (both layouts run the same v2 schema).
 - **"After a week":** remove the old worktrees and the disabled drop-in.
 - **Appendix:** a diff of the live units (web with its drop-in in effect) vs the templates. Only the
   paths change.
@@ -305,4 +332,7 @@ versioning and soft delete. It also covers the container, the lifecycle policy, 
    The parked hardened unit had `StartLimitBurst=10` / `StartLimitIntervalSec=300`; R4's drop-in
    could carry those two lines if wanted.
 4. **No retry on `/webhook` in Caddy** (that template is parked). An alert during a deploy restart
-   (~1–3 s) may get a 502, and TradingView resends it. Deploys are outside market hours.
+   (~1–3 s) gets a 502 and **may be lost**: TradingView's retries are not reliably documented. Deploys
+   run only outside the quiet windows.
+5. **R4 to confirm** the watchdog rules for a stale flag: ignore a flag whose `pid=` is dead, and page
+   `maintenance_overdue` after 30 min.
