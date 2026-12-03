@@ -24,11 +24,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { OrderManager } from "../execution/orderManager.ts";
 import { AlertWorker, type LiveReadiness } from "../execution/alertWorker.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
-import { futuresOrderPolicy, kindAwarePolicy, MARKET_SLM_LIMIT_POLICY } from "../execution/orderPolicy.ts";
+import { buildOrderPolicy } from "../execution/orderPolicy.ts";
 import { orderSettingsOf } from "./futuresSettings.ts";
+import { equityOrderPolicyOf, equityOrderSettingsOf } from "./orderSettings.ts";
 import { RejectTally } from "./rejectTally.ts";
 import { LogSampler } from "../observability/logSampler.ts";
-import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo } from "../store/repositories.ts";
+import { settingsRepo, auditRepo, idempotencyRepo, inboxRepo, futuresSettingsRepo, orderSettingsRepo } from "../store/repositories.ts";
 import type { AngelSession } from "../store/repositories.ts";
 import { handleSession } from "./session.ts";
 import { handleCapital } from "./capital.ts";
@@ -145,6 +146,8 @@ export interface AppDeps {
     /** MAX_ALERT_AGE_S (default config.maxAlertAgeS = 60). */
     maxAlertAgeS?: number;
     holdRetryMs?: number;
+    /** v3 (review MED-3) — how often a waiting reversal re-reads the order book (ms). Default 3000. */
+    reverseSettleMs?: number;
     ltpWarmupMs?: number;
     /** R3a — hold a LIVE alert with no fresh LTP instead of skipping it (see AlertWorkerDeps). */
     holdLiveOnMissingLtp?: boolean;
@@ -226,15 +229,27 @@ function parseStrategyId(raw: unknown): StrategyIdParse {
 }
 
 /**
- * Batch B — `action` is case-insensitive on the wire: "buy" / " Sell " normalise to BUY / SELL
- * BEFORE the idempotency key is built and before decide() sees it. Anything else is passed
- * through verbatim so decide() rejects it as bad_action (and the audit shows what arrived).
+ * Batch B — `action` is case-insensitive on the wire: "buy" / " Sell " / "exit" normalise to BUY /
+ * SELL / EXIT BEFORE the idempotency key is built and before decide() sees it (v3: EXIT gets its own
+ * key, symbol:EXIT:barTime). Anything else is passed through verbatim so decide() rejects it as
+ * bad_action (and the audit shows what arrived).
  */
 function normaliseAction(raw: unknown): unknown {
   return typeof raw === "string" ? raw.trim().toUpperCase() : raw;
 }
 
-/** Best-effort parse of the alert body into a Signal. Fields default to safe blanks. */
+/** v3 — TradingView `{{exchange}}` is metadata: a trimmed string up to 32 chars, else null. */
+const EXCHANGE_MAX_LEN = 32;
+export function parseExchange(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim();
+  return v.length > 0 && v.length <= EXCHANGE_MAX_LEN ? v : null;
+}
+
+/**
+ * Best-effort parse of the alert body into a Signal. Fields default to safe blanks. Unknown extra
+ * fields (TradingView's `sl`, `reason`, `interval`, …) are accepted and ignored (kept in the audit).
+ */
 export function parseSignal(body: unknown, strategyId: string | null): Signal {
   const b = (body ?? {}) as Record<string, unknown>;
   return {
@@ -248,6 +263,8 @@ export function parseSignal(body: unknown, strategyId: string | null): Signal {
     // v2 Batch A — optional TradingView {{timenow}}; metadata only (engine ignores it).
     // Only a VALID value is kept (see parseFiredAt); junk becomes null.
     firedAt: parseFiredAt(b.firedAt).value,
+    // v3 — {{exchange}}: a delayed feed ("NSE_DLY") is refused by decide() (delayed_data_alert).
+    exchange: parseExchange(b.exchange),
   };
 }
 
@@ -315,13 +332,21 @@ export function createApp(deps: AppDeps): App {
   };
   const tracer = deps.tracer ?? getTracer();
   const instance: Instance = deps.instance ?? config.instance;
-  // Wave 2 F4 — equity: the v1 policy, unchanged; futures: the trader's STORED buffers / SL-L gap
-  // (re-read on every futures order; unset → the code defaults).
-  const policy = kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, futuresOrderPolicy(() => orderSettingsOf(futuresSettingsRepo.get(db))));
+  // Equity order-type swap — equity through the ONE stored switch (settings.eq_order_policy: NULL →
+  // limit_sll; market_slm = the legacy rollback) and the stored equity buffers / SL-L gap; futures
+  // (F4): the trader's STORED buffers / SL-L gap. All re-read on every order; unset → code defaults.
+  const policy = buildOrderPolicy({
+    equityPolicy: () => equityOrderPolicyOf(orderSettingsRepo.get(db)),
+    equitySettings: () => equityOrderSettingsOf(orderSettingsRepo.get(db)),
+    futuresSettings: () => orderSettingsOf(futuresSettingsRepo.get(db)),
+  });
+  // v3 — an exit that settled wakes a reversal waiting on it (the worker is built just below).
+  let workerRef: AlertWorker | null = null;
   const orderManager = new OrderManager(broker, db, now, policy, tracer, {
     ...(deps.instruments !== undefined ? { instruments: deps.instruments } : {}),
     ...(deps.faults ? { fault: deps.faults } : {}),
     ...(deps.awaitSessionUsable ? { awaitSessionUsable: deps.awaitSessionUsable } : {}),
+    onExitSettled: (positionId) => workerRef?.exitSettled(positionId),
   });
   // Event-driven fills: route every broker order update to the order manager. This is the
   // seam the live WSOrderUpdates feed (Task 1.12) and MockBroker.markFilled (tests) both
@@ -338,6 +363,7 @@ export function createApp(deps: AppDeps): App {
     ...(deps.ordertagEcho ? { ordertagEcho: deps.ordertagEcho } : {}),
     maxAlertAgeS: deps.inbox?.maxAlertAgeS ?? config.maxAlertAgeS,
     ...(deps.inbox?.holdRetryMs !== undefined ? { holdRetryMs: deps.inbox.holdRetryMs } : {}),
+    ...(deps.inbox?.reverseSettleMs !== undefined ? { reverseSettleMs: deps.inbox.reverseSettleMs } : {}),
     ...(deps.inbox?.ltpWarmupMs !== undefined ? { ltpWarmupMs: deps.inbox.ltpWarmupMs } : {}),
     ...(deps.inbox?.holdLiveOnMissingLtp ? { holdLiveOnMissingLtp: true } : {}),
     ...(deps.inbox?.authRequeueEntry ? { authRequeueEntry: true } : {}),
@@ -347,6 +373,7 @@ export function createApp(deps: AppDeps): App {
       ? { futures: { ...(deps.instruments ? { resolver: deps.instruments } : {}), ...(deps.futures?.margins ? { margins: deps.futures.margins } : {}) } }
       : {}),
   });
+  workerRef = worker;
   if (deps.inbox?.autoStart !== false) worker.start();
   const rejects = new RejectTally(db, deps.rejectFlushMs);
   // R4 — journal hygiene: the unauthenticated reject log lines are sampled (5 per reason per minute,
@@ -454,17 +481,27 @@ export function createApp(deps: AppDeps): App {
     }
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
 
+    // v3 (review L5) — `exchange` fails closed: present but not a 1–32 char string → 400, nothing stored
+    // (a delayed chart must never slip through as an unreadable value).
+    const rawExchange = (body as Record<string, unknown> | null)?.exchange;
+    if (rawExchange !== undefined && rawExchange !== null && rawExchange !== "" && parseExchange(rawExchange) === null) {
+      trace.mark("webhook.parsed", { error: "invalid_exchange" });
+      log.warn("webhook_invalid_exchange", {});
+      return reject(400, "invalid_exchange");
+    }
+
     const signal = parseSignal(body, strategyId);
     const fired = parseFiredAt((body as Record<string, unknown> | null)?.firedAt);
     trace.mark("webhook.parsed", {
       symbol: clip(signal.symbol),
       action: clip(signal.action),
-      // Batch B: BUY opens a LONG, SELL opens a SHORT (anything else is rejected by decide()).
-      side: signal.action === "BUY" ? "LONG" : signal.action === "SELL" ? "SHORT" : null,
+      // Batch B: BUY opens a LONG, SELL opens a SHORT; v3: EXIT closes (anything else → bad_action).
+      side: signal.action === "BUY" ? "LONG" : signal.action === "SELL" ? "SHORT" : signal.action === "EXIT" ? "EXIT" : null,
       barTime: clip(signal.barTime),
       strategyId,
       firedAt: fired.value,
       ...(fired.invalid ? { firedAtInvalid: true } : {}),
+      ...(signal.exchange ? { exchange: clip(signal.exchange) } : {}),
     });
     if (fired.ms !== undefined) {
       const lagUs = trace.startUs - fired.ms * 1000;
@@ -516,6 +553,7 @@ export function createApp(deps: AppDeps): App {
           price: signal.price,
           strategyId,
           firedAt: fired.value,
+          exchange: signal.exchange ?? null,
         });
         if (r.duplicate) auditRepo.append(db, "decision", auditPayload, "SKIP", "duplicate", elapsed());
         else idempotencyRepo.tryInsert(db, idemKey); // kept for a rollback to pre-R2 code

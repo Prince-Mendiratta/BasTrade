@@ -14,7 +14,7 @@ import { Database } from "bun:sqlite";
 import type { App, AppDeps } from "./server/webhook.ts";
 import { createApp } from "./server/webhook.ts";
 import { openDb } from "./store/db.ts";
-import { futuresSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
+import { futuresSettingsRepo, orderSettingsRepo, settingsRepo, symbolsRepo } from "./store/repositories.ts";
 import { marginHealth } from "./server/futuresView.ts";
 import type { AuthConfig } from "./server/auth.ts";
 import { SmartApiRest } from "./broker/smartApiRest.ts";
@@ -44,9 +44,11 @@ import { TraceRecorder, nowUs } from "./observability/trace.ts";
 import { wrapWithWebhookRecorder, type RawRecorder } from "./observability/rawRecorder.ts";
 import { DeferredResolver } from "./broker/deferredResolver.ts";
 import { SquareOffWatchdog, type SquareOffReport } from "./execution/squareOff.ts";
+import { McxDailyChecks } from "./execution/mcxChecks.ts";
 import { hhmmMinutes, istDate as istDateOf, istMidnight, nseCalendar, type TradingCalendar } from "./util/calendar.ts";
 import { ExitWatchdog } from "./execution/exitWatchdog.ts";
 import { exitWatchdogSettingsOf } from "./server/futuresSettings.ts";
+import { eqWatchdogSettingsOf } from "./server/orderSettings.ts"; // equity order-type swap
 import { AngelMarginSource, MarginCache } from "./broker/marginCache.ts";
 import { snapshotOf } from "./broker/instruments.ts";
 import type { ContractSnapshot } from "./engine/types.ts";
@@ -669,7 +671,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
     orderManager: coreApp.orderManager,
     now,
     // F4 — the trader's stored watchdog settings (unset → the defaults), re-read every tick.
-    settings: () => exitWatchdogSettingsOf(futuresSettingsRepo.get(db)),
+    // Equity order-type swap — plus the stored equity LIMIT-entry TTL (eqEntryTtlS).
+    settings: () => ({ ...exitWatchdogSettingsOf(futuresSettingsRepo.get(db)), ...eqWatchdogSettingsOf(orderSettingsRepo.get(db)) }),
     liveReady: () => sessionManager.isUsable(),
     alert: (a) => {
       log.warn("exit_watchdog_alert", { level: a.level, code: a.code, ...a.payload });
@@ -698,6 +701,13 @@ export function wireApp(cfg: WireConfig): WiredApp {
     },
     deadlineMarginMs: config.squareOffDeadlineMarginS * 1000,
   });
+
+  // MCX M7a — the daily MCX checks (review dates, the devolvement expected set, MCX_* config issues),
+  // on every supervisor tick, throttled inside; silent while MCX is disabled (config issues: P2).
+  // MCX M3b — `master`: the MCX index of the resolver in use (the boot load or the last refresh;
+  // null while MCX is not a traded exchange). Check (b) reads the devolvement derivation the scrip
+  // loads feed (refreshMcxDevolvement → setMcxDevolvementFromMaster).
+  const mcxChecks = new McxDailyChecks({ db, now, master: () => cfg.resolver.mcxMaster?.() ?? null });
 
   // reconcile() needs the LIVE broker (it queries the SmartAPI order book / position book). Paper
   // rows live in our own paper_orders table and never need broker-side reconcile.
@@ -774,6 +784,8 @@ export function wireApp(cfg: WireConfig): WiredApp {
         if (e instanceof Error && e.name === "SimulatedCrash") throw e;
         tickAlert("exit_watchdog_error", e);
       }
+      // Never throws: a failing check pages P2 mcx_checks_error itself (one level per kind).
+      mcxChecks.tick();
       if (failure !== null) throw failure;
       return outcome;
     },

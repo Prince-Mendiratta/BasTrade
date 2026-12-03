@@ -650,7 +650,8 @@ export async function replayFutures(input: FuturesReplayInput): Promise<FuturesR
         ...(Number.isFinite(chartContractLtp) ? { chartContractLtp } : {}),
       };
       const decision = decide(signal, { ltp, now, instrument }, cfg, s, positionsOf(open), day);
-      if (decision.type === "SKIP") {
+      // v3 EXIT / REVERSE are not replayed (entry signals only): reported as skips, as decided.
+      if (decision.type !== "PLACE") {
         outcomes.push({ kind: "skip", symbol: bs.symbol, barTime: bs.barTime, decision });
         continue;
       }

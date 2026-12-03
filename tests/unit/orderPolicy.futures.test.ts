@@ -14,6 +14,8 @@ import {
   CURRENT_ORDER_POLICY,
   DEFAULT_FUTURES_ORDER_SETTINGS,
   MARKET_SLM_LIMIT_POLICY,
+  buildOrderPolicy,
+  equityLimitSllPolicy,
   futuresOrderPolicy,
   kindAwarePolicy,
   validateFuturesOrderSettings,
@@ -22,24 +24,35 @@ import {
 const fut = { symbol: "NIFTY1!", qty: 65, product: "MIS" as const, kind: "FUT" as const, mode: "paper" as const };
 const eq = { symbol: "RELIANCE", qty: 10, product: "MIS" as const };
 
-describe("F3 policy — equity specs are byte-identical through the kind-aware policy", () => {
-  const p = CURRENT_ORDER_POLICY;
+describe("F3 policy — equity specs pass through the kind-aware policy unchanged", () => {
+  // Since the Dec 2026 equity order-type swap CURRENT_ORDER_POLICY's equity half is the ONE switch
+  // (limit_sll default | market_slm legacy). Kind routing must still hand an equity request (no kind,
+  // or kind EQ) to that equity policy untouched: each variant's specs come out byte-identical.
+  const p = buildOrderPolicy();
   const v1 = MARKET_SLM_LIMIT_POLICY;
+  const sll = equityLimitSllPolicy();
   for (const positionSide of ["LONG", "SHORT"] as const) {
-    it(`${positionSide}: entry / stop / target / flatten equal the v1 policy (no kind, and kind EQ)`, () => {
+    it(`${positionSide}: market_slm → exactly the v1 policy; limit_sll → exactly the equity LIMIT/SL-L policy (no kind, and kind EQ)`, () => {
       for (const extra of [{}, { kind: "EQ" as const }]) {
-        expect(p.entry({ ...eq, ...extra, positionSide, mode: "live", quote: () => 2500 })).toEqual(
+        const legacy = { ...extra, orderPolicy: "market_slm" as const };
+        expect(p.entry({ ...eq, ...legacy, positionSide, mode: "live", quote: () => 2500 })).toEqual(
           v1.entry({ ...eq, positionSide, mode: "live" }),
         );
-        expect(p.stop({ ...eq, ...extra, positionSide, level: 2475.123 })).toEqual(v1.stop({ ...eq, positionSide, level: 2475.123 }));
-        expect(p.target({ ...eq, ...extra, positionSide, level: 2550.5 })).toEqual(v1.target({ ...eq, positionSide, level: 2550.5 }));
-        expect(p.flatten({ ...eq, ...extra, positionSide, refPrice: 2500 })).toEqual(v1.flatten({ ...eq, positionSide }));
+        expect(p.stop({ ...eq, ...legacy, positionSide, level: 2475.123 })).toEqual(v1.stop({ ...eq, positionSide, level: 2475.123 }));
+        expect(p.target({ ...eq, ...legacy, positionSide, level: 2550.5 })).toEqual(v1.target({ ...eq, positionSide, level: 2550.5 }));
+        expect(p.flatten({ ...eq, ...legacy, positionSide, refPrice: 2500 })).toEqual(v1.flatten({ ...eq, positionSide }));
+        expect(p.entry({ ...eq, ...extra, positionSide, mode: "live", quote: () => 2500 })).toEqual(
+          sll.entry({ ...eq, positionSide, mode: "live", quote: () => 2500 }),
+        );
+        expect(p.stop({ ...eq, ...extra, positionSide, level: 2475.123 })).toEqual(sll.stop({ ...eq, positionSide, level: 2475.123 }));
+        expect(p.target({ ...eq, ...extra, positionSide, level: 2550.5 })).toEqual(sll.target({ ...eq, positionSide, level: 2550.5 }));
+        expect(p.flatten({ ...eq, ...extra, positionSide, quote: () => 2400 })).toEqual(sll.flatten({ ...eq, positionSide, quote: () => 2400 }));
       }
     });
   }
-  it("an equity entry still never reads the quote", () => {
+  it("a legacy (market_slm) equity entry still never reads the quote", () => {
     let called = 0;
-    p.entry({ ...eq, positionSide: "LONG", quote: () => (called++, 2500) });
+    p.entry({ ...eq, positionSide: "LONG", orderPolicy: "market_slm", quote: () => (called++, 2500) });
     expect(called).toBe(0);
   });
 });

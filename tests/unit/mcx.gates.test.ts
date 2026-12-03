@@ -43,12 +43,23 @@ describe("GATE 1 — the resolver loads NSE + NFO only", () => {
     expect(index).not.toMatch(/"MCX"/);
   });
 
-  it("even asked for MCX, the resolver keeps no MCX futures contract (FUTCOM rows are dropped)", () => {
-    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], ["NSE", "NFO", "MCX"]);
+  it("the resolver built from TRADED_EXCHANGES keeps no MCX futures contract (FUTCOM rows are dropped)", () => {
+    // MCX M3b — buildResolver loads MCX FUTCOM rows when "MCX" is asked for; the gate is that the
+    // production resolver is built from TRADED_EXCHANGES, which does not ask for it (M7 opens it).
+    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], TRADED_EXCHANGES);
     expect(() => r.resolveFuture("GOLDM", "2026-12-04", 0)).toThrow();
     expect(() => r.resolveFuture("ZINC", "2026-12-04", 0)).toThrow();
     expect(() => r.byKey({ exchange: "MCX", token: "578779" })).toThrow();
+    expect(() => r.resolveMcxFuture("GOLDM", "2026-12-04")).toThrow();
+    expect(r.mcxMaster()).toBeNull();
     expect(r.resolveFuture("NIFTY", "2026-12-04", 0).symboltoken).toBe("58875"); // NFO unchanged
+  });
+
+  it("even with MCX loaded, the NFO name-only futures lookup never sees an MCX contract", () => {
+    const r = buildResolver([...NFO_ROWS, ...MCX_ROWS], ["NSE", "NFO", "MCX"]);
+    expect(() => r.resolveFuture("GOLDM", "2026-12-04", 0)).toThrow();
+    expect(() => r.resolveFuture("ZINC", "2026-12-04", 0)).toThrow();
+    expect(r.resolveFuture("NIFTY", "2026-12-04", 0).symboltoken).toBe("58875");
   });
 });
 
@@ -100,7 +111,9 @@ describe("defence in depth — no MCX order can be built or sent in M1", () => {
         const nfo = { symbol: "NIFTY1!", qty: 65, product: "MIS" as const, kind: "FUT" as const, positionSide: side };
         expect(p.entry({ ...nfo, quote: () => 25_700 }).kind).toBe("LIMIT");
         expect(p.entry({ ...nfo, exchange: "NFO", quote: () => 25_700 })).toEqual(p.entry({ ...nfo, quote: () => 25_700 }));
-        expect(p.entry({ symbol: "RELIANCE", qty: 10, product: "MIS", positionSide: side }).kind).toBe("MARKET");
+        // Equity order-type swap — CURRENT's equity default is limit_sll (a LIMIT off the quote); the
+        // legacy kindAwarePolicy(MARKET_SLM_LIMIT_POLICY, …) still builds a MARKET.
+        expect(p.entry({ symbol: "RELIANCE", qty: 10, product: "MIS", positionSide: side, quote: () => 2500 }).kind).toBe(p === CURRENT_ORDER_POLICY ? "LIMIT" : "MARKET");
       }
     }
   });

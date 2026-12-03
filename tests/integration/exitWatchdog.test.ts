@@ -7,7 +7,7 @@
 //     the 2% SL-L gap cap), at most stopRepriceAttempts (3) times; then cancel the target and the stop
 //     (proven), a LIMIT flatten (role F), P1 stop_gapped_through; its fill books a STOP-LOSS (lockout).
 //     A limit the 2% cap cannot reach escalates at once. Kind-agnostic: keyed on an SL-L stop (an SL-M
-//     — today's equity policy — is never touched). No live modify in SmartAPI's 15:15–15:20 block.
+//     — the legacy equity policy — is never touched). No live modify in SmartAPI's 15:15–15:20 block.
 //   HIGH-3 exit reprice: a working Q / F LIMIT that is no longer marketable for ≥ exitRepriceAfterS
 //     (5 s) is modified to the fresh quote ∓ the exit buffer, at most exitRepriceAttempts (3) times,
 //     then P1 exit_reprice_exhausted. LIVE: never within the square-off deadline margin (60 s) of the
@@ -18,6 +18,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { ExitWatchdog, DEFAULT_EXIT_WATCHDOG_SETTINGS } from "../../src/execution/exitWatchdog.ts";
+import { buildOrderPolicy } from "../../src/execution/orderPolicy.ts";
 import { SquareOffWatchdog } from "../../src/execution/squareOff.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 import type { SupervisorAlert } from "../../src/execution/supervisor.ts";
@@ -50,6 +51,11 @@ beforeEach(() => {
   wd = new ExitWatchdog({ db: core.db, orderManager: core.mgr, now: () => new Date(core.clock.t), alert: (a) => alerts.push(a) });
 });
 
+/** Rebuild the core with the legacy equity policy (market_slm) — the pre-swap behaviour, kept for rollback. */
+function useLegacyEquity(): void {
+  core = buildFutCore(baseUrl, { policy: buildOrderPolicy({ equityPolicy: () => "market_slm" }) });
+  wd = new ExitWatchdog({ db: core.db, orderManager: core.mgr, now: () => new Date(core.clock.t), alert: (a) => alerts.push(a) });
+}
 const codes = () => alerts.map((a) => a.code);
 const modifies = () => api.hits.filter((h) => h.path.endsWith("/modifyOrder"));
 const row = (id: number) => {
@@ -72,8 +78,9 @@ async function liveLong(): Promise<{ id: number; sl: string; tg: string }> {
 }
 
 describe("the defaults are the trader's decisions", () => {
-  it("gap-through 5 s, 3 stop reprices, exit reprice after 5 s × 3, FUT entry TTL 30 s, deadline margin 60 s", () => {
-    expect(DEFAULT_EXIT_WATCHDOG_SETTINGS).toEqual({ stopGapThroughS: 5, stopRepriceAttempts: 3, stopFlattenAttempts: 3, exitRepriceAfterS: 5, exitRepriceAttempts: 3, futEntryTtlS: 30, deadlineMarginS: 60 });
+  it("gap-through 5 s, 3 stop reprices, exit reprice after 5 s × 3, FUT + equity entry TTL 30 s, deadline margin 60 s", () => {
+    // eqEntryTtlS: the equity LIMIT entry TTL added by the Dec 2026 equity order-type swap.
+    expect(DEFAULT_EXIT_WATCHDOG_SETTINGS).toEqual({ stopGapThroughS: 5, stopRepriceAttempts: 3, stopFlattenAttempts: 3, exitRepriceAfterS: 5, exitRepriceAttempts: 3, futEntryTtlS: 30, eqEntryTtlS: 30, deadlineMarginS: 60 });
   });
 });
 
@@ -163,7 +170,10 @@ describe("HIGH-2 — stop gap-through (live)", () => {
     expect(api.working().map(roleOf).sort()).toEqual(["S", "T"]);
   });
 
-  it("kind-agnostic: an equity SL-M stop (today's equity policy) is never touched", async () => {
+  it("kind-agnostic: an equity SL-M stop (the legacy market_slm policy) is never touched", async () => {
+    // Equity order-type swap: SL-M is no longer the default, so this pins the rollback policy explicitly
+    // (an equity SL-L IS watched — tests/integration/eqOrderTypes.test.ts).
+    useLegacyEquity();
     core.ticks.px.set("RELIANCE", 2500);
     const { positionId, entryOrderId } = await core.mgr.placeEntry({ symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" });
     api.fill(entryOrderId, 2500);
@@ -283,7 +293,10 @@ describe("MEDIUM-6 — the FUT LIMIT entry TTL", () => {
     expect(inv()).toEqual([]);
   });
 
-  it("an equity MARKET entry is never expired", async () => {
+  it("an equity MARKET entry (the legacy market_slm policy) is never expired", async () => {
+    // Equity order-type swap: the default equity entry is a LIMIT, which IS expired (eqEntryTtlS —
+    // tests/integration/eqOrderTypes.test.ts); this pins the rollback policy explicitly.
+    useLegacyEquity();
     core.ticks.px.set("RELIANCE", 2500);
     const { positionId, entryOrderId } = await core.mgr.placeEntry({ symbol: "RELIANCE", side: "BUY", qty: 10, product: "MIS", slPct: 1, targetPct: 2, mode: "live" });
     core.clock.t = at("10:01");

@@ -114,6 +114,14 @@ describe("alerting e2e (production wiring, mock Telegram)", () => {
       tg.setDelay(300);
       tg.failNext(500, 10_000);
       for (let i = 0; i < 300; i += 1) p1("ltp_symbol_stale", { symbol: `B${i}` });
+      // B is only meaningful once the notifier IS failing and retrying: wait for that (bounded),
+      // instead of hoping the run lasts long enough (it did on a slow disk; on tmpfs it did not).
+      const retryingBy = performance.now() + 10_000;
+      for (;;) {
+        const n = alerting.stats().notifier;
+        if ((n.failed >= 2 && n.state === "retrying") || performance.now() > retryingBy) break;
+        await Bun.sleep(20);
+      }
       startTrickle();
       const storm = await webhookRun(N);
       stopTrickle();

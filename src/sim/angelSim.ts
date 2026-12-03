@@ -33,7 +33,7 @@ import type { ScripMasterRow } from "../broker/instruments.ts";
 export const SCRIP_MASTER_PATH = "/OpenAPI_File/files/OpenAPIScripMaster.json";
 const QUOTE_PATH = "/rest/secure/angelbroking/market/v1/quote/";
 const LOGIN_NAME = "loginByPassword";
-const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3 };
+const EXCHANGE_TYPE: Record<string, number> = { NSE: 1, NFO: 2, BSE: 3, MCX: 5 }; // MCX M3b: mcx_fo
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const IST_MS = 5.5 * 3_600_000;
 
@@ -60,7 +60,22 @@ export interface AngelSimOptions {
   /** Reject REST / socket auth unless it carries the CURRENT session's tokens. Default true. */
   checkAuth?: boolean;
   clientCode?: string;
+  /**
+   * Skip-idle clock (src/sim/skipClock.ts): run the price loop on SIM time — one pass every
+   * `tickWallMs × the speed in force` sim ms, the same cadence the wall-ms loop gives — so the clock
+   * can never jump past a pass. Default false (a wall-ms setInterval, as before).
+   */
+  tickOnSimClock?: boolean;
+  /** Skip-idle clock: count every socket message sent to / received from the core. */
+  wsCounters?: { sentToCore: () => void; receivedFromCore: () => void };
+  /**
+   * Skip-idle clock: the speed that sets the price loop's cadence (tickWallMs × it), i.e. the OLD
+   * mode's focus / warp schedule — the skip clock itself flows at one speed. Default: the clock's.
+   */
+  cadenceSpeedAt?: (sim: number) => number;
 }
+
+const NO_WS_COUNTERS = { sentToCore: (): void => {}, receivedFromCore: (): void => {} };
 
 export interface AngelSimUrls {
   rest: string;
@@ -120,6 +135,7 @@ export class AngelSim extends MockSmartApi {
   private readonly proxies: Partial<Record<WsKind, FaultyProxy>> = {};
   private readonly handshakeCount: Record<WsKind, { ok: number; rejected: number }> = { ltp: { ok: 0, rejected: 0 }, ou: { ok: 0, rejected: 0 } };
   private loop: ReturnType<typeof setInterval> | null = null;
+  private simLoop: ReturnType<SimClock["setTimeout"]> | null = null;
   private lastT: number;
   private seqNo = 0;
   private frameSeq = 0;
@@ -147,6 +163,9 @@ export class AngelSim extends MockSmartApi {
       checkAuth: true,
       clientCode: "SIM001",
       fill: {},
+      tickOnSimClock: false,
+      wsCounters: NO_WS_COUNTERS,
+      cadenceSpeedAt: (sim: number) => opts.clock.speedAt(sim),
       ...opts,
     };
     this.engine = new MatchingEngine(this.opts.fill);
@@ -175,7 +194,15 @@ export class AngelSim extends MockSmartApi {
     const ouUrl = await this.startWs("ou", ports.orderUpdates ?? 0, "/smart-order-update");
     this.ltpFeed = this.control("ltp");
     this.orderFeed = this.control("ou");
-    this.loop = setInterval(() => this.pass(), this.opts.tickWallMs);
+    if (this.opts.tickOnSimClock) {
+      const clock = this.opts.clock;
+      const period = (): number => Math.max(1, this.opts.tickWallMs * this.opts.cadenceSpeedAt(clock.now()));
+      const step = (): void => {
+        this.simLoop = clock.setTimeout(step, period());
+        this.pass();
+      };
+      this.simLoop = clock.setTimeout(step, period());
+    } else this.loop = setInterval(() => this.pass(), this.opts.tickWallMs);
     this.urls = { rest, ws: wsUrl, orderUpdates: ouUrl, scripMaster: `${rest}${SCRIP_MASTER_PATH}` };
     this.log("sim_started", undefined, { ...this.urls, fill: this.engine.model, source: this.opts.source.label });
     return this.urls;
@@ -184,6 +211,8 @@ export class AngelSim extends MockSmartApi {
   async stop(): Promise<void> {
     if (this.loop) clearInterval(this.loop);
     this.loop = null;
+    if (this.simLoop) this.opts.clock.clearTimeout(this.simLoop);
+    this.simLoop = null;
     for (const k of ["ltp", "ou"] as const) {
       for (const s of [...this.wsSockets[k]]) {
         try {
@@ -226,13 +255,14 @@ export class AngelSim extends MockSmartApi {
           this.wsSockets[kind].add(ws);
           this.log(`${kind}_connected`);
           if (kind === "ou" && this.opts.orderUpdateShape === "nested") {
-            ws.send(JSON.stringify({ "user-id": this.opts.clientCode, "status-code": "200", "order-status": "AB00", "error-message": "", orderData: {} }));
+            this.wsSend(ws, JSON.stringify({ "user-id": this.opts.clientCode, "status-code": "200", "order-status": "AB00", "error-message": "", orderData: {} }));
           }
         },
         message: (ws, msg) => {
+          this.opts.wsCounters.receivedFromCore();
           const text = typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8");
           if (text === "ping") {
-            ws.send("pong");
+            this.wsSend(ws, "pong");
             return;
           }
           if (kind !== "ltp") return;
@@ -320,6 +350,27 @@ export class AngelSim extends MockSmartApi {
     this.log("fault_rate_limit", undefined, { n });
   }
 
+  /**
+   * The exchange latency (sim ms) for orders placed / modified FROM NOW ON; null restores the
+   * configured one. A slow close lets a scenario prove an order was NOT sent before another executed.
+   */
+  setExchangeLatency(simMs: number | null): void {
+    this.configuredLatencyMs ??= this.opts.exchangeLatencyMs;
+    this.opts.exchangeLatencyMs = simMs ?? this.configuredLatencyMs;
+    this.log("fault_exchange_latency", undefined, { simMs: this.opts.exchangeLatencyMs });
+  }
+  private configuredLatencyMs: number | undefined;
+
+  /**
+   * Orders matching `fn` are ACKED at placement and REJECTED when they reach the exchange (Angel's async
+   * "rejected" push), with `reason` as the order's text. null clears it.
+   */
+  rejectOnArrival(fn: ((o: MockOrder) => boolean) | null, reason = "RMS: rejected (sim)"): void {
+    this.arrivalReject = fn ? { fn, reason } : null;
+    this.log("fault_reject_on_arrival", undefined, { on: fn !== null });
+  }
+  private arrivalReject: { fn: (o: MockOrder) => boolean; reason: string } | null = null;
+
   /** Cancels of orders matching `fn` are acknowledged now and applied `simMs` later (null clears). */
   cancelLatency(fn: ((o: MockOrder) => boolean) | null, simMs = 0): void {
     this.cancelPending(fn);
@@ -332,6 +383,15 @@ export class AngelSim extends MockSmartApi {
   /** The price the exchange is at for `symbol` now. */
   ltp(symbol: string): number | null {
     return this.ltpNow.get(symbol) ?? this.opts.source.priceAt(symbol, this.opts.clock.now());
+  }
+
+  /**
+   * Scenario control — move the exchange's CURRENT price for `symbol` at once, without waiting for
+   * the next price-loop pass (which runs on a wall-clock interval and can lag under load). Pair it
+   * with a path waypoint at the same price so later passes keep it. Matching on arrival reads this.
+   */
+  setPriceNow(symbol: string, price: number): void {
+    this.ltpNow.set(symbol, price);
   }
 
   /** Lost pushes (sent while no order-update socket was connected). */
@@ -572,6 +632,10 @@ export class AngelSim extends MockSmartApi {
     if (o.status !== "open") return;
     const m = this.meta.get(o.orderid);
     if (m) m.arrived = true;
+    if (this.arrivalReject?.fn(o)) {
+      this.reject(o, this.arrivalReject.reason);
+      return;
+    }
     const symbol = this.simSymbol(o);
     const px = this.ltp(symbol);
     const reason = this.engine.validate(this.view(o), px);
@@ -676,7 +740,7 @@ export class AngelSim extends MockSmartApi {
       if (px === null) continue;
       const token = key.slice(key.indexOf(":") + 1);
       try {
-        ws.send(ltpFrame(token, Math.round(px * 100), info.exchangeType, now, ++this.frameSeq));
+        this.wsSend(ws, ltpFrame(token, Math.round(px * 100), info.exchangeType, now, ++this.frameSeq));
       } catch {
         /* socket closing */
       }
@@ -759,12 +823,19 @@ export class AngelSim extends MockSmartApi {
     };
   }
 
+  /** Every socket message to the core goes through here (skip clock: counted when not dropped). */
+  private wsSend(ws: ServerWebSocket<WsData>, data: string | Uint8Array | ArrayBuffer | Buffer): number {
+    const n = ws.send(data as string);
+    if (n !== 0) this.opts.wsCounters.sentToCore();
+    return n;
+  }
+
   private push(o: MockOrder, why: OrderChange | "placed" | "modified"): void {
     const msg = JSON.stringify(this.orderUpdateMessage(o, why));
     let delivered = 0;
     for (const ws of this.wsSockets.ou) {
       try {
-        ws.send(msg);
+        this.wsSend(ws, msg);
         delivered += 1;
       } catch {
         /* closing */

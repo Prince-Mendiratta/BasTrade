@@ -22,12 +22,14 @@ import { PaperBroker } from "../../src/broker/paper.ts";
 import { AngelBroker } from "../../src/broker/angel.ts";
 import { RoutingBroker } from "../../src/broker/routing.ts";
 import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
-import { CURRENT_ORDER_POLICY } from "../../src/execution/orderPolicy.ts";
+import { MARKET_SLM_LIMIT_POLICY } from "../../src/execution/orderPolicy.ts";
 import { paperOrdersRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import type { LtpSource, OrderUpdate } from "../../src/broker/types.ts";
 import type { Instrument, InstrumentResolver } from "../../src/broker/instruments.ts";
 
-const P = CURRENT_ORDER_POLICY;
+// These broker-adapter tests pin the v1 / legacy (market_slm) specs and payloads byte for byte — the
+// equity order-type swap kept that policy for rollback. limit_sll payloads: eqOrderTypes.test.ts.
+const P = MARKET_SLM_LIMIT_POLICY;
 const base = { symbol: "RELIANCE", qty: 10, product: "MIS" as const };
 
 // ── MockBroker ────────────────────────────────────────────────────────────────

@@ -42,7 +42,8 @@ pine/             Pine v6 docs, your indicator/strategy scripts, templates, exam
 ## Locked trading rules (v1)
 
 Equity only, **long-only, entry-only**. Intraday (MIS) + Delivery (CNC). Fixed shares per symbol.
-**MARKET** entries (the price-band guard is the price protection); stop-loss default 1%, target 2%
+marketable **LIMIT** entries and **SL-LIMIT** stops (since Dec 2026 — NSE refuses algo MARKET orders;
+the legacy MARKET / SL-M is kept as a rollback setting, `docs/runbooks/order-types.md`); stop-loss default 1%, target 2%
 (per symbol). Exits only on SL/target (+ intraday EOD square-off) — **TradingView never sends sell
 signals**. After a **stop-loss** exit a symbol is **locked out for the day** (a target exit may
 re-enter). One position per symbol + a global max-open cap. Daily max-loss (₹) halt. **Total capital

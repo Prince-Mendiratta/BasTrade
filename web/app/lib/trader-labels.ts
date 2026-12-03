@@ -35,7 +35,7 @@ const TELL_DEV = "Tell Prince.";
 export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   // The engine's rules (src/engine/types.ts SkipReason).
   bad_secret: L("Wrong webhook secret", "The alert did not carry the right secret, so it was ignored.", "Check the secret in the TradingView alert matches Settings.", "warn"),
-  bad_action: L("Not BUY or SELL", "The alert said something other than BUY or SELL.", "Check the TradingView alert message.", "warn"),
+  bad_action: L("Not BUY, SELL or EXIT", "The alert said something other than BUY, SELL or EXIT.", "Check the TradingView alert message.", "warn"),
   duplicate: L("Duplicate alert", "The same alert (symbol, side and bar) already arrived once."),
   symbol_not_allowed: L("Symbol not set up", "This symbol is not on the Symbols page, or it is switched off.", "Add or enable it on Symbols if you want it traded."),
   short_requires_mis: L("Shorts are MIS only", "A SELL on a delivery (CNC) symbol. Shorts are intraday only."),
@@ -62,6 +62,19 @@ export const REASON_LABELS: Readonly<Record<string, TraderLabel>> = {
   risk_per_trade: L("Too much risk per trade", "The loss at the stop would be more than the max ₹ risk per trade.", "Use fewer lots or a tighter stop, or raise the limit on Futures."),
   risk_budget: L("Daily risk budget used", "Today's losses plus the risk of open trades plus this one would pass the daily max-loss."),
   fut_carry_disabled: L("Carry-forward is off", "Overnight (NRML) futures are not built yet; only intraday (MIS) futures trade."),
+  // Trading rules v3 (GO LONG / GO SHORT / EXIT).
+  delayed_data_alert: L("Delayed chart refused", "The alert came from a delayed TradingView chart (e.g. NSE_DLY), 15 minutes late, so it was not traded.", "Put the alert on a real-time chart.", "warn"),
+  exit_not_enabled: L("EXIT not used here", "An EXIT alert came for a symbol on the entry-only rules; it was ignored.", "Switch the symbol to Long / short / exit on Symbols, or remove the EXIT alert."),
+  exit_no_position: L("Nothing to exit", "An EXIT came but there was no open trade (for example, the stop-loss had already closed it)."),
+  exit_strategy_mismatch: L("Other indicator's alert", "The trade was opened by a different indicator (strategyId), so this EXIT or reversal left it alone.", "Check the strategyId in the TradingView alerts.", "warn"),
+  exit_older_than_position: L("Alert older than the trade", "The trade was opened on the same or a later candle than this alert, so the alert did not close it."),
+  position_pending: L("Entry still being placed", "The trade's entry was not confirmed at Angel yet, so it could not be closed; the alert waits a little."),
+  entry_cancelled: L("Entry cancelled", "The EXIT (or reversal) came while the trade's entry order was still waiting to fill, so the entry was cancelled; nothing was bought or sold."),
+  reverse_closing: L("Closing before reversing", "The open trade is being closed; the opposite trade opens once the close is confirmed."),
+  reverse_close_failed: L("Reversal stopped", "The open trade could not be closed, so the opposite trade was NOT opened. The trade keeps its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_close_failed: L("EXIT failed", "The trade could not be closed on the EXIT alert. It keeps its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_broker_flat: L("Already closed at Angel", "The EXIT (or reversal) found no position at Angel — it was closed by hand — so nothing was sold.", CHECK_ANGEL, "warn"),
+  bar_time_invalid: L("Unreadable candle time", "The alert's candle time ({{time}}) could not be read, so no trade was opened: no EXIT could ever be matched to it.", "Check the TradingView alert message (\"barTime\": \"{{time}}\").", "warn"),
   // Extra SKIP reasons the alert worker writes.
   stale: L("Alert too old", "The alert arrived too late to act on safely."),
   no_session: L("Not logged in to Angel", "There is no Angel session today.", "Generate the session on Setup.", "warn"),
@@ -104,7 +117,16 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   feed_held_unsubscribed: L("Open position has no price", "A position we hold is on an exchange the live feed cannot subscribe: no price, so no software stop and no exit repricing.", ACT_BY_HAND, "urgent"),
   squareoff_segment_unwired: L("No automatic square-off (MCX)", "An open intraday position is on a segment our end-of-day square-off does not handle yet (MCX): it will not be squared off automatically.", ACT_BY_HAND, "urgent"),
   mcx_pnl_unknown_halt: L("MCX halted for today", "An MCX position closed with its profit/loss unknown (no ₹-per-point figure), so the daily loss limit may have been passed: new MCX entries in that lane are stopped until tomorrow.", "Book its profit/loss by hand from the Angel app, then tell Prince.", "urgent"),
+  mcx_master_invalid: L("MCX contract list doesn't match", "Angel's instrument list disagrees with our MCX contract table for a commodity (e.g. its lot size changed), so that commodity is not traded until the table is checked.", TELL_DEV, "warn"),
   mcx_point_value_missing: L("MCX contract value unknown", "An MCX position has no ₹-per-point figure, so its profit/loss, risk and exposure are not counted and new futures entries are blocked.", "Book its profit/loss by hand from the Angel app, then tell Prince.", "urgent"),
+  // MCX M7a — the daily MCX checks (src/execution/mcxChecks.ts).
+  mcx_review_expiring: L("MCX commodity stops soon", "Within 10 trading days an MCX commodity will stop taking new trades: the next contract it would trade has not been checked against MCX's contract rules yet.", "Tell Prince: the MCX contract details need re-checking before that day.", "warn"),
+  mcx_review_expired: L("MCX commodity stopped", "An MCX commodity is no longer taking new trades: the contract it would trade now has not been checked against MCX's contract rules.", "Tell Prince: the MCX contract details need re-checking before it can trade again.", "urgent"),
+  mcx_review_check_failed: L("MCX contract check did not run", "The daily check of which MCX contracts can still be traded could not run for a commodity.", TELL_DEV, "warn"),
+  mcx_devolvement_expected_missing: L("MCX option dates missing", "Angel's instrument list is missing MCX option rows for some commodities, so every MCX day is treated as an early-close day: the MCX square-off and last entry run 30 minutes early.", TELL_DEV, "urgent"),
+  mcx_calendar_config_ignored: L("MCX calendar setting ignored", "One or more MCX calendar settings (holidays, closing times, option-expiry days) were ignored, so MCX trades on the built-in calendar for those dates.", TELL_DEV, "urgent"),
+  mcx_calendar_config_issue: L("MCX calendar setting to check", "An MCX calendar setting overrides MCX's own list (or MCX is off and a setting has a problem): check it is intended.", TELL_DEV, "warn"),
+  mcx_checks_error: L("MCX daily checks failed", "One of the daily MCX checks could not run.", TELL_DEV, "warn"),
   ltp_no_ticks: L("No live prices", "No price has arrived for any symbol; the feed is reconnecting.", "Watch Home → System health. If it does not recover, " + TELL_DEV.toLowerCase(), "urgent"),
   ltp_symbol_stale: L("Price stale for a symbol", "One symbol has had no price for a while.", "Check Home → System health.", "warn"),
   order_updates_down: L("Order updates down", "The connection that reports fills is down.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
@@ -123,6 +145,13 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   fut_margin_unavailable: L("Futures skipped: no margin", "A futures alert was skipped because the margin per lot was missing or old.", "Check Home → System health (margin).", "warn"),
   fut_margin_fallback_live_blocked: L("Estimated margin refused for live", "The paper-only margin estimate reached a live entry; it was refused.", TELL_DEV, "urgent"),
   live_blocked_echo_unverified: L("Live blocked (safety check)", "Live orders stay off until the order-tag check is proven.", TELL_DEV, "warn"),
+  // Trading rules v3.
+  reverse_close_failed: L("Reversal failed", "A reversal could not close the open trade, so the new side was not opened. The old trade keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
+  exit_close_failed: L("EXIT failed", "An EXIT alert could not close the trade. It keeps (or got back) its stop-loss.", CHECK_ANGEL, "urgent"),
+  delayed_data_alert: L("Delayed chart", "An alert came from a delayed TradingView chart (NSE_DLY): its signals are 15 minutes late. It was refused.", "Put the alerts on real-time charts.", "urgent"),
+  exit_broker_flat: L("EXIT: already flat at Angel", "An EXIT or reversal found the position already closed at Angel (by hand), so it sent nothing. Its stop may still be working at Angel until the system confirms the close.", "Check Angel: if the position is really closed, cancel its old stop.", "urgent"),
+  delayed_data_exit: L("EXIT from a delayed chart", "An EXIT came from a delayed TradingView chart (NSE_DLY). It was still acted on (closing reduces risk), but the chart is 15 minutes late.", "Put the alerts on real-time charts.", "warn"),
+  exit_position_pending: L("EXIT not applied", "An EXIT waited for its trade's entry to fill and gave up; the trade may still be open (it has its stop-loss).", CHECK_ANGEL, "warn"),
   entry_auth_requeued: L("Entry retried after login", "Angel refused an entry for the login token; it is retried once."),
   // Exit watchdog (docs/runbooks/exit-watchdog.md).
   exit_watchdog_error: L("Exit watchdog error", "One exit-watchdog step failed.", TELL_DEV, "urgent"),
@@ -159,6 +188,12 @@ export const ALERT_LABELS: Readonly<Record<string, TraderLabel>> = {
   squareoff_missed_stop_not_rearmed: L("No stop (missed square-off)", "After a missed square-off, the stop could not be put back.", ACT_BY_HAND, "urgent"),
   squareoff_fill_no_price: L("Square-off price unknown", "A squared-off trade was booked without a price, so its P&L is blank.", "Take the price from the contract note."),
   mis_overnight_eod_unpriced: L("Closed by Angel overnight", "Angel squared off an intraday position while the system was down; P&L is blank.", "Take the price from that day's contract note.", "warn"),
+  // Operations (Wave 2 R5, scripts/ops; docs/runbooks/deploy.md). Raised by the disk check and the
+  // deploy / rollback tools as audit rows; they do not affect trading directly.
+  disk_low: L("Disk space low", "The server's disk is getting full; the trading database needs room to write.", TELL_DEV, "warn"),
+  release_damaged: L("Installed version damaged", "Files the running version needs are missing (for example removed by a cleanup); a restart would fail.", "Do not restart anything. " + TELL_DEV, "urgent"),
+  deploy_failed: L("Update failed", "A software update failed its checks; the previous version is kept or was put back automatically.", "Check the dashboard loads. " + TELL_DEV, "warn"),
+  rollback_failed: L("Update AND roll-back failed", "A software update failed and putting the previous version back also failed.", CHECK_ANGEL + " " + TELL_DEV, "urgent"),
   // Supervisor.
   tradebook_unreadable: L("Trade book unreadable", "Angel's trade book could not be read.", null, "warn"),
   positions_unreadable: L("Positions unreadable", "Angel's position book could not be read.", CHECK_ANGEL, "urgent"),

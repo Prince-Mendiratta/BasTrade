@@ -9,6 +9,10 @@
 // the trader's TradingView chart), exits in % or index points, the roll days, intraday (MIS) only —
 // carry-forward is shown disabled. A live panel turns lots and exits into rupees (FuturesHints).
 //
+// Trading rules v3: the signal mode (entry only, or GO LONG / GO SHORT / EXIT with reversal). A v3
+// symbol's exits are a broker stop in POINTS (default 30) and no target unless one is set in points;
+// they replace the % (or futures points) exit fields.
+//
 // The kind and the name are fixed once a symbol exists. Client-side checks mirror the core's
 // validator so an obviously bad value is caught before the round-trip; the core's own error (if
 // any) arrives via the `error` prop.
@@ -38,7 +42,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { FuturesHints } from "@/components/symbols/futures-hints";
 import { BAND_REF_OPTIONS, UNDERLYINGS } from "@/lib/futures";
 import { cn } from "@/lib/utils";
-import type { BandRef, CoreSymbol } from "@/server/core-data";
+import { formatInr, formatNumber } from "@/lib/format";
+import type { BandRef, CoreSymbol, SignalMode } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
 
 interface FormState {
@@ -58,7 +63,20 @@ interface FormState {
   slPoints: string;
   targetPoints: string;
   rollDays: string;
+  // trading rules v3
+  signalMode: SignalMode;
+  targetMode: "none" | "fixed";
+  v3Stop: string;
+  v3Target: string;
+  /** Review MED-2 — a price to show an equity stop as a % (not saved). */
+  v3RefPrice: string;
 }
+
+/** Review MED-2 — the dialog warns above this % (the core refuses more than 10% of the live price). */
+export const V3_STOP_WARN_PCT = 3;
+
+/** The broker stop of a v3 symbol when it sets none (the core's DEFAULT_V3_STOP_POINTS). */
+export const V3_DEFAULT_STOP_POINTS = 30;
 
 /** Why CNC is off-limits while Short is on (also the trader wording for the core's 400). */
 export const CNC_NEEDS_SHORT_OFF = "Turn Short off first — shorts are intraday (MIS) only.";
@@ -79,6 +97,11 @@ const EMPTY: FormState = {
   slPoints: "",
   targetPoints: "",
   rollDays: "0",
+  signalMode: "v2_entry_only",
+  targetMode: "none",
+  v3Stop: String(V3_DEFAULT_STOP_POINTS),
+  v3Target: "",
+  v3RefPrice: "",
 };
 
 function toForm(s: CoreSymbol | null): FormState {
@@ -99,7 +122,22 @@ function toForm(s: CoreSymbol | null): FormState {
     slPoints: s.slPoints !== undefined ? String(s.slPoints) : "",
     targetPoints: s.targetPoints !== undefined ? String(s.targetPoints) : "",
     rollDays: String(s.rollDaysBeforeExpiry ?? 0),
+    signalMode: s.signalMode === "v3_long_short_exit" ? "v3_long_short_exit" : "v2_entry_only",
+    targetMode: s.targetMode === "fixed" ? "fixed" : "none",
+    v3Stop: String(s.signalMode === "v3_long_short_exit" && s.slPoints !== undefined ? s.slPoints : V3_DEFAULT_STOP_POINTS),
+    v3Target: s.signalMode === "v3_long_short_exit" && s.targetPoints !== undefined ? String(s.targetPoints) : "",
+    v3RefPrice: "",
   };
+}
+
+/** v3 — the broker stop in points, and the target (none, or points). */
+function validateV3(form: FormState, errors: Errors): void {
+  const stop = Number(form.v3Stop);
+  if (form.v3Stop.trim() === "" || !Number.isFinite(stop) || stop <= 0) errors.v3Stop = "Enter the stop in points (more than 0).";
+  if (form.targetMode === "fixed") {
+    const t = Number(form.v3Target);
+    if (form.v3Target.trim() === "" || !Number.isFinite(t) || t <= 0) errors.v3Target = "Enter the target in points (more than 0).";
+  }
 }
 
 type Errors = Partial<Record<keyof FormState, string>>;
@@ -119,12 +157,16 @@ export function validate(form: FormState, creating: boolean, existing: readonly 
     const v = Number(form[key]);
     if (form[key].trim() === "" || !Number.isFinite(v) || v < 0) errors[key] = "Enter a number of 0 or more.";
   }
+  const v3 = form.signalMode === "v3_long_short_exit";
+  if (v3) validateV3(form, errors);
   if (form.kind === "EQ") {
     const qty = Number(form.qty);
     if (!Number.isInteger(qty) || qty <= 0) errors.qty = "Quantity must be a positive whole number.";
-    for (const key of ["slPct", "targetPct"] as const) {
-      const v = Number(form[key]);
-      if (form[key].trim() === "" || !Number.isFinite(v) || v < 0) errors[key] = "Enter a number of 0 or more.";
+    if (!v3) {
+      for (const key of ["slPct", "targetPct"] as const) {
+        const v = Number(form[key]);
+        if (form[key].trim() === "" || !Number.isFinite(v) || v < 0) errors[key] = "Enter a number of 0 or more.";
+      }
     }
     return errors;
   }
@@ -136,7 +178,9 @@ export function validate(form: FormState, creating: boolean, existing: readonly 
   else if (form.bandRef === "spot" && form.underlying && !SPOT_UNDERLYINGS.has(form.underlying)) {
     errors.bandRef = "Spot works only for NIFTY and BANKNIFTY. Choose another option.";
   }
-  if (form.exitMode === "pct") {
+  if (v3) {
+    // The v3 stop / target replace the futures exit fields.
+  } else if (form.exitMode === "pct") {
     for (const key of ["slPct", "targetPct"] as const) {
       const v = Number(form[key]);
       if (!Number.isFinite(v) || v <= 0) errors[key] = key === "slPct" ? "Enter the stop-loss % (more than 0)." : "Enter the target % (more than 0).";
@@ -154,18 +198,31 @@ export function validate(form: FormState, creating: boolean, existing: readonly 
   return errors;
 }
 
-function toConfig(form: FormState, enabled: boolean): SymbolConfigInput {
+function toConfig(form: FormState, enabled: boolean, storedMode: SignalMode): SymbolConfigInput {
   const base = {
     symbol: form.symbol.trim(),
     enabled,
     bandLowerPct: Number(form.bandLowerPct),
     bandUpperPct: Number(form.bandUpperPct),
   };
-  if (form.kind === "EQ") {
-    return { ...base, product: form.product, qty: Number(form.qty), slPct: Number(form.slPct), targetPct: Number(form.targetPct) };
-  }
-  // The core needs slPct / targetPct ≥ 0 on every symbol; in points mode they are not used.
+  // The core needs slPct / targetPct ≥ 0 on every symbol; in points / v3 mode they are not used.
   const pct = (v: string) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 0);
+  const v3 = form.signalMode === "v3_long_short_exit";
+  // v3 — its exits; v2 says so explicitly only when it switches a v3 symbol back (the core keeps the
+  // stored mode when the field is omitted, so an untouched v2 save is byte-for-byte as before).
+  const signal: Partial<SymbolConfigInput> = v3
+    ? {
+        signalMode: "v3_long_short_exit",
+        slPoints: Number(form.v3Stop),
+        targetMode: form.targetMode,
+        ...(form.targetMode === "fixed" ? { targetPoints: Number(form.v3Target) } : {}),
+      }
+    : storedMode === "v3_long_short_exit"
+      ? { signalMode: "v2_entry_only" }
+      : {};
+  if (form.kind === "EQ") {
+    return { ...base, product: form.product, qty: Number(form.qty), slPct: pct(form.slPct), targetPct: pct(form.targetPct), ...signal };
+  }
   return {
     ...base,
     product: "MIS",
@@ -176,9 +233,11 @@ function toConfig(form: FormState, enabled: boolean): SymbolConfigInput {
     underlying: form.underlying,
     lots: Number(form.lots),
     bandRef: form.bandRef as BandRef,
-    exitMode: form.exitMode,
-    ...(form.exitMode === "points" ? { slPoints: Number(form.slPoints), targetPoints: Number(form.targetPoints) } : {}),
+    // v3 — the stop / target travel as the v3 fields; the futures exit mode is not used.
+    exitMode: v3 ? "pct" : form.exitMode,
+    ...(!v3 && form.exitMode === "points" ? { slPoints: Number(form.slPoints), targetPoints: Number(form.targetPoints) } : {}),
     rollDaysBeforeExpiry: Number(form.rollDays),
+    ...signal,
   };
 }
 
@@ -265,7 +324,7 @@ export function SymbolEditDialog({
     const found = validate(form, creating, existingSymbols);
     setErrors(found);
     if (Object.keys(found).length > 0) return;
-    onSubmit(toConfig(form, symbol?.enabled ?? true));
+    onSubmit(toConfig(form, symbol?.enabled ?? true, symbol?.signalMode ?? "v2_entry_only"));
   }
 
   const fut = form.kind === "FUT";
@@ -327,11 +386,15 @@ export function SymbolEditDialog({
                 </>
               ) : null}
 
+              <SignalModeField form={form} set={set} />
+
               {fut ? (
                 <FuturesFields form={form} errors={errors} set={set} />
               ) : (
                 <EquityFields form={form} errors={errors} set={set} allowShort={symbol?.allowShort === true} />
               )}
+
+              {form.signalMode === "v3_long_short_exit" ? <V3ExitFields form={form} errors={errors} set={set} /> : null}
 
               <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
                 <NumberField id="edit-band-lower" label="Price band − %" value={form.bandLowerPct} error={errors.bandLowerPct} onChange={(v) => set("bandLowerPct", v)} />
@@ -354,11 +417,11 @@ export function SymbolEditDialog({
                   underlying={/^[A-Z0-9&-]{1,32}$/.test(form.underlying) ? form.underlying : ""}
                   rollDays={Number.isInteger(Number(form.rollDays)) && Number(form.rollDays) >= 0 && Number(form.rollDays) <= 20 ? Number(form.rollDays) : 0}
                   lots={Number(form.lots)}
-                  exitMode={form.exitMode}
+                  exitMode={form.signalMode === "v3_long_short_exit" ? "points" : form.exitMode}
                   slPct={Number(form.slPct)}
                   targetPct={Number(form.targetPct)}
-                  slPoints={Number(form.slPoints)}
-                  targetPoints={Number(form.targetPoints)}
+                  slPoints={Number(form.signalMode === "v3_long_short_exit" ? form.v3Stop : form.slPoints)}
+                  targetPoints={Number(form.signalMode === "v3_long_short_exit" ? (form.targetMode === "fixed" ? form.v3Target : 0) : form.targetPoints)}
                   refPrice={refPrice}
                   onRefPriceChange={setRefPrice}
                 />
@@ -407,10 +470,109 @@ function EquityFields({ form, errors, set, allowShort }: { form: FormState; erro
 
       <NumberField id="edit-qty" label="Quantity (shares)" value={form.qty} error={errors.qty} step={1} min={1} inputMode="numeric" onChange={(v) => set("qty", v)} />
 
-      <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-        <NumberField id="edit-sl" label="Stop-loss %" value={form.slPct} error={errors.slPct} onChange={(v) => set("slPct", v)} />
-        <NumberField id="edit-target" label="Target %" value={form.targetPct} error={errors.targetPct} onChange={(v) => set("targetPct", v)} />
-      </div>
+      {form.signalMode === "v3_long_short_exit" ? null : (
+        <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+          <NumberField id="edit-sl" label="Stop-loss %" value={form.slPct} error={errors.slPct} onChange={(v) => set("slPct", v)} />
+          <NumberField id="edit-target" label="Target %" value={form.targetPct} error={errors.targetPct} onChange={(v) => set("targetPct", v)} />
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Trading rules v3 — which alerts the symbol acts on. */
+function SignalModeField({ form, set }: { form: FormState; set: SetFn }) {
+  return (
+    <Field>
+      <FieldLabel id="signal-mode-label">Signals</FieldLabel>
+      <ToggleGroup
+        type="single"
+        variant="outline"
+        value={form.signalMode}
+        onValueChange={(v) => {
+          if (v === "v2_entry_only" || v === "v3_long_short_exit") set("signalMode", v);
+        }}
+        aria-labelledby="signal-mode-label"
+        aria-describedby="signal-mode-help"
+      >
+        <ToggleGroupItem value="v2_entry_only">Entry only</ToggleGroupItem>
+        <ToggleGroupItem value="v3_long_short_exit">Long / short / exit</ToggleGroupItem>
+      </ToggleGroup>
+      <FieldDescription id="signal-mode-help">
+        {form.signalMode === "v3_long_short_exit"
+          ? "GO LONG, GO SHORT and EXIT alerts. An opposite alert closes the trade, then opens the other side. Profit is taken by the EXIT alert."
+          : "BUY opens a long, SELL a short; the trade closes at its stop-loss, target or the end of the day."}
+      </FieldDescription>
+    </Field>
+  );
+}
+
+/** Trading rules v3 — the broker stop in points (default 30) and the target (none, or points). */
+function V3ExitFields({ form, errors, set }: { form: FormState; errors: Errors; set: SetFn }) {
+  return (
+    <>
+      <NumberField
+        id="v3-stop"
+        label="Broker stop (points)"
+        value={form.v3Stop}
+        error={errors.v3Stop}
+        step={1}
+        help={`Points from the entry price. ${V3_DEFAULT_STOP_POINTS} by default. The safety net if an EXIT alert is late.`}
+        onChange={(v) => set("v3Stop", v)}
+      />
+      <Field>
+        <FieldLabel id="v3-target-label">Target</FieldLabel>
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          value={form.targetMode}
+          onValueChange={(v) => {
+            if (v === "none" || v === "fixed") set("targetMode", v);
+          }}
+          aria-labelledby="v3-target-label"
+        >
+          <ToggleGroupItem value="none">No target</ToggleGroupItem>
+          <ToggleGroupItem value="fixed">Target in points</ToggleGroupItem>
+        </ToggleGroup>
+      </Field>
+      {form.targetMode === "fixed" ? (
+        <NumberField id="v3-target" label="Target (points)" value={form.v3Target} error={errors.v3Target} step={1} onChange={(v) => set("v3Target", v)} />
+      ) : null}
+      {form.kind === "EQ" ? <EquityStopHint form={form} set={set} /> : null}
+    </>
+  );
+}
+
+/**
+ * Review MED-2 — an equity v3 stop in rupees (points × shares) and, given a price, as a % of it: a
+ * points stop that suits an index can be absurd on a cheap stock (the core refuses more than 10%).
+ */
+function EquityStopHint({ form, set }: { form: FormState; set: SetFn }) {
+  const stop = Number(form.v3Stop);
+  const qty = Number(form.qty);
+  const price = Number(form.v3RefPrice);
+  const known = Number.isFinite(stop) && stop > 0;
+  const pct = known && form.v3RefPrice.trim() !== "" && Number.isFinite(price) && price > 0 ? (stop / price) * 100 : null;
+  return (
+    <>
+      {known && Number.isInteger(qty) && qty > 0 ? (
+        <FieldDescription>{`Loss at the stop: ${formatInr(stop * qty)} (${formatNumber(stop)} points × ${formatNumber(qty)} shares)`}</FieldDescription>
+      ) : null}
+      <NumberField
+        id="v3-ref-price"
+        label="Reference price (₹)"
+        value={form.v3RefPrice}
+        help="Optional, not saved: the share's price, to see the stop as a % of it."
+        onChange={(v) => set("v3RefPrice", v)}
+      />
+      {pct !== null ? <FieldDescription>{`= ${pct.toFixed(1)}% of ${formatInr(price)}`}</FieldDescription> : null}
+      {pct !== null && pct > V3_STOP_WARN_PCT ? (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {`Wide stop: ${pct.toFixed(1)}% of the price. A points stop that suits an index can be far too wide for a share; the core refuses more than 10%.`}
+          </AlertDescription>
+        </Alert>
+      ) : null}
     </>
   );
 }
@@ -500,6 +662,8 @@ function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors;
         {errors.bandRef ? <FieldError>{errors.bandRef}</FieldError> : null}
       </fieldset>
 
+      {form.signalMode === "v3_long_short_exit" ? null : (
+      <>
       <Field>
         <FieldLabel id="fut-exit-label">Stop-loss and target in</FieldLabel>
         <ToggleGroup
@@ -526,6 +690,8 @@ function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors;
           <NumberField id="fut-sl-points" label="Stop-loss (points)" value={form.slPoints} error={errors.slPoints} step={1} onChange={(v) => set("slPoints", v)} />
           <NumberField id="fut-target-points" label="Target (points)" value={form.targetPoints} error={errors.targetPoints} step={1} onChange={(v) => set("targetPoints", v)} />
         </div>
+      )}
+      </>
       )}
 
       <NumberField

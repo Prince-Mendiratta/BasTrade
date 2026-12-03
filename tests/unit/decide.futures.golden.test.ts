@@ -105,7 +105,9 @@ const cases: Case[] = [
   { name: "NRML long (EQ)", config: { product: "NRML" } },
   { name: "bad secret", signal: { secret: "nope" } },
   { name: "empty configured secret", settings: { webhookSecret: "" }, signal: { secret: "" } },
-  { name: "bad action", signal: { action: "EXIT" as never } },
+  // v3: EXIT became a real action (a v2 symbol SKIPs it exit_not_enabled, tests/unit/decide.v3.test.ts),
+  // so an action that is still unknown stands in for this gate.
+  { name: "bad action", signal: { action: "CLOSE" as never } },
   { name: "missing symbol", config: null },
   { name: "disabled symbol", config: { enabled: false } },
   { name: "SELL on CNC", signal: { action: "SELL" }, config: { product: "CNC", allowShort: true } },

@@ -65,6 +65,7 @@ describe("SHORT lifecycle — OrderManager + MockBroker", () => {
   beforeEach(() => {
     db = openDb(":memory:");
     broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     mgr = new OrderManager(broker, db, () => NOW);
     broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
     dayStateRepo.ensureToday(db, TODAY);
@@ -83,7 +84,8 @@ describe("SHORT lifecycle — OrderManager + MockBroker", () => {
     seedSettings(db);
     const { entryOrderId } = await mgr.placeEntry(SHORT);
     const entry = broker.getOrders().find((o) => o.id === entryOrderId)!;
-    expect(entry).toMatchObject({ side: "SELL", kind: "MARKET", purpose: "entry", status: "OPEN" });
+    // Equity order-type swap: the default SHORT entry is a marketable SELL LIMIT (LTP 2,500 × 0.998; was MARKET).
+    expect(entry).toMatchObject({ side: "SELL", kind: "LIMIT", limitPrice: 2495, purpose: "entry", status: "OPEN" });
     const row = lastRow(db);
     expect(row.status).toBe("pending");
     expect(row.side).toBe("SHORT");
@@ -94,7 +96,7 @@ describe("SHORT lifecycle — OrderManager + MockBroker", () => {
     const ids = await openShort(2500);
     const stop = broker.getOrders().find((o) => o.id === ids.stop)!;
     const target = broker.getOrders().find((o) => o.id === ids.target)!;
-    expect(stop).toMatchObject({ side: "BUY", kind: "STOPLOSS_MARKET" });
+    expect(stop).toMatchObject({ side: "BUY", kind: "STOPLOSS_LIMIT" }); // equity order-type swap: SL-L (was SL-M)
     expect(stop.triggerPrice).toBeCloseTo(2525, 9);
     expect(target).toMatchObject({ side: "BUY", kind: "LIMIT" });
     expect(target.limitPrice).toBeCloseTo(2450, 9);
@@ -144,13 +146,14 @@ describe("SHORT lifecycle — OrderManager + MockBroker", () => {
     expect(dayStateRepo.get(db, TODAY)!.halted).toBe(true);
   });
 
-  it("a failed stop placement FLATTENS the short with a market BUY (never naked)", async () => {
+  it("a failed stop placement FLATTENS the short with a marketable BUY LIMIT (never naked)", async () => {
     seedSettings(db);
     broker.failNextStopLoss();
     const { entryOrderId } = await mgr.placeEntry(SHORT);
     await broker.markFilled(entryOrderId, 2500);
     const flat = broker.getOrders().find((o) => o.purpose === "flatten")!;
-    expect(flat).toMatchObject({ side: "BUY", kind: "MARKET", qty: 10 });
+    // Equity order-type swap: the flatten is a marketable BUY LIMIT off the LTP (2,500 × 1.002; was MARKET).
+    expect(flat).toMatchObject({ side: "BUY", kind: "LIMIT", limitPrice: 2505, qty: 10 });
     const row = lastRow(db);
     expect(row.status).toBe("closed");
     expect(row.exit_reason).toBe("protect_failed");
@@ -210,6 +213,10 @@ describe("SHORT lifecycle — paper EOD buy-back (OrderManager + PaperBroker)", 
     const mgr = new OrderManager(paper, db, () => clock);
     paper.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
 
+    // Equity order-type swap: a warm feed when the (now LIMIT) entry is placed → marketable → it fills on
+    // the next tick at LTP − slip, as the MARKET entry did.
+    ltp.setLtp("RELIANCE", 2500);
+    await flush();
     await mgr.placeEntry({ ...SHORT, mode: "paper" });
     ltp.setLtp("RELIANCE", 2500);
     await flush();

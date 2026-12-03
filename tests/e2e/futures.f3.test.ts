@@ -122,7 +122,7 @@ function alert(over: { action?: "BUY" | "SELL"; paper?: boolean; product?: "MIS"
     config: { lots: over.lots ?? 2, paperMode: over.paper ?? false, product: over.product ?? "MIS" },
     settings: { maxRiskPerTrade: 60_000, maxDailyLoss: 200_000, futLeverageCap: 5, futMarginBudget: 1_000_000 },
   });
-  if (d.type !== "PLACE") throw new Error(`expected PLACE, got ${d.reason}`);
+  if (d.type !== "PLACE") throw new Error(`expected PLACE, got ${d.type === "SKIP" ? d.reason : d.type}`);
   return d.order;
 }
 

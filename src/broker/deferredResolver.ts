@@ -3,8 +3,9 @@
 // parsed; every lookup throws until set() is called. Nothing trades before then: the alert worker
 // starts only after recovery, and recovery loads the master first.
 
-import type { Contract, Instrument, InstrumentResolver, ResolveFutureOptions } from "./instruments.ts";
+import type { Contract, Instrument, InstrumentResolver, McxFutureRule, ResolveFutureOptions } from "./instruments.ts";
 import type { InstrumentKey } from "../engine/types.ts";
+import type { McxMaster } from "../market/mcx/index.ts";
 
 export class DeferredResolver implements InstrumentResolver {
   private inner: InstrumentResolver | null = null;
@@ -37,5 +38,17 @@ export class DeferredResolver implements InstrumentResolver {
     const r = this.get();
     if (!r.resolveFuture) throw new Error("instrument master has no futures lookup");
     return r.resolveFuture(underlying, onDate, rollDays, opts);
+  }
+
+  /** MCX M3b — throws unless the master in use was built with MCX (the gate: TRADED_EXCHANGES). */
+  resolveMcxFuture(underlying: string, onDate: string, rule?: McxFutureRule): Contract {
+    const r = this.get();
+    if (!r.resolveMcxFuture) throw new Error("instrument master has no MCX futures lookup");
+    return r.resolveMcxFuture(underlying, onDate, rule);
+  }
+
+  /** MCX M3b — the MCX index of the master in use (null when MCX is not loaded, or before boot). */
+  mcxMaster(): McxMaster | null {
+    return this.inner?.mcxMaster?.() ?? null;
   }
 }

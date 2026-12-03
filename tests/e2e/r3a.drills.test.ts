@@ -26,6 +26,7 @@ import { loadInstrumentResolver } from "../../src/broker/instrumentMaster.ts";
 import { auditRepo, dayStateRepo, inboxRepo, positionsRepo, settingsRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import { Logger, getLogger, setLogger } from "../../src/observability/logger.ts";
 import { MockSmartApi, type MockOrder } from "../helpers/mockSmartApi.ts";
+import { parseOrdertag } from "../../src/execution/ordertag.ts";
 import { MockAngelWs, waitFor } from "../helpers/mockAngelWs.ts";
 import { checkInbox, checkInvariants } from "../helpers/invariants.ts";
 
@@ -187,8 +188,12 @@ function ticking(symbols: string[], everyMs = 20): () => void {
   return () => clearInterval(t);
 }
 
-const entriesAt = () => api.orders.filter((o) => o.ordertype === "MARKET" && o.transactiontype === "BUY");
-const working = (type: string) => api.orders.filter((o) => o.ordertype === type && o.status === "open");
+// Equity order-type swap — orders are selected by their ROLE (the ordertag's role char), not their
+// type: under the limit_sll default the entry, target and flattens are LIMITs and the stop an SL-L.
+const roleOf = (o: { ordertag?: string | undefined }) => (o.ordertag ? parseOrdertag(o.ordertag)?.role : undefined);
+const entriesAt = () => api.orders.filter((o) => roleOf(o) === "E" && o.transactiontype === "BUY");
+/** Working protective legs: "STOP" (role S) or "TARGET" (role T). */
+const working = (leg: "STOP" | "TARGET") => api.orders.filter((o) => roleOf(o) === (leg === "STOP" ? "S" : "T") && o.status === "open");
 const p1s = (db: ReturnType<typeof openDb>) => auditRepo.getAll(db).filter((r) => r.decision === "P1").map((r) => r.reason);
 
 function invariants(c: Core): void {
@@ -208,7 +213,7 @@ async function morningWithPosition(c: Core): Promise<MockOrder> {
   const entry = entriesAt()[0]!;
   api.fill(entry.orderid, 2500);
   pushOrder(api.get(entry.orderid));
-  await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 3000, "protection");
+  await waitFor(() => working("STOP").length === 1 && working("TARGET").length === 1, 3000, "protection");
   await c.idle();
   return entry;
 }
@@ -240,7 +245,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       const tcs = entriesAt()[1]!;
       api.fill(tcs.orderid, 2500);
       pushOrder(api.get(tcs.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 2, 3000, "TCS protected");
+      await waitFor(() => working("STOP").length === 2, 3000, "TCS protected");
       await c.idle();
       expect(api.logins).toBe(2); // still exactly ONE re-mint
       expect(c.wired.sessionManager.status().remintsToday).toBe(1);
@@ -271,7 +276,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       api.fill(tcs.orderid, 2500);
       await waitFor(() => ord.open === 1, 3000);
       pushOrder(api.get(tcs.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 2, 3000, "TCS protected");
+      await waitFor(() => working("STOP").length === 2, 3000, "TCS protected");
       await c.idle();
       expect(api.logins).toBe(2);
       invariants(c);
@@ -298,7 +303,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       const tcs = entriesAt()[1]!;
       api.fill(tcs.orderid, 2500);
       pushOrder(api.get(tcs.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 2, 3000, "TCS protected");
+      await waitFor(() => working("STOP").length === 2, 3000, "TCS protected");
       await c.idle();
       expect(c.wired.feedManager.health().noTickReconnects).toBeGreaterThanOrEqual(1);
       invariants(c);
@@ -324,7 +329,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       await waitFor(() => p1s(c.db).includes("alert:P1:order_updates_down"), 3000, "P1 order_updates_down");
       clock += 120_000; // the socket was down ~2 minutes (the supervisor leaves rows touched "just now" alone)
       ord.start(); // back (same port)
-      await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 3000, "caught up + protected");
+      await waitFor(() => working("STOP").length === 1 && working("TARGET").length === 1, 3000, "caught up + protected");
       await c.idle();
       expect(c.db.query<{ status: string }, []>("SELECT status FROM positions WHERE mode = 'live'").all().map((r) => r.status)).toEqual(["open"]);
       invariants(c);
@@ -388,7 +393,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       const e1 = entriesAt()[0]!;
       api.fill(e1.orderid, 2500);
       pushOrder(api.get(e1.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 1, 3000, "protected");
+      await waitFor(() => working("STOP").length === 1, 3000, "protected");
 
       // 11:00 — the LTP socket drops; it reconnects with backoff and re-subscribes.
       clock = at("11:00");
@@ -407,11 +412,11 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
 
       // 14:00 — the target fills while everything is on the new token: closed, sibling cancelled.
       clock = at("14:00");
-      const target = working("LIMIT")[0]!;
+      const target = working("TARGET")[0]!;
       api.fill(target.orderid, 2550);
       pushOrder(api.get(target.orderid));
       await waitFor(() => positionsRepo.getActive(c.db).length === 0, 3000, "closed on target");
-      await waitFor(() => working("STOPLOSS_MARKET").length === 0, 3000, "sibling stop cancelled");
+      await waitFor(() => working("STOP").length === 0, 3000, "sibling stop cancelled");
 
       // A second trade after the re-mint.
       expect((await c.post("TCS", "d2")).status).toBe(200);
@@ -419,7 +424,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       const e2 = entriesAt()[1]!;
       api.fill(e2.orderid, 2500);
       pushOrder(api.get(e2.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 1, 3000, "second trade protected");
+      await waitFor(() => working("STOP").length === 1, 3000, "second trade protected");
       await c.idle();
       expect(api.logins).toBe(2);
       invariants(c);
@@ -464,8 +469,8 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
     }
   });
 
-  for (const leg of ["STOPLOSS_MARKET", "LIMIT"] as const) {
-    it(`M1 — AG8001 on the ${leg === "LIMIT" ? "TARGET" : "STOP"} placement → one re-mint → the leg is re-placed, never flattened`, async () => {
+  for (const leg of ["STOP", "TARGET"] as const) {
+    it(`M1 — AG8001 on the ${leg} placement → one re-mint → the leg is re-placed, never flattened`, async () => {
       const stopTicks = ticking(["RELIANCE"]);
       try {
         core = new Core();
@@ -479,18 +484,18 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
         const entry = entriesAt()[0]!;
         // The token dies right before the leg goes out: the STOP itself (expire now), or the TARGET
         // (expire the moment the stop is accepted).
-        if (leg === "STOPLOSS_MARKET") api.expireSession();
+        if (leg === "STOP") api.expireSession();
         else
           api.onPlaced(async (o) => {
-            if (o.ordertype === "STOPLOSS_MARKET") api.expireSession();
+            if (roleOf(o) === "S") api.expireSession();
           });
         api.fill(entry.orderid, 2500);
         pushOrder(api.get(entry.orderid));
-        await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 5000, "both legs working");
+        await waitFor(() => working("STOP").length === 1 && working("TARGET").length === 1, 5000, "both legs working");
         await c.idle();
         expect(api.logins).toBe(2);
         expect(api.authRejects.some((p) => p.endsWith("/placeOrder"))).toBe(true);
-        expect(api.orders.filter((o) => o.ordertype === "MARKET" && o.transactiontype === "SELL")).toEqual([]);
+        expect(api.orders.filter((o) => "FQX".includes(roleOf(o) ?? "?") && o.transactiontype === "SELL")).toEqual([]); // no flatten
         expect(c.db.query<{ status: string }, []>("SELECT status FROM positions WHERE mode = 'live'").all().map((r) => r.status)).toEqual(["open"]);
         invariants(c);
       } finally {
@@ -516,7 +521,7 @@ describe("R3a drills (+ invariants I1–I7, I3)", () => {
       api.fill(entry.orderid, 2500);
       await waitFor(() => ord.open === 1 && c.wired.feedManager.orderStreamReady(), 3000);
       pushOrder(api.get(entry.orderid));
-      await waitFor(() => working("STOPLOSS_MARKET").length === 1 && working("LIMIT").length === 1, 5000, "protected");
+      await waitFor(() => working("STOP").length === 1 && working("TARGET").length === 1, 5000, "protected");
       await c.idle();
       expect(api.logins).toBe(2);
       expect(api.authRejects.filter((p) => p.endsWith("/placeOrder")).length).toBe(1);

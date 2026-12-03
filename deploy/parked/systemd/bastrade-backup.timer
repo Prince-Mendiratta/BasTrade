@@ -1,0 +1,18 @@
+# PARKED (Prince, 3 Dec 2026: no backups — Azure backs up the VM disk — and no hardening for now).
+# Kept for later; NOT installed, and not referenced by the runbooks or the deployer.
+# Nightly backups: 00:30 IST (after EVERY session, MCX's 23:30/23:55 close included) and 08:15 IST
+# (before the 08:40 quiet window). Persistent=true: a run missed while the VM was down happens at the
+# next boot (and skips itself inside a quiet window). TEMPLATE ONLY.
+
+[Unit]
+Description=BasTrade nightly encrypted backup
+
+[Timer]
+OnCalendar=*-*-* 00:30:00 Asia/Kolkata
+OnCalendar=*-*-* 08:15:00 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=120
+Unit=bastrade-backup.service
+
+[Install]
+WantedBy=timers.target

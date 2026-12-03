@@ -20,7 +20,7 @@ import { RoutingBroker } from "../../src/broker/routing.ts";
 import { SmartApiRest } from "../../src/broker/smartApiRest.ts";
 import { assertWellFormedSpec } from "../../src/broker/orderSpec.ts";
 import { OrderManager } from "../../src/execution/orderManager.ts";
-import { CURRENT_ORDER_POLICY } from "../../src/execution/orderPolicy.ts";
+import { MARKET_SLM_LIMIT_POLICY } from "../../src/execution/orderPolicy.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 import {
   auditRepo,
@@ -51,6 +51,7 @@ function setup(): { db: Database; broker: MockBroker; mgr: OrderManager } {
   const db = openDb(":memory:");
   seed(db);
   const broker = new MockBroker();
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   const mgr = new OrderManager(broker, db, () => NOW);
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
   return { db, broker, mgr };
@@ -92,10 +93,11 @@ describe("entry write-ahead", () => {
       side: "BUY",
       positionSide: "LONG",
       qty: 10,
-      kind: "MARKET",
+      // Equity order-type swap: the default entry is a marketable LIMIT at LTP 2,500 × 1.002 (was MARKET).
+      kind: "LIMIT",
       product: "MIS",
       triggerPrice: null,
-      limitPrice: null,
+      limitPrice: 2505,
     });
     expect(e!.ordertag).toMatch(TAG);
     expect(e!.ordertag).toBe(`B261130E${positionId.toString(36).toUpperCase().padStart(6, "0")}0`);
@@ -108,6 +110,7 @@ describe("entry write-ahead", () => {
     const db = openDb(":memory:");
     seed(db);
     const broker = new MockBroker();
+    broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const instruments = buildResolver([
       { token: "2885", symbol: "RELIANCE-EQ", name: "RELIANCE", exch_seg: "NSE", tick_size: "10.000000" },
     ]);
@@ -140,7 +143,9 @@ describe("protective + flatten write-ahead", () => {
     const pos = db.query<{ sl_order_id: string; target_order_id: string }, []>("SELECT sl_order_id, target_order_id FROM positions").get()!;
     const all = intents(db, positionId);
     expect(all.map((i) => i.role)).toEqual(["E", "S", "T"]);
-    expect(all[1]).toMatchObject({ state: "placed", brokerOrderId: pos.sl_order_id, kind: "STOPLOSS_MARKET", side: "SELL", triggerPrice: 2475, attempt: 0 });
+    // Equity order-type swap: the default stop is an SL-L, its limit 0.5% beyond the trigger (was STOPLOSS_MARKET).
+    expect(all[1]).toMatchObject({ state: "placed", brokerOrderId: pos.sl_order_id, kind: "STOPLOSS_LIMIT", side: "SELL", triggerPrice: 2475, attempt: 0 });
+    expect(all[1]!.limitPrice!).toBeCloseTo(2475 * 0.995, 9);
     expect(all[2]).toMatchObject({ state: "placed", brokerOrderId: pos.target_order_id, kind: "LIMIT", side: "SELL", limitPrice: 2550, attempt: 0 });
     for (const i of all) expect(i.ordertag).toMatch(TAG);
     expect(new Set(all.map((i) => i.ordertag)).size).toBe(3);
@@ -160,7 +165,8 @@ describe("protective + flatten write-ahead", () => {
     const row = db.query<{ flatten_order_id: string; exit_reason: string }, []>("SELECT flatten_order_id, exit_reason FROM positions").get()!;
     expect(row.exit_reason).toBe("protect_failed");
     expect(all[2]!.brokerOrderId).toBe(row.flatten_order_id);
-    expect(all[2]).toMatchObject({ side: "SELL", kind: "MARKET" });
+    // Equity order-type swap: the flatten is a marketable LIMIT off the LTP (2,500 × 0.998; was MARKET).
+    expect(all[2]).toMatchObject({ side: "SELL", kind: "LIMIT", limitPrice: 2495 });
   });
 
   it("a failed flatten: F 'failed' and flatten_order_id stays NULL", async () => {
@@ -186,7 +192,9 @@ describe("protective + flatten write-ahead", () => {
       bandLowerPct: 0, bandUpperPct: 50, paperMode: false,
     });
     const paper = new MockBroker();
+    paper.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const live = new MockBroker();
+    live.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
     const routing = new RoutingBroker({ db, paper, live });
     const mgr = new OrderManager(routing, db, () => NOW);
     routing.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
@@ -201,7 +209,7 @@ describe("protective + flatten write-ahead", () => {
 
 describe("ordertag on the wire and in the books", () => {
   it("assertWellFormedSpec rejects a malformed ordertag", () => {
-    const spec = CURRENT_ORDER_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" });
+    const spec = MARKET_SLM_LIMIT_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" }) /* any well-formed spec: the legacy MARKET needs no quote */;
     expect(() => assertWellFormedSpec({ ...spec, ordertag: "B261130E00000C0" })).not.toThrow();
     expect(() => assertWellFormedSpec({ ...spec, ordertag: "has space" })).toThrow();
     expect(() => assertWellFormedSpec({ ...spec, ordertag: "X".repeat(21) })).toThrow();
@@ -236,7 +244,7 @@ describe("ordertag on the wire and in the books", () => {
     paper.onOrderUpdate((u) => {
       seen.push(u);
     });
-    const spec = { ...CURRENT_ORDER_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" }), ordertag: "B261130E0000010" };
+    const spec = { ...MARKET_SLM_LIMIT_POLICY.entry({ symbol: "RELIANCE", qty: 1, product: "MIS", positionSide: "LONG" }) /* any well-formed spec: the legacy MARKET needs no quote */, ordertag: "B261130E0000010" };
     const { orderId } = await paper.placeOrder(spec);
     expect(paperOrdersRepo.getById(db, orderId)!.ordertag).toBe("B261130E0000010");
     expect((await paper.listOrders())[0]!.ordertag).toBe("B261130E0000010");

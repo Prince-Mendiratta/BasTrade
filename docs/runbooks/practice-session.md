@@ -15,8 +15,12 @@ scenarios are asserted through the trace API, and the §6 invariants I1–I7 mus
 ```bash
 cd /home/prince/BasTrade            # any checkout; nothing is read from .env
 
-# The golden day (≈ 7 min wall): 10× in the action windows, 100× in the quiet stretches between
+# The golden day: 10× in the action windows, 100× in the quiet stretches between, and idle time
+# SKIPPED (--clock skip, the default; see docs/testing.md)
 bun scripts/sim-run.ts
+bun scripts/sim-run.ts --day futures              # the futures day
+bun scripts/sim-run.ts --days equity,futures      # both days concurrently (= bun run test:sims)
+bun scripts/sim-run.ts --clock warp               # the old mode: fast-forward only (≈ 7 min / ≈ 9 min)
 
 # Variations
 bun scripts/sim-run.ts --list                     # the scenarios
@@ -27,6 +31,8 @@ bun scripts/sim-run.ts --poller                   # the core on ANGEL_USE_ORDER_
 bun scripts/sim-run.ts --fill '{"slippageJitterTicks":3,"stopSlippageTicks":2}'
 bun scripts/sim-run.ts --only S01,S02 --keep      # a subset; keep the temp dir (DB + core.log)
 bun scripts/sim-run.ts --report /tmp/sim.json     # the full report as JSON as well
+bun scripts/sim-run.ts --day futures              # the index-futures day (F01–F07)
+bun scripts/sim-run.ts --day v3                   # trading rules v3: GO LONG / GO SHORT / EXIT + reversal (V01–V06, src/sim/goldenV3.ts)
 
 # A standalone fake Angel, for driving a dev core by hand
 bun scripts/angel-sim.ts --symbols RELIANCE:2885:1245,TCS:11536:3400 --speed 10
@@ -76,9 +82,17 @@ trader-facing results always state their configuration). It also shows:
 1. **The simulated clock** (`src/sim/clock.ts`). One spec, `{wallEpochMs, segments:[{at, speed}]}`,
    is computed by every process independently: angel-sim, the driver, and the core through its
    preload. A core restarted mid-run picks the day up exactly where it is. Focus windows run at
-   `--speed` and the stretches between them at `--warp`. Time **never jumps**, so every rate-based
-   check in the core keeps working: feed staleness, the watchdogs, the supervisor's cadence, and
-   alert age.
+   `--speed` and the stretches between them at `--warp`. With `--clock warp`, time **never jumps**,
+   so every rate-based check in the core keeps working: feed staleness, the watchdogs, the
+   supervisor's cadence, and alert age. With `--clock skip` (the default), a shared offset
+   (`src/sim/skipClock.ts`) JUMPS the time over idle stretches. It jumps only when nothing is in
+   flight in either process (requests, response bodies, socket handshakes and messages, child
+   processes, file writes), and only up to the earliest pending timer of either process. So every
+   timer still fires at its due sim time, in order: the rate-based checks see the same time line.
+   While anything is in flight, time flows at ONE speed, `--speed` (10×) all day. The warp speed
+   only paces angel-sim's price loop. A stall of either process FREEZES the time: a shared lease
+   is extended only while both are responsive. So a loaded machine slows the day down, but it
+   does not make it fail with no-tick or REST-timeout P1s.
 2. **The guard** (`src/sim/guard.ts`). Sim time is switched on ONLY by the preload. The preload
    refuses to start (exit 78) unless:
    - all four Angel URLs (`ANGEL_REST_BASE_URL`, `ANGEL_WS_URL`, `ANGEL_ORDER_UPDATE_URL`,
@@ -114,6 +128,10 @@ trader-facing results always state their configuration). It also shows:
 
 ### The golden scenarios
 
+Since the Dec 2026 equity order-type swap (`docs/runbooks/order-types.md`) every equity entry in the
+golden day is a marketable LIMIT, every stop an SL-L and every square-off a LIMIT (the `limit_sll`
+default); checks select orders by their ordertag role, never their type.
+
 | id | golden # (plan / research §4.4) | scenario |
 |---|---|---|
 | S01 | 1 | long → target; the stop is cancelled (OCO); a target exit may re-enter |
@@ -128,6 +146,8 @@ trader-facing results always state their configuration). It also shows:
 | S10 | session expiry | the session expires mid-day (REST token dead, sockets left up): ONE re-mint, both sockets swap to the new token, no handshake refused (`feed_handshake_rejected` is forbidden), the next entry trades |
 | S11 | 9 (feed drop) | the LTP feed is refused for 20 s: a live alert is HELD, then placed once ticks return |
 | S14 | 13 | restart mid-position: the core is SIGKILLed, the stop fills while it is down, and the reboot books `stop_loss` plus the lockout |
+| S19 | equity SL-L gap-through (order-type swap) | an IOC long; at 09:32:15 the price GAPS from 200 to 196, below its SL-L's ~197.05 limit (triggered, unfilled); the exit watchdog reprices the limit, it fills, booked `stop_loss` + the lockout; the broker ends flat. **Mutation-proven**: with `checkGappedStop` returning `none` for a non-FUT row, S19 fails 5/8 checks (the row stays open, the watchdog never acts, 5 shares still held) |
+| S18 | equity LIMIT entry TTL (order-type swap) | BPCL's marketable LIMIT entry (₹300.60): the price jumps 1.2 % the moment it is placed, so it rests unfilled; after the 30 s entry TTL it is cancelled and closed `unfilled`, with nothing filled and no stop ever placed. **Mutation-proven**: with `expireEntry` restored to its pre-swap FUT-only guard, S18 fails (the row stays `pending`, the entry stays open at the broker) |
 | S07 | capital | an entry costing more than the confirmed capital left is SKIPped `insufficient_capital` |
 | S09 | 7 (halt) | a big stop takes realized P&L below −₹1 500, so the next entry is SKIPped `daily_loss_halt` |
 | S15 | cancel-pending (R3b H1) | at the 15:00 square-off Angel only ACKs HDFCBANK's cancels (applied 8 s later), and the price crosses the stop 3.5 s after the latest ack. Requires: P1 `squareoff_cancel_unproven` for HDFCBANK, no square-off order before the pending cancels resolve, HDFCBANK flat, 10 sold. **Mutation-proven**: with the `if (!gone.proven) return … cancel_unproven` line (orderManager.ts, the target/stop loop) deleted, S15 fails (an early flatten, 20 sold, −10 net) |

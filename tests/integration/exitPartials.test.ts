@@ -31,6 +31,7 @@ beforeEach(() => {
   settingsRepo.ensureDefault(db);
   dayStateRepo.ensureToday(db, TODAY);
   broker = new MockBroker();
+  broker.setLtp("RELIANCE", 2500); // equity order-type swap: a warm LTP, as production always has (the limit_sll entry and flatten read it)
   mgr = new OrderManager(broker, db, () => NOW, undefined, undefined, { unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true } });
   broker.onOrderUpdate((u) => mgr.handleOrderUpdate(u));
 });

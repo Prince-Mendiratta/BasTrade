@@ -58,6 +58,7 @@ import { config } from "../config.ts";
 import { istDate, minHHMM, nseCalendar, type TradingCalendar } from "../util/calendar.ts";
 import { POINT_VALUE_MISSING, pointValueMissingKey, pointValueMissingMessage, pointValueOf, pointValueSql } from "../market/segment.ts";
 import { profileOf } from "../market/segmentProfile.ts";
+import { segmentSessions } from "../util/segmentTimes.ts";
 
 export interface SupervisorAlert {
   /** P1 = act now (money at risk); P2 = look today. */
@@ -421,10 +422,17 @@ export class PositionSupervisor {
     const hhmm = istHHMM(this.now());
     // R3b — a flat MIS row after OUR square-off time (or tradingEnd, if earlier) was squared off
     // (by us or Angel's RMS): 'eod'. Anything else keeps the old rule (after tradingEnd). MCX M1 — the
-    // row's segment's square-off (NSE: exactly today's FUT / EQ); none known here (MCX) → the old rule.
+    // row's segment's square-off (NSE: exactly today's FUT / EQ).
+    // MCX M7a — the end is PER SEGMENT: an MCX row uses the MCX session's close for today (never the
+    // NSE tradingEnd), so a flat MCX row after 15:30 is not 'eod' and its window is not clamped to the
+    // NSE close. On a day MCX does not trade there is no MCX end: never 'eod' by the clock (the
+    // overnight rule below still applies).
     const afterClose = (p: PositionRecord): boolean => {
-      const w = p.product === "MIS" ? profileOf(p.instrument).squareOffWindow(this.today(), { settings }) : null;
-      return hhmm >= (w ? minHHMM(w.at, settings.tradingEnd) : settings.tradingEnd);
+      const profile = profileOf(p.instrument);
+      const end = profile.calendar === "MCX" ? segmentSessions(profile.segment, this.today())?.at(-1)?.close ?? null : settings.tradingEnd;
+      if (end === null) return false;
+      const w = p.product === "MIS" ? profile.squareOffWindow(this.today(), { settings }) : null;
+      return hhmm >= (w ? minHHMM(w.at, end) : end);
     };
     const ids = this.db
       .query<{ id: number }, [string]>("SELECT id FROM positions WHERE status = 'open' AND mode = ? ORDER BY id")
@@ -520,7 +528,8 @@ export class PositionSupervisor {
           if (anyMissing && !firstMissing) positionsRepo.setLegMissing(this.db, id, s.at);
           if (!anyMissing && firstMissing) positionsRepo.setLegMissing(this.db, id, null);
           const needStop = !pos.slOrderId || terminal(sl) || (missing(pos.slOrderId, sl) && confirmed);
-          const needTarget = !pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed);
+          // v3 — a no-target row has its stop only, by design: never a target to re-arm.
+          const needTarget = pos.noTarget !== true && (!pos.targetOrderId || terminal(tg) || (missing(pos.targetOrderId, tg) && confirmed));
           // R3 follow-up — a FUTURES re-arm inside SmartAPI's 15:15–15:20 order-entry block would be
           // rejected (and cascade into a flatten that is rejected too): one P1, Angel's 15:20 F&O RMS
           // owns the row; the next pass after 15:20 re-arms as usual.
@@ -530,7 +539,7 @@ export class PositionSupervisor {
             continue;
           }
           if (needStop || needTarget) {
-            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book });
+            const r = await this.mgr.rearm(id, { stop: needStop, target: needTarget }, { book: s.book, snapshotAt: s.at });
             this.report.rearmed += r.rearmed;
             if (r.flattened) {
               this.report.flattened += 1;

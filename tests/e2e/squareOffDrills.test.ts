@@ -20,6 +20,7 @@ import { buildResolver } from "../../src/broker/instruments.ts";
 import { PaperBroker } from "../../src/broker/paper.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { OrderManager, SimulatedCrash } from "../../src/execution/orderManager.ts";
+import { buildOrderPolicy, type OrderTypePolicy } from "../../src/execution/orderPolicy.ts";
 import { reconcile } from "../../src/execution/reconciler.ts";
 import { SquareOffWatchdog } from "../../src/execution/squareOff.ts";
 import { squareOffWindow } from "../../src/execution/eodTimes.ts";
@@ -70,6 +71,8 @@ class Core {
       liveReady?: (maxWaitMs?: number) => boolean | Promise<boolean>;
       /** N1 — SQUAREOFF_DEADLINE_MARGIN_S as ms (default 60 s). */
       deadlineMarginMs?: number;
+      /** Equity order-type swap (review) — the order-type policy (default CURRENT_ORDER_POLICY). */
+      policy?: OrderTypePolicy;
     } = {},
   ) {
     this.db = openDb(dbPath);
@@ -80,7 +83,7 @@ class Core {
       db: this.db,
     });
     let fault = faultAt;
-    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), undefined, undefined, {
+    this.mgr = new OrderManager(this.angel, this.db, () => new Date(clock), opts.policy, undefined, {
       instruments: RESOLVER,
       unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true },
       ...(opts.awaitSessionUsable ? { awaitSessionUsable: opts.awaitSessionUsable } : {}),
@@ -190,7 +193,23 @@ describe("square-off windows (pure)", () => {
 });
 
 describe("live square-off — at the time", () => {
-  it("MIS LONG at 15:00: target + stop cancelled, ONE tagged MARKET SELL (role Q) for the held qty, booked eod at the real fill, no lockout", async () => {
+  it("under the ROLLBACK policy (market_slm): legs cancelled, ONE tagged MARKET SELL (role Q), booked eod; I1–I8 hold", async () => {
+    // Equity order-type swap (review) — e2e coverage of the rollback at the square-off.
+    const c = new Core(null, { policy: buildOrderPolicy({ equityPolicy: () => "market_slm" }) });
+    const id = await protectedPosition(c);
+    expect(positionsRepo.getById(c.db, id)!.orderPolicy).toBe("market_slm");
+    clock = ist("15:00");
+    await c.watchdog.tick();
+    const q = squareOffs();
+    expect(q).toHaveLength(1);
+    expect(q[0]).toMatchObject({ transactiontype: "SELL", ordertype: "MARKET", price: 0, quantity: 10 });
+    await fillSquareOff(c, 2512);
+    expect(row(c.db, id)).toMatchObject({ status: "closed", exit_reason: "eod" });
+    invariants(c);
+    c.kill();
+  });
+
+  it("MIS LONG at 15:00: target + stop cancelled, ONE tagged marketable LIMIT SELL (role Q) for the held qty, booked eod at the real fill, no lockout", async () => {
     const c = new Core();
     const id = await protectedPosition(c);
     clock = ist("14:59");
@@ -200,7 +219,8 @@ describe("live square-off — at the time", () => {
     await c.watchdog.tick();
     const q = squareOffs();
     expect(q).toHaveLength(1);
-    expect(q[0]).toMatchObject({ transactiontype: "SELL", ordertype: "MARKET", producttype: "INTRADAY", quantity: 10 });
+    // Equity order-type swap: the square-off is a marketable LIMIT off the LTP (2,500 × 0.998; was MARKET).
+    expect(q[0]).toMatchObject({ transactiontype: "SELL", ordertype: "LIMIT", price: 2495, producttype: "INTRADAY", quantity: 10 });
     expect(api.working().filter((o) => roleOf(o) === "S" || roleOf(o) === "T")).toHaveLength(0);
     expect(row(c.db, id).eod_state).toBe("squaring");
     await fillSquareOff(c, 2512);
@@ -814,13 +834,16 @@ describe("paper square-off — same watchdog, same times (R25: never a stop-loss
   }
 
   async function openPaper(p: ReturnType<typeof paperCore>, intent: OrderIntent): Promise<number> {
+    // Equity order-type swap: a warm feed when the (now LIMIT) entry is placed → marketable → it fills
+    // on the next tick at the market ± slippage, as the MARKET entry did.
+    await p.bus.tick("RELIANCE", 2500);
     const { positionId } = await p.mgr.placeEntry({ ...intent, mode: "paper" });
     await p.bus.tick("RELIANCE", 2500);
     expect(positionsRepo.getById(p.db, positionId)!.status).toBe("open");
     return positionId;
   }
 
-  it("paper MIS LONG at 15:00: legs cancelled (not force-filled), a MARKET square-off fills on the next tick, booked eod, no lockout", async () => {
+  it("paper MIS LONG at 15:00: legs cancelled (not force-filled), a marketable LIMIT square-off fills on the next tick, booked eod, no lockout", async () => {
     const p = paperCore();
     const id = await openPaper(p, LONG);
     clock = ist("15:00");
@@ -852,6 +875,9 @@ describe("paper square-off — same watchdog, same times (R25: never a stop-loss
     const p = paperCore();
     const id = await openPaper(p, LONG);
     clock = ist("09:20", "2026-12-01");
+    // Equity order-type swap: the square-off is a LIMIT priced off the LTP, so the drill first feeds the
+    // new day's price (as the warm feed would at 09:20) — the limit is then marketable.
+    await p.bus.tick("RELIANCE", 2490);
     await p.w.tick();
     expect(p.alerts.map((a) => a.code)).toContain("eod_late");
     await p.bus.tick("RELIANCE", 2490);

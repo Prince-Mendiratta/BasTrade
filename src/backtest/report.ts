@@ -88,7 +88,17 @@ export interface BastradeSummary {
   halted: boolean;
   /** Batch B — long / short / total split. */
   bySide: { long: SideStats; short: SideStats; total: SideStats };
+  /** Equity order-type swap — limit_sll entries that missed (only when the run stated its order model). */
+  unfilled?: number;
 }
+
+/**
+ * Equity order-type swap — the order types the replay modelled and the settings that matter (the
+ * trader-results rule: every results doc states the exact config). Stated only when the run passes it.
+ */
+export type OrderModel =
+  | { name: "limit_sll"; entryBufferPct: number; exitBufferPct: number; stopLimitGapPct: number; entryTtlS: number }
+  | { name: "market_slm" };
 
 /** The strategy's own long-trade baseline. */
 export interface StrategySummary {
@@ -122,6 +132,8 @@ export interface BacktestReport {
   squareOffTime?: string;
   /** R3b — the equity last-entry time the replay used, when set. */
   lastEntryTime?: string;
+  /** Equity order-type swap — the order types modelled (present only when the run passed it). */
+  orderModel?: OrderModel;
 }
 
 export interface BuildReportInput {
@@ -137,6 +149,8 @@ export interface BuildReportInput {
   /** R3b — the square-off / last-entry times the replay used (stated in every rendering). */
   squareOffTime?: string;
   lastEntryTime?: string;
+  /** Equity order-type swap — the order types the replay modelled (stated in every rendering). */
+  orderModel?: OrderModel;
 }
 
 /** Aggregate a ReplayResult + strategy baseline into a structured {@link BacktestReport}. */
@@ -206,6 +220,7 @@ export function buildReport(input: BuildReportInput): BacktestReport {
       short: sideStats(trades.filter((t) => t.side === "SHORT")),
       total: sideStats(trades),
     },
+    ...(input.orderModel !== undefined ? { unfilled: input.replay.outcomes.filter((o) => o.kind === "unfilled").length } : {}),
   };
 
   // Strategy baseline drawdown also walks in EXIT-time order (P&L books at exit) — fix #2.
@@ -239,6 +254,7 @@ export function buildReport(input: BuildReportInput): BacktestReport {
     maxDailyLoss: input.maxDailyLoss ?? 0,
     sides: input.sides ?? "both",
     ...(input.squareOffTime !== undefined ? { squareOffTime: input.squareOffTime } : {}),
+    ...(input.orderModel !== undefined ? { orderModel: { ...input.orderModel } } : {}),
     ...(input.lastEntryTime !== undefined ? { lastEntryTime: input.lastEntryTime } : {}),
   };
 }
@@ -323,6 +339,7 @@ export function renderReportConsole(r: BacktestReport): string {
   if (r.shortsDropped > 0) {
     L.push(`  ${r.shortsDropped} SHORT trade(s) excluded by the side filter.`);
   }
+  for (const line of orderModelLines(r)) L.push(`  ${line}`);
   L.push("");
 
   // Side-by-side headline aggregates. The BasTrade side shows GROSS (idealised / pre-cost) AND
@@ -469,6 +486,27 @@ const CAVEAT_LINES: readonly string[] = [
 ];
 
 /**
+ * Equity order-type swap — the "Order types modelled" lines (and the unfilled count), or none when the
+ * run did not state its model (a pre-swap run: its bytes stay identical).
+ */
+function orderModelLines(r: BacktestReport): string[] {
+  const m = r.orderModel;
+  if (m === undefined) return [];
+  if (m.name === "market_slm") {
+    return [
+      "Order types modelled: market_slm (legacy) — MARKET entry at the signal price, SL-M stop filled exactly at the stop level (optimistic on a gap), LIMIT target, MARKET square-off at the close.",
+    ];
+  }
+  return [
+    `Order types modelled: limit_sll (the live default) — marketable LIMIT entry at the signal price ± ${m.entryBufferPct}% ` +
+      `(it MISSES when the next minute never trades inside the limit — 'unfilled'; live, the entry TTL of ${m.entryTtlS} s cancels it), ` +
+      `SL-L stop (limit ${m.stopLimitGapPct}% beyond the trigger; a candle that OPENS through the stop exits at that open — live, the exit watchdog reprices it to the market), ` +
+      `LIMIT target, LIMIT square-off at the close (its ${m.exitBufferPct}% exit buffer is not visible on 1-minute candles).`,
+    `Unfilled entries: ${r.bastrade.unfilled ?? 0}.`,
+  ];
+}
+
+/**
  * R3b — the caveat with the square-off (and last-entry) time the run actually used. A report
  * without them (a pre-R3b run) keeps the original 15:15 wording byte for byte.
  */
@@ -487,6 +525,13 @@ export function renderReportMarkdown(r: BacktestReport): string {
   L.push(`Symbols: ${r.symbols.map((s) => `\`${s}\``).join(", ") || "(none)"}`);
   L.push("");
   L.push(`**Sides replayed:** ${sidesLabel(r.sides)}.`);
+  const om = orderModelLines(r);
+  if (om.length > 0) {
+    L.push("");
+    const [first, ...rest] = om;
+    L.push(`**${first!.slice(0, first!.indexOf(":") + 1)}**${first!.slice(first!.indexOf(":") + 1)}`);
+    for (const line of rest) L.push(`- ${line}`);
+  }
   if (r.shortsDropped > 0) {
     L.push("");
     L.push(`${r.shortsDropped} SHORT trade(s) excluded by the side filter.`);

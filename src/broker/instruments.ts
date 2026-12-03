@@ -21,6 +21,11 @@
 
 import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey, QtyUnit } from "../engine/types.ts";
 import { nseCalendar } from "../util/calendar.ts";
+import { mcxCalendar } from "../util/mcxCalendar.ts";
+import { parseMcxMaster, resolveMcxFuture as resolveMcxContract, type McxMaster, type McxMasterRow } from "../market/mcx/index.ts";
+import { isMcxFutcomRow, mcxContractOf, mcxResolverCalendar, type McxFutureRule } from "./mcxInstruments.ts";
+
+export type { McxFutureRule } from "./mcxInstruments.ts";
 
 export type { ContractKind, ContractSnapshot, InstrumentKey } from "../engine/types.ts";
 
@@ -45,8 +50,8 @@ export interface Contract extends Instrument {
   expiry?: string;
   /** Units per lot (EQ: 1). */
   lotSize: number;
-  /** FUT only: the scrip-master instrument type. */
-  instrumentType?: "FUTIDX";
+  /** FUT only: the scrip-master instrument type (NFO index futures; MCX M3b: MCX commodity futures). */
+  instrumentType?: "FUTIDX" | "FUTCOM";
   /**
    * Wave 2 F3 — FUT only: Angel's `freeze_qty` (units). It reads as the exchange freeze limit + 1
    * (NIFTY 1801 vs NSE's 1,800; semantics UNVERIFIED, Angel question 4), so ONE order may carry at most
@@ -83,6 +88,15 @@ export interface InstrumentResolver {
    * trading days of expiry (expiry day included). Throws if there is none.
    */
   resolveFuture?(underlying: string, onDate: string, rollDays: number, opts?: ResolveFutureOptions): Contract;
+  /**
+   * MCX M3b — the MCX futures contract a new entry on `underlying` ("CRUDEOIL" or "MCX:CRUDEOIL")
+   * trades on `onDate` (IST): M3a's resolveMcxFuture (Angel's pre-tender block, roll days, nth /
+   * explicit contract) counted on M2's McxCalendar. THROWS McxError (M3a's codes), or an Error when
+   * the resolver was built without "MCX" (production until M7: the gate).
+   */
+  resolveMcxFuture?(underlying: string, onDate: string, rule?: McxFutureRule): Contract;
+  /** MCX M3b — the validated MCX futures index (problems, held/ignored underlyings); null without "MCX". */
+  mcxMaster?(): McxMaster | null;
 }
 
 /** The resolver buildResolver returns: every lookup implemented. */
@@ -151,6 +165,11 @@ function isExchangeTestRow(row: ScripMasterRow): boolean {
   return row.name.endsWith("NSETEST");
 }
 
+/** "MCX:CRUDEOIL" → "CRUDEOIL"; a bare name or another exchange's key is left for mcxSpec to refuse. */
+function mcxUnderlyingOf(u: string): string {
+  return u.startsWith("MCX:") ? u.slice(4) : u;
+}
+
 /** Futures types the resolver holds. Stock futures (FUTSTK) are a trader decision (F7). */
 const HELD_FUTURE_TYPES: ReadonlySet<string> = new Set(["FUTIDX"]);
 
@@ -193,6 +212,11 @@ const EQUITY_EXCHANGES: ReadonlySet<string> = new Set(["NSE", "BSE"]);
  * the requested equity exchanges; if two rows share a name the first wins. Futures (only when
  * "NFO" is requested): FUTIDX rows with a valid expiry, a positive integer lot size and a
  * positive tick — malformed rows are skipped, never guessed. `tick_size` is paise → rupees.
+ *
+ * MCX M3b — futures (only when "MCX" is requested): exch_seg "MCX" + FUTCOM rows, indexed by M3a's
+ * parseMcxMaster (validated against the spec table; a commodity with a bad row is poisoned — its
+ * tokens never load and resolveMcxFuture refuses it; nothing throws here). Keyed by exchange, so an
+ * NCO row or an MCX name never reaches the NFO name-only list.
  */
 export function buildResolver(
   rows: readonly ScripMasterRow[],
@@ -202,8 +226,15 @@ export function buildResolver(
   const byName = new Map<string, Instrument>();
   const byKeyMap = new Map<string, Contract>();
   const futuresByUnderlying = new Map<string, Contract[]>();
+  const mcxRows: McxMasterRow[] = [];
 
   for (const row of rows) {
+    // MCX M3b — MCX rows never reach the equity / NFO branches below; route them first, through the
+    // name-guarded isMcxFutcomRow (a corrupt MCX row is skipped, never a throw — review MED).
+    if (row?.exch_seg === "MCX") {
+      if (allowed.has("MCX") && isMcxFutcomRow(row)) mcxRows.push(row as McxMasterRow);
+      continue;
+    }
     if (!allowed.has(row.exch_seg) || isExchangeTestRow(row)) continue;
     const tickSize = Number(row.tick_size) / 100;
 
@@ -241,6 +272,15 @@ export function buildResolver(
       const list = futuresByUnderlying.get(row.name) ?? [];
       list.push(contract);
       futuresByUnderlying.set(row.name, list);
+    }
+  }
+  const mcx: McxMaster | null = allowed.has("MCX") ? parseMcxMaster(mcxRows) : null;
+  if (mcx) {
+    for (const u of mcx.heldUnderlyings) {
+      for (const c of mcx.contracts(u)) {
+        const key = instrumentKeyString({ exchange: "MCX", token: c.symboltoken });
+        if (!byKeyMap.has(key)) byKeyMap.set(key, mcxContractOf(c));
+      }
     }
   }
   for (const list of futuresByUnderlying.values()) {
@@ -282,6 +322,24 @@ export function buildResolver(
         );
       }
       return next;
+    },
+
+    resolveMcxFuture(underlying: string, onDate: string, rule: McxFutureRule = {}): Contract {
+      if (!mcx) throw new Error(`InstrumentResolver: MCX futures are not loaded (MCX is not a traded exchange)`);
+      const { calendar, nth, contract, rollDays, blockDaysBeforeTender } = rule;
+      const c = resolveMcxContract(mcxUnderlyingOf(underlying), onDate, {
+        master: mcx,
+        calendar: calendar ?? mcxResolverCalendar(mcxCalendar()),
+        ...(nth !== undefined ? { nth } : {}),
+        ...(contract !== undefined ? { contract } : {}),
+        ...(rollDays !== undefined ? { rollDays } : {}),
+        ...(blockDaysBeforeTender !== undefined ? { blockDaysBeforeTender } : {}),
+      });
+      return mcxContractOf(c);
+    },
+
+    mcxMaster(): McxMaster | null {
+      return mcx;
     },
   };
 }

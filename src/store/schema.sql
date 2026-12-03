@@ -30,7 +30,12 @@ CREATE TABLE IF NOT EXISTS symbols (
   sl_points               REAL,
   target_points           REAL,
   band_ref                TEXT,     -- 'traded' | 'chart_contract' | 'spot'
-  roll_days_before_expiry INTEGER
+  roll_days_before_expiry INTEGER,
+  -- Trading rules v3 (docs/specs/trading-decisions-v3-signals.md): NULL = v2 (entry-only, unchanged).
+  -- 'v3_long_short_exit' = GO LONG / GO SHORT / EXIT with reversal; its stop is sl_points (NULL = 30)
+  -- for equity too, and target_mode ('none' | 'fixed'; NULL = 'none') says whether it has a target.
+  signal_mode             TEXT,
+  target_mode             TEXT
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -70,6 +75,15 @@ CREATE TABLE IF NOT EXISTS settings (
   xw_exit_reprice_after_s     REAL,
   xw_exit_reprice_attempts    INTEGER,
   xw_fut_entry_ttl_s          REAL,
+  -- Equity order-type swap (Dec 2026) — ALL NULLABLE: NULL = the code default. THE TRADER'S DECISION.
+  -- eq_order_policy: 'limit_sll' (default: marketable LIMIT entry + SL-L stop) | 'market_slm' (legacy
+  -- MARKET / SL-M, kept for rollback). The buffers / gap feed equityLimitSllPolicy; xw_eq_entry_ttl_s
+  -- is the exit watchdog's equity LIMIT-entry TTL. docs/runbooks/order-types.md.
+  eq_order_policy             TEXT,
+  eq_entry_buffer_pct         REAL,
+  eq_exit_buffer_pct          REAL,
+  eq_stop_limit_gap_pct       REAL,
+  xw_eq_entry_ttl_s           REAL,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).
@@ -94,7 +108,7 @@ CREATE TABLE IF NOT EXISTS positions (
   status          TEXT NOT NULL DEFAULT 'open',     -- pending (entry placed, awaiting fill) | open | closed
   opened_at       TEXT,
   closed_at       TEXT,
-  exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed | unfilled
+  exit_reason     TEXT,                             -- stop_loss | target | eod | manual | protect_failed | unfilled | signal_exit | reversal
   pnl             REAL,
   -- Phase 4: every position is tagged with how it was routed, so paper P&L cannot pollute
   -- live P&L (and vice versa). 'paper' rows go through PaperBroker; 'live' rows through AngelBroker.
@@ -175,7 +189,18 @@ CREATE TABLE IF NOT EXISTS positions (
   entry_estimate     REAL,
   exit_mode          TEXT,
   sl_points          REAL,
-  target_points      REAL
+  target_points      REAL,
+  -- Trading rules v3: 'none' = a no-target row (only the stop is placed; target_price stays NULL).
+  target_mode        TEXT,
+  -- v3: the PURPOSE of the current square-off-style close (written with eod_state 'squaring'):
+  -- 'signal_exit' (an EXIT alert) | 'reversal' (the close half of a reversal) | NULL (the EOD
+  -- square-off). Its fill books exit_reason = this value (NULL → 'eod').
+  exit_signal        TEXT,
+  -- Equity order-type swap (Dec 2026): the equity order policy this row's ENTRY used ('limit_sll' |
+  -- 'market_slm'). Every later order of the row (stop, target, re-arm, modify, flatten, square-off) is
+  -- built with it, so switching settings.eq_order_policy never changes an order already working.
+  -- NULL = a row from before the swap (all equity was market_slm) or a FUT row (always LIMIT / SL-L).
+  order_policy       TEXT
 );
 
 -- Order ids are unique broker handles. Partial unique indexes (WHERE ... NOT NULL) turn a
@@ -247,7 +272,9 @@ CREATE TABLE IF NOT EXISTS alert_inbox (
   attempts       INTEGER NOT NULL DEFAULT 0,
   updated_at     TEXT    NOT NULL,
   -- R3a review: 1 once the entry was rejected at the gateway for its token and the row re-queued.
-  auth_requeued  INTEGER NOT NULL DEFAULT 0
+  auth_requeued  INTEGER NOT NULL DEFAULT 0,
+  -- Trading rules v3: TradingView {{exchange}} of the chart (e.g. 'NSE'; 'NSE_DLY' = delayed → refused).
+  exchange       TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_inbox_idem ON alert_inbox(idem_key);
 CREATE INDEX IF NOT EXISTS idx_alert_inbox_open ON alert_inbox(state, id) WHERE state IN ('received', 'processing');

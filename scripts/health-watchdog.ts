@@ -11,7 +11,8 @@
 // create it) and never acts on a unit that is not running (`systemctl is-active` ≠ active/activating):
 // a core someone stopped on purpose stays stopped (R4 review MED-3). A flag whose pid= is dead on
 // this host is a leftover (kill -9, OOM, SSH drop): ignored. A flag on for more than
-// BASTRADE_MAINTENANCE_MAX_MIN / MAINTENANCE_MAX_MIN (default 30) pages maintenance_stale.
+// BASTRADE_MAINTENANCE_MAX_MIN / MAINTENANCE_MAX_MIN (default 30) pages maintenance_stale — an
+// UNREADABLE one too (obeyed, aged by its mtime; the page says it is unreadable).
 //
 //   bun scripts/health-watchdog.ts [--base http://127.0.0.1:8080] [--unit bastrade.service] [--state <file>] [--dry-run]
 
@@ -19,7 +20,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, join } from "node:path";
 import { alertingConfigFromEnv, instanceFromEnv } from "../src/config.ts";
 import { TelegramSender } from "../src/notify/telegram.ts";
-import { decideWatchdog, evaluateMaintenance, initialWatchdogState, parseMaintenanceFlag, type MaintenanceEval, type WatchdogState } from "../src/notify/watchdogCheck.ts";
+import { decideWatchdog, initialWatchdogState, readMaintenanceFile, type MaintenanceEval, type WatchdogState } from "../src/notify/watchdogCheck.ts";
 import { hostname } from "node:os";
 import { escapeHtml } from "../src/notify/format.ts";
 import { nseCalendar } from "../src/util/calendar.ts";
@@ -88,17 +89,18 @@ function isAlive(pid: number): boolean {
   }
 }
 function maintenance(): MaintenanceEval | null {
-  if (!existsSync(maintenanceFile)) return null;
-  try {
-    const flag = parseMaintenanceFlag(readFileSync(maintenanceFile, "utf8"), statSync(maintenanceFile).mtimeMs);
-    const maxMin = Number(process.env.BASTRADE_MAINTENANCE_MAX_MIN ?? process.env.MAINTENANCE_MAX_MIN ?? 30);
-    const ev = evaluateMaintenance(flag, { now: now.getTime(), hostname: hostname(), isAlive, maxMin: Number.isFinite(maxMin) && maxMin > 0 ? maxMin : 30 });
-    if (ev.deadPid) console.error(`health-watchdog: ignoring ${maintenanceFile}: pid ${flag.pid} is not alive (a leftover from "${flag.reason}")`);
-    return ev;
-  } catch {
-    // Unreadable but present: honour it (never restart during a maintenance we cannot read).
-    return { honour: true, deadPid: false, overdue: false, onMin: 0, reason: "unreadable flag" };
-  }
+  const maxMin = Number(process.env.BASTRADE_MAINTENANCE_MAX_MIN ?? process.env.MAINTENANCE_MAX_MIN ?? 30);
+  // MCX M7a — an unreadable flag is still obeyed, but aged by its mtime and paged after maxMin (it says so).
+  const ev = readMaintenanceFile(maintenanceFile, {
+    now: now.getTime(),
+    hostname: hostname(),
+    isAlive,
+    maxMin: Number.isFinite(maxMin) && maxMin > 0 ? maxMin : 30,
+    fs: { exists: existsSync, read: (p) => readFileSync(p, "utf8"), mtimeMs: (p) => statSync(p).mtimeMs },
+  });
+  if (ev?.deadPid) console.error(`health-watchdog: ignoring ${maintenanceFile}: its pid is not alive (a leftover from "${ev.reason}")`);
+  if (ev?.unreadable) console.error(`health-watchdog: ${maintenanceFile} is unreadable; obeying it (${ev.reason})`);
+  return ev;
 }
 const d = decideWatchdog(loadState(), { live, ready, reasons, marketHours, now: now.getTime(), unitState: await unitState(), maintenance: maintenance() });
 if (d.restart && !dryRun) {

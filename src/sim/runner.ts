@@ -1,6 +1,6 @@
 // Wave 2 T1 — run the golden day and build the pass/fail report (scripts/sim-run.ts is the CLI).
 //
-// Pass criteria: every scenario's checks, the §6 invariants I1–I7 (+ the inbox I3) on the final state,
+// Pass criteria: every scenario's checks, the §6 invariants I1–I8 (+ the inbox I3) on the final state,
 // and a core that never crashed on its own (only S14's deliberate SIGKILL). P1 alerts and core error
 // log lines are REPORTED (several are the expected consequence of an injected fault), not failed on.
 
@@ -58,6 +58,11 @@ export interface RunOptions {
   log?: (line: string) => void;
   /** Wave 2 F4 — which day to run. Default the equity golden day. */
   day?: SimDay;
+  /**
+   * The sim clock: "skip" jumps over idle time (only to the next pending timer of either process,
+   * src/sim/skipClock.ts); "warp" is the plain fast-forward. Default "warp" here; sim-run defaults to skip.
+   */
+  clock?: "warp" | "skip";
 }
 
 export interface Check {
@@ -159,6 +164,8 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
   const all = day.scenarios();
   const scenarios = o.only && o.only.length > 0 ? all.filter((s) => o.only!.includes(s.id)) : all;
   const focus = [["09:14", "09:16"] as [string, string], ...scenarios.flatMap((s) => s.focus)];
+  /** The fastest speed sim time FLOWS at (skip clock: idle time is jumped, so only the focus speed). */
+  const flowSpeed = o.clock === "skip" ? o.speed : Math.max(o.speed, o.warpSpeed);
   const w = new SimWorld({
     date: day.date,
     start: "08:40",
@@ -173,6 +180,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     orderUpdateShape: o.orderUpdateShape,
     ...(o.coreEnv ? { coreEnv: o.coreEnv } : {}),
     ...(o.keepDir ? { keepDir: true } : {}),
+    ...(o.clock === "skip" ? { clock: "skip" as const } : {}),
   });
   const results: ScenarioResult[] = [];
   const morning: Check[] = [];
@@ -180,6 +188,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     day: day.name,
     date: day.date,
     clock: w.clock.spec,
+    clockMode: o.clock ?? "warp",
     speed: o.speed,
     warpSpeed: o.warpSpeed,
     seed: o.seed,
@@ -189,23 +198,41 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     priceSource: "scripted golden paths",
     settings: day.settings,
     ...(day.futuresSettings ? { futuresSettings: day.futuresSettings, futMarginBudget: day.futMarginBudget ?? null } : {}),
-    // The sim-scaled REST timeouts in WALL ms at the fastest speed (N1: a sim timeout is STRICTER in wall time).
-    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed), read: REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) },
-    timerResolutionSimMs: { focus: o.speed, warp: o.warpSpeed },
+    // The sim-scaled REST timeouts in WALL ms at the fastest speed time FLOWS at (N1: a sim timeout is
+    // STRICTER in wall time). Skip clock: one flow speed (the focus speed); the warp stretches are jumped.
+    minWallRestTimeoutMs: { order: REST_ORDER_TIMEOUT_MS / flowSpeed, read: REST_READ_TIMEOUT_MS / flowSpeed },
+    timerResolutionSimMs: o.clock === "skip" ? { flow: o.speed } : { focus: o.speed, warp: o.warpSpeed },
     capitalConfirmed: day.capital,
     coreEnv: { ORDERTAG_ECHO_VERIFIED: "1", AUTO_MINT_SESSION: "1", ...(o.coreEnv ?? {}) },
     scenarios: scenarios.map((s) => s.id),
   };
   let invariants: string[] = [];
   const warnings: string[] = [];
-  if (REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed) < MIN_WALL_TIMEOUT_MS) {
-    warnings.push(`at ${Math.max(o.speed, o.warpSpeed)}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / Math.max(o.speed, o.warpSpeed)).toFixed(1)} ms of wall time: a busy machine can make it fire`);
+  if (REST_READ_TIMEOUT_MS / flowSpeed < MIN_WALL_TIMEOUT_MS) {
+    warnings.push(`at ${flowSpeed}× the core's 5 s REST read timeout is ${(REST_READ_TIMEOUT_MS / flowSpeed).toFixed(1)} ms of wall time: a busy machine can make it fire`);
   }
   let p1s: Record<string, number> = {};
   let p1Rows: P1Row[] = [];
   const crashes: string[] = [];
   let latencies: RunReport["latencies"] = { note: "", stages: [], webhookClientMs: stats("webhook (client, wall)", []) };
+  // Skip clock: a core that stalls past the cap rejects w.fatal — the day is aborted (FAIL), not hung.
+  const guarded = <T>(p: Promise<T>): Promise<T> => Promise.race([p, w.fatal]);
   try {
+    await guarded(runDay());
+  } catch (e) {
+    crashes.push(`run aborted: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    // The core must still be up (only S14 kills it, and restarts it).
+    if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
+    try {
+      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
+      if (stopCode !== null && stopCode !== 0 && w.skip?.fatal == null) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
+    } catch (e) {
+      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function runDay(): Promise<void> {
     log(`[sim-run] booting angel-sim + the core in ${w.dir} (${day.name} day, sim ${day.date} 08:40 IST, ${o.speed}× focus / ${o.warpSpeed}× warp, seed ${o.seed})`);
     await w.boot();
     log(`[sim-run] core ready at ${w.hhmmss()} IST (wall +${((performance.now() - wall0) / 1000).toFixed(1)} s)`);
@@ -293,21 +320,12 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       }
     }
     latencies = {
-      note: "trace stage durations converted to wall ms (sim µs ÷ the clock speed in force); toFill includes angel-sim's exchange latency",
+      note:
+        "trace stage durations converted to wall ms (sim µs ÷ the clock speed in force); toFill includes angel-sim's exchange latency" +
+        (o.clock === "skip" ? "; skip clock: an idle wait inside a stage (the exchange latency) is jumped over but still counted at the spec speed" : ""),
       stages: keys.map((k) => stats(k, per[k]!)),
       webhookClientMs: stats("webhook POST → 200 (tv-emulate, wall)", w.alerts.flatMap((a) => a.sends.map((s) => s.latencyMs))),
     };
-  } catch (e) {
-    crashes.push(`run aborted: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
-    // The core must still be up (only S14 kills it, and restarts it).
-    if (w.core && !w.core.running && w.core.starts > 0) crashes.push(`the core is not running at the end (exits: ${JSON.stringify(w.core.exits)})`);
-    try {
-      const stopCode = w.core?.running ? await w.core.stop(15_000) : null;
-      if (stopCode !== null && stopCode !== 0) crashes.push(`the core's SIGTERM drain exited ${stopCode}`);
-    } catch (e) {
-      crashes.push(`stopping the core: ${e instanceof Error ? e.message : String(e)}`);
-    }
   }
   const coreErrors: Record<string, number> = {};
   try {
@@ -334,6 +352,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
     logins: w.sim.logins,
     coreStarts: w.core?.starts ?? 0,
   };
+  if (w.skip) (config as Record<string, unknown>).skip = w.skip.stats();
   await w.shutdown().catch((e) => crashes.push(`teardown: ${e instanceof Error ? e.message : String(e)}`));
   results.sort((a, b) => scenarios.findIndex((s) => s.id === a.id) - scenarios.findIndex((s) => s.id === b.id));
   const verdict = p1Verdict(p1Rows, scenarios);
@@ -353,7 +372,13 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
   const L: string[] = [];
   L.push("");
   L.push(`══ BasTrade practice session (angel-sim) — ${r.ok ? "PASS" : "FAIL"} ══`);
-  L.push(`config: date ${String(r.config.date)} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`);
+  L.push(
+    `config: date ${String(r.config.date)} · clock ${String(r.config.clockMode ?? "warp")} · ${String(r.config.speed)}× focus / ${String(r.config.warpSpeed)}× warp · seed ${String(r.config.seed)} · order updates ${String(r.config.orderUpdateShape)}`,
+  );
+  if (r.config.skip)
+    L.push(
+      `skip-idle clock: ${JSON.stringify(r.config.skip)} (jumps only to the next pending timer of either process, when nothing is in flight; flows at ${String(r.config.speed)}× otherwise; a stall freezes the time)`,
+    );
   L.push(`fill model: ${JSON.stringify(r.config.fillModel)} · exchange latency ${String(r.config.exchangeLatencyMs)} ms (sim)`);
   L.push(`settings (seeded): ${JSON.stringify(r.config.settings)} · capital confirmed ₹${String(r.config.capitalConfirmed)}`);
   L.push(`settings (in force, from the DB): ${JSON.stringify(r.config.effectiveSettings ?? null)}`);
@@ -369,7 +394,7 @@ export function formatReport(r: RunReport, scenarios: Scenario[] = goldenScenari
     if (s.error) L.push(`          ✗ error: ${s.error}`);
   }
   L.push("");
-  L.push(`invariants I1–I7 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
+  L.push(`invariants I1–I8 + inbox I3: ${r.invariants.length === 0 ? "hold" : "VIOLATED"}`);
   for (const v of r.invariants) L.push(`  ✗ ${v}`);
   if (r.crashes.length) for (const c of r.crashes) L.push(`  ✗ ${c}`);
   L.push("");
