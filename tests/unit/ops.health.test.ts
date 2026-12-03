@@ -47,6 +47,21 @@ describe("waitHealthy", () => {
     expect(r.ok).toBe(false);
   });
 
+  test("a 403 from /health/ready (R4: loopback-only, refused) falls back to /health", async () => {
+    const core = serve((p) => (p === "/health/ready" ? json({ ok: false, error: "forbidden" }, 403) : json({ ok: true, service: "bastrade", ready: true })));
+    const r = await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 1000, intervalMs: 20 });
+    expect(r.ok).toBe(true);
+    expect(r.core.via).toBe("/health");
+  });
+
+  test("R4's /health/ready body: 200 only with ready:true; 503 with reasons is not ready", async () => {
+    let ready = false;
+    const core = serve((p) => (p === "/health/ready" ? json({ ready, reasons: ready ? [] : ["worker_not_started"], warnings: [], marketHours: false, checks: {} }, ready ? 200 : 503) : json({}, 404)));
+    expect((await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 200, intervalMs: 20 })).core.detail).toContain("worker_not_started");
+    ready = true;
+    expect((await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 500, intervalMs: 20 })).ok).toBe(true);
+  });
+
   test("a /health that is not the BasTrade core does not pass", async () => {
     const core = serve((p) => (p === "/health" ? json({ ok: true, ready: true, service: "something-else" }) : json({}, 404)));
     const r = await waitHealthy({ coreUrl: core, webUrl: null }, { timeoutMs: 300, intervalMs: 20 });

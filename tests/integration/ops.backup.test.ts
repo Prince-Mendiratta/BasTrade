@@ -175,6 +175,9 @@ describe("runBackup", () => {
     );
     expect(res.status).toBe("failed");
     expect(r.alerts.map((a) => a.kind)).toContain("backup_failed");
+    // R4's Notifier shows only known detail keys (why, fix, …) on the phone.
+    expect(String(r.alerts[0]!.payload.why)).toContain("integrity_check");
+    expect(String(r.alerts[0]!.payload.fix)).toContain("backups.md");
     expect(files(r.remote)).toEqual([]);
   });
 

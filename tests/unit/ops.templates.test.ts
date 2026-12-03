@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ENV_FILES, START } from "../../scripts/ops/lib/services.ts";
 import { TRADINGVIEW_WEBHOOK_IPS } from "../../scripts/ops/lib/tradingview.ts";
+import { OPS_ALERT_KINDS } from "../../scripts/ops/lib/alert.ts";
+import { ALERT_LABELS } from "../../web/app/lib/trader-labels.ts";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const ROOT = "/home/prince/bastrade";
@@ -64,9 +66,11 @@ describe("systemd units start the release the way the deployer does", () => {
   });
 
   test("every ops unit runs a script that exists, from the release, as prince", () => {
-    const ops = readdirSync(join(REPO, "deploy", "systemd")).filter((f) => f.endsWith(".service") && f.startsWith("bastrade-") && f !== "bastrade-web.service");
-    expect(ops.sort()).toEqual(["bastrade-backup-onchange.service", "bastrade-backup.service", "bastrade-disk-check.service", "bastrade-restore-drill.service"]);
+    // R5's ops units (R4 adds its own — bastrade-alert@, bastrade-watchdog — to the same folder).
+    const ops = ["bastrade-backup-onchange.service", "bastrade-backup.service", "bastrade-disk-check.service", "bastrade-restore-drill.service"];
+    const present = readdirSync(join(REPO, "deploy", "systemd"));
     for (const f of ops) {
+      expect(present).toContain(f);
       const u = unit(f);
       const exec = one(u, "ExecStart")!;
       expect(exec.startsWith(`${ROOT}/current/runtime/bun scripts/ops/`)).toBe(true);
@@ -140,6 +144,28 @@ describe("Caddy template", () => {
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
+  });
+});
+
+describe("ops alerts reach the phone in plain words", () => {
+  test("every alert kind scripts/ops raises has a trader label (R4's Notifier shows it; else the raw code)", () => {
+    for (const k of OPS_ALERT_KINDS) {
+      expect(ALERT_LABELS[k], `no ALERT_LABELS entry for ${k}`).toBeDefined();
+    }
+  });
+
+  test("every kind raised under scripts/ops is declared in OPS_ALERT_KINDS", () => {
+    const raised = new Set<string>();
+    const walk = (d: string): void => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name.endsWith(".ts")) for (const m of readFileSync(p, "utf8").matchAll(/alert\??\.?\(\s*"([a-z0-9_]+)"|\)\(\s*"([a-z0-9_]+)"\s*,\s*\{/g)) raised.add((m[1] ?? m[2])!);
+      }
+    };
+    walk(join(REPO, "scripts", "ops"));
+    expect(raised.size).toBeGreaterThanOrEqual(5);
+    for (const k of raised) expect(OPS_ALERT_KINDS as readonly string[]).toContain(k);
   });
 });
 

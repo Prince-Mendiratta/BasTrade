@@ -82,9 +82,12 @@ describe("ops CLIs", () => {
     expect(run("disk-check.ts", ["--min-free-gb", "99999999"]).code).toBe(1);
     expect(run("disk-check.ts", ["--min-free-gb", "99999999"]).code).toBe(1);
     const db = new Database(join(root, "shared", "data", "bastrade.db"), { readonly: true });
-    const rows = db.query<{ n: number }, []>("SELECT count(*) AS n FROM audit_log WHERE reason = 'alert:P1:disk_low'").get()?.n;
+    const rows = db.query<{ payload: string }, []>("SELECT payload FROM audit_log WHERE reason = 'alert:P1:disk_low'").all();
     db.close();
-    expect(rows).toBe(1);
+    expect(rows).toHaveLength(1);
+    const payload = JSON.parse(rows[0]!.payload) as Record<string, unknown>;
+    expect(String(payload.why)).toContain("GB free");
+    expect(String(payload.fix).length).toBeGreaterThan(10);
   });
 
   test("usage errors exit 2 before touching anything", () => {

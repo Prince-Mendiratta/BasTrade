@@ -136,8 +136,12 @@ describe("deploy", () => {
     r.apps.set(A, { label: "relA" });
     r.apps.set(B, { label: "relB", brokenCore: true });
     const first = await deploy(r.deps({ sha: A }), { emergency: false });
-    const out = await deploy(r.deps({ sha: B }), { emergency: false });
+    const alerts: { kind: string; payload: Record<string, unknown> }[] = [];
+    const out = await deploy(r.deps({ sha: B, alert: async (kind, payload) => void alerts.push({ kind, payload }) }), { emergency: false });
     expect(out.status).toBe("rolled_back");
+    expect(alerts.map((a) => a.kind)).toEqual(["deploy_failed"]);
+    expect(String(alerts[0]!.payload.why)).toContain("health gate");
+    expect(String(alerts[0]!.payload.fix)).toContain("deploy.md");
     expect(readCurrent(r.root)).toBe(first.release!);
     expect((await r.coreHealth()).release).toBe("relA");
     const relB = listReleases(r.root).find((x) => x.sha === B.slice(0, 12))!;
