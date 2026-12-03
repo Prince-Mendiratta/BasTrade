@@ -13,6 +13,7 @@
 
 import { describe, it, expect } from "bun:test";
 import { openDb } from "../../src/store/db.ts";
+import { positionsRepo } from "../../src/store/repositories.ts";
 import {
   DERIVATIVE_EXCHANGES,
   INST_EXCHANGES,
@@ -22,6 +23,8 @@ import {
   isInstrumentExchange,
   isQtyUnit,
   pointValueOf,
+  pointValueSql,
+  storedPointValue,
   qtyPerLot,
   qtyUnitOf,
   segmentOf,
@@ -119,6 +122,55 @@ describe("MCX M1 — MCX is representable", () => {
 
   it("the websocket exchangeType of MCX is 5 (mcx_fo; 02 §2); NSE / NFO / BSE are unchanged", () => {
     expect(EXCHANGE_TYPE).toEqual({ NSE: 1, NFO: 2, BSE: 3, MCX: 5 });
+  });
+
+  it("FAIL-SAFE: an MCX snapshot with no usable pointValue AND qtyUnit is UNKNOWN (null) — never 1 (GOLDM's 1 would be 10× too big)", () => {
+    expect(pointValueOf({ exchange: "MCX" })).toBeNull(); // nothing stored
+    expect(pointValueOf({ exchange: "MCX", qtyUnit: "units" })).toBeNull(); // no point value
+    expect(pointValueOf({ exchange: "MCX", pointValue: 0.1 })).toBeNull(); // per WHAT unit? unknown
+    expect(pointValueOf({ exchange: "MCX", pointValue: 0, qtyUnit: "units" })).toBeNull();
+    expect(pointValueOf({ exchange: "MCX", pointValue: -10, qtyUnit: "units" })).toBeNull();
+    expect(pointValueOf({ exchange: "MCX", pointValue: Number.NaN, qtyUnit: "units" })).toBeNull();
+    expect(pointValueOf({ exchange: "MCX", pointValue: null, qtyUnit: "units" })).toBeNull(); // marked unusable
+    expect(pointValueOf({ exchange: "MCX", pointValue: 0.1, qtyUnit: null })).toBeNull();
+    expect(pointValueOf({ exchange: "MCX", pointValue: 0.1, qtyUnit: "units" })).toBe(0.1);
+    expect(pointValueOf({ exchange: "MCX", pointValue: 10, qtyUnit: "lots" })).toBe(10);
+    expect(qtyUnitOf({ exchange: "MCX" })).toBeNull();
+    expect(qtyPerLot({ exchange: "MCX", lotSize: 100 })).toBeNull();
+    // NSE / NFO keep NULL → 1 (legacy rows); a stored unusable value is unknown there too.
+    expect(pointValueOf({ exchange: "NFO" })).toBe(1);
+    expect(pointValueOf({ exchange: "NSE" })).toBe(1);
+    expect(pointValueOf({ exchange: "NFO", pointValue: 0 })).toBeNull();
+    expect(pointValueOf({ exchange: "NFO", pointValue: null })).toBeNull();
+    expect(pointValueOf({ pointValue: null })).toBeNull(); // an OpenPosition marked unusable
+    expect(qtyUnitOf({ exchange: "NFO" })).toBe("units");
+  });
+
+  it("storedPointValue / pointValueSql (the SQL twin) agree with pointValueOf(the stored snapshot) for every stored combination", () => {
+    const db = openDb(":memory:");
+    const kinds = ["EQ", "FUT"];
+    const exchanges = ["NSE", "BSE", "NFO", "MCX"];
+    const pvs = [null, 0.1, 1, 1000, 0, -5];
+    const units = [null, "units", "lots", "grams"];
+    let n = 0;
+    for (const kind of kinds) for (const exchange of exchanges) for (const pv of pvs) for (const unit of units) {
+      if (kind === "EQ" && exchange === "NFO") continue;
+      db.query(
+        `INSERT INTO positions (symbol, qty, product, status, mode, inst_kind, inst_underlying, inst_exchange, inst_token, inst_tradingsymbol, inst_expiry, inst_lot_size, inst_tick_size, inst_point_value, inst_qty_unit)
+         VALUES (?, 1, 'MIS', 'pending', 'live', ?, 'U', ?, '1', 'T', '2027-01-05', 1, 0.05, ?, ?)`,
+      ).run(`S${++n}`, kind, exchange, pv, unit);
+    }
+    const rows = db.query<{ id: number; k: string; e: string; v: number | null; u: string | null; sql: number | null }, []>(
+      `SELECT id, inst_kind AS k, inst_exchange AS e, inst_point_value AS v, inst_qty_unit AS u, ${pointValueSql()} AS sql FROM positions ORDER BY id`,
+    ).all();
+    expect(rows.length).toBe(n);
+    for (const r of rows) {
+      const snap = positionsRepo.getById(db, r.id)!.instrument;
+      const ts = pointValueOf(snap);
+      expect({ id: r.id, k: r.k, e: r.e, v: r.v, u: r.u, sql: r.sql }).toEqual({ id: r.id, k: r.k, e: r.e, v: r.v, u: r.u, sql: ts });
+      expect(storedPointValue({ kind: r.k, exchange: r.e, pointValue: r.v, qtyUnit: r.u })).toBe(ts);
+    }
+    db.close();
   });
 
   it("quantity semantics: an absent qtyUnit / pointValue is units / 1 (every NSE and NFO snapshot)", () => {

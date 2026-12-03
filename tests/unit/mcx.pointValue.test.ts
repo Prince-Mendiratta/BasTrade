@@ -195,6 +195,28 @@ describe("MCX M1 — open-position risk and the notional cap take the multiplier
   });
 });
 
+describe("MCX M1 — FAIL-SAFE: an unknown point value refuses every ₹ computation (never defaults to 1)", () => {
+  const unknownMcx: InstrumentContext = { ...GOLDM, qtyUnit: undefined, pointValue: undefined } as InstrumentContext;
+  delete (unknownMcx as { qtyUnit?: unknown }).qtyUnit;
+  delete (unknownMcx as { pointValue?: unknown }).pointValue;
+
+  it("sizeFutures: an MCX contract with no point value sizes NOTHING (every ₹ figure NaN), so the first gate refuses", () => {
+    const s = sizeFutures({ ...futConfig, symbol: "MCX:GOLDM1!", underlying: "GOLDM", lots: 1 }, futSettings, unknownMcx, 130_000, { mode: "pct", sl: 1, target: 2 });
+    for (const v of [s.units, s.notional, s.lotNotional, s.riskAtStop, s.capitalCharge]) expect(Number.isNaN(v)).toBe(true);
+    // A contract marked unusable (pointValue null) the same — even on NFO: decide() SKIPs margin_unavailable.
+    expect(reason(runFut({ instrument: { pointValue: null } }))).toBe("margin_unavailable");
+    expect(reason(runFut({ instrument: { qtyUnit: null } }))).toBe("margin_unavailable");
+  });
+
+  it("an open position whose point value is unknown: its risk is unknown (risk_budget) and its notional too (notional_cap)", () => {
+    const unknownOpen = (over: Partial<OpenPosition> = {}): OpenPosition => ({ ...openFut(), symbol: "MCX:GOLDM1!", underlying: "GOLDM", qty: 100, entryPrice: 130_000, slPrice: 128_700, pointValue: null, ...over });
+    expect(openRiskOf(unknownOpen({ riskAtStop: undefined }))).toBeNull();
+    expect(openRiskOf(unknownOpen({ riskAtStop: 13_000 }))).toBeNull(); // a stored ₹ figure is not trusted either
+    expect(reason(runFut({ open: [unknownOpen()], settings: { futLeverageCap: 1000 } }))).toBe("notional_cap");
+    expect(reason(runFut({ open: [unknownOpen()], settings: { futLeverageCap: 1000, riskBudgetMode: "off" } }))).toBe("notional_cap");
+  });
+});
+
 describe("MCX M1 — the snapshot carries qtyUnit / pointValue end to end", () => {
   it("a resolved Contract → its snapshot passes pointValue PER QTY UNIT through unchanged (GOLDM 0.1, GOLD 100, ZINC 1000, CRUDEOIL 1)", () => {
     const c = (underlying: string, lotSize: number, pointValue: number): Contract => ({

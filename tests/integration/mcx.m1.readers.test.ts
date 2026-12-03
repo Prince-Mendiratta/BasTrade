@@ -34,6 +34,7 @@ import { auditRepo, dayStateRepo, eodRunRepo, paperOrdersRepo, positionsRepo, se
 import type { OrderIntent } from "../../src/engine/types.ts";
 import { NFO_ROWS } from "../helpers/nfo.ts";
 import { GOLD_FEB, GOLDM_JAN, MCX_ROWS, ZINC_DEC, insertMcxRow } from "../helpers/mcx.ts";
+import { pointValueOf } from "../../src/market/segment.ts";
 
 const TODAY = "2026-12-04"; // a Friday, an NSE trading day
 const at = (hhmm: string, plusS = 0) => new Date(Date.parse(`${TODAY}T${hhmm}:00.000+05:30`) + plusS * 1000);
@@ -82,13 +83,22 @@ describe("the store reads an MCX row", () => {
     expect(positionsRepo.deployedCapital(db, "live")).toBe(1_400_000);
   });
 
-  it("a FUT row with an unusable qtyUnit / pointValue is corrupt: it fails loudly, never guesses the multiplier", () => {
-    for (const bad of [{ rawPointValue: 0 }, { rawPointValue: -10 }, { rawQtyUnit: "grams" }]) {
+  it("FAIL-SAFE: an MCX row with no usable point value / qty unit reads WITHOUT throwing, marked unusable (null) — never 1", () => {
+    for (const bad of [{ rawPointValue: null }, { rawQtyUnit: null }, { rawPointValue: null, rawQtyUnit: null }, { rawPointValue: 0 }, { rawPointValue: -10 }, { rawQtyUnit: "grams" }]) {
       const fresh = openDb(":memory:");
       const id = insertMcxRow(fresh, bad);
-      expect(() => positionsRepo.getById(fresh, id)).toThrow(/corrupt/);
+      const inst = positionsRepo.getById(fresh, id)!.instrument!;
+      expect(inst).toMatchObject({ kind: "FUT", exchange: "MCX", token: "578779" }); // still the whole contract: it can be protected
+      expect(pointValueOf(inst)).toBeNull();
+      expect(positionsRepo.getActive(fresh)[0]!.pointValue).toBeNull();
       fresh.close();
     }
+  });
+
+  it("FAIL-SAFE: deployed capital with an MCX row of unknown value and no stored charge is unknown → Infinity (every entry in the lane SKIPs)", () => {
+    insertMcxRow(db, { capitalCharge: null, rawPointValue: null, mode: "paper" });
+    expect(positionsRepo.deployedCapital(db, "paper")).toBe(Number.POSITIVE_INFINITY);
+    expect(positionsRepo.deployedCapital(db, "live")).toBe(0); // the other lane is untouched
   });
 });
 
@@ -174,6 +184,8 @@ describe("the square-off and the exit watchdog over an MCX row", () => {
     }
     expect(positionsRepo.getById(db, pending)!.status).toBe("pending");
     expect(broker.getOrders().filter((o) => o.symbol.startsWith("MCX:"))).toEqual([]);
+    // The paper MCX row has a known point value: no point-value P1.
+    expect(alerts.filter((a) => a.code === "mcx_point_value_missing")).toEqual([]);
     // One P1 per MCX row per day, across ticks.
     const unwired = alerts.filter((a) => a.code === "squareoff_segment_unwired");
     expect(unwired.map((a) => a.payload.positionId).sort()).toEqual([live, paperRow, pending].sort());
@@ -181,6 +193,20 @@ describe("the square-off and the exit watchdog over an MCX row", () => {
     // eod_run: the NSE segments only (today's EQ label), never an MCX row.
     expect(eodRunRepo.get(db, TODAY, "live", "EQ")).not.toBeNull();
     expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM eod_run WHERE segment NOT IN ('EQ', 'FUT')").get()!.n).toBe(0);
+  });
+
+  it("FAIL-SAFE: the square-off pages P1 mcx_point_value_missing once for a row of unknown value, in BOTH lanes", async () => {
+    const mgr = new OrderManager(new MockBroker(), db, () => at("11:00"), undefined, undefined, { unknownLookup: { sleep: async () => {} } });
+    const live = insertMcxRow(db, { mode: "live", rawPointValue: null });
+    const paperRow = insertMcxRow(db, { mode: "paper", rawQtyUnit: null, entryOrderId: "MCX-E2", slOrderId: "MCX-S2", targetOrderId: "MCX-T2" });
+    insertMcxRow(db, { mode: "paper", entryOrderId: "MCX-E3", slOrderId: "MCX-S3", targetOrderId: "MCX-T3" }); // known: no P1
+    const alerts: SupervisorAlert[] = [];
+    const wd = new SquareOffWatchdog({ db, orderManager: mgr, now: () => at("11:00"), calendar: CAL, liveReady: () => true, alert: (a) => alerts.push(a) });
+    await wd.tick();
+    await wd.tick();
+    const p1 = alerts.filter((a) => a.code === "mcx_point_value_missing");
+    expect(p1.map((a) => a.payload.positionId).sort()).toEqual([live, paperRow].sort());
+    expect(p1.every((a) => a.level === "P1")).toBe(true);
   });
 
   it("the exit watchdog ticks over open / pending MCX rows without throwing (and sends nothing for them)", async () => {
@@ -207,6 +233,25 @@ describe("P&L of an MCX position is booked × pointValue", () => {
     expect(mgr.exitPnl(positionsRepo.getById(db, g)!, 130_100)).toBe(1_000);
     expect(mgr.exitPnl(positionsRepo.getById(db, z)!, 281)).toBe(5_000);
     expect(mgr.exitPnl(positionsRepo.getById(db, gold)!, 1_300_100)).toBe(10_000);
+  });
+
+  it("FAIL-SAFE: with no stored point value, exitPnl REFUSES (null) and pages P1 mcx_point_value_missing once per position", () => {
+    const mgr = new OrderManager(new MockBroker(), db, () => at("11:00"));
+    const id = insertMcxRow(db, { rawPointValue: null });
+    expect(mgr.exitPnl(positionsRepo.getById(db, id)!, 130_100)).toBeNull();
+    expect(mgr.exitPnl(positionsRepo.getById(db, id)!, 130_200)).toBeNull();
+    expect(audits("alert:P1:mcx_point_value_missing")).toHaveLength(1);
+  });
+
+  it("FAIL-SAFE: a target fill on such a row closes it with NO P&L (NULL) — the day's P&L untouched, no halt — and P1 once", async () => {
+    const broker = new MockBroker();
+    const mgr = new OrderManager(broker, db, () => at("11:00"), undefined, undefined, { unknownLookup: { sleep: async () => {} } });
+    const id = insertMcxRow(db, { mode: "live", rawPointValue: null });
+    await mgr.handleOrderUpdate({ orderId: "MCX-T1", status: "FILLED", filledQty: 100, avgPrice: 132_600 });
+    const row = db.query<{ status: string; exit_reason: string; pnl: number | null }, [number]>("SELECT status, exit_reason, pnl FROM positions WHERE id = ?").get(id)!;
+    expect(row).toEqual({ status: "closed", exit_reason: "target", pnl: null });
+    expect(dayStateRepo.get(db, TODAY)).toMatchObject({ realizedPnl: 0, halted: false });
+    expect(audits("alert:P1:mcx_point_value_missing")).toHaveLength(1);
   });
 
   it("a target fill books (target − entry) × qty × pointValue to the row AND the day (GOLDM: 2,600 × 100 × 0.1 = ₹26,000)", async () => {
@@ -278,6 +323,25 @@ describe("AngelBroker maps MCX broker rows by exchange + token; the supervisor s
     expect((await a.listOpenPositions())[0]).toEqual({ symbol: "GOLDM05JAN27FUT", qty: 100, product: "MIS", instrument: { exchange: "MCX", token: "578779" } });
     expect((await a.listOrders())[0]!.symbol).toBe("GOLDM05JAN27FUT");
     expect((await a.listTrades())[0]!.symbol).toBe("GOLDM05JAN27FUT");
+  });
+
+  it("FAIL-SAFE: with NO stored point value the supervisor still keeps the position protected (open, legs kept, nothing cancelled), with no ₹ math, and pages P1 once", async () => {
+    let clock = at("11:00");
+    const id = insertMcxRow(db, { openedAt: at("10:00").toISOString(), rawPointValue: null, rawQtyUnit: null });
+    const a = angelFor(db);
+    const mgr = new OrderManager(a, db, () => clock, undefined, undefined, { unknownLookup: { sleep: async () => {}, ordertagEchoVerified: true } });
+    const alerts: SupervisorAlert[] = [];
+    for (let pass = 0; pass < 3; pass++) {
+      clock = new Date(clock.getTime() + 6 * 60_000);
+      await new PositionSupervisor({ db, broker: a, orderManager: mgr, now: () => clock, alert: (x) => void alerts.push(x), inTradingWindow: () => true, ordertagEchoVerified: true }).runOnce();
+    }
+    const row = positionsRepo.getById(db, id)!;
+    expect(row).toMatchObject({ status: "open", slOrderId: "MCX-S1", targetOrderId: "MCX-T1" });
+    expect(writes).toEqual([]);
+    expect(alerts.filter((x) => x.code === "mcx_point_value_missing")).toHaveLength(1);
+    expect(alerts.filter((x) => x.code === "mcx_point_value_missing")[0]!.level).toBe("P1");
+    expect(alerts.map((x) => x.code).filter((c) => /orphan|external|flat|naked|error/.test(c))).toEqual([]);
+    expect(db.query<{ pnl: number | null }, [number]>("SELECT pnl FROM positions WHERE id = ?").get(id)!.pnl).toBeNull();
   });
 
   it("the supervisor, over three passes, keeps the live MCX position open with its stop and target — no external exit, no cancel, no orphan", async () => {
