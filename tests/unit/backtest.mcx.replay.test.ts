@@ -108,7 +108,7 @@ describe("MIS square-off before Angel's MCX cut-off, at the date's own time", ()
       }),
     );
     expect(trades(r)[0]).toMatchObject({ exitReason: "eod", exitTime: at(J, "22:35"), exitPrice: 7990, pnl: 1_000 });
-    expect(r.days[0]!.times.squareOffAt).toBe("22:35");
+    expect(r.days[0]!.times!.squareOffAt).toBe("22:35");
   });
 });
 
