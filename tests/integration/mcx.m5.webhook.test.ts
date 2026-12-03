@@ -80,7 +80,7 @@ describe("MCX M5 — the webhook keys an alert by its exchange", () => {
     expect(((await a.json()) as { accepted: boolean }).accepted).toBe(true);
     expect(inboxRepo.recent(db, 1)[0]).toMatchObject({ symbol: "RELIANCE", exchange: "NSE" });
     expect(keys(db)).toEqual([`RELIANCE:BUY:${BAR}`]);
-    const { exchange: _drop, ...bare } = alert({ symbol: "RELIANCE", price: 2500 });
+    const bare = alert({ symbol: "RELIANCE", price: 2500 }); // no exchange field at all
     const b = await post(bare);
     expect(await b.json()).toMatchObject({ accepted: false, duplicate: true, reason: "duplicate" });
     // …and the other way round, on another bar: absent first, then NSE.
@@ -96,7 +96,7 @@ describe("MCX M5 — the webhook keys an alert by its exchange", () => {
 
   it("the same ticker and bar on MCX and without an exchange never dedupe each other (different rows, different keys)", async () => {
     const mcx = (await (await post(alert({ exchange: "MCX" }))).json()) as { accepted: boolean };
-    const { exchange: _drop, ...bare } = alert();
+    const bare = alert(); // no exchange field at all
     const plain = (await (await post(bare)).json()) as { accepted: boolean };
     expect([mcx.accepted, plain.accepted]).toEqual([true, true]);
     expect(keys(db)).toEqual([`MCX:CRUDEOIL1!:BUY:${BAR}`, `CRUDEOIL1!:BUY:${BAR}`]);

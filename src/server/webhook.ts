@@ -50,6 +50,7 @@ import { getTracer, type TraceRecorder, type Trace } from "../observability/trac
 import { runWithTrace } from "../observability/traceContext.ts";
 import { guardTrace, newTraceSafe } from "../observability/traceGuard.ts";
 import type { Signal } from "../engine/types.ts";
+import { configKeyOf, parseAlertExchange } from "../market/alertExchange.ts";
 
 export type { LiveReadiness };
 
@@ -238,12 +239,14 @@ function normaliseAction(raw: unknown): unknown {
   return typeof raw === "string" ? raw.trim().toUpperCase() : raw;
 }
 
-/** v3 — TradingView `{{exchange}}` is metadata: a trimmed string up to 32 chars, else null. */
-const EXCHANGE_MAX_LEN = 32;
+/**
+ * v3 — TradingView `{{exchange}}`. MCX M5 — it also picks the config key (src/market/alertExchange.ts):
+ * the normalised value (trimmed, upper-cased: NSE / BSE / MCX, optionally _DL / _DLY), or null when
+ * absent OR unknown. The webhook refuses an unknown value (400 invalid_exchange) before parseSignal.
+ */
 export function parseExchange(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const v = raw.trim();
-  return v.length > 0 && v.length <= EXCHANGE_MAX_LEN ? v : null;
+  const p = parseAlertExchange(raw);
+  return p.kind === "ok" ? p.value : null;
 }
 
 /**
@@ -481,16 +484,20 @@ export function createApp(deps: AppDeps): App {
     }
     const strategyId: string | null = sidParse.kind === "ok" ? sidParse.value : null;
 
-    // v3 (review L5) — `exchange` fails closed: present but not a 1–32 char string → 400, nothing stored
-    // (a delayed chart must never slip through as an unreadable value).
+    // v3 (review L5) — `exchange` fails closed: present but unreadable → 400, nothing stored (a delayed
+    // chart must never slip through as an unreadable value). MCX M5 — and present but not one we know
+    // (NSE / BSE / MCX, optionally _DL / _DLY): an exchange we do not trade is never read as one we do.
     const rawExchange = (body as Record<string, unknown> | null)?.exchange;
-    if (rawExchange !== undefined && rawExchange !== null && rawExchange !== "" && parseExchange(rawExchange) === null) {
+    if (parseAlertExchange(rawExchange).kind === "invalid") {
       trace.mark("webhook.parsed", { error: "invalid_exchange" });
       log.warn("webhook_invalid_exchange", {});
       return reject(400, "invalid_exchange");
     }
 
     const signal = parseSignal(body, strategyId);
+    // MCX M5 — the CONFIG KEY: "MCX:<ticker>" for an MCX alert, else the ticker (today's key, byte for
+    // byte). It is the inbox row's symbol and the idempotency key's head; the worker never falls back.
+    const configKey = configKeyOf(signal.symbol, signal.exchange);
     const fired = parseFiredAt((body as Record<string, unknown> | null)?.firedAt);
     trace.mark("webhook.parsed", {
       symbol: clip(signal.symbol),
@@ -502,6 +509,7 @@ export function createApp(deps: AppDeps): App {
       firedAt: fired.value,
       ...(fired.invalid ? { firedAtInvalid: true } : {}),
       ...(signal.exchange ? { exchange: clip(signal.exchange) } : {}),
+      ...(configKey !== signal.symbol ? { configKey: clip(configKey) } : {}),
     });
     if (fired.ms !== undefined) {
       const lagUs = trace.startUs - fired.ms * 1000;
@@ -530,12 +538,13 @@ export function createApp(deps: AppDeps): App {
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
 
-    log.info("webhook_in", { symbol: signal.symbol, barTime: signal.barTime });
+    log.info("webhook_in", { symbol: configKey, barTime: signal.barTime });
 
     // 3. ONE durable commit (WAL + synchronous=FULL → one fsync): the webhook audit row, the inbox
-    // row and the idempotency key. Key = symbol+action+barTime with the NORMALISED action. The
-    // inbox's UNIQUE key is the dedup gate; a duplicate writes its SKIP row in the same commit.
-    const idemKey = `${signal.symbol}:${signal.action}:${signal.barTime}`;
+    // row and the idempotency key. Key = configKey+action+barTime with the NORMALISED action (MCX M5:
+    // the config key — the bare symbol for every non-MCX alert, as before). The inbox's UNIQUE key is
+    // the dedup gate; a duplicate writes its SKIP row in the same commit.
+    const idemKey = `${configKey}:${signal.action}:${signal.barTime}`;
     let committed: { id: number; duplicate: boolean };
     try {
       committed = db.transaction(() => {
@@ -547,7 +556,7 @@ export function createApp(deps: AppDeps): App {
           receivedUs: trace.startUs,
           sourceIp: sourceIpOf(req),
           body: auditPayload,
-          symbol: signal.symbol,
+          symbol: configKey,
           action: String(signal.action ?? ""),
           barTime: signal.barTime,
           price: signal.price,
@@ -572,7 +581,7 @@ export function createApp(deps: AppDeps): App {
     if (committed.duplicate) {
       trace.setOutcome("SKIP", "duplicate");
       metrics.incWebhook("duplicate");
-      log.info("webhook_decision", { symbol: signal.symbol, reason: "duplicate" });
+      log.info("webhook_decision", { symbol: configKey, reason: "duplicate" });
       return Response.json({ ok: true, accepted: false, duplicate: true, id: committed.id, decision: "SKIP", reason: "duplicate" });
     }
 

@@ -40,11 +40,12 @@ export function isSignalAction(a: unknown): a is Signal["action"] {
 }
 
 /**
- * TradingView's `{{exchange}}` of a DELAYED chart ends in "_DLY" (e.g. "NSE_DLY"): its signals are
- * 15 minutes late. Case- and whitespace-insensitive; absent / non-string = not delayed.
+ * TradingView's `{{exchange}}` of a DELAYED chart ends in "_DL" or "_DLY" (e.g. "NSE_DLY"; TradingView's
+ * placeholder help names both, MCX research 02 §8.2 [M33]): its signals are 15 minutes late. Case- and
+ * whitespace-insensitive; absent / non-string = not delayed.
  */
 export function isDelayedExchange(exchange: unknown): boolean {
-  return typeof exchange === "string" && /_DLY$/i.test(exchange.trim());
+  return typeof exchange === "string" && /_DLY?$/i.test(exchange.trim());
 }
 
 const isPos = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
