@@ -33,9 +33,9 @@ describe("supervisor — a no-target (v3) position", () => {
     const stop = await broker.placeOrder({ symbol: "RELIANCE", qty: 10, product: "MIS", side: "SELL", positionSide: "LONG", purpose: "stop", kind: "STOPLOSS_MARKET", triggerPrice: 2470, mode: "live" });
     const id = positionsRepo.insertOpen(db, {
       symbol: "RELIANCE", qty: 10, entryPrice: 2500, slPrice: 2470, targetPrice: null as unknown as number, product: "MIS",
-      openedAt: new Date(clock.getTime() - 600_000), entryOrderId: "e1", slOrderId: stop.orderId, targetOrderId: null, mode: "live",
+      openedAt: new Date(clock.getTime() - 600_000), entryOrderId: "e1", slOrderId: stop.orderId, targetOrderId: "none", mode: "live",
     });
-    db.query("UPDATE positions SET target_mode = 'none' WHERE id = ?").run(id);
+    db.query("UPDATE positions SET target_mode = 'none', target_order_id = NULL WHERE id = ?").run(id);
     broker.setNetPositions([{ symbol: "RELIANCE", qty: 10, product: "MIS" }]);
     let rearms = 0;
     const real = mgr.rearm.bind(mgr);

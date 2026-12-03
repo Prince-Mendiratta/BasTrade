@@ -172,8 +172,16 @@ describe("parseArgs", () => {
     expect(parseArgs(["--one", "--dry-run"]).dryRun).toBe(true); // --dry-run is honoured in every mode
   });
 
+  it("v3: --action EXIT, --exchange and --strategy-id parse (and are validated)", () => {
+    expect(parseArgs(["--one", "--action", "exit"]).action).toBe("EXIT");
+    expect(parseArgs(["--one", "--exchange", "NSE_DLY"]).exchange).toBe("NSE_DLY");
+    expect(parseArgs(["--one", "--strategy-id", "other-ind"]).strategyId).toBe("other-ind");
+    expect(() => parseArgs(["--one", "--exchange", "NSE DLY"])).toThrow(UsageError);
+    expect(() => parseArgs(["--one", "--strategy-id", "a,b"])).toThrow(UsageError);
+  });
+
   it("rejects a bad action / price / speed", () => {
-    expect(() => parseArgs(["--one", "--action", "EXIT"])).toThrow(UsageError);
+    expect(() => parseArgs(["--one", "--action", "CLOSE"])).toThrow(UsageError);
     expect(() => parseArgs(["--one", "--price", "abc"])).toThrow(UsageError);
     expect(() => parseArgs(["--csv", "f.csv", "--symbol", "X", "--speed", "-1"])).toThrow(UsageError);
   });
