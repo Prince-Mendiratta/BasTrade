@@ -320,6 +320,17 @@ export class AngelSim extends MockSmartApi {
     this.log("fault_rate_limit", undefined, { n });
   }
 
+  /**
+   * The exchange latency (sim ms) for orders placed / modified FROM NOW ON; null restores the
+   * configured one. A slow close lets a scenario prove an order was NOT sent before another executed.
+   */
+  setExchangeLatency(simMs: number | null): void {
+    this.configuredLatencyMs ??= this.opts.exchangeLatencyMs;
+    this.opts.exchangeLatencyMs = simMs ?? this.configuredLatencyMs;
+    this.log("fault_exchange_latency", undefined, { simMs: this.opts.exchangeLatencyMs });
+  }
+  private configuredLatencyMs: number | undefined;
+
   /** Cancels of orders matching `fn` are acknowledged now and applied `simMs` later (null clears). */
   cancelLatency(fn: ((o: MockOrder) => boolean) | null, simMs = 0): void {
     this.cancelPending(fn);

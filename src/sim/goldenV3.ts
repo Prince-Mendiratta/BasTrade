@@ -4,8 +4,8 @@
 // broker stop and NO target (targetMode none). Each scenario owns its symbol:
 //
 //   V01 09:20  RELIANCE GO LONG → 09:24 EXIT → closed 'signal_exit' (the stop cancelled, never a target)
-//   V02 09:30  TCS GO LONG → 09:35 GO SHORT: the long's close FILLS first, only then the short entry is
-//              sent (and protected); 09:40 EXIT closes the short
+//   V02 09:30  TCS GO LONG → 09:35 GO SHORT with the exchange SLOW (5 s): the long's close FILLS first,
+//              only then the short entry is sent (and protected); 09:40 EXIT closes the short
 //   V03 09:45  INFY GO LONG; 09:49 angel-sim REJECTS INFY's close orders; 09:50 GO SHORT → no short,
 //              the long keeps a working stop, P1 reverse_close_failed; 09:55 EXIT (rejects lifted) closes
 //   V04 10:00  HDFCBANK GO LONG; 10:02 the price falls through the 30-point stop → stop_loss + lockout;
@@ -90,9 +90,15 @@ export function v3Scenarios(): Scenario[] {
         const a = await w.alert("V02 GO LONG TCS", { symbol: "TCS", action: "BUY" });
         await decided(ctx, a, "PLACE");
         await openProtected(ctx, a);
+        // A SLOW exchange (5 s to execute): an implementation that sent the short before the long's
+        // close executed would show it here (with the usual ~150 ms a fill races the response).
+        await w.sleepUntil("09:34:50");
+        w.sim.setExchangeLatency(5_000);
         await w.sleepUntil("09:35:00");
         const b = await w.alert("V02 GO SHORT TCS (reversal)", { symbol: "TCS", action: "SELL" });
         await decided(ctx, b, "PLACE");
+        await w.sleepUntil("09:35:30");
+        w.sim.setExchangeLatency(null);
         await closedWith(ctx, a, "reversal");
         const close = orders(ctx, "TCS").find((o) => roleOf(o.ordertag) === "Q");
         const shortEntry = orders(ctx, "TCS").find((o) => roleOf(o.ordertag) === "E" && o.transactiontype === "SELL");
