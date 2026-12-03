@@ -328,3 +328,153 @@ layout ran for a while (capital confirms, paper trades), decide before switching
 
 Today's `main` code is older than v2. It ignores the additive v2 columns and tables, but it has no
 idea of the inbox or of futures.
+
+## Appendix — the live units vs the templates
+
+Generated 2026-12-03 from `/etc/systemd/system/bastrade*.service` (read-only) and `deploy/systemd/`, with comments and blank lines stripped. `systemd-analyze security --offline` scores: live **9.0 UNSAFE** → templates **1.6 OK**. Both templates pass `systemd-analyze verify`.
+
+### bastrade.service
+
+```diff
+--- live/bastrade.service
++++ deploy/systemd/bastrade.service
+@@ -1,16 +1,56 @@
+ [Unit]
+-Description=BasTrade order bridge (TradingView -> Angel One)
++Description=BasTrade core (TradingView -> Angel One order bridge)
++Documentation=file:///home/prince/bastrade/current/docs/runbooks/deploy.md
+ After=network-online.target
+ Wants=network-online.target
++StartLimitIntervalSec=300
++StartLimitBurst=10
+ [Service]
+ Type=simple
+ User=prince
+-WorkingDirectory=/home/prince/BasTrade
+-EnvironmentFile=/home/prince/BasTrade/.env
+-ExecStart=/home/prince/.bun/bin/bun run start
+-Restart=always
+-RestartSec=3
++Group=prince
++WorkingDirectory=/home/prince/bastrade/current
++EnvironmentFile=/home/prince/bastrade/shared/.env
++Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
++ExecStart=/home/prince/bastrade/current/runtime/bun src/index.ts
++Restart=on-failure
++RestartSec=2
++TimeoutStopSec=30
++KillMode=mixed
++KillSignal=SIGTERM
++OOMScoreAdjust=-800
++CPUWeight=1000
++IOWeight=1000
++Nice=-5
++MemoryHigh=768M
++MemoryMax=1G
++TasksMax=256
++NoNewPrivileges=yes
++ProtectSystem=strict
++ProtectHome=read-only
++ReadWritePaths=/home/prince/bastrade/shared
++PrivateTmp=yes
++PrivateDevices=yes
++ProtectKernelTunables=yes
++ProtectKernelModules=yes
++ProtectKernelLogs=yes
++ProtectControlGroups=yes
++ProtectClock=yes
++ProtectHostname=yes
++ProtectProc=invisible
++RestrictSUIDSGID=yes
++RestrictRealtime=yes
++RestrictNamespaces=yes
++LockPersonality=yes
++RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
++SystemCallArchitectures=native
++SystemCallFilter=@system-service
++SystemCallErrorNumber=EPERM
++CapabilityBoundingSet=
++AmbientCapabilities=
++UMask=0027
+ StandardOutput=journal
+ StandardError=journal
++SyslogIdentifier=bastrade
+ [Install]
+ WantedBy=multi-user.target
+```
+
+### bastrade-web.service
+
+```diff
+--- live/bastrade-web.service
++++ deploy/systemd/bastrade-web.service
+@@ -1,17 +1,51 @@
+ [Unit]
+-Description=BasTrade control-plane dashboard (TanStack Start / Node)
+-Documentation=file:///home/prince/BasTrade/.worktrees/tanstack-control-plane/docs/deploy/README.md
+-After=network-online.target
+-Wants=network-online.target
++Description=BasTrade dashboard (TanStack Start / Node)
++Documentation=file:///home/prince/bastrade/current/docs/runbooks/deploy.md
++After=network-online.target bastrade.service
++Wants=network-online.target bastrade.service
++StartLimitIntervalSec=300
++StartLimitBurst=10
+ [Service]
+ Type=simple
+ User=prince
+-WorkingDirectory=/home/prince/BasTrade/.worktrees/tanstack-control-plane/web
+-EnvironmentFile=/home/prince/BasTrade/.worktrees/tanstack-control-plane/web/.env
+-ExecStart=/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node server.mjs
+-Restart=always
++Group=prince
++WorkingDirectory=/home/prince/bastrade/current/web
++EnvironmentFile=/home/prince/bastrade/shared/web.env
++Environment=NODE_ENV=production
++ExecStart=/home/prince/bastrade/current/runtime/node server.mjs
++Restart=on-failure
+ RestartSec=2
+ TimeoutStopSec=15
++KillMode=mixed
++CPUWeight=200
++Nice=0
++MemoryHigh=512M
++MemoryMax=768M
++TasksMax=256
++NoNewPrivileges=yes
++ProtectSystem=strict
++ProtectHome=read-only
++ReadWritePaths=/home/prince/bastrade/shared/web-data
++PrivateTmp=yes
++PrivateDevices=yes
++ProtectKernelTunables=yes
++ProtectKernelModules=yes
++ProtectKernelLogs=yes
++ProtectControlGroups=yes
++ProtectClock=yes
++ProtectHostname=yes
++ProtectProc=invisible
++RestrictSUIDSGID=yes
++RestrictRealtime=yes
++RestrictNamespaces=yes
++LockPersonality=yes
++RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
++SystemCallArchitectures=native
++SystemCallFilter=@system-service
++SystemCallErrorNumber=EPERM
++CapabilityBoundingSet=
++AmbientCapabilities=
++UMask=0027
+ StandardOutput=journal
+ StandardError=journal
+ SyslogIdentifier=bastrade-web
+```
+
+What changes, in short:
+
+- **Where it runs:** `/home/prince/BasTrade` (the dev checkout) and the tanstack worktree → `/home/prince/bastrade/current`. The env files come from `shared/`.
+- **What runs:** `~/.bun/bin/bun run start` (a wrapper process, plus the global bun) → the release's own `runtime/bun src/index.ts`. For the dashboard: fnm's Node → the release's own `runtime/node`.
+- **Restarts:** `Restart=always` with a start limit that could never trip (R21) → `Restart=on-failure`, at most 10 starts in 5 min. After that the unit enters `failed` (and pages, once R4's `OnFailure=` is enabled).
+- **Stop:** the core gets 30 s with `KillMode=mixed`, which covers its 20 s drain.
+- **Priority on the shared VM:** `OOMScoreAdjust=-800`, `CPUWeight=1000`, `Nice=-5`, `MemoryMax=1G` for the core. The dashboard gets `CPUWeight=200` and `MemoryMax=768M`.
+- **Sandbox:** read-only system and home, with `shared/` (core) or `shared/web-data` (dashboard) as the only writable path. Also a private /tmp, no new privileges, no capabilities, and a syscall filter (EPERM, not kill).
