@@ -44,6 +44,23 @@
 //      skips every entry gate: EXIT → { EXIT }, opposite → { REVERSE } (the new side is decided
 //      again, through this whole gauntlet, once the caller has CONFIRMED the close)
 //   4d v3 exits: a points stop (slPoints, default 30) and no target unless targetMode "fixed"
+// MCX M4 — MCX commodity futures (symbolConfig.exchange "MCX", kind FUT). A symbol without `exchange`
+// decides exactly as before (NSE / NFO). MCX differences (tests/unit/decide.mcx.test.ts):
+//   4s segment_disabled → an MCX symbol while mcxEnabled is not true (right after the symbol gate)
+//   4c futures_not_configured → also an exchange that does not fit the kind; MCX: mcxConfigured (the
+//      shared futures dials + mcxMarginBudget > 0, never NFO's budget / last entry / expiry cut-off)
+//   4c' fut_carry_disabled → MCX NRML always (no MCX carry-forward)
+//   4d' band_ref_invalid → also bandRef "spot" on MCX (a commodity has no spot)
+//   4x exchange_mismatch → the snapshot's exchange is not the one the symbol names (FUT, when named)
+//   4e contract_unresolved → MCX: enabled + an explicit qtyUnit / pointValue pair + today < noEntryFrom
+//   5  lockout → MCX also matches FUT:MCX:<underlying> (and, safe side, the legacy FUT:<underlying>)
+//   8  outside_hours → MCX: the date's MCX window (src/engine/mcx.ts), never tradingStart / tradingEnd
+//   8a expiry_cutoff → NFO only (an MCX expiry day is already refused at 4e)
+//   12 basis → MCX reads mcxMaxBasisPct
+//   13 insufficient_margin → MCX against mcxMarginBudget and the MCX rows' charges
+//   4v v3 on MCX: a CLOSE (EXIT / a reversal's close half) needs the MCX session up to M2's
+//      latestSquareOff (mcxCloseWindowOpen), never tradingStart / tradingEnd, and no entry gate
+//      (not mcxEnabled, not the day's coverage); the new side runs every MCX gate above
 
 import type { DecideFn, ExitSpec } from "./types.ts";
 import { barTimeMs, closeGate, isDelayedExchange, isSignalAction, isV3, knownSignalMode, MAX_V3_EQ_STOP_PCT, positionFor, sideOfAction, v3ExitSpec } from "./signals.ts";
@@ -54,32 +71,19 @@ import {
   exitSpecOf,
   futuresConfigured,
   istDate,
+  istMinutesOfDay,
   knownKind,
+  knownSymbolExchange,
+  mcxConfigured,
   sizeFutures,
   snapshotOf,
   strictHhmm,
+  symbolSegment,
   underlyingOf,
   lockoutKeyFor,
 } from "./futures.ts";
 import { futuresRiskGate } from "./futuresRisk.ts";
-
-/**
- * Time-of-day in the Asia/Kolkata (IST) timezone, as minutes since midnight.
- * We must NOT assume the server runs in IST, so we project the injected Date into IST
- * explicitly via Intl. This stays deterministic: given the same Date, same result.
- */
-function istMinutesOfDay(now: Date): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Kolkata",
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-  }).formatToParts(now);
-  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
-  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
-  // Intl can emit "24" for midnight in hour12:false; normalize to 0.
-  return (hour % 24) * 60 + minute;
-}
+import { mcxCloseWindowOpen, mcxEntryWindowOpen } from "./mcx.ts";
 
 /** Parse "HH:MM" into minutes since midnight. */
 function hhmmToMinutes(hhmm: string): number {
@@ -110,6 +114,10 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "symbol_not_allowed" };
   }
 
+  // MCX M4 — the symbol's segment comes from its CONFIG (exchange "MCX"), never from the snapshot.
+  const segment = symbolSegment(symbolConfig);
+  const isMcx = segment === "MCX_FUT";
+
   // 4v. v3 — an EXIT, or an alert opposite to the open position, is a CLOSE: it reduces risk, so no
   //     entry gate applies (not even `enabled`). The new side of a reversal is decided later, again
   //     through this whole gauntlet, once the caller has confirmed the close (never both at once).
@@ -117,8 +125,12 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     const pos = positionFor(openPositions, symbolConfig);
     const opposite = signal.action !== "EXIT" && pos !== undefined && (pos.side ?? "LONG") !== sideOfAction(signal.action);
     if (signal.action === "EXIT" || opposite) {
+      // MCX: the date's MCX session up to M2's latestSquareOff (Angel refuses AT its cut-off); NSE / NFO:
+      // tradingStart..tradingEnd as before.
       const nowMinutes = istMinutesOfDay(market.now);
-      const windowOpen = nowMinutes >= hhmmToMinutes(settings.tradingStart) && nowMinutes <= hhmmToMinutes(settings.tradingEnd);
+      const windowOpen = isMcx
+        ? mcxCloseWindowOpen(market.now, market.mcxDay)
+        : nowMinutes >= hhmmToMinutes(settings.tradingStart) && nowMinutes <= hhmmToMinutes(settings.tradingEnd);
       const gate = closeGate(signal, pos, windowOpen);
       if ("skip" in gate) return { type: "SKIP", reason: gate.skip };
       return signal.action === "EXIT"
@@ -150,18 +162,30 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
     return { type: "SKIP", reason: "bar_time_invalid" };
   }
 
+  // 4s. MCX M4 — the MCX master switch: off (the default) refuses every MCX entry before any MCX
+  //     setting, contract or time is even read. Live stays NSE / NFO-only until the trader turns it on.
+  if (isMcx && settings.mcxEnabled !== true) {
+    return { type: "SKIP", reason: "segment_disabled" };
+  }
+
   const isFut = symbolConfig.kind === "FUT";
 
   // 4c. Futures are OFF until the futures risk settings and the symbol's futures fields are all
   //     configured (fail closed). Equity never reads them. An UNKNOWN kind (not absent / EQ / FUT)
-  //     is refused here too — it must never fall into the equity path.
-  if (!knownKind(symbolConfig.kind) || (isFut && !futuresConfigured(symbolConfig, settings))) {
+  //     is refused here too — it must never fall into the equity path. MCX M4: so is an exchange that
+  //     does not fit the kind (e.g. an equity on MCX); an MCX future needs the MCX settings instead.
+  if (
+    !knownKind(symbolConfig.kind) ||
+    !knownSymbolExchange(symbolConfig) ||
+    (isFut && !(isMcx ? mcxConfigured(symbolConfig, settings) : futuresConfigured(symbolConfig, settings)))
+  ) {
     return { type: "SKIP", reason: "futures_not_configured" };
   }
 
   // 4c'. F3 review HIGH-1 — carry-forward futures are OFF until F7 builds overnight protection (a
   //      lapsed NRML stop would otherwise be re-armed at its old level with no gap check, or never).
-  if (isFut && symbolConfig.product === "NRML" && settings.futCarryEnabled !== true) {
+  //      MCX M4: MCX carry-forward is off with no setting at all (tender / delivery is not designed).
+  if (isFut && symbolConfig.product === "NRML" && (isMcx || settings.futCarryEnabled !== true)) {
     return { type: "SKIP", reason: "fut_carry_disabled" };
   }
 
@@ -178,10 +202,20 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   if (!isFut && symbolConfig.bandRef !== undefined && symbolConfig.bandRef !== "traded") {
     return { type: "SKIP", reason: "band_ref_invalid" };
   }
+  //      MCX M4: a commodity has no spot index to compare with.
+  if (isMcx && symbolConfig.bandRef === "spot") {
+    return { type: "SKIP", reason: "band_ref_invalid" };
+  }
+
+  // 4x. MCX M4 — a symbol that names its exchange must be handed a contract on that exchange. (A FUT row
+  //     without one is NFO, and a non-NFO snapshot stays contract_unresolved below, as before M4.)
+  const instrument = market.instrument;
+  if (isFut && symbolConfig.exchange != null && instrument !== undefined && instrument.exchange !== symbolConfig.exchange) {
+    return { type: "SKIP", reason: "exchange_mismatch" };
+  }
 
   // 4e. A FUT entry needs the caller's resolved contract snapshot (never resolved here).
-  const instrument = market.instrument;
-  if (isFut && !contractResolved(instrument, symbolConfig, istDate(market.now))) {
+  if (isFut && !contractResolved(instrument, symbolConfig, istDate(market.now), settings)) {
     return { type: "SKIP", reason: "contract_unresolved" };
   }
 
@@ -202,10 +236,13 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   //    is per SYMBOL, regardless of side: a stopped-out short also blocks a long, and vice versa.
   //    F2: a FUT symbol matches by the symbol OR its underlying (a lockout may be stored under
   //    "NIFTY"). EQ matches by symbol only, exactly as before F2.
+  //    MCX M4: an MCX symbol matches FUT:MCX:<underlying>, and also a legacy FUT:<underlying> (a writer
+  //    that predates the MCX key still locks it: the safe side). NFO is unchanged (FUT:<underlying>).
   const underlying = underlyingOf(symbolConfig);
   if (
     day.stoppedOutToday.includes(symbolConfig.symbol) ||
-    (isFut && day.stoppedOutToday.includes(lockoutKeyFor(underlying)))
+    (isFut && day.stoppedOutToday.includes(lockoutKeyFor(underlying))) ||
+    (isMcx && day.stoppedOutToday.includes(lockoutKeyFor(underlying, "MCX")))
   ) {
     return { type: "SKIP", reason: "stopped_out_today" };
   }
@@ -221,6 +258,11 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   }
 
   // 8. Trading-hours window (IST). Bounds are inclusive on both ends.
+  //    MCX M4: the MCX window of the date (M2's per-date times, resolved by the caller) — the summer /
+  //    winter close and devolvement days move it; NSE's tradingStart / tradingEnd never bound it.
+  if (isMcx && !mcxEntryWindowOpen(market.now, market.mcxDay, settings)) {
+    return { type: "SKIP", reason: "outside_hours" };
+  }
   const nowMin = istMinutesOfDay(market.now);
   const startMin = hhmmToMinutes(settings.tradingStart);
   // R3b — the entry window ends at the EARLIER of tradingEnd and lastEntryTime (the trader's
@@ -231,14 +273,16 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   // F2: a FUT entry window ends at the EARLIER of tradingEnd and futLastEntry (validated at 4c).
   // R3b: lastEntryTime is the EQUITY cut-off; futures keep their own futLastEntry.
   const endMin = isFut ? Math.min(tradingEndMin, strictHhmm(settings.futLastEntry) as number) : eqEndMin;
-  if (nowMin < startMin || nowMin > endMin) {
+  if (!isMcx && (nowMin < startMin || nowMin > endMin)) {
     return { type: "SKIP", reason: "outside_hours" };
   }
 
   // 8a. Expiry day (IST) of the contract: no NRML (carry-forward) entry at all — it could only be
-  //     carried into settlement — and no MIS entry after futExpiryCutoff.
+  //     carried into settlement — and no MIS entry after futExpiryCutoff. (MCX: never on the expiry day,
+  //     at 4e — noEntryFrom is on or before it.)
   if (
     isFut &&
+    !isMcx &&
     instrument?.expiry === istDate(market.now) &&
     (symbolConfig.product === "NRML" || nowMin > (strictHhmm(settings.futExpiryCutoff) as number))
   ) {
@@ -285,7 +329,7 @@ export const decide: DecideFn = (signal, market, symbolConfig, settings, openPos
   }
   //     F2 (FUT): with a non-traded reference the band never saw the TRADED LTP, which sizes the
   //     trade — bound it against the reference (a bad tick / wrong-token LTP must not size it).
-  if (isFut && (symbolConfig.bandRef ?? "traded") !== "traded" && !basisWithinBound(market.ltp, refLtp, settings)) {
+  if (isFut && (symbolConfig.bandRef ?? "traded") !== "traded" && !basisWithinBound(market.ltp, refLtp, settings, segment)) {
     return { type: "SKIP", reason: "outside_price_band" };
   }
 
