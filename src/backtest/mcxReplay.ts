@@ -470,7 +470,8 @@ export async function replayMcx(input: McxReplayInput): Promise<McxReplayResult>
       const ltp = priceAt(tradedF.candles, now);
       const instrument = engineInstrument(k, perLot, ltp, now, input.marginPct);
       const decision = decide(signal, { ltp, now, instrument }, cfg, s, positions, day);
-      if (decision.type === "SKIP") {
+      // v3 EXIT / REVERSE are not replayed (entry signals only): reported as skips, as decided.
+      if (decision.type !== "PLACE") {
         outcomes.push({ kind: "skip", symbol: bs.symbol, barTime: bs.barTime, decision });
         continue;
       }

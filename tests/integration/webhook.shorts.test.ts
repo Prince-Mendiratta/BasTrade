@@ -168,7 +168,9 @@ describe("webhook — SELL opens a SHORT end to end", () => {
   });
 
   it("an unknown action is bad_action", async () => {
-    expect(await alert({ action: "EXIT" })).toMatchObject({ decision: "SKIP", reason: "bad_action" });
+    // v3: EXIT is a real action now (exit_not_enabled on a v2 symbol); "CLOSE" is still unknown.
+    expect(await alert({ action: "CLOSE" })).toMatchObject({ decision: "SKIP", reason: "bad_action" });
+    expect(await alert({ action: "EXIT", barTime: "t9" })).toMatchObject({ decision: "SKIP", reason: "exit_not_enabled" });
   });
 
   it("SELL on a CNC symbol → short_requires_mis", async () => {

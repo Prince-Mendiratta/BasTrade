@@ -350,6 +350,27 @@ export class AngelSim extends MockSmartApi {
     this.log("fault_rate_limit", undefined, { n });
   }
 
+  /**
+   * The exchange latency (sim ms) for orders placed / modified FROM NOW ON; null restores the
+   * configured one. A slow close lets a scenario prove an order was NOT sent before another executed.
+   */
+  setExchangeLatency(simMs: number | null): void {
+    this.configuredLatencyMs ??= this.opts.exchangeLatencyMs;
+    this.opts.exchangeLatencyMs = simMs ?? this.configuredLatencyMs;
+    this.log("fault_exchange_latency", undefined, { simMs: this.opts.exchangeLatencyMs });
+  }
+  private configuredLatencyMs: number | undefined;
+
+  /**
+   * Orders matching `fn` are ACKED at placement and REJECTED when they reach the exchange (Angel's async
+   * "rejected" push), with `reason` as the order's text. null clears it.
+   */
+  rejectOnArrival(fn: ((o: MockOrder) => boolean) | null, reason = "RMS: rejected (sim)"): void {
+    this.arrivalReject = fn ? { fn, reason } : null;
+    this.log("fault_reject_on_arrival", undefined, { on: fn !== null });
+  }
+  private arrivalReject: { fn: (o: MockOrder) => boolean; reason: string } | null = null;
+
   /** Cancels of orders matching `fn` are acknowledged now and applied `simMs` later (null clears). */
   cancelLatency(fn: ((o: MockOrder) => boolean) | null, simMs = 0): void {
     this.cancelPending(fn);
@@ -611,6 +632,10 @@ export class AngelSim extends MockSmartApi {
     if (o.status !== "open") return;
     const m = this.meta.get(o.orderid);
     if (m) m.arrived = true;
+    if (this.arrivalReject?.fn(o)) {
+      this.reject(o, this.arrivalReject.reason);
+      return;
+    }
     const symbol = this.simSymbol(o);
     const px = this.ltp(symbol);
     const reason = this.engine.validate(this.view(o), px);

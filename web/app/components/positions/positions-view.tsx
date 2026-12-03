@@ -40,6 +40,9 @@ const EXIT_LABELS: Record<string, string> = {
   manual: "Manual",
   protect_failed: "Protect failed",
   unfilled: "Unfilled",
+  // Trading rules v3.
+  signal_exit: "EXIT alert",
+  reversal: "Reversed",
 };
 
 function exitLabel(reason: string | null): string {

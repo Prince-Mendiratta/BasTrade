@@ -34,6 +34,7 @@ import {
 } from "../store/repositories.ts";
 import { ANGEL_EQ_MIS_SQUAREOFF, FUT_SQUAREOFF_LATEST, validateEodOrder } from "../execution/eodTimes.ts";
 import { parseFuturesSettings } from "./futuresSettings.ts";
+import { DEFAULT_V3_STOP_POINTS, MAX_V3_EQ_STOP_PCT } from "../engine/signals.ts";
 import { effectiveOrderSettings, equityOrderPolicyOf, parseOrderSettings } from "./orderSettings.ts";
 import { getMetrics } from "../observability/metrics.ts";
 import { resolveMode } from "../broker/routing.ts";
@@ -107,10 +108,17 @@ function parseSymbolConfig(
   if (typeof raw.product !== "string" || !PRODUCTS.includes(raw.product as Product)) {
     return { error: "product must be MIS or CNC" };
   }
+  // Trading rules v3 — an OMITTED signalMode keeps the stored one (a new symbol: v2), as for `kind`.
+  if (raw.signalMode !== undefined && raw.signalMode !== "v2_entry_only" && raw.signalMode !== "v3_long_short_exit") {
+    return { error: "signalMode must be v2_entry_only or v3_long_short_exit" };
+  }
+  const isV3 = ((raw.signalMode as string | undefined) ?? existing?.signalMode ?? "v2_entry_only") === "v3_long_short_exit";
   // F6 — editing a stored FUT symbol: each FUT field the body omits keeps its stored value.
   const futSource = isFut && existing?.kind === "FUT" ? { ...storedFutFields(existing), ...definedOnly(raw) } : raw;
-  const fut = parseFutFields(futSource, isFut);
+  const fut = parseFutFields(futSource, isFut, isV3);
   if ("error" in fut) return fut;
+  const v3 = parseV3Fields(raw, existing, isFut, isV3, fut.fields);
+  if ("error" in v3) return v3;
   for (const key of ["slPct", "targetPct", "bandLowerPct", "bandUpperPct"] as const) {
     if (!isNonNegNumber(raw[key])) return { error: `${key} must be a number >= 0` };
   }
@@ -144,8 +152,65 @@ function parseSymbolConfig(
       paperMode: existing ? existing.paperMode === true : true,
       ...(existing?.paperSlippageTicks !== undefined ? { paperSlippageTicks: existing.paperSlippageTicks } : {}),
       ...fut.fields,
+      ...v3.fields,
     },
   };
+}
+
+/**
+ * Trading rules v3 — the v3 fields of a symbol body. v3: targetMode none (default) | fixed (then a
+ * positive targetPoints), and an EQUITY stop in points (slPoints > 0; absent = the engine's 30). An
+ * edit that omits them keeps the stored values. v2: a targetMode is refused (a v3-only setting).
+ */
+function parseV3Fields(
+  raw: Record<string, unknown>,
+  existing: SymbolConfig | undefined,
+  isFut: boolean,
+  isV3: boolean,
+  futFields: Partial<SymbolConfig>,
+): { fields: Partial<SymbolConfig> } | { error: string } {
+  if (!isV3) {
+    if (raw.targetMode !== undefined) return { error: "targetMode is a v3 setting: it needs signalMode v3_long_short_exit" };
+    return { fields: {} };
+  }
+  const stored: Record<string, unknown> = existing?.signalMode === "v3_long_short_exit"
+    ? { targetMode: existing.targetMode, ...(isFut ? {} : { slPoints: existing.slPoints, targetPoints: existing.targetPoints }) }
+    : {};
+  const src = { ...definedOnly(stored), ...definedOnly(raw) };
+  const targetMode = src.targetMode ?? "none";
+  if (targetMode !== "none" && targetMode !== "fixed") return { error: "targetMode must be none or fixed" };
+  const fields: Partial<SymbolConfig> = { signalMode: "v3_long_short_exit", targetMode };
+  if (!isFut) {
+    for (const k of ["slPoints", "targetPoints"] as const) {
+      const v = src[k];
+      if (v === undefined || v === null) continue;
+      if (!(typeof v === "number" && Number.isFinite(v) && v > 0)) return { error: `${k} must be a positive number of points` };
+      fields[k] = v;
+    }
+  }
+  const targetPoints = isFut ? futFields.targetPoints : fields.targetPoints;
+  if (targetMode === "fixed" && !(typeof targetPoints === "number" && targetPoints > 0)) {
+    return { error: "targetMode fixed needs a positive targetPoints" };
+  }
+  return { fields };
+}
+
+/**
+ * v3 (review MED-2) — an equity v3 symbol's stop (slPoints, default 30) against the warm LTP: more than
+ * MAX_V3_EQ_STOP_PCT of it → the error to return. No LTP (cold / unknown symbol) → no verdict here.
+ */
+function v3StopTooWide(cfg: SymbolConfig, broker: Broker): string | null {
+  if (cfg.signalMode !== "v3_long_short_exit" || cfg.kind === "FUT") return null;
+  let ltp: number;
+  try {
+    ltp = broker.getLtp(cfg.symbol);
+  } catch {
+    return null;
+  }
+  if (!(Number.isFinite(ltp) && ltp > 0)) return null;
+  const stop = cfg.slPoints ?? DEFAULT_V3_STOP_POINTS;
+  if (stop <= (ltp * MAX_V3_EQ_STOP_PCT) / 100) return null;
+  return `slPoints ${stop} is more than ${MAX_V3_EQ_STOP_PCT}% of ${cfg.symbol}'s price (₹${ltp.toFixed(2)}): set a smaller stop in points`;
 }
 
 /** Wave 2 F6 — a stored FUT symbol's futures fields, as body keys (absent ones omitted). */
@@ -170,8 +235,9 @@ function definedOnly(raw: Record<string, unknown>): Record<string, unknown> {
  * (points → positive slPoints / targetPoints), rollDaysBeforeExpiry (0–20). Equity: none of them
  * (points exits are futures-only).
  */
-function parseFutFields(raw: Record<string, unknown>, isFut: boolean): { fields: Partial<SymbolConfig> } | { error: string } {
-  const futKeys = ["underlying", "lots", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const;
+function parseFutFields(raw: Record<string, unknown>, isFut: boolean, isV3 = false): { fields: Partial<SymbolConfig> } | { error: string } {
+  // v3 — an EQUITY v3 symbol carries its stop (and a fixed target) in points: parseV3Fields owns them.
+  const futKeys = isV3 && !isFut ? (["underlying", "lots", "rollDaysBeforeExpiry"] as const) : (["underlying", "lots", "slPoints", "targetPoints", "rollDaysBeforeExpiry"] as const);
   if (!isFut) {
     if (raw.exitMode === "points") return { error: "points exits are futures-only (kind FUT)" };
     if (raw.exitMode !== undefined && raw.exitMode !== "pct") return { error: "exitMode must be pct or points" };
@@ -350,6 +416,10 @@ export async function handleDashboardApi(
       }
       const parsed = parseSymbolConfig(raw, (sym) => symbolsRepo.get(db, sym));
       if ("error" in parsed) return Response.json({ ok: false, error: parsed.error }, { status: 400 });
+      // v3 (review MED-2) — an EQUITY points stop wider than 10% of the live price is refused now,
+      // where the LTP is known (the engine refuses it at entry time either way).
+      const wide = v3StopTooWide(parsed.cfg, deps.broker);
+      if (wide) return Response.json({ ok: false, error: wide }, { status: 400 });
       const existed = symbolsRepo.get(db, parsed.cfg.symbol) !== undefined;
       if (raw.create === true && existed) {
         return Response.json({ ok: false, error: "symbol_exists", symbol: parsed.cfg.symbol }, { status: 409 });

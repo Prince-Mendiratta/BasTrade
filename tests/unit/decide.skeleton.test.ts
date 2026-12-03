@@ -84,7 +84,8 @@ describe("decide (skeleton)", () => {
   it("SKIP bad_action when action is not BUY or SELL", () => {
     // Cast through unknown: the engine types BUY | SELL, but the wire may carry anything.
     // (Batch B: SELL is now a valid action — it opens a SHORT — so use an unknown action.)
-    const signal = { ...baseSignal, action: "EXIT" } as unknown as Signal;
+    // v3: EXIT is a real action now (exit_not_enabled on a v2 symbol); "CLOSE" is still unknown.
+    const signal = { ...baseSignal, action: "CLOSE" } as unknown as Signal;
     const d = decide(signal, baseMarket, baseConfig, baseSettings, [], baseDay);
     expect(d).toEqual({ type: "SKIP", reason: "bad_action" });
   });

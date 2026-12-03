@@ -13,8 +13,12 @@
 //       pins the known gap (we do not edit the trader's Pine); the setup doc must tell the trader
 //       to paste the template instead. If the Pine messages are ever changed to the JSON template,
 //       this test fails on purpose — update it to assert the Pine messages ARE the template.
-//   (c) `action` is case-insensitive on the wire; an unknown action ("EXIT") is skipped bad_action.
+//   (c) `action` is case-insensitive on the wire; an unknown action ("CLOSE") is skipped bad_action;
+//       EXIT on a v2 (entry-only) symbol is exit_not_enabled.
 //   (d) Strategy order-fill alerts are never used: no `{{strategy.*}}` placeholder in the template.
+//   (e) Trading rules v3 — `contracts/tv-alert.exit.json` (GO LONG / GO SHORT / EXIT): every template
+//       carries `"exchange": "{{exchange}}"`; EXIT renders, parses and decides EXIT for an open v3
+//       position; a delayed chart ({{exchange}} NSE_DLY) is refused delayed_data_alert.
 //
 // HERMETIC: pure engine + in-process createApp + MockBroker + in-memory sqlite. No network.
 
@@ -28,7 +32,7 @@ import { openDb } from "../../src/store/db.ts";
 import { MockBroker } from "../../src/broker/mock.ts";
 import { angelSessionRepo, dayStateRepo, symbolsRepo } from "../../src/store/repositories.ts";
 import { Logger, setLogger, getLogger } from "../../src/observability/logger.ts";
-import type { DayState, MarketContext, Settings, SymbolConfig } from "../../src/engine/types.ts";
+import type { DayState, MarketContext, OpenPosition, Settings, SymbolConfig } from "../../src/engine/types.ts";
 import {
   SECRET_PLACEHOLDER,
   extractPineAlertMessages,
@@ -87,8 +91,8 @@ function symbolConfig(symbol: string): SymbolConfig {
   };
 }
 
-function render(action: "BUY" | "SELL", ticker: string, close: number, secret = SECRET): string {
-  return renderTvTemplate(loadTemplate(action), { ticker, close, time: BAR, timenow: FIRED, secret });
+function render(action: "BUY" | "SELL" | "EXIT", ticker: string, close: number, secret = SECRET, exchange?: string): string {
+  return renderTvTemplate(loadTemplate(action), { ticker, close, time: BAR, timenow: FIRED, secret, ...(exchange ? { exchange } : {}) });
 }
 
 describe("TradingView placeholder formatting", () => {
@@ -130,6 +134,7 @@ describe("(a) the template renders to valid JSON that parses into a Signal and P
       expect(t).toMatch(/"price": \{\{close\}\}[,\n]/); // UNQUOTED
       expect(t).toContain(`"barTime": "{{time}}"`); // quoted
       expect(t).toContain(`"firedAt": "{{timenow}}"`); // quoted
+      expect(t).toContain(`"exchange": "{{exchange}}"`); // v3 — a delayed chart (NSE_DLY) is refused
       expect(t).toContain(`"action": "${action}"`);
     });
 
@@ -148,6 +153,7 @@ describe("(a) the template renders to valid JSON that parses into a Signal and P
           barTime: "2026-05-23T04:25:00Z",
           action,
           firedAt: "2026-05-23T04:30:00Z",
+          exchange: "NSE",
         });
 
         const market: MarketContext = { ltp: close, now: NOW };
@@ -174,6 +180,40 @@ describe("(a) the template renders to valid JSON that parses into a Signal and P
     expect(body.secret).toBe(SECRET_PLACEHOLDER);
     const d = decide(parseSignal(body, null), { ltp: 99.05, now: NOW }, symbolConfig("SBIN"), settings, [], day);
     expect(d).toEqual({ type: "SKIP", reason: "bad_secret" });
+  });
+});
+
+describe("(e) v3 — the EXIT template and {{exchange}}", () => {
+  const v3Config = (symbol: string): SymbolConfig => ({ ...symbolConfig(symbol), signalMode: "v3_long_short_exit" });
+  const openLong = (symbol: string): OpenPosition => ({
+    id: 1, symbol, qty: 1, entryPrice: 100, slPrice: 70, targetPrice: 0, product: "MIS", openedAt: new Date("2026-05-23T04:00:00Z"),
+    side: "LONG", strategyId: "kk-v9", signalBarTime: "2026-05-23T03:55:00Z",
+  });
+
+  it("the EXIT template uses the agreed placeholders and differs from BUY only in the action value", () => {
+    const t = loadTemplate("EXIT");
+    expect(t).toContain(`"action": "EXIT"`);
+    expect(t).toContain(`"exchange": "{{exchange}}"`);
+    expect(t).toBe(loadTemplate("BUY").replace(`"action": "BUY"`, `"action": "EXIT"`));
+  });
+
+  it("EXIT renders to valid JSON → parseSignal → decide() = EXIT for the open v3 position", () => {
+    const body = JSON.parse(render("EXIT", "SBIN", 99.05)) as Record<string, unknown>;
+    const signal = parseSignal(body, body.strategyId as string);
+    expect(signal).toMatchObject({ action: "EXIT", exchange: "NSE", barTime: "2026-05-23T04:25:00Z", strategyId: "kk-v9" });
+    const d = decide(signal, { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [openLong("SBIN")], day);
+    expect(d).toEqual({ type: "EXIT", close: { positionId: 1, symbol: "SBIN", side: "LONG" } });
+  });
+
+  it("a delayed chart ({{exchange}} = NSE_DLY): an entry is refused; an EXIT still closes (review: closing reduces risk)", () => {
+    for (const action of ["BUY", "SELL"] as const) {
+      const body = JSON.parse(render(action, "SBIN", 99.05, SECRET, "NSE_DLY")) as Record<string, unknown>;
+      const signal = parseSignal(body, body.strategyId as string);
+      expect(signal.exchange).toBe("NSE_DLY");
+      expect(decide(signal, { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [], day)).toEqual({ type: "SKIP", reason: "delayed_data_alert" });
+    }
+    const exit = JSON.parse(render("EXIT", "SBIN", 99.05, SECRET, "NSE_DLY")) as Record<string, unknown>;
+    expect(decide(parseSignal(exit, "kk-v9"), { ltp: 99.05, now: NOW }, v3Config("SBIN"), settings, [openLong("SBIN")], day).type).toBe("EXIT");
   });
 });
 
@@ -285,11 +325,19 @@ describe("through createApp", () => {
       expect(doc).toContain(SECRET_PLACEHOLDER);
     });
 
-    it("B1: the setup doc carries the PENDING alert-source banner at the top", () => {
+    it("v3: the outdated PENDING alert-source banner is gone (the trader alerts from INDICATORS' alertcondition)", () => {
       const doc = readFileSync(join(ROOT, "docs", "specs", "tradingview-alert-setup.md"), "utf8");
       const head = doc.split("\n").slice(0, 12).join("\n");
-      expect(head).toContain("PENDING");
-      expect(head).toMatch(/strategy/i);
+      expect(head).not.toContain("PENDING");
+      expect(doc).toMatch(/indicator/i);
+      expect(doc).toContain("alertcondition");
+    });
+
+    it("v3: the setup doc gives the EXIT alert verbatim and stresses Once Per Bar Close", () => {
+      const doc = readFileSync(join(ROOT, "docs", "specs", "tradingview-alert-setup.md"), "utf8");
+      expect(doc).toContain(loadTemplate("EXIT").trim());
+      expect(doc).toContain("**Once Per Bar Close**");
+      expect(doc).toContain("NSE_DLY");
     });
 
     it("nits: the doc warns about secret characters and exact ticker matching", () => {
@@ -322,11 +370,18 @@ describe("through createApp", () => {
       });
     }
 
-    it(`an unknown action ("EXIT") is skipped bad_action, no order`, async () => {
-      const body = render("BUY", "SBIN", 99.05).replace(`"action": "BUY"`, `"action": "EXIT"`);
+    it(`an unknown action ("CLOSE") is skipped bad_action, no order`, async () => {
+      const body = render("BUY", "SBIN", 99.05).replace(`"action": "BUY"`, `"action": "CLOSE"`);
       const r = await post(body, "application/json; charset=utf-8");
       expect(r.status).toBe(200);
       expect(r.json).toMatchObject({ decision: "SKIP", reason: "bad_action" });
+      expect(broker.getOrders()).toEqual([]);
+    });
+
+    it(`v3: the EXIT template on a v2 (entry-only) symbol is skipped exit_not_enabled, no order`, async () => {
+      const r = await post(render("EXIT", "SBIN", 99.05), "application/json; charset=utf-8");
+      expect(r.status).toBe(200);
+      expect(r.json).toMatchObject({ decision: "SKIP", reason: "exit_not_enabled" });
       expect(broker.getOrders()).toEqual([]);
     });
   });

@@ -31,6 +31,8 @@ bun scripts/sim-run.ts --poller                   # the core on ANGEL_USE_ORDER_
 bun scripts/sim-run.ts --fill '{"slippageJitterTicks":3,"stopSlippageTicks":2}'
 bun scripts/sim-run.ts --only S01,S02 --keep      # a subset; keep the temp dir (DB + core.log)
 bun scripts/sim-run.ts --report /tmp/sim.json     # the full report as JSON as well
+bun scripts/sim-run.ts --day futures              # the index-futures day (F01–F07)
+bun scripts/sim-run.ts --day v3                   # trading rules v3: GO LONG / GO SHORT / EXIT + reversal (V01–V06, src/sim/goldenV3.ts)
 
 # A standalone fake Angel, for driving a dev core by hand
 bun scripts/angel-sim.ts --symbols RELIANCE:2885:1245,TCS:11536:3400 --speed 10

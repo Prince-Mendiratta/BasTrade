@@ -197,7 +197,13 @@ export type SquareOffOutcome =
   | { kind: "book_unreadable" }
   | { kind: "unresolved"; reason: string }
   | { kind: "failed"; message: string }
-  | { kind: "gave_up"; rearmed: number };
+  | { kind: "gave_up"; rearmed: number }
+  /** v3 (review L4) — a signal close found the broker FLAT (closed by hand): nothing sent, the legs untouched (P1). */
+  | { kind: "broker_flat" }
+  /** v3 — the position was a still-working entry: cancelled (proven) with nothing filled, closed 'unfilled'. */
+  | { kind: "entry_cancelled" }
+  /** v3 — the position's entry is not at the broker yet as far as we know (no order id): try again later. */
+  | { kind: "entry_unresolved" };
 
 export interface PlaceEntryResult {
   entryOrderId: OrderId;
@@ -271,6 +277,12 @@ export interface OrderManagerOptions {
    * failing (a failed stop flattens the position). Absent → v1 behaviour.
    */
   awaitSessionUsable?: (timeoutMs: number) => Promise<boolean>;
+  /**
+   * Trading rules v3 — called (never awaited, never throws into the caller) whenever an exit of a
+   * position SETTLED: the row closed, or one of its square-off-style closes (role Q) ended. The alert
+   * worker uses it to wake a reversal waiting for its close, at once. Absent → nothing.
+   */
+  onExitSettled?: (positionId: number) => void;
 }
 
 /** R3a review M1 — how long a follow-up waits for the re-mint before giving up (then: the old path). */
@@ -485,7 +497,10 @@ export class OrderManager {
               entryEstimate: opts.entryEstimate ?? this.contractQuote(instrument) ?? null,
               exit: intent.exit ?? { mode: "pct" as const, sl: intent.slPct, target: intent.targetPct },
             }
-          : {}),
+          : // v3 — an EQUITY intent with an exit spec (a points stop, maybe no target) persists it too.
+            intent.exit !== undefined
+            ? { exit: intent.exit }
+            : {}),
       });
       return { positionId: id, ...this.writeIntent(id, "E", spec, 0) };
     })();
@@ -999,7 +1014,13 @@ export class OrderManager {
     if (intent.role === "X") return; // an excess flatten is outside the position's quantity
     // R3b — our end-of-day square-off: once it has closed everything held, the row is booked 'eod'.
     if (intent.role === "Q") {
-      this.closeSquaredOff(pos.id, intent.brokerOrderId ?? update.orderId);
+      const closed = this.closeSquaredOff(pos.id, intent.brokerOrderId ?? update.orderId);
+      // v3 (review HIGH-1) — a SIGNAL close the exchange ended without closing (rejected / cancelled
+      // after the ack): never naked — the stop is re-armed now, P1; and a waiting reversal wakes.
+      if (!closed && update.status !== "OPEN") {
+        await this.afterSignalCloseEnded(pos.id, `the close order ended ${update.status.toLowerCase()} at the exchange`);
+        this.exitSettled(pos.id);
+      }
       return;
     }
     // F3 review HIGH-2 — the flatten of a gapped-through stop: a stop-loss once nothing is held.
@@ -1309,7 +1330,8 @@ export class OrderManager {
     //    shout (do not flatten). We persist with the target order id/price absent.
     let target: { orderId: OrderId; price: number; intentId: number } | null = null;
     let targetExecuted: number | null = null;
-    if (slExecuted === null) try {
+    // v3 — a no-target row places its stop only (profit is taken by the EXIT alert).
+    if (slExecuted === null && pos.noTarget !== true) try {
       const targetSpec = withInstrument(this.policyOf(pos).target({ ...leg, level: targetLevel }), pos.instrument);
       const out = await this.adoptOrPlace(pos, targetSpec, "protect.target.sent");
       if (out.kind !== "placed") throw out.error;
@@ -1426,9 +1448,24 @@ export class OrderManager {
   async rearm(
     positionId: number,
     legs: { stop: boolean; target: boolean },
-    opts: { book?: readonly BrokerOrder[] } = {},
+    /**
+     * `snapshotAt` — when the caller's view (`book`) was read. v3: a leg the row got SINCE then (the
+     * order manager re-arms a failed signal close itself, under the lock) is already re-armed: the
+     * caller's stale "missing" verdict must not stack a second one (the guard would refuse it, P1).
+     */
+    opts: { book?: readonly BrokerOrder[]; snapshotAt?: Date } = {},
   ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
-    return this.withLock(positionId, async () => this.rearmUnlocked(positionsRepo.getById(this.db, positionId), legs, opts));
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      const since = (id: string | null | undefined): boolean => {
+        if (!id || !opts.snapshotAt) return false;
+        const i = ordersRepo.getByBrokerOrderId(this.db, id);
+        return !!i && (i.state === "placed" || i.state === "intent" || i.state === "unknown") && Date.parse(i.createdAt) > opts.snapshotAt.getTime();
+      };
+      const wanted = { stop: legs.stop && !since(pos?.slOrderId), target: legs.target && !since(pos?.targetOrderId) };
+      if (!wanted.stop && !wanted.target) return { rearmed: 0, flattened: false, held: null };
+      return this.rearmUnlocked(pos, wanted, opts);
+    });
   }
 
   /** `rearm` without taking the position lock (the caller holds it). */
@@ -1488,7 +1525,7 @@ export class OrderManager {
           return res;
         }
       }
-      if (legs.target) {
+      if (legs.target && pos.noTarget !== true) {
         const level = pos.targetPrice ?? levels?.targetLevel;
         try {
           if (level === undefined) throw new Error("no target level");
@@ -1731,14 +1768,24 @@ export class OrderManager {
    * policy `flatten` for the HELD quantity as role Q, through sendFollowUp: the exit-capacity guard
    * applies, so nothing can ever sell more than is held. Bounded: after `maxAttempts` rounds the
    * stop is re-armed and the caller pages P1.
+   *
+   * Trading rules v3 — `signal` reuses this exact round to close a position on an EXIT alert
+   * ('signal_exit') or for the close half of a reversal ('reversal'): any product (a CNC long too),
+   * no EOD attempt bookkeeping, and its fill books exit_reason = the signal (no lockout). Everything
+   * else — the readable book, earlier closes settled first, cancels PROVEN before ONE flatten of the
+   * held qty, the guard, the stop re-armed on a failed round — is the square-off's.
    */
-  async squareOffPosition(positionId: number, opts: { maxAttempts: number; /** L-1 — epoch ms: no session wait past it. */ deadlineAt?: number }): Promise<SquareOffOutcome> {
+  async squareOffPosition(
+    positionId: number,
+    opts: { maxAttempts: number; /** L-1 — epoch ms: no session wait past it. */ deadlineAt?: number; /** v3 — the close's purpose. */ signal?: "signal_exit" | "reversal" },
+  ): Promise<SquareOffOutcome> {
     return this.withLock(positionId, async () => {
       let pos = positionsRepo.getById(this.db, positionId);
       if (!pos || pos.status !== "open") return { kind: "closed" };
-      if (pos.product !== "MIS") return { kind: "skipped", why: `product ${pos.product}` };
+      const signal = opts.signal;
+      if (signal === undefined && pos.product !== "MIS") return { kind: "skipped", why: `product ${pos.product}` };
       const eod = positionsRepo.getEod(this.db, positionId);
-      if (eod.state === "gave_up") return { kind: "skipped", why: "gave_up" };
+      if (signal === undefined && eod.state === "gave_up") return { kind: "skipped", why: "gave_up" };
 
       // 0. R3b nit N2 — one readable order book at the START of the round, or no round at all: an
       //    outage mid-way could otherwise cancel legs we can no longer confirm.
@@ -1754,8 +1801,8 @@ export class OrderManager {
       if (earlier === "working") return { kind: "working" };
       if (earlier === "unresolved") return { kind: "unresolved", reason: "an earlier square-off is unresolved" };
 
-      // 2. Bounded rounds.
-      if (eod.attempts >= opts.maxAttempts) {
+      // 2. Bounded rounds (the EOD square-off's; a v3 signal close is one round per alert).
+      if (signal === undefined && eod.attempts >= opts.maxAttempts) {
         positionsRepo.setEodState(this.db, positionId, "gave_up");
         const fresh = positionsRepo.getById(this.db, positionId)!;
         let rearmed = 0;
@@ -1776,8 +1823,19 @@ export class OrderManager {
         return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
       }
 
-      // 3. Write-ahead: from here the row is being squared off.
-      positionsRepo.setEodState(this.db, positionId, "squaring", true);
+      // 2c. v3 (review L4) — a SIGNAL close first checks the broker still holds the position, BEFORE any
+      //     leg is touched: the trader may have closed it by hand in the Angel app, and an exit would
+      //     then open a reverse position. A readable book that shows it gone (positions, plus holdings
+      //     for a carried CNC long) → nothing sent, the legs left as they are, P1; the supervisor's
+      //     two-pass corroborated-flat rule settles the row. An unreadable read (or Angel's data:null)
+      //     is UNKNOWN, never flat: the normal close runs.
+      if (signal !== undefined && (await this.brokerHolds(pos)) === "not_held") {
+        auditRepo.append(this.db, "error", JSON.stringify({ positionId, symbol: pos.symbol, side: pos.side, product: pos.product, qty: this.heldQty(pos), signal }), "P1", "alert:P1:exit_broker_flat");
+        return { kind: "broker_flat" };
+      }
+
+      // 3. Write-ahead: from here the row is being squared off (v3: and for what purpose).
+      positionsRepo.setSquaring(this.db, positionId, { bumpAttempts: signal === undefined, exitSignal: signal ?? null });
 
       // 3b. R3b fix — never go into Angel's cut-off with a working MIS entry: an entry remainder
       //     still working on this OPEN row is cancelled (proven) first; whatever it filled
@@ -1856,13 +1914,13 @@ export class OrderManager {
         return { kind: "failed", message: `square-off not priceable: ${errMsg(e)}` };
       }
       const snap = pos;
-      const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: "eod" }, () => this.resendFlattenCheck(snap), {
+      const out = await this.placeFollowUp(pos.id, spec, "squareoff.sent", true, { why: signal ?? "eod" }, () => this.resendFlattenCheck(snap), {
         role: "Q",
         ...(opts.deadlineAt !== undefined ? { waitUntil: opts.deadlineAt } : {}),
       });
       if (out.kind === "placed") {
         ordersRepo.markPlaced(this.db, out.intentId, out.placed.orderId, this.now());
-        auditRepo.append(this.db, "order", JSON.stringify({ positionId, qty: held, orderId: out.placed.orderId }), "SQUAREOFF", "squareoff_sent");
+        auditRepo.append(this.db, "order", JSON.stringify({ positionId, qty: held, orderId: out.placed.orderId, ...(signal ? { signal } : {}) }), "SQUAREOFF", signal ? "signal_close_sent" : "squareoff_sent");
         return { kind: "placed", orderId: out.placed.orderId, qty: held };
       }
       // R3b fix — NO naked window between rounds: a failed or unknown exit re-arms the stop NOW,
@@ -1947,7 +2005,12 @@ export class OrderManager {
       if (!i || i.role !== "Q") return;
       if (filled > i.filledQty) ordersRepo.recordLegFill(this.db, i.id, filled, avgPrice, this.now());
       if (terminal) ordersRepo.markDone(this.db, i.id, this.now(), "square-off terminal (book)");
-      this.closeSquaredOff(positionId, i.brokerOrderId);
+      const closed = this.closeSquaredOff(positionId, i.brokerOrderId);
+      // v3 (review HIGH-1) — the same as the push path: a signal close the book shows ended unfilled.
+      if (!closed && terminal) {
+        await this.afterSignalCloseEnded(positionId, "the close order ended unfilled (order book)");
+        this.exitSettled(positionId);
+      }
     });
   }
 
@@ -1996,6 +2059,146 @@ export class OrderManager {
     });
   }
 
+  // ── Trading rules v3 — the signal close (an EXIT alert / the close half of a reversal) ───────
+
+  /**
+   * Close an OPEN position for an EXIT alert ('signal_exit') or a reversal ('reversal'): ONE round
+   * of the square-off machinery (squareOffPosition with `signal`) — cancels PROVEN before a single
+   * flatten of the held qty through the exit-capacity guard; a failed round re-arms the stop. The
+   * close is CONFIRMED only when the row is booked closed (its fill), never by this call's return.
+   */
+  async closeOnSignal(positionId: number, purpose: "signal_exit" | "reversal"): Promise<SquareOffOutcome> {
+    // After the order-types batch an entry can still be a WORKING LIMIT: cancel it (proven) first,
+    // under the lock. Nothing filled → closed 'unfilled'; part-filled → the row opens protected with
+    // what filled, and the round below closes exactly that.
+    const pending = await this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "pending") return null;
+      return this.cancelPendingEntryUnlocked(pos, `cancelled for the ${purpose === "signal_exit" ? "EXIT" : "reversal"} alert`, purpose === "signal_exit" ? "exit_entry_cancelled" : "reversal_entry_cancelled");
+    });
+    if (pending === "closed") {
+      this.exitSettled(positionId);
+      return { kind: "entry_cancelled" };
+    }
+    if (pending === "unproven") {
+      const e = ordersRepo.latestForRole(this.db, positionId, "E");
+      return { kind: "cancel_unproven", orderId: e?.brokerOrderId ?? "", leg: "entry" };
+    }
+    if (pending === "unresolved") return { kind: "entry_unresolved" };
+    return this.squareOffPosition(positionId, { maxAttempts: 1, signal: purpose });
+  }
+
+  /** v3 — a square-off-style close (role Q) of this row may still execute (intent / unknown / placed). */
+  closeInFlight(positionId: number): boolean {
+    return this.squareOffInFlight(positionId);
+  }
+
+  /**
+   * v3 — a signal close ENDED without closing the row (refused, rejected after the ack, a cancel
+   * not proven, …). Never naked: under the lock, an open row with no close in flight gets its stop
+   * (and a target, unless it has none) re-armed through the guard where missing, and stops being
+   * squared off for the signal (the supervisor and the EOD square-off own it again). A close still
+   * in flight is left alone (it may yet execute). Returns what the row has now.
+   */
+  async endFailedSignalClose(positionId: number): Promise<{ open: boolean; inFlight: boolean; stop: boolean; rearmed: number }> {
+    return this.withLock(positionId, () => this.endFailedSignalCloseUnlocked(positionId));
+  }
+
+  /** `endFailedSignalClose` without taking the lock (the caller holds it). */
+  private async endFailedSignalCloseUnlocked(positionId: number): Promise<{ open: boolean; inFlight: boolean; stop: boolean; rearmed: number }> {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open") return { open: false, inFlight: false, stop: false, rearmed: 0 };
+    if (this.squareOffInFlight(positionId)) return { open: true, inFlight: true, stop: !!pos.slOrderId, rearmed: 0 };
+    let rearmed = 0;
+    if (this.heldQty(pos) > 0 && (!pos.slOrderId || !pos.targetOrderId)) {
+      rearmed = (await this.rearmUnlocked(pos, { stop: !pos.slOrderId, target: !pos.targetOrderId })).rearmed;
+    }
+    positionsRepo.endSignalClose(this.db, positionId);
+    const now = positionsRepo.getById(this.db, positionId);
+    return { open: now?.status === "open", inFlight: false, stop: !!now?.slOrderId, rearmed };
+  }
+
+  /** v3 (review HIGH-1) — when this process last paged a signal close that ended unfilled, per position. */
+  private readonly signalCloseFailedAt = new Map<number, number>();
+
+  /** v3 — did a signal close of `positionId` end unfilled (and get paged) at or after `sinceMs`? */
+  signalCloseFailedSince(positionId: number, sinceMs: number): boolean {
+    return (this.signalCloseFailedAt.get(positionId) ?? -Infinity) >= sinceMs;
+  }
+
+  /**
+   * v3 (review HIGH-1) — a SIGNAL close (exit_signal set) ended without closing the row, AFTER the
+   * exchange acked it (rejected / cancelled; the push or the order book says so). Call under the lock.
+   * Whatever the alert row's state (an EXIT row is already done; a reversal row may be gone), the row
+   * is never left naked: the stop (and a target, if it has one) is re-armed now through the guard, the
+   * row stops being squared off, and the trader is paged P1 exit_close_failed / reverse_close_failed.
+   * A close still in flight (another Q) is left alone; an EOD square-off (no exit_signal) is not ours.
+   */
+  private async afterSignalCloseEnded(positionId: number, why: string): Promise<void> {
+    const signal = positionsRepo.getExitSignal(this.db, positionId);
+    if (signal === null) return;
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open" || this.squareOffInFlight(positionId)) return;
+    const r = await this.endFailedSignalCloseUnlocked(positionId);
+    this.signalCloseFailedAt.set(positionId, this.now().getTime());
+    auditRepo.append(
+      this.db,
+      "error",
+      JSON.stringify({ positionId, symbol: pos.symbol, side: pos.side, signal, why, stop: r.stop, rearmed: r.rearmed }),
+      "P1",
+      signal === "signal_exit" ? "alert:P1:exit_close_failed" : "alert:P1:reverse_close_failed",
+    );
+  }
+
+  /**
+   * v3 (review MED-3) — settle this row's earlier close from the ORDER BOOK (a fill whose push was
+   * missed): working → "working"; executed → booked ("closed"); ended unfilled → handled as above
+   * ("ended"). Never sends anything (settleSquareOffs never re-sends).
+   */
+  async settleSignalClose(positionId: number): Promise<"closed" | "working" | "unresolved" | "ended"> {
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      if (!pos || pos.status !== "open") return "closed";
+      const out = await this.settleSquareOffs(pos);
+      if (out === "none") {
+        await this.afterSignalCloseEnded(positionId, "the close order ended unfilled (order book)");
+        return "ended";
+      }
+      return out;
+    });
+  }
+
+  /**
+   * v3 (review L4) — does the broker still hold this row's quantity (its product, side, contract)?
+   * Positions are read with nullIsUnreadable (Angel's data:null is NOT an empty book); a CNC long also
+   * counts its HOLDINGS (a long carried from an earlier day is not in today's position book). Any read
+   * that fails → "unknown" (the caller closes as normal; it never skips on an unreadable book).
+   */
+  private async brokerHolds(pos: PositionRecord): Promise<"held" | "not_held" | "unknown"> {
+    const need = this.heldQty(pos);
+    const same = (p: { symbol: string; instrument?: { exchange: string; token: string } }) =>
+      p.instrument && pos.instrument ? p.instrument.exchange === pos.instrument.exchange && p.instrument.token === pos.instrument.token : p.symbol === pos.symbol;
+    let held: number;
+    try {
+      const net = await this.broker.listOpenPositions(pos.mode, { timeoutMs: 2000, nullIsUnreadable: true });
+      held = net.filter((p) => same(p) && !p.holdingSale && (p.side ?? "LONG") === pos.side && p.product === pos.product).reduce((n, p) => n + p.qty, 0);
+    } catch {
+      return "unknown";
+    }
+    if (held >= need) return "held";
+    if (pos.product === "CNC" && pos.side === "LONG") {
+      if (!this.broker.listHoldings) return "unknown";
+      try {
+        const holdings = await this.broker.listHoldings(pos.mode, { timeoutMs: 2000 });
+        held += holdings.filter((h) => same(h) && (h.side ?? "LONG") === "LONG").reduce((n, h) => n + h.qty, 0);
+      } catch {
+        return "unknown";
+      }
+      if (held >= need) return "held";
+    }
+    return "not_held";
+  }
+
   /**
    * The row's earlier square-off orders (call under the lock): unknown ones are resolved by tag;
    * placed ones are read back (a fill nobody pushed is recorded). Returns whether one is still
@@ -2041,9 +2244,11 @@ export class OrderManager {
     // MCX M1 — a missing point value has its own P1 (mcx_point_value_missing): not a "no price" fill.
     if (pnl === null && pointValueOf(pos.instrument) !== null) auditRepo.append(this.db, "error", JSON.stringify({ positionId }), "P1", "alert:P1:squareoff_fill_no_price");
     const qId = orderId ?? ordersRepo.latestForRole(this.db, pos.id, "Q")?.brokerOrderId ?? null;
-    this.closeOpenRow(pos, "eod", pnl, qId);
+    // v3 — a close for an EXIT alert / a reversal books that purpose (no lockout either way).
+    const signal = positionsRepo.getExitSignal(this.db, positionId);
+    this.closeOpenRow(pos, signal ?? "eod", pnl, qId);
     positionsRepo.setEodState(this.db, positionId, "done");
-    auditRepo.append(this.db, "order", JSON.stringify({ positionId, symbol: pos.symbol, pnl, orderId: qId }), "SQUAREOFF", "squareoff_closed");
+    auditRepo.append(this.db, "order", JSON.stringify({ positionId, symbol: pos.symbol, pnl, orderId: qId, ...(signal ? { signal } : {}) }), "SQUAREOFF", signal ? "signal_close_closed" : "squareoff_closed");
     return true;
   }
 
@@ -2184,6 +2389,16 @@ export class OrderManager {
       }
     })();
     mark("position.closed", { positionId: pos.id, side: pos.side, mode: pos.mode, exitReason: reason, pnl });
+    this.exitSettled(pos.id);
+  }
+
+  /** v3 — tell the alert worker an exit of this position settled (never throws, never awaited). */
+  private exitSettled(positionId: number): void {
+    try {
+      this.opts.onExitSettled?.(positionId);
+    } catch {
+      /* a notification must never change the outcome */
+    }
   }
 
   /**
@@ -2706,6 +2921,7 @@ export class OrderManager {
       }
     })();
     mark("position.closed", { positionId, side: pos.side, mode: pos.mode, exitReason, exitPrice: exitFill, pnl });
+    this.exitSettled(positionId);
   }
 
   /**
@@ -2876,8 +3092,10 @@ export class OrderManager {
    * else: the legacy % form, byte for byte. Throws on an unusable spec (the caller fails closed).
    */
   private levelsOf(pos: PositionRecord, fill: number): { slLevel: number; targetLevel: number } {
-    const exit = pos.instrument?.kind === "FUT" ? positionsRepo.exitSpecOf(this.db, pos.id) : null;
-    if (exit && exit.mode === "points") return protectiveLevels(pos.side, fill, exit, pos.instrument?.tickSize);
+    // v3 — an EQUITY row may carry a persisted exit spec too (a points stop, maybe no target). A row
+    // without one (every pre-v3 equity row) reads null and keeps the legacy % form, byte for byte.
+    const exit = positionsRepo.exitSpecOf(this.db, pos.id);
+    if (exit && (exit.mode === "points" || exit.noTarget === true)) return protectiveLevels(pos.side, fill, exit, pos.instrument?.tickSize ?? this.tickOf(pos.symbol));
     return protectiveLevels(pos.side, fill, pos.slPct!, pos.targetPct!);
   }
 
