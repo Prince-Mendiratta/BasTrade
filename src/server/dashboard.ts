@@ -45,6 +45,7 @@ import { parseInclude, parseWindowSec, traceMetrics } from "./traces.ts";
 import { dashboardPositions, futMarginUsed, futuresQuote } from "./futuresView.ts";
 import { mcxOverview, mcxStatus } from "./mcxView.ts";
 import { isMcxUnderlying, parseMcxTvTicker } from "../market/mcx/index.ts";
+import { isMcxConfigKey } from "../market/alertExchange.ts";
 import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 
@@ -71,8 +72,6 @@ function isNonNegNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
-/** MCX M8 — the config-key prefix of an MCX symbol (src/market/alertExchange.ts on feat/v2-mcx-m5). */
-const MCX_KEY_PREFIX = "MCX:";
 
 /**
  * MCX M8 — one ENABLED MCX symbol per commodity: `MCX:CRUDEOIL1!` and `MCX:CRUDEOIL2!` both enabled would
@@ -80,10 +79,10 @@ const MCX_KEY_PREFIX = "MCX:";
  * other symbol; null = no clash.
  */
 function mcxUnderlyingTaken(db: Database, cfg: Pick<SymbolConfig, "symbol" | "kind" | "underlying" | "enabled">): string | null {
-  if (!cfg.enabled || cfg.kind !== "FUT" || !cfg.symbol.startsWith(MCX_KEY_PREFIX) || !cfg.underlying) return null;
+  if (!cfg.enabled || cfg.kind !== "FUT" || !cfg.isMcxConfigKey(symbol) || !cfg.underlying) return null;
   const other = symbolsRepo
     .list(db)
-    .find((s) => s.symbol !== cfg.symbol && s.enabled && s.kind === "FUT" && s.symbol.startsWith(MCX_KEY_PREFIX) && s.underlying === cfg.underlying);
+    .find((s) => s.symbol !== cfg.symbol && s.enabled && s.kind === "FUT" && s.isMcxConfigKey(symbol) && s.underlying === cfg.underlying);
   return other ? `mcx_underlying_taken: ${other.symbol} already trades ${cfg.underlying} (one enabled MCX symbol per commodity: switch ${other.symbol} off first)` : null;
 }
 
@@ -130,7 +129,7 @@ function parseSymbolConfig(
   // MCX M8 — an "MCX:<TradingView ticker>" key IS an MCX commodity future (03 §3.7: the key decides; the
   // symbols table has no exchange column). Its underlying is the ticker's root, an in-scope commodity.
   let mcxUnderlying: string | null = null;
-  if (symbol.startsWith(MCX_KEY_PREFIX)) {
+  if (isMcxConfigKey(symbol)) {
     if (!isFut) return { error: `${symbol} is an MCX commodity future: it needs kind FUT` };
     try {
       mcxUnderlying = parseMcxTvTicker(symbol).underlying;
