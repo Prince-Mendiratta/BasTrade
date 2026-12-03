@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { McxMasterRow } from "../../src/market/mcx/index.ts";
+import type { McxMasterRow, McxTradingCalendar } from "../../src/market/mcx/index.ts";
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "mcx", "scripmaster-mcx-excerpt.json");
 
@@ -26,3 +26,9 @@ export function mcxTestTradingDay(isoDate: string): boolean {
   const wd = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
   return wd !== 0 && wd !== 6 && !TEST_FULL_CLOSURES.has(isoDate);
 }
+
+/**
+ * The test calendar as the resolver takes it. `completeUntil` is set past every fixture expiry so the
+ * incomplete-calendar buffer stays out of the way; tests of the buffer pass their own.
+ */
+export const mcxTestCalendar: McxTradingCalendar = { isTradingDay: mcxTestTradingDay, completeUntil: "2028-12-31" };

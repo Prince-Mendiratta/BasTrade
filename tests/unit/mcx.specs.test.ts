@@ -1,7 +1,8 @@
 // MCX M3a — the per-commodity contract spec table (src/market/mcx/specs.ts).
 //
 // The table is the reviewed source of truth for what Angel's scrip master does NOT carry: the rupee
-// point value (₹ per 1.0 price move per lot), the settlement type and the tender period. Every value
+// point value (per lot AND per unit of order quantity — never a bare `pointValue`, which M1's snapshot
+// defines per qty unit), the settlement type and the tender period. Every value
 // is pinned here so an accidental edit fails loudly; the master test cross-checks the Angel-side
 // numbers (lotsize, tick, freeze_qty) against real rows.
 
@@ -60,8 +61,9 @@ describe("MCX spec table — coverage", () => {
     expect(mcxSpec("GOLDM").underlying).toBe("GOLDM");
   });
 
-  it("the table and its entries are frozen", () => {
+  it("the table, the underlying list and the entries are frozen", () => {
     expect(Object.isFrozen(MCX_SPECS)).toBe(true);
+    expect(Object.isFrozen(MCX_UNDERLYINGS)).toBe(true);
     for (const u of MCX_UNDERLYINGS) {
       expect(Object.isFrozen(MCX_SPECS[u])).toBe(true);
       expect(Object.isFrozen(MCX_SPECS[u].sources)).toBe(true);
@@ -69,17 +71,21 @@ describe("MCX spec table — coverage", () => {
   });
 });
 
-describe("MCX spec table — point value (₹ per 1.0 price move per lot)", () => {
-  it("GOLDM ₹10, GOLD ₹100, ZINC ₹5,000 (lotsize is NOT the multiplier)", () => {
-    expect(mcxSpec("GOLDM").pointValue).toBe(10);
+describe("MCX spec table — point value", () => {
+  it("per lot: GOLDM ₹10, GOLD ₹100, ZINC ₹5,000 (lotsize is NOT the multiplier)", () => {
+    expect(mcxSpec("GOLDM").pointValuePerLot).toBe(10);
     expect(mcxSpec("GOLDM").lotsizeExpected).toBe(100);
-    expect(mcxSpec("GOLD").pointValue).toBe(100);
+    expect(mcxSpec("GOLD").pointValuePerLot).toBe(100);
     expect(mcxSpec("GOLD").lotsizeExpected).toBe(1);
-    expect(mcxSpec("ZINC").pointValue).toBe(5000);
+    expect(mcxSpec("ZINC").pointValuePerLot).toBe(5000);
     expect(mcxSpec("ZINC").lotsizeExpected).toBe(5);
   });
 
-  it("pointValuePerQtyUnit = pointValue ÷ lotsize: the multiplier for Angel's order quantity", () => {
+  it("no spec carries a bare `pointValue` (M1's snapshot field means per qty unit)", () => {
+    for (const u of MCX_UNDERLYINGS) expect(Object.keys(MCX_SPECS[u])).not.toContain("pointValue");
+  });
+
+  it("pointValuePerQtyUnit = pointValuePerLot ÷ lotsize: the multiplier for Angel's order quantity", () => {
     expect(mcxSpec("GOLDM").pointValuePerQtyUnit).toBe(0.1);
     expect(mcxSpec("GOLD").pointValuePerQtyUnit).toBe(100);
     expect(mcxSpec("ZINC").pointValuePerQtyUnit).toBe(1000);
@@ -92,7 +98,7 @@ describe("MCX spec table — point value (₹ per 1.0 price move per lot)", () =
     const lots = 1;
     const qty = lots * s.lotsizeExpected; // what Angel's order `quantity` carries (qtyUnit "units")
     expect(s.qtyUnit).toBe("units");
-    expect(50 * lots * s.pointValue).toBe(500);
+    expect(50 * lots * s.pointValuePerLot).toBe(500);
     expect(50 * qty * s.pointValuePerQtyUnit).toBeCloseTo(500, 9);
     // The trap the table exists for: Δprice × qty would book ₹5,000.
     expect(50 * qty).toBe(5000);
@@ -117,7 +123,7 @@ describe("MCX spec table — settlement and tender", () => {
   });
 });
 
-// [lotsize, lotsize unit, tick (paise), freeze_qty, point value, max lots per order]
+// [lotsize, lotsize unit, tick (paise), freeze_qty, point value per lot, max lots per order]
 const PINNED: Record<McxUnderlying, [number, McxUnit, number, number, number, number]> = {
   CRUDEOIL: [100, "bbl", 100, 10000, 100, 100],
   CRUDEOILM: [10, "bbl", 100, 10000, 10, 1000],
@@ -144,7 +150,7 @@ describe("MCX spec table — pinned values", () => {
     it(`${u}`, () => {
       const s = MCX_SPECS[u];
       const [lot, unit, tickPaise, freeze, pv, maxLots] = PINNED[u];
-      expect([s.lotsizeExpected, s.lotsizeUnit, s.tickPaise, s.freezeQtyExpected, s.pointValue, s.maxLotsPerOrder]).toEqual([
+      expect([s.lotsizeExpected, s.lotsizeUnit, s.tickPaise, s.freezeQtyExpected, s.pointValuePerLot, s.maxLotsPerOrder]).toEqual([
         lot, unit, tickPaise, freeze, pv, maxLots,
       ]);
       expect(s.tick).toBe(tickPaise / 100);
@@ -169,15 +175,15 @@ describe("MCX spec table — internal consistency (every entry)", () => {
       expect([lDim, lQty]).toEqual([tuDim, tuQty]);
       // Point value = trading unit ÷ quotation unit, and TradingView's pointvalue agrees.
       expect(qDim).toBe(tuDim);
-      expect(tuQty / qQty).toBe(s.pointValue);
-      expect(s.tvPointValue).toBe(s.pointValue);
+      expect(tuQty / qQty).toBe(s.pointValuePerLot);
+      expect(s.tvPointValuePerLot).toBe(s.pointValuePerLot);
       // freeze_qty (lotsize units) is MCX's maximum order size, a whole number of lots.
       expect([fDim, fQty]).toEqual([mDim, mQty]);
       expect(s.freezeQtyExpected % s.lotsizeExpected).toBe(0);
       expect(s.maxLotsPerOrder).toBe(s.freezeQtyExpected / s.lotsizeExpected);
       // Tick is a positive whole number of paise.
       expect(Number.isInteger(s.tickPaise) && s.tickPaise > 0).toBe(true);
-      expect(s.pointValuePerQtyUnit).toBeCloseTo(s.pointValue / s.lotsizeExpected, 12);
+      expect(s.pointValuePerQtyUnit * s.lotsizeExpected).toBe(s.pointValuePerLot);
       expect(s.qtyUnit).toBe("units");
     });
 
@@ -193,6 +199,24 @@ describe("MCX spec table — internal consistency (every entry)", () => {
     });
   }
 
+  it("GOLDM and GOLDPETAL cite the PDFs that govern their listed contracts, with no text-layer caveat", () => {
+    expect(MCX_SPECS.GOLDM.sources.some((x) => x.ref.includes("gold-mini-august-2026-contract-onwards"))).toBe(true);
+    expect(MCX_SPECS.GOLDPETAL.sources.some((x) => x.ref.includes("gold-petal-july-2026-contract-onwards"))).toBe(true);
+    for (const u of ["GOLDM", "GOLDPETAL"] as const) {
+      expect(MCX_SPECS[u].notes.some((n) => /text layer/i.test(n))).toBe(false);
+      expect(MCX_SPECS[u].sources.some((x) => /may-2026|december-2025/.test(x.ref))).toBe(false);
+    }
+  });
+
+  it("later 'onwards' specs that govern listed contracts are cited too", () => {
+    const cites = (u: McxUnderlying, frag: string) => MCX_SPECS[u].sources.some((x) => x.ref.includes(frag));
+    expect(cites("CRUDEOIL", "crude-oil-march-2027-contract-onwards")).toBe(true);
+    expect(cites("CRUDEOILM", "crude-oil-mini-march-2027-contract-onwards")).toBe(true);
+    expect(cites("COPPER", "copper-july-2027-contracts-onwards")).toBe(true);
+    expect(cites("ALUMINIUM", "aluminium-january-2027-contracts-onwards")).toBe(true);
+    expect(cites("ALUMINI", "aluminium-mini-january-2027-contracts-onwards")).toBe(true);
+  });
+
   it("lists the open (UNVERIFIED) items that gate live MCX trading", () => {
     const items = MCX_SPEC_UNVERIFIED.map((x) => x.item);
     expect(items).toContain("qtyUnit");
@@ -202,4 +226,21 @@ describe("MCX spec table — internal consistency (every entry)", () => {
       expect(x.settle.length).toBeGreaterThan(5);
     }
   });
+});
+
+// The last listed expiry per commodity in the 3 Dec 2026 master; every spec governing a contract up to
+// it was read. A later contract (a new launch, or a new spec) fails closed in the resolver.
+const REVIEWED_THROUGH: Record<McxUnderlying, string> = {
+  CRUDEOIL: "2028-03-20", CRUDEOILM: "2028-03-20", NATURALGAS: "2027-05-25", NATGASMINI: "2027-05-25",
+  GOLD: "2027-10-05", GOLDM: "2027-05-05", GOLDPETAL: "2027-05-31", SILVER: "2027-09-03", SILVERM: "2027-11-30",
+  SILVERMIC: "2027-08-31", COPPER: "2027-09-30", ZINC: "2027-09-30", ZINCMINI: "2027-09-30", ALUMINIUM: "2027-09-30",
+  ALUMINI: "2027-09-30", LEAD: "2027-04-30", LEADMINI: "2027-04-30", NICKEL: "2027-04-21",
+};
+
+describe("MCX spec table — reviewed through", () => {
+  for (const u of MCX_UNDERLYINGS) {
+    it(`${u} is reviewed through ${REVIEWED_THROUGH[u]}`, () => {
+      expect(MCX_SPECS[u].reviewedThroughExpiry).toBe(REVIEWED_THROUGH[u]);
+    });
+  }
 });

@@ -7,7 +7,7 @@
 // table and a mismatch fails closed for that commodity.
 
 import { describe, it, expect } from "bun:test";
-import { McxError, mcxKey, parseMcxMaster, type McxMasterRow } from "../../src/market/mcx/index.ts";
+import { MCX_SPECS, McxError, mcxKey, parseMcxMaster, type McxMasterRow } from "../../src/market/mcx/index.ts";
 import { loadMcxExcerpt } from "../helpers/mcx.ts";
 
 function codeOf(fn: () => unknown): string | undefined {
@@ -98,16 +98,31 @@ describe("parseMcxMaster — the real excerpt", () => {
       tickSize: 1,
       freezeQty: 10000,
       qtyUnit: "units",
-      pointValue: 10,
-      pointValuePerQtyUnit: 0.1,
+      pointValue: 0.1,
+      pointValuePerLot: 10,
       settlement: "delivery",
     });
     const ng = master.contracts("NATURALGAS")[0]!;
-    expect([ng.tradingsymbol, ng.tickSize, ng.lotSize, ng.pointValue, ng.settlement]).toEqual([
-      "NATURALGAS28DEC26FUT", 0.1, 1250, 1250, "cash",
+    expect([ng.tradingsymbol, ng.tickSize, ng.lotSize, ng.pointValue, ng.pointValuePerLot, ng.settlement]).toEqual([
+      "NATURALGAS28DEC26FUT", 0.1, 1250, 1, 1250, "cash",
     ]);
     const zinc = master.contracts("ZINC")[0]!;
-    expect([zinc.tickSize, zinc.lotSize, zinc.pointValue, zinc.pointValuePerQtyUnit]).toEqual([0.05, 5, 5000, 1000]);
+    expect([zinc.tickSize, zinc.lotSize, zinc.pointValue, zinc.pointValuePerLot]).toEqual([0.05, 5, 1000, 5000]);
+    expect(Object.keys(zinc)).not.toContain("pointValuePerQtyUnit");
+  });
+
+  it("contract.pointValue is per UNIT of order quantity (M1's snapshot meaning): × lotSize = the spec's per-lot value, all 18", () => {
+    expect(master.heldUnderlyings.length).toBe(18);
+    for (const u of master.heldUnderlyings) {
+      for (const c of master.contracts(u)) {
+        expect(c.pointValue * c.lotSize).toBe(MCX_SPECS[u].pointValuePerLot);
+        expect(c.pointValue).toBe(MCX_SPECS[u].pointValuePerQtyUnit);
+        expect(c.pointValuePerLot).toBe(MCX_SPECS[u].pointValuePerLot);
+      }
+    }
+    // A Δ₹1 move on 1 lot of GOLDM, priced through the broker quantity (100 g): ₹10, not ₹100.
+    const goldm = master.contracts("GOLDM")[1]!;
+    expect(1 * (1 * goldm.lotSize) * goldm.pointValue).toBe(10);
   });
 
   it("byToken finds a held contract", () => {
@@ -165,15 +180,31 @@ describe("parseMcxMaster — validation fails closed per commodity", () => {
     expect(messageOf(() => master.contracts("CRUDEOIL"))).toMatch(/tick/);
   });
 
-  it("a freeze_qty mismatch fails closed (e.g. an NFO-style exchange limit + 1)", () => {
+  it("a freeze_qty above the spec (e.g. an NFO-style limit + 1) warns and caps at the spec's maximum", () => {
     const master = parseMcxMaster(edited(mcx("GOLD"), (r) => (r.freeze_qty = "11")));
-    expect(codeOf(() => master.contracts("GOLD"))).toBe("master_invalid");
-    expect(messageOf(() => master.contracts("GOLD"))).toMatch(/freeze_qty/);
+    expect(master.problems).toEqual([]);
+    expect(master.contracts("GOLD").map((c) => c.freezeQty)).toEqual([10, 10, 10]);
+    expect(master.warnings.length).toBe(3);
+    expect(master.warnings.every((w) => w.underlying === "GOLD" && /freeze_qty "11"/.test(w.reason))).toBe(true);
   });
 
-  it("a missing freeze_qty fails closed", () => {
-    const master = parseMcxMaster(edited(mcx("GOLD"), (r) => delete r.freeze_qty));
-    expect(codeOf(() => master.contracts("GOLD"))).toBe("master_invalid");
+  it("a freeze_qty below the spec warns and uses the master's (smaller) value", () => {
+    const master = parseMcxMaster(edited(mcx("CRUDEOIL"), (r) => (r.freeze_qty = "9999")));
+    expect(master.contracts("CRUDEOIL").map((c) => c.freezeQty)).toEqual([9999, 9999, 9999]);
+    expect(master.warnings.length).toBe(3);
+  });
+
+  it("a missing or malformed freeze_qty warns and uses the spec's maximum", () => {
+    const missing = parseMcxMaster(edited(mcx("GOLD"), (r) => delete r.freeze_qty));
+    expect(missing.contracts("GOLD").map((c) => c.freezeQty)).toEqual([10, 10, 10]);
+    expect(missing.warnings.length).toBe(3);
+    const junk = parseMcxMaster(edited(mcx("GOLD"), (r) => (r.freeze_qty = "10.5")));
+    expect(junk.contracts("GOLD").map((c) => c.freezeQty)).toEqual([10, 10, 10]);
+    expect(junk.warnings.length).toBe(3);
+  });
+
+  it("the real excerpt has no warnings", () => {
+    expect(parseMcxMaster(loadMcxExcerpt()).warnings).toEqual([]);
   });
 
   it("a symbol that disagrees with the expiry fails closed", () => {
@@ -206,6 +237,38 @@ describe("parseMcxMaster — validation fails closed per commodity", () => {
     const a = rows.find((r) => mcx("LEAD")(r) && r.expiry === "31DEC2026")!;
     const master = parseMcxMaster([...rows, { ...a }]);
     expect(codeOf(() => master.contracts("LEAD"))).toBe("master_invalid");
+  });
+
+  it("a token shared by two commodities poisons both (byToken must never guess)", () => {
+    const master = parseMcxMaster(
+      edited((r) => mcx("ZINC")(r) && r.expiry === "31DEC2026", (r) => (r.token = "576264")), // CRUDEOIL Dec's token
+    );
+    expect(codeOf(() => master.contracts("ZINC"))).toBe("master_invalid");
+    expect(codeOf(() => master.contracts("CRUDEOIL"))).toBe("master_invalid");
+    expect(messageOf(() => master.contracts("CRUDEOIL"))).toMatch(/576264/);
+    expect(master.byToken("576264")).toBeUndefined();
+    expect(master.contracts("GOLD").length).toBe(3);
+  });
+
+  it("problems, warnings and error details are immutable", () => {
+    const master = parseMcxMaster(
+      edited(mcx("GOLDM"), (r) => (r.lotsize = "1")).map((r) => (mcx("GOLD")(r) ? { ...r, freeze_qty: "11" } : r)),
+    );
+    expect(Object.isFrozen(master.problems)).toBe(true);
+    expect(Object.isFrozen(master.warnings)).toBe(true);
+    expect(Object.isFrozen(master.problems[0])).toBe(true);
+    let e: McxError | undefined;
+    try {
+      master.contracts("GOLDM");
+    } catch (x) {
+      e = x as McxError;
+    }
+    const listed = e?.details?.problems as unknown[];
+    expect(Object.isFrozen(listed)).toBe(true);
+    expect(() => (listed as unknown[]).push({})).toThrow();
+    expect(() => (master.problems as unknown[]).push({})).toThrow();
+    // A second lookup reports the same three problems (nothing leaked or grew).
+    expect(messageOf(() => master.contracts("GOLDM")).match(/GOLDM\d{2}[A-Z]{3}\d{2}FUT/g)?.length).toBe(3);
   });
 
   it("an in-scope commodity with no rows: no_contracts", () => {
