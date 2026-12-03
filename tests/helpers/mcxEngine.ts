@@ -105,7 +105,7 @@ export interface McxOver {
 
 export function runMcx(over: McxOver = {}): Decision {
   const date = over.at?.date ?? MCX_DATE;
-  const now = over.at ? istAt(over.at.date, over.at.hhmm) : MCX_NOW;
+  const now = over.market?.now ?? (over.at ? istAt(over.at.date, over.at.hhmm) : MCX_NOW);
   const instrument = over.instrument === null ? undefined : { ...CRUDE_JAN, marginAsOf: now.getTime() - 60_000, ...over.instrument };
   const market: MarketContext = { ltp: 5_500, now, instrument, mcxDay: mcxDayOf(date, over.at?.cal ?? MCX_CAL), ...over.market };
   return decide(
@@ -118,24 +118,27 @@ export function runMcx(over: McxOver = {}): Decision {
   );
 }
 
-/** An open MCX CRUDEOIL future (1 lot long @ 5,450, stop 5,396). */
+/**
+ * An open MCX CRUDEOILM future (1 lot = 10 bbl long @ 5,450, stop 5,396) — another underlying than the
+ * base CRUDEOIL symbol, so it never trips position_exists.
+ */
 export function openMcx(over: Partial<OpenPosition> = {}): OpenPosition {
   return {
-    symbol: "MCX:CRUDEOIL1!",
-    qty: 100,
+    symbol: "MCX:CRUDEOILM1!",
+    qty: 10,
     entryPrice: 5_450,
     slPrice: 5_396,
     targetPrice: 5_559,
     product: "MIS",
     openedAt: MCX_NOW,
     side: "LONG",
-    underlying: "CRUDEOIL",
+    underlying: "CRUDEOILM",
     kind: "FUT",
     exchange: "MCX",
-    lotSize: 100,
+    lotSize: 10,
     pointValue: 1,
-    capitalCharge: 80_000,
-    riskAtStop: 5_400,
+    capitalCharge: 8_000,
+    riskAtStop: 540,
     ...over,
   };
 }

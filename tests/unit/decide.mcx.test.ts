@@ -24,8 +24,7 @@ import { MCX_MIN_LAST_ENTRY_BEFORE_CUTOFF_MIN, DEFAULT_MCX_ENTRY_START, DEFAULT_
 import type { Decision, EngineSettings, InstrumentContext, McxDayContext, SymbolConfig } from "../../src/engine/types.ts";
 import { DEFAULT_SQUAREOFF_DEADLINE_MARGIN_S } from "../../src/execution/eodTimes.ts";
 import { DEFAULT_MCX_EOD_OFFSETS, MCX_UNDETECTED_DEVOLVEMENT_MIN, mcxDayTimes, validateSegmentEod } from "../../src/util/segmentTimes.ts";
-import { nseCalendar } from "../../src/util/calendar.ts";
-import { addDays } from "../../src/util/calendar.ts";
+import { addDays, nseCalendar } from "../../src/util/calendar.ts";
 import { GOLDM_JAN, GOLD_FEB, ZINC_DEC } from "../helpers/mcx.ts";
 import { NOW, SECRET, futSettings, openFut, reason, runFut } from "../helpers/futures.ts";
 import {
@@ -44,7 +43,7 @@ import {
 } from "../helpers/mcxEngine.ts";
 
 function placed(d: Decision) {
-  if (d.type !== "PLACE") throw new Error(`expected PLACE, got ${d.type === "SKIP" ? `SKIP ${d.reason}` : d.type}`);
+  if (d.type !== "PLACE") throw new Error(`expected PLACE, got ${JSON.stringify(d)}`);
   return d.order;
 }
 
