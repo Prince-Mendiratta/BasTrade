@@ -38,7 +38,11 @@ import { getLogger } from "../observability/logger.ts";
 export interface ScripRefreshDeps {
   url?: string;
   cachePath: string;
-  exchanges?: readonly Exchange[];
+  /**
+   * The exchanges the new resolver loads. MCX M7 — may be a getter, read at every refresh (index.ts:
+   * tradedExchanges(the stored mcxEnabled)), so switching MCX on takes effect at the next refresh.
+   */
+  exchanges?: readonly Exchange[] | (() => readonly Exchange[]);
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** Swap the new resolver in (bootstrap: DeferredResolver.set) and see the rows (T0b futures rows). */
@@ -157,7 +161,13 @@ export class ScripMasterRefresher {
 
   /** MCX M3b — is MCX enabled for this refresher (its exchanges include it)? */
   private get mcxOn(): boolean {
-    return (this.deps.exchanges ?? []).includes("MCX");
+    return this.exchanges().includes("MCX");
+  }
+
+  /** The exchanges now (MCX M7: a getter is re-read; default NSE). */
+  private exchanges(): readonly Exchange[] {
+    const e = this.deps.exchanges;
+    return (typeof e === "function" ? e() : e) ?? ["NSE"];
   }
 
   private mcxCal(): McxCalendar {
@@ -202,7 +212,7 @@ export class ScripMasterRefresher {
 
   /** R3a review — the boot master's rows: the total and the equity-row baselines. */
   noteMaster(rows: readonly ScripMasterRow[]): void {
-    this.noteCounts(rows.length, countEquity(rows, this.deps.exchanges ?? ["NSE"]));
+    this.noteCounts(rows.length, countEquity(rows, this.exchanges()));
   }
 
   /** The same baselines from counts (the boot path does not keep the 38 MB array around). */
@@ -288,7 +298,7 @@ export class ScripMasterRefresher {
   private async doRefresh(reason: string): Promise<"refreshed" | "failed"> {
     const log = getLogger();
     const url = this.deps.url ?? SCRIP_MASTER_URL;
-    const exchanges = this.deps.exchanges ?? ["NSE"];
+    const exchanges = this.exchanges();
     const t0 = performance.now();
     let text: string;
     let rows: ScripMasterRow[];

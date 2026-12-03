@@ -109,9 +109,9 @@ describe("the trader's MCX offsets (stored; NULL = M2's defaults)", () => {
       const r = parseFuturesSettings({ mcxSquareOffBeforeCutoffMin: 45, mcxLastEntryBeforeCutoffMin: 80, mcxEntryStartAfterOpenMin: 20 }, {}, settings());
       expect(r).toEqual({ partial: { mcxSquareOffBeforeCutoffMin: 45, mcxLastEntryBeforeCutoffMin: 80, mcxEntryStartAfterOpenMin: 20 } });
     });
-    it("refuses a square-off closer to Angel's cut-off than the undetected-devolvement floor (31 min)", () => {
+    it("refuses a square-off closer to Angel's cut-off than the undetected-devolvement floor (30 min + the 60 s margin → 32)", () => {
       const r = parseFuturesSettings({ mcxSquareOffBeforeCutoffMin: 20 }, {}, settings());
-      expect("error" in r && r.error).toMatch(/squareOffBeforeCutoffMin must be at least 31/);
+      expect("error" in r && r.error).toMatch(/squareOffBeforeCutoffMin must be at least 32/);
     });
     it("refuses a last entry at or after the square-off (merged with the stored square-off)", () => {
       const r = parseFuturesSettings({ mcxLastEntryBeforeCutoffMin: 50 }, { mcxSquareOffBeforeCutoffMin: 60 }, settings());

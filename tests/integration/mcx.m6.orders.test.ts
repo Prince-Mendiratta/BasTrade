@@ -447,8 +447,11 @@ describe("review 4 — the MCX SL-L gap after tick rounding never exceeds the 2%
 });
 
 describe("bootstrap: an enabled MCX:<ticker> FUT symbol plans its MCX contracts (feed, margin cache, feed health)", () => {
-  const enable = () =>
+  // MCX M7 — an MCX symbol is planned only while the trader's switch (mcxEnabled) is on: switched on here.
+  const enable = () => {
+    futuresSettingsRepo.update(core.db, { mcxEnabled: true });
     symbolsRepo.upsert(core.db, { symbol: "MCX:CRUDEOIL1!", enabled: true, product: "MIS", qty: 0, slPct: 1, targetPct: 2, bandLowerPct: 1, bandUpperPct: 1, kind: "FUT", underlying: "CRUDEOIL", lots: 1, bandRef: "traded" });
+  };
 
   it("MCX loaded (M7's resolver): active + next contract on exchangeType 5; the margin cache prices the active one; the health label is its key", () => {
     enable();
@@ -462,7 +465,7 @@ describe("bootstrap: an enabled MCX:<ticker> FUT symbol plans its MCX contracts 
     expect(enabledSymbolLabels(core.db, core.resolver, now)).toEqual([{ symbol: "MCX:CRUDEOIL1!", label: "MCX:576264" }]);
   });
 
-  it("gate shut (production's NSE + NFO resolver): no MCX subscription, never an NFO lookup of CRUDEOIL — one P2 naming the gate", () => {
+  it("MCX on but the resolver was built without it (gate 1 shut at boot): no MCX subscription, never an NFO lookup of CRUDEOIL — one P2 naming the gate", () => {
     enable();
     const shut = buildResolver([...NFO_ROWS, ...(loadMcxExcerpt() as ScripMasterRow[])], ["NSE", "NFO"]);
     const now = new Date(ist("10:00"));

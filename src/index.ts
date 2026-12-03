@@ -39,7 +39,8 @@ import { createRawRecorder, startRecorders } from "./observability/recorders.ts"
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
 import { enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement, scanMcxBootRows } from "./broker/mcxInstruments.ts";
-import { TRADED_EXCHANGES } from "./market/segment.ts";
+import { tradedExchanges } from "./market/segment.ts";
+import { mcxEnabledIn } from "./execution/mcxLive.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
 import { failurePager } from "./notify/failureStreak.ts";
@@ -53,7 +54,8 @@ const log = getLogger();
 const bootT0 = performance.now();
 const resolver = new DeferredResolver();
 // Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX).
-// MCX M1 — GATE 1: defined in src/market/segment.ts (tested there); MCX stays out until MCX M7.
+// MCX M1 — GATE 1: defined in src/market/segment.ts (tested there). MCX M7 — opened by the trader's stored
+// switch (tradedExchanges(mcxEnabled)); off by default, which is exactly NSE + NFO.
 // T0b — keep the (few) index-futures rows for the tick recorder; the full 38 MB array is
 // dropped as soon as the resolver is built.
 let futuresRows: FuturesMasterRow[] = [];
@@ -293,7 +295,8 @@ await listenFirstBoot({
             url: config.angel.instrumentMasterUrl,
             cachePath: config.angel.instrumentMasterCachePath,
             // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
-            exchanges: TRADED_EXCHANGES,
+            // MCX M7 — GATE 1: + MCX FUTCOM when the trader's stored switch (mcxEnabled) is on at boot.
+            exchanges: tradedExchanges(mcxEnabledIn(wired.db)),
             onStale: (why) => {
               scripStale = true;
               p1("scrip_master_stale", { why: safeMsg(why) });
@@ -331,7 +334,8 @@ await listenFirstBoot({
             scripRefresher = new ScripMasterRefresher({
               url: config.angel.instrumentMasterUrl,
               cachePath: config.angel.instrumentMasterCachePath,
-              exchanges: TRADED_EXCHANGES,
+              // MCX M7 — re-read at every refresh: switching MCX on loads it at the next refresh (or a restart).
+              exchanges: () => tradedExchanges(mcxEnabledIn(wired.db)),
               refreshAt: config.r3a.scripRefreshAt,
               isTradingDay: wired.isTradingDay,
               // R3a review — a refresh that loses a symbol we trade (enabled, or held) is refused.
