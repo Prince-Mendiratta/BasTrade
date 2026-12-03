@@ -61,6 +61,8 @@ export interface SimSymbol {
    * ticker, e.g. "CRUDEOIL1!") the trader's config is seeded under "MCX:<alertSymbol>"; without one the
    * contract is a master row only (the next month, the chart's front contract).
    */
+  /** MCX M7 Part B — the core is not expected to price it (e.g. an explicit contract in its tender block). */
+  noFreshTick?: boolean;
   mcx?: {
     underlying: string;
     /** Scrip-master expiry "DDMMMYYYY". */
@@ -374,6 +376,11 @@ export class SimWorld {
         strike: "0.000000",
         freeze_qty: "100",
       });
+    }
+    // MCX M7 Part B — the same for NSE equity: Angel's master always carries equity rows and the refresh
+    // refuses a download with none ("no equity rows"). An MCX-only day gets ONE inert, unconfigured row.
+    if (!this.rows.some((r) => r.exch_seg === "NSE")) {
+      this.rows.push({ token: "99990003", symbol: "SIMEQ-EQ", name: "SIMEQ", exch_seg: "NSE", tick_size: "5.000000", lotsize: "1", instrumenttype: "", expiry: "", strike: "-1.000000" });
     }
     // MCX M7 Part B — a day trading MCX carries the option rows Angel's master has (the devolvement days).
     if (opts.symbols.some((s) => s.mcx)) this.rows.push(...mcxOptionRows());

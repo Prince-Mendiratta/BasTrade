@@ -27,9 +27,9 @@ function coreMcxCalendar(day: SimDay): McxCalendar {
 }
 
 describe("the MCX golden days", () => {
-  it("cover M01–M12 and the MCX drills K25–K27, each exactly once, each with a focus window; symbols owned once per day", () => {
+  it("cover M01–M12 and the MCX drills K25–K27 (+ K25R, K25's live-core twin), each exactly once, each with a focus window; symbols owned once per day", () => {
     const ids = MCX_DAYS.flatMap((d) => d.scenarios().map((s) => s.id)).sort();
-    expect(ids).toEqual(["K25", "K26", "K27", "M01", "M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M11", "M12"]);
+    expect(ids).toEqual(["K25", "K25R", "K26", "K27", "M01", "M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M11", "M12"]);
     expect(new Set(MCX_DAYS.map((d) => d.name)).size).toBe(MCX_DAYS.length);
     for (const d of MCX_DAYS) {
       const s = d.scenarios();

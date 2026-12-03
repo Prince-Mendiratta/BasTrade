@@ -304,7 +304,7 @@ export async function runGoldenDay(o: RunOptions): Promise<RunReport> {
       // MCX M7 Part B — an MCX symbol ("MCX:CRUDEOIL1!") only while the MCX switch is on: with it off the
       // core plans no MCX feed at all (nothing to be fresh). An NSE symbol not on an NSE trading day.
       const nseTrades = day.nseSession !== null;
-      const enabled = w.opts.symbols.flatMap((s) =>
+      const enabled = w.opts.symbols.filter((s) => !s.noFreshTick).flatMap((s) =>
         s.mcx
           ? w.mcxOn && day.mcxSession && s.mcx.alertSymbol && s.config?.enabled !== false
             ? [s.mcx.alertSymbol, ...(s.mcx.alsoAlertAs ?? [])].map((a) => `MCX:${a}`)
