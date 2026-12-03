@@ -207,6 +207,19 @@ describe("deploy", () => {
     expect(r.events.find((e) => e.event === "preflight_skipped")?.data?.reason).toBe("suite flaky under load; ran in CI");
   });
 
+  test("--build-only builds and finalizes a release without switching, restarting or touching the DB", async () => {
+    const r = rig();
+    r.apps.set(A, { label: "relA" });
+    const out = await deploy(r.deps({ sha: A }), { emergency: false, buildOnly: true });
+    expect(out.status).toBe("built");
+    expect(readCurrent(r.root)).toBeNull();
+    expect(listReleases(r.root).map((x) => [x.sha, x.complete])).toEqual([[A.slice(0, 12), true]]);
+    expect(existsSync(join(r.root, "shared", "backups", "predeploy"))).toBe(false);
+    expect(r.services.pid("core")).toBeNull();
+    // A later deploy of the same commit is an ordinary deploy (a new release folder).
+    expect((await deploy(r.deps({ sha: A }), { emergency: false })).status).toBe("deployed");
+  });
+
   test("keeps the newest N releases (never current)", async () => {
     const r = rig();
     for (const [sha, label] of [[A, "relA"], [B, "relB"], [C, "relC"]] as const) {
