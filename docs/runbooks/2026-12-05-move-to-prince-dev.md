@@ -1,7 +1,15 @@
 # Runbook: move BasTrade to the `prince-dev` user, combined with R5's first migration
 
-**Status: DRAFT, revision 3, for the BasTrade lead session to check. Nothing runs without Prince's OK in that session.**
+**Status: DRAFT, revision 4, for the BasTrade lead session to check. Nothing runs without Prince's OK in that session.**
 
+- **Revision 4** (the prod-dryrun session, 3 Dec) applies the production DB dry run
+  (`docs/runbooks/prod-dryrun-report.md`):
+  - the `flatcheck` before every way back to 23a91b2, and how to close rows by hand (an open v3
+    no-target row stops 23a91b2 from trading);
+  - M7's "configure production" checklist;
+  - `calendar_coverage_low` as the one expected P1, with M8's dated holiday to-do;
+  - the MCX M6 / M8 settings columns;
+  - step 4's dry run on the quiet copies.
 - **Revision 2** applied the lead's review of 3 Dec (verdict NOT_READY), items 1 and 6 to 11.
 - **Revision 3** (the ops-render session, 3 Dec; the author session has ended) applies review-move's
   rev-2 findings 1 to 8, its final LOWs, and Prince's two decisions of 3 Dec (below). Review items 2 to 5 (rendered unit templates, one release root for the
@@ -84,6 +92,29 @@ export FLAG=$R/shared/MAINTENANCE
 export AUTHDB=$(sed -n 's/^AUTH_DB_PATH=//p' $WEB/.env); echo $AUTHDB   # prince can read it
 export BUNP=/home/prince/.bun/bin/bun
 export SNAP=$MOVE/tool/scripts/ops/snapshot-db.ts  # extracted from $TAG in step 3
+```
+
+`prince-dev`'s shell only: **the flat check**. Every way back to 23a91b2 runs it first and goes on
+only when it prints `FLAT` (see **Rolling the code back**). It opens production's DB **read-only**
+and prints each open or pending position. It needs only `bun:sqlite`, so any bun works if
+`$R/current` is gone.
+
+```bash
+flatcheck() {   # read-only; prints FLAT and returns 0 only when no position is open or pending (any lane)
+  DB=$R/shared/data/bastrade.db "${FLATCHECK_BUN:-$R/current/runtime/bun}" -e '
+const { Database } = require("bun:sqlite");
+const db = new Database(process.env.DB, { readonly: true });
+const rows = db.query("SELECT p.id, p.symbol, p.mode, p.side, p.product, p.status, p.qty, p.target_price, s.signal_mode FROM positions p LEFT JOIN symbols s ON s.symbol = p.symbol WHERE p.status IN (?, ?) ORDER BY p.id").all("open", "pending");
+let noTarget = 0, cnc = 0;
+for (const r of rows) {
+  const nt = r.status === "open" && r.target_price === null;
+  noTarget += nt ? 1 : 0; cnc += r.product === "CNC" ? 1 : 0;
+  console.log(`  #${r.id} ${r.symbol} ${r.mode} ${r.side} ${r.product} ${r.status} qty ${r.qty} ${r.signal_mode ?? "v2"}${nt ? "  <- NO TARGET: 23a91b2 cannot read it, blocks every entry" : ""}`);
+}
+if (rows.length === 0) { console.log("FLAT: 0 open or pending positions. The rollback may go ahead."); process.exit(0); }
+console.log(`NOT FLAT: ${rows.length} open or pending (${noTarget} with no target, ${cnc} CNC). Close them first. Do NOT start 23a91b2.`);
+process.exit(1);'
+}
 ```
 
 **Who runs what.** Run every step in tmux.
@@ -330,6 +361,9 @@ ls -la $OLD/data $(dirname $AUTHDB); du -sh $OLD/data/recordings 2>/dev/null
 $BUNP $SNAP $OLD/data/bastrade.db $MOVE/core.db     # integrity_check ok + row counts: note them
 $BUNP $SNAP $AUTHDB               $MOVE/auth.db
 sha256sum $OLD/.env $WEB/.env > $MOVE/env.sha256
+# the checkout of $TAG that step 4's dry run tests (removed again in step 4)
+git -C $OLD worktree add --detach $MOVE/tag-src $TAG && (cd $MOVE/tag-src && $BUNP install --frozen-lockfile)
+ls $MOVE/tag-src/docs/runbooks/prod-dryrun/run.sh    # the kit is in $TAG; if not, see step 4
 ```
 
 **[prince]**
@@ -380,7 +414,43 @@ $BUNP $SNAP $OLD/data/bastrade.db $MOVE/core-stopped.db
 $BUNP $SNAP $AUTHDB               $MOVE/auth-stopped.db
 ```
 
-- **Rollback:**
+**[prince] The dry run on the quiet copies.** It takes about 2 minutes, during the downtime, and
+nothing trades on a Saturday. `docs/runbooks/prod-dryrun/run.sh` repeats the 3 Dec dry run
+(`docs/runbooks/prod-dryrun-report.md`) on exactly the files step 5 installs:
+1. it copies them read-only into its own private `/tmp` dir;
+2. it migrates the copy with `$TAG`'s `openDb`;
+3. it boots `$TAG`'s core on it against the angel-sim, on loopback, for a Monday and a Saturday;
+4. it reopens the copy with 23a91b2 and boots that core too;
+5. it runs the web's auth migrations;
+6. it deletes every copy.
+
+It contacts neither Angel nor production, and prints no secret.
+
+```bash
+# NODE: the node the old dashboard runs (bastrade-web's ExecStart)
+BUN=$BUNP NODE=/home/prince/.local/share/fnm/node-versions/v24.16.0/installation/bin/node \
+WEB_NODE_MODULES=$WEB/node_modules \
+  $MOVE/tag-src/docs/runbooks/prod-dryrun/run.sh $MOVE/core-stopped.db $MOVE/auth-stopped.db > $MOVE/dryrun.txt 2>&1
+echo "exit $?"; less $MOVE/dryrun.txt                         # exit 0, and the list below
+git -C $OLD worktree remove --force $MOVE/tag-src && git -C $OLD worktree prune
+```
+
+- **If `$TAG` lacks the kit,** run the kit from a checkout of `feat/v2-prod-dryrun`, with
+  `NEW_REPO=$MOVE/tag-src` in front.
+- **It must show all of these:**
+  - `integrity_check: ok` everywhere;
+  - `migrated schema == a fresh new-code schema …: YES`, and a state diff of new NULL columns only;
+  - both boots: `/health/live` and `/health/ready` 200, the API 200, both webhooks **401**,
+    `"error": null`, `core_exit_code 0`;
+  - P1 / P2: `calendar_coverage_low` only;
+  - the old code: `api_status 200`, and `old core.log errors: none`;
+  - the auth DB: `toBeCreated []`, `toBeAdded []`, `unchanged: true`;
+  - the last line: `removed …`.
+- **Anything else: STOP.** Do this step's rollback below (nothing has changed yet), keep
+  `$MOVE/dryrun.txt`, and tell the lead.
+
+- **Rollback:** it restarts 23a91b2 on the untouched original DB. The new core has not run yet, so
+  there is nothing to check first. (Coming here from step 6's rollback: that step ran the flat check.)
   1. **[prince]** `sudo systemctl start bastrade && sudo systemctl start bastrade-web` (and restart the
      old watchdog timer if you stopped it).
   2. **[prince-dev]** `rm -f $FLAG`.
@@ -422,7 +492,8 @@ ls $OLD/data/bastrade.db* $AUTHDB* $OLD/.env* $WEB/.env*     # only *.pre-r5 (an
   sudo rm -f $R/shared/data/bastrade.db{,-wal,-shm} $R/shared/web-data/auth.db{,-wal,-shm}
   sudo find $R/shared/data $R/shared/web-data -maxdepth 1 \( -name 'bastrade.db*' -o -name 'auth.db*' \)
   ```
-  Then do step 4's rollback.
+  Then do step 4's rollback. That restarts 23a91b2. The new core has not run before step 6, so no
+  flat check is needed here; step 6's rollback runs it before it comes here.
 
 ### Step 6 — the core unit (rendered in M1), started from the release
 
@@ -471,7 +542,10 @@ that `shared/.env`, which the unit also loads, sets neither `BASTRADE_ROOT` nor
 
 Enable `bastrade-watchdog.timer` only **after step 7**. Until then the flag keeps the watchdog quiet.
 
-- **Rollback:**
+- **Rollback:** it ends by restarting 23a91b2 (steps 5 and 4), and the new core has run.
+  0. **[prince-dev] The flat check first, while `$R/current` still exists:** `flatcheck` must print
+     `FLAT`. On a Saturday it will (no symbols, market closed). If it prints `NOT FLAT`, **stop**:
+     close the positions as **Rolling the code back** says, and run `flatcheck` again.
   1. **[prince]**
      ```bash
      sudo systemctl stop bastrade
@@ -512,7 +586,8 @@ sudo systemctl enable --now bastrade-watchdog.timer    # [prince] only if instal
 
 **DOWNTIME ENDS.**
 
-- **Rollback** (the dashboard only; the core stays on the release):
+- **Rollback** (the dashboard only; the core stays on the release, so 23a91b2's CORE does not run and
+  no flat check is needed. To roll the core back as well, use step 6's rollback, flat check first):
   1. **[prince]**
      ```bash
      sudo systemctl disable --now bastrade-watchdog.timer 2>/dev/null || true
@@ -600,7 +675,8 @@ rm -f $J
 - Log in through the public URL; the operator password is unchanged.
 - **Monday readiness: one of these two.**
   - A manual Angel login from the dashboard on Saturday: session minted, feed connected, and the recorder writing under `$R/shared/data/recordings/`.
-  - Or the same check at 08:30 on Monday, with R5's rollback ready.
+  - Or the same check at 08:30 on Monday, with R5's rollback ready (**Full rollback**, which starts
+    with the flat check).
 
 ## M5. Saturday: move the dev checkout (only after M4 passes)
 
@@ -662,10 +738,72 @@ sudo -iu prince-dev bash -lc 'cd ~/BasTrade && git worktree repair $(git worktre
 
 ## M7. Monday 7 Dec: the first live session on the new code
 
-**Before 09:15.**
+### First: configure production. It has never been configured
+
+Production's DB (read on 3 Dec; `docs/runbooks/prod-dryrun-report.md` §2) holds only defaults:
+- **no symbols**;
+- **an empty webhook secret**;
+- the kill switch **disarmed**;
+- **global paper mode ON**;
+- total capital 0;
+- daily max-loss 0, which means **no daily-loss halt**.
+
+The migration carries it over unchanged. So, as it stands, **every TradingView alert gets 401**,
+because the stored secret is empty and an empty secret refuses all. Fixing only the secret would not
+be enough: entries would still be skipped (`kill_switch_off`), or trade **paper**. No real order can
+happen until all of the list below is done.
+
+Who: Prince with the trader. When: Saturday after M4, or Monday before 09:15. Each item has a
+dashboard screen. Go live (items 6 and 7) LAST, after the rest is checked:
+
+1. **The webhook secret:** Settings → *Risk rules* → **Webhook secret**. Type a new long random
+   value (e.g. `openssl rand -hex 24`), then **Save rules**.
+   - Check: the field reads "A secret is already set".
+   - Check: Setup → *TradingView webhook* no longer warns "No webhook secret is set".
+   - Give the trader the secret privately: not in a chat log or a screenshot.
+2. **The risk rules:** on the same card, **Max open positions** (5 today) and **Daily max-loss (₹)**.
+   0 means no halt at all: set the trader's figure. Also **Trading start / end** (09:15 / 15:15
+   today). Then **Save rules**.
+3. **The symbols:** Symbols → **Add symbol**, for each one:
+   - quantity (or lots), product (MIS / CNC);
+   - stop / target, the price bands;
+   - the Long and Short switches;
+   - the Signals mode ("Entry only", or "Long / short / exit").
+
+   A new symbol starts on **PAPER**. `{{ticker}}` in its alerts must match the symbol name exactly.
+4. **The trader's TradingView alerts:** in every live alert (trader guide
+   `docs/trader/2026-12-07-what-changes-monday.md` §3):
+   - **Message:** Setup → *TradingView webhook* → **Copy**, with `PASTE-YOUR-WEBHOOK-SECRET-HERE`
+     replaced by the secret from item 1;
+   - **Webhook URL:** Setup → *TradingView webhook* → *Webhook URL* → **Copy**. That is the public
+     `/webhook` address M4 checked through Caddy.
+
+   An alert still holding an old or placeholder secret gets **401** in TradingView's alert log.
+5. **The capital:** Setup → *Confirm today's capital* → **Lane** Live (Paper for paper practice) →
+   **Amount (₹)** → **Confirm capital**. This is every morning. It also sets that lane's total
+   capital (0 today).
+6. **Paper or live:** Settings → *Safety & routing* → **Global paper mode** OFF ("LIVE armed").
+   Then, on Symbols, **Promote to Live** for each symbol that trades real money.
+   - Global paper ON sends every symbol to paper.
+   - A symbol still flagged PAPER trades paper.
+   - If Monday is meant to be paper practice, leave both alone: the order-type checks below then do
+     not apply, because paper orders never reach Angel.
+7. **The kill switch:** Settings → *Safety & routing* → **Kill switch** ARMED ("Trading allowed").
+   Disarmed, every alert is skipped as `kill_switch_off`, paper included.
+8. **Check on Home:**
+   - the top line reads "LIVE mode armed";
+   - the kill switch reads ARMED;
+   - *Readiness* shows Angel session Valid and Capital confirmed Yes;
+   - the first real alert shows **200** in TradingView's alert log.
+
+### Before 09:15
+
 - The morning login (session minted, feed connected) and the capital confirm, as every day.
 - The order policy in force is what M4 recorded: `GET /api/order-settings` (M4's commands).
-- Telegram is quiet: no P1 since Saturday.
+- Telegram is quiet: **no P1 since Saturday other than `calendar_coverage_low`**.
+  - That one is expected. It fires at every boot and is sent once a day until the 2027 NSE holidays
+    are added: the dated to-do in M8.
+  - Any other P1 must be explained before the open.
 
 **Watch the first live equity trade** (the Angel order book, `journalctl -u bastrade -f`, the dashboard):
 
@@ -695,9 +833,24 @@ Switch with M4's `PUT /api/order-settings {"orderPolicy":"market_slm"}`.
 - Positions already open keep their policy; close one by hand if it must change.
 - Record the switch in `$R/logs/move-notes.txt`, then tell the lead and Prince.
 - Only if that does not help: R5's rollback, under the rules in **Rolling the code back** below.
+  **During the session the flat check will not pass:** first close every position as that section
+  says, or wait for the 15:00 square-off and then close any CNC position by hand. Roll back only
+  when `flatcheck` prints `FLAT`.
 
 ## M8. Afterwards
 
+- **TO DO by Thu 31 Dec 2026: add the NSE 2027 holiday list.**
+  - **Why:** the built-in NSE calendar ends 2026-12-31, so P1 `calendar_coverage_low` fires at every
+    boot (since 1 Dec, already on 23a91b2), and R4 sends it once a day. After 31 Dec the core knows
+    no 2027 holiday: it would treat an NSE weekday holiday as a trading day.
+  - **When NSE publishes its 2027 trading-holidays circular,** **[prince-dev]** edits
+    `$R/shared/.env`:
+    - `NSE_HOLIDAYS=<every 2027 trading holiday, comma-separated YYYY-MM-DD>`;
+    - `NSE_CALENDAR_COMPLETE_UNTIL=2027-12-31`.
+  - **Then restart the core outside market hours:** `sudo systemctl restart bastrade`. Check that
+    `journalctl -u bastrade -n 60 --no-pager` shows no `calendar_coverage_low`.
+  - **Better still:** in a release, add the dates to `NSE_HOLIDAY_LIST` in `src/util/calendar.ts`
+    and bump its `NSE_CALENDAR_COMPLETE_UNTIL`. The env lines are the stopgap.
 - **R5's "After a week" list applies**, with the new paths.
 - **Keep `$MOVE` until Prince is sure.** It holds the snapshots, the snapshot tool, the bundle, and the env checksums. Then archive or delete it: the old `.env` copies under the moved tree hold live credentials.
 - **Static IP and Caddy are unaffected:** the same VM and the same loopback ports.
@@ -715,13 +868,27 @@ code's INSERTs. Then a round trip under
 3. reopened by 23a91b2, which read it, inserted and closed positions through its own repositories;
 4. `integrity_check` ok.
 
+**Then on production's real DB (3 Dec), `docs/runbooks/prod-dryrun-report.md`.** Read-only
+copies were migrated by `feat/v2` 9b0da2a and again by 8bd966d:
+- integrity ok, and the schema is identical to a fresh DB;
+- the new core booted green on the angel-sim;
+- 23a91b2 reopened the copies and booted on them.
+
+That run found the no-target hazard below. Step 4 repeats it on the quiet copies.
+
 **What the migration does: additive only.**
 - **Nullable columns, no defaults:**
   - `symbols.signal_mode`, `symbols.target_mode`;
   - `positions.target_mode`, `exit_signal`, `order_policy`, `inst_qty_unit`, `inst_point_value`;
   - `alert_inbox.exchange`;
   - `settings.eq_order_policy`, `eq_entry_buffer_pct`, `eq_exit_buffer_pct`, `eq_stop_limit_gap_pct`,
-    `xw_eq_entry_ttl_s`.
+    `xw_eq_entry_ttl_s`;
+  - `settings`, MCX M6 (the MCX order buffers and TTL; NULL = the code defaults):
+    `mcx_entry_limit_buffer_pct`, `mcx_exit_limit_buffer_pct`, `mcx_stop_limit_gap_pct`,
+    `xw_mcx_entry_ttl_s`;
+  - `settings`, MCX M8 (the MCX segment settings): `mcx_enabled` (NULL = MCX **OFF**),
+    `mcx_entry_start`, `mcx_last_entry`, `mcx_max_basis_pct`, and `mcx_margin_budget` (NULL = every
+    MCX entry refused).
 - **New tables:** `notify_state`, `notify_sent`, `health_probe`, `segment_halt`.
 - **Two backfills:**
   - every existing equity position gets `order_policy = 'market_slm'` (what it was opened with);
@@ -746,13 +913,62 @@ code's INSERTs. Then a round trip under
     the DB for a roll forward.
   - The R4 notifier state is ignored: 23a91b2 has no R4.
 
-**Switch code (either way) only when FLAT: no open and no pending positions, CNC longs included.**
+**An open v3 no-target position stops 23a91b2 from trading at all.** A v3 symbol with no target
+(`target_mode 'none'`, the v3 default) opens rows with `target_price` NULL. 23a91b2's
+`positionsRepo.getActive` throws on such an open row
+(`open position id=N has null target_price (corrupt row)`). While one is open, in any lane, paper
+included:
+- **every alert fails in the worker,** for every symbol: `inbox_process_error`, retried each
+  second, and **no entry is placed**;
+- **`/api/status` returns 500,** so the dashboard's Home cannot load its status.
+
+It clears only when that row closes. This was shown on 3 Dec by booting 23a91b2 on production's
+migrated DB holding such a row (report §5).
+
+**Switch code (either way) only when FLAT: no open and no pending positions, in any lane, CNC
+included.**
+- **The no-target hazard above.**
 - The old code manages a `limit_sll` row with MARKET / SL-M types. Its working SL-L stop would be
   re-armed or modified as SL-M.
 - A row the old code opens gets `order_policy` NULL. After a roll forward, the new code reads NULL as
   the **current** setting (`limit_sll`), though the row was opened MARKET / SL-M. The round trip
   confirmed this.
-- MIS rows are flat after the square-off. A CNC long is not: close it, or ask Prince first.
+- **A full rollback** puts back a DB that does not know the new core's positions. Anything still
+  held at Angel would then be unmanaged.
+
+**The flat check: before ANY way back to 23a91b2.**
+- **Before what:** step 6's rollback, the **Full rollback** below, and M7's last lever.
+- **Who and how:** **[prince-dev]**, while the new core still runs (or just after it stopped), and
+  **before** `$R/current` or `$R/shared/data/bastrade.db` is touched. Run `flatcheck`, from
+  Conventions. It is read-only.
+- **The rule:** it prints each open or pending row, marks the no-target ones, and ends with `FLAT`
+  (exit 0) or `NOT FLAT` (exit 1). **Roll back only when it prints `FLAT`.**
+
+**If it prints NOT FLAT, close the rows by hand, with the NEW core still running** (it books each
+close in the DB). Then run `flatcheck` again:
+1. **A `pending` row** (the entry is not filled): wait 30 s; the entry TTL cancels it and the row
+   closes `unfilled`. If it stays: in the Angel app, **Orders** → that BUY / SELL LIMIT → **Cancel**.
+2. **An MIS row:**
+   - before 15:00, wait for the core's square-off: 15:00 equity, 15:10 futures. It books `eod`;
+   - or close it now as in 4.
+3. **A v3 row** (the `v3_long_short_exit` mark, with or without NO TARGET): if the trader's EXIT
+   alert for that symbol is live, firing it closes the row. The core cancels the stop, proves the
+   cancel, flattens, and books `signal_exit`. Otherwise, close it as in 4.
+4. **Any live row, by hand, in market hours (09:15–15:30)**, in the Angel app:
+   1. **Positions** → the symbol → **Exit** the full quantity at market. A long is a SELL, a short a
+      BUY. The app accepts MARKET even on NFO.
+   2. **At once, Orders:** cancel that symbol's working stop ("trigger pending" SL / SL-L) and its
+      target LIMIT. A stop left on a flat account would open a new position when it triggers.
+      - Exit FIRST, then cancel. Cancelling the stop first leaves the position naked, and the core
+        re-arms it.
+   3. Within about a minute the core sees the broker flat and books the row `manual` (audit
+      `RECONCILE open_gone_from_broker:manual`). It also cancels any leg still working.
+5. **A `paper` row** is not at Angel and cannot be exited in the app:
+   - MIS: the square-off closes it;
+   - v3: its EXIT alert closes it;
+   - a paper CNC row: ask Prince.
+6. **Outside market hours** nothing can be exited. A CNC row (or any row) still open waits for the
+   next session. **Never start 23a91b2 with a NO TARGET row open:** ask Prince.
 
 **The ways back, and what each does with the data:**
 
@@ -773,6 +989,10 @@ code's INSERTs. Then a round trip under
 
 ## Full rollback
 
+0. **[prince-dev] The flat check, first:** `flatcheck` must print `FLAT`. Run it before the watchdog
+   timer, the flag or any service is touched. Every way below ends with 23a91b2 running.
+   - `NOT FLAT`: **stop**, close the rows as **Rolling the code back** says, and run it again.
+   - Never go on past a `NO TARGET` row.
 1. **Before M5** (the checkout not moved): use R5's full rollback, with this runbook's paths and these
    changes:
    - **[prince]** the watchdog timer goes FIRST, as R5 says;

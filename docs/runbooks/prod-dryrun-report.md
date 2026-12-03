@@ -28,6 +28,17 @@
   So today the migration has almost nothing to carry. Monday's "first live trade" (runbook M7) needs
   all of that set up first (§7.4).
 
+**Follow-ups (3 Dec).**
+- **Re-run on `feat/v2` 8bd966d** (after MCX M8), with `run.sh` as committed: the same results. MCX
+  M8's 5 settings columns (`mcx_enabled`, `mcx_entry_start`, `mcx_last_entry`, `mcx_max_basis_pct`,
+  `mcx_margin_budget`) are added, all NULL. The schema is still identical to a fresh DB.
+- **§7 is applied to the move runbook, revision 4:**
+  - the `flatcheck` and how to close positions by hand;
+  - M7's "configure production" checklist;
+  - M8's dated holiday to-do;
+  - the column list;
+  - step 4's dry run on the quiet copies.
+
 | What | Code | Ran on | Result |
 |---|---|---|---|
 | Test target | new code: `feat/v2` 9b0da2a (branch `feat/v2-prod-dryrun`) | | |
