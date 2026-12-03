@@ -251,16 +251,19 @@ describe("mcxCalendar — option-devolvement days", () => {
     expect(c.devolvement("2026-06-15")).toBe("no");
   });
 
-  it("extra days declare their month known", () => {
-    const c = new McxCalendar({ extraDevolvementDays: ["2027-03-17"] });
+  it("review F2b/c — extra days only ADD a 'yes': they never extend coverage, not even for their own month", () => {
+    const c = new McxCalendar({ extraDevolvementDays: ["2027-02-24", "2027-03-17"] });
+    expect(c.devolvement("2027-02-24")).toBe("yes");
     expect(c.devolvement("2027-03-17")).toBe("yes");
-    expect(c.devolvement("2027-03-16")).toBe("no");
-    expect(c.devolvement("2027-04-01")).toBe("assumed");
-    expect(c.devolvement("2027-02-25")).toBe("assumed"); // only March was declared: February stays unknown
-    expect(c.devolvementKnownUntil).toBe("2027-01-29"); // coverage is the CONTIGUOUS known run
-    const c2 = new McxCalendar({ extraDevolvementDays: ["2027-02-24", "2027-03-17"] });
-    expect(c2.devolvement("2027-02-25")).toBe("no");
-    expect(c2.devolvementKnownUntil).toBe("2027-03-31");
+    expect(c.devolvement("2027-02-25")).toBe("assumed");
+    expect(c.devolvement("2027-03-16")).toBe("assumed");
+    expect(c.devolvementKnownUntil).toBe("2027-01-29");
+  });
+
+  it("review F2 — a replacing list with no explicit known range knows nothing (every unlisted day assumed)", () => {
+    const c = new McxCalendar({ devolvementDays: ["2026-12-16"] });
+    expect(c.devolvement("2026-12-16")).toBe("yes");
+    expect(c.devolvement("2026-12-17")).toBe("assumed");
   });
 });
 
@@ -279,7 +282,7 @@ describe("mcxCalendar — coverage", () => {
     const cal = new McxCalendar({ completeUntil: "2027-12-31" });
     expect(cal.completeUntil).toBe("2027-01-29");
     expect(cal.coverageWarning("2027-01-01")).toEqual({ completeUntil: "2027-01-29", daysLeft: 28, limitedBy: "devolvement_days" });
-    const c2 = new McxCalendar({ completeUntil: "2027-12-31", extraDevolvementDays: ["2027-02-24", "2027-03-17", "2027-04-21"] });
+    const c2 = new McxCalendar({ completeUntil: "2027-12-31", devolvementKnown: { from: "2026-12-03", until: "2027-04-30" } });
     expect(c2.coverageWarning("2027-03-01")).toEqual({ completeUntil: "2027-03-14", daysLeft: 13, limitedBy: "close_switches" });
   });
 
@@ -371,14 +374,42 @@ describe("mcxCalendar — environment overrides", () => {
     expect(c.configIssues.some((i) => i.includes("MCX_CLOSE_SWITCHES"))).toBe(true);
   });
 
-  it("MCX_DEVOLVEMENT_DAYS merges days (and declares their months known)", () => {
+  it("review F2b — MCX_DEVOLVEMENT_DAYS only adds days; coverage never moves (only the master hook extends it)", () => {
     process.env.MCX_DEVOLVEMENT_DAYS = "2027-02-24, 2027-03-17, 2027-03-24, bad";
     setMcxCalendarForTests(null);
     const c = mcxCalendar();
     expect(c.devolvement("2027-03-17")).toBe("yes");
-    expect(c.devolvement("2027-03-18")).toBe("no");
+    expect(c.devolvement("2027-03-18")).toBe("assumed");
     expect(c.devolvement("2026-12-16")).toBe("yes"); // built-in still there
-    expect(c.devolvementKnownUntil).toBe("2027-03-31");
+    expect(c.devolvementKnownUntil).toBe(MCX_DEVOLVEMENT_KNOWN_UNTIL);
+    expect(c.configIssues.some((i) => i.includes("MCX_DEVOLVEMENT_DAYS") && i.includes("bad"))).toBe(true);
+  });
+
+  it("review F4 — an MCX_CLOSE_SWITCHES entry more than a year past the last built-in switch (8 Nov 2027) is refused", () => {
+    process.env.MCX_CLOSE_SWITCHES = "2028-11-06=23:55, 2029-03-12=23:30";
+    setMcxCalendarForTests(null);
+    const c = mcxCalendar();
+    expect(c.closeRegime("2028-11-06")!.source).toContain("env");
+    expect(c.dataUntil).toBe("2028-12-31"); // 2029 not opened
+    expect(c.sessions("2029-03-13")).toBeNull();
+    expect(c.configIssues.some((i) => i.includes("2029-03-12"))).toBe(true);
+  });
+
+  it("review F4 — MCX_CALENDAR_COMPLETE_UNTIL past the data horizon is refused (and recorded)", () => {
+    process.env.MCX_CALENDAR_COMPLETE_UNTIL = "2028-06-30";
+    setMcxCalendarForTests(null);
+    const c = mcxCalendar();
+    expect(c.holidaysCompleteUntil).toBe(MCX_CALENDAR_COMPLETE_UNTIL);
+    expect(c.configIssues.some((i) => i.includes("MCX_CALENDAR_COMPLETE_UNTIL"))).toBe(true);
+  });
+
+  it("review F4 — an MCX_HOLIDAYS entry that REOPENS a built-in closed half is applied but raises a config issue", () => {
+    process.env.MCX_HOLIDAYS = "2026-12-25:E, 2026-11-24";
+    setMcxCalendarForTests(null);
+    const c = mcxCalendar();
+    expect(c.sessions("2026-12-25")).toEqual([{ open: "17:00", close: "23:55", kind: "evening_only" }]);
+    expect(c.configIssues.filter((i) => i.includes("2026-12-25") && i.includes("reopens"))).toHaveLength(1);
+    expect(c.configIssues.some((i) => i.includes("2026-11-24"))).toBe(false); // closing more is not an issue
   });
 
   it("the process calendar is shared until reset", () => {

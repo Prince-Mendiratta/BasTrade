@@ -211,7 +211,7 @@ describe("segmentTimes — MCX: Angel's cut-off and our times, per date", () => 
   });
 
   it("a summer day (Tue 16 Mar 2027, inferred close): close 23:30, Angel 23:15, square-off 22:35, last entry 22:05", () => {
-    const c: SegmentCalendars = { nse: cals.nse, mcx: new McxCalendar({ extraDevolvementDays: ["2027-03-17"] }) };
+    const c: SegmentCalendars = { nse: cals.nse, mcx: new McxCalendar({ devolvementKnown: { from: "2026-12-03", until: "2027-03-31" } }) };
     const t = mcxDayTimes("2027-03-16", DEFAULT_MCX_EOD_OFFSETS, undefined, c)!;
     expect(t).toMatchObject({ close: "23:30", regime: "us_summer", closeVerified: false, devolvement: "no", brokerCutoff: "23:15", squareOffAt: "22:35", lastEntry: "22:05", latestSquareOff: "23:13", dayOrderLapse: "23:30" });
     expect(t.covered).toBe(false); // inferred close, unpublished 2027 holidays
@@ -272,11 +272,33 @@ describe("segmentTimes — MCX: Angel's cut-off and our times, per date", () => 
     expect(inSegmentSession("MCX_FUT", ist("08:50", "2026-12-07"), cals)).toBe(false);
   });
 
-  it("a too-small square-off offset is clamped one minute before the deadline (as squareOffWindow does)", () => {
-    expect(squareOffWindowFor("MCX_FUT", "2026-12-07", { mcx: { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: 0 } }, cals)).toEqual({ at: "23:39", deadline: "23:40" });
-    const t = mcxDayTimes("2026-12-07", { entryStartAfterOpenMin: 15, lastEntryBeforeCutoffMin: -5, squareOffBeforeCutoffMin: -10 }, undefined, cals)!;
-    expect(t.squareOffAt).toBe("23:39");
-    expect(t.lastEntry <= t.squareOffAt).toBe(true);
+  it("review F3 — a too-small square-off offset is clamped to latestSquareOff (never past it)", () => {
+    for (const sq of [0, 1, 2]) {
+      expect(squareOffWindowFor("MCX_FUT", "2026-12-07", { mcx: { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: sq } }, cals)).toEqual({ at: "23:38", deadline: "23:40" });
+    }
+    expect(mcxDayTimes("2026-12-07", { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: 0 }, 120, cals)!.squareOffAt).toBe("23:37");
+    for (const d of ["2026-12-07", "2026-12-16", "2026-11-24", "2026-01-01"]) {
+      for (const sq of [0, 1, 5, 40]) {
+        const t = mcxDayTimes(d, { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: sq }, undefined, cals)!;
+        expect(t.squareOffAt <= t.latestSquareOff).toBe(true);
+        expect(t.lastEntry <= t.squareOffAt).toBe(true);
+      }
+    }
+  });
+
+  it("review F3 — negative offsets fall back to the default; the entry start stays inside [open, close]", () => {
+    const t = mcxDayTimes("2026-12-07", { entryStartAfterOpenMin: -5, lastEntryBeforeCutoffMin: -5, squareOffBeforeCutoffMin: -10 }, undefined, cals)!;
+    expect([t.entryStart, t.lastEntry, t.squareOffAt]).toEqual(["09:15", "22:30", "23:00"]);
+    const late = mcxDayTimes("2026-12-07", { ...DEFAULT_MCX_EOD_OFFSETS, entryStartAfterOpenMin: 2000 }, undefined, cals)!;
+    expect(late.entryStart).toBe("23:55");
+    expect(late.entryWindow).toBeNull();
+  });
+
+  it("review F5 — a non-finite margin uses the default (60 s)", () => {
+    expect(latestBeforeDeadline("23:40", Number.NaN)).toBe("23:38");
+    expect(mcxDayTimes("2026-12-07", undefined, Number.NaN, cals)!.latestSquareOff).toBe("23:38");
+    expect(latestSquareOffTimeFor("MCX_FUT", "2026-12-07", Number.NaN, cals)).toBe("23:38");
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 31 }, Number.NaN)).toContain("squareOffBeforeCutoffMin");
   });
 
   it("a non-finite offset (a corrupt row) falls back to that field's default: resolution never throws on the square-off path", () => {
@@ -296,14 +318,32 @@ describe("segmentTimes — MCX: Angel's cut-off and our times, per date", () => 
 
   it("validateSegmentEod(MCX_FUT): offsets are whole minutes, the square-off beats the margin, the last entry precedes it", () => {
     expect(validateSegmentEod({ segment: "MCX_FUT", ...DEFAULT_MCX_EOD_OFFSETS })).toBeNull();
-    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 2 })).toBeNull(); // 23:38 = the latest at 60 s
-    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 1 })).toContain("squareOffBeforeCutoffMin");
-    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 1 }, 0)).toBeNull();
+    // Review F2 backstop: at least 30 + ceil((margin + 1) / 60) min, so an UNDETECTED devolvement day
+    // (Angel 30 min earlier than we think) still sees our square-off before its cut-off.
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 32 })).toBeNull();
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 31 })).toContain("squareOffBeforeCutoffMin");
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 2 })).toContain("32");
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 31 }, 0)).toBeNull();
+    expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 30 }, 0)).toContain("squareOffBeforeCutoffMin");
     expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 40, lastEntryBeforeCutoffMin: 40 })).toContain("lastEntryBeforeCutoffMin");
     expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 2.5 })).toContain("whole");
     expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: 301 })).toContain("300");
     expect(validateSegmentEod({ segment: "MCX_FUT", entryStartAfterOpenMin: -1 })).toContain("entryStartAfterOpenMin");
     expect(validateSegmentEod({ segment: "MCX_FUT", entryStartAfterOpenMin: 121 })).toContain("120");
+  });
+
+  it("review F2 backstop — at the minimum valid offset, a day wrongly taken as normal still squares off before Angel's devolvement cut-off", () => {
+    // Every day believed normal ("no"); the real cut-off is close − 45 on each.
+    const blind: SegmentCalendars = { nse: cals.nse, mcx: new McxCalendar({ devolvementDays: [], devolvementKnown: { from: "2026-01-01", until: "2027-12-31" } }) };
+    for (const m of [0, 60, 90, 120]) {
+      const sq = 30 + Math.ceil((m + 1) / 60);
+      expect(validateSegmentEod({ segment: "MCX_FUT", squareOffBeforeCutoffMin: sq }, m)).toBeNull();
+      for (const d of blind.mcx.tradingDaysInRange("2026-11-01", "2027-03-31")) {
+        const t = mcxDayTimes(d, { ...DEFAULT_MCX_EOD_OFFSETS, squareOffBeforeCutoffMin: sq, lastEntryBeforeCutoffMin: sq + 30 }, m, blind)!;
+        const realCutoff = minutesToHhmm(Number(t.close.slice(0, 2)) * 60 + Number(t.close.slice(3)) - 45);
+        expect(t.squareOffAt <= latestBeforeDeadline(realCutoff, m)).toBe(true);
+      }
+    }
   });
 });
 
