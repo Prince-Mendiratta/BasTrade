@@ -553,8 +553,15 @@ export interface McxDevolvementData {
   days: McxDevolvementDay[];
   /** The master's IST date (expiries before it are gone from the master). */
   knownFrom: string;
-  /** The earliest last-listed option expiry among the underlyings (the day before knownFrom when none). */
+  /**
+   * The earliest last-listed option expiry among the expected underlyings; the day before knownFrom
+   * (nothing proven) when any expected underlying has no future option row.
+   */
   knownUntil: string;
+  /** The underlyings whose options were expected (pass the result back as `previous` next time). */
+  expected: string[];
+  /** Expected underlyings with no future option row: a partial master (a P1 for M7). */
+  missing: string[];
   /** MCX option rows whose expiry could not be read. */
   skipped: number;
   source: string;
@@ -570,12 +577,23 @@ function masterExpiry(raw: string): string | null {
   return realDate(iso) ? iso : null;
 }
 
+/** The underlyings whose options the static list proves exist (the default expected set). */
+export const MCX_DEVOLVEMENT_EXPECTED_UNDERLYINGS: readonly string[] = [...new Set(MCX_DEVOLVEMENT_DAY_LIST.flatMap((d) => d.underlyings))].sort();
+
 /**
  * Angel's devolvement days from scrip-master rows (pure): every MCX OPTFUT / OPTIDX expiry on or
  * after `asOf` (the master's IST date). A day where only index options expire is `verified: false`
  * (02 §1.9). NCO, NFO and every other segment are ignored, as are futures rows.
+ *
+ * Review G2 — a PARTIAL master must not prove "no": every EXPECTED underlying (the static list's ∪
+ * `previous.expected`, or exactly `expected` when given) must have a future option row. If any has
+ * none, it is listed in `missing` and knownUntil = asOf − 1 (every unlisted day "assumed").
  */
-export function devolvementFromMaster(rows: Iterable<McxMasterOptionRow>, asOf: string): McxDevolvementData {
+export function devolvementFromMaster(
+  rows: Iterable<McxMasterOptionRow>,
+  asOf: string,
+  opts: { expected?: Iterable<string>; previous?: McxDevolvementData | null } = {},
+): McxDevolvementData {
   const byDate = new Map<string, { underlyings: Set<string>; optfut: boolean }>();
   const latest = new Map<string, string>();
   let skipped = 0;
@@ -593,6 +611,9 @@ export function devolvementFromMaster(rows: Iterable<McxMasterOptionRow>, asOf: 
     byDate.set(date, e);
     if ((latest.get(r.name) ?? "") < date) latest.set(r.name, date);
   }
+  const expected = new Set(opts.expected ?? [...MCX_DEVOLVEMENT_EXPECTED_UNDERLYINGS, ...(opts.previous?.expected ?? [])]);
+  const missing = [...expected].filter((u) => !latest.has(u)).sort();
+  for (const u of latest.keys()) expected.add(u);
   const source = `scrip master of ${asOf}, MCX OPTFUT/OPTIDX expiries`;
   const days = [...byDate.entries()]
     .sort(([a], [b]) => (a < b ? -1 : 1))
@@ -602,8 +623,8 @@ export function devolvementFromMaster(rows: Iterable<McxMasterOptionRow>, asOf: 
       verified: e.optfut,
       source: e.optfut ? source : `${source}; index options only: whether Angel counts the day is UNVERIFIED; counted, the safe side`,
     }));
-  const knownUntil = latest.size ? [...latest.values()].sort()[0]! : addDays(asOf, -1);
-  return { days, knownFrom: asOf, knownUntil, skipped, source };
+  const knownUntil = latest.size && missing.length === 0 ? [...latest.values()].sort()[0]! : addDays(asOf, -1);
+  return { days, knownFrom: asOf, knownUntil, expected: [...expected].sort(), missing, skipped, source };
 }
 
 // ── the process-wide calendar ────────────────────────────────────────────────────────────────
@@ -620,6 +641,11 @@ let fromMaster: McxDevolvementData | null = null;
 export function setMcxDevolvementFromMaster(d: McxDevolvementData | null): void {
   fromMaster = d;
   shared = null;
+}
+
+/** The derivation the process calendar uses now (pass it as `previous` to the next derivation). */
+export function mcxDevolvementFromMaster(): McxDevolvementData | null {
+  return fromMaster;
 }
 
 /**
