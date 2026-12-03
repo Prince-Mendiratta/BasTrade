@@ -475,7 +475,9 @@ export class AlertWorker {
         blocked.add(row.symbol);
         held += 1;
       } else if (outcome === "closing") {
-        // v3 — its close runs as a tracked task; later rows of the symbol wait for it.
+        // v3 — its close runs as a tracked task (which holds or finishes the row); later rows of the
+        // symbol wait for it.
+        this.heldUntil.delete(row.id);
         blocked.add(row.symbol);
       } else {
         this.heldUntil.delete(row.id);
