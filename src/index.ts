@@ -37,11 +37,17 @@ import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContr
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
+import { statSync } from "node:fs";
+import { startAlerting } from "./notify/wiring.ts";
+import { failurePager } from "./notify/failureStreak.ts";
+import { sdNotify } from "./notify/sdNotify.ts";
+import { nseCalendar } from "./util/calendar.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
 
 const log = getLogger();
+const bootT0 = performance.now();
 const resolver = new DeferredResolver();
 /** Wave 2 F4 — the exchanges the resolver holds: NSE equity + the NFO index futures (FUTIDX). */
 const TRADED_EXCHANGES = ["NSE", "NFO"] as const;
@@ -121,34 +127,97 @@ let poller: OrderPoller | null = null;
 // Periodic supervisor — long-tail safety net for silent drifts (broker-side cancels, RMS
 // square-off, missed push messages); each tick also drives the R3b end-of-day square-off watchdog
 // (live + paper; its first run at boot is the catch-up).
+// R4 review HIGH-1 — a failing supervisor pass PAGES (audit R10: it failed every 5 min for 14 days,
+// log-only): 3 failures in a row or > 60 s without a good pass, in market hours → P1 supervisor_failing.
+// (A HUNG pass never fails: the health monitor's supervisor_stale catches that.)
+const supervisorPager = failurePager({
+  kind: "supervisor_failing",
+  alert: (kind, payload) => p1(kind, payload),
+  active: () => wired.health.marketHoursNow(),
+});
+/** R4 review round 2 — when the in-flight supervisor pass started (a slow pass is not a hung one). */
+let supervisorPassSince: number | null = null;
 const reconcilerLoop = new ReconcilerLoop({
   reconcileOnce: async () => {
+    supervisorPassSince = Date.now();
     // v2 Batch A: a no-session pass RETURNS "skipped_no_session" instead of throwing, so the
     // square-off below still runs pre-login (the paper lane needs no Angel session; the live lane
     // pages P1 squareoff_no_session instead of placing orders).
     // R3b review H2 — supervisorTick runs the square-off even when the supervisor pass throws.
-    return wired.supervisorTick();
+    try {
+      const outcome = await wired.supervisorTick();
+      supervisorPager.onSuccess();
+      return outcome;
+    } finally {
+      supervisorPassSince = null;
+    }
   },
   // R1b — 15 s in market hours (IST), 5 min otherwise; RECONCILE_INTERVAL_MS forces a fixed interval.
   ...(process.env.RECONCILE_INTERVAL_MS ? { intervalMs: config.reconcileIntervalMs } : { intervalFor: supervisorInterval }),
-  onError: (e) => log.error("reconciler_error", { message: safeMsg(e) }),
+  onError: (e) => {
+    log.error("reconciler_error", { message: safeMsg(e) });
+    supervisorPager.onError(new Error(safeMsg(e)));
+  },
 });
 
-/** A P1 alert row (R4 will page it), written off any request path; never throws. */
-function p1(kind: string, payload: Record<string, unknown>): void {
+/** A P1 alert row (R4's audit tail pages it), written off any request path; never throws. True when written. */
+function p1(kind: string, payload: Record<string, unknown>): boolean {
   log.error(kind, payload);
   try {
     auditRepo.append(wired.db, "error", JSON.stringify(payload), "P1", `alert:P1:${kind}`);
+    return true;
   } catch {
-    /* the log line stands */
+    return false; /* the log line stands */
   }
 }
 
 /** R2 review L2 — set the moment a drain begins; recovery checks it before starting anything new. */
 let shuttingDown = false;
+
+// ── Wave 2 R4 — tell Prince: Telegram + Healthchecks.io, the health monitor, the 15:45 digest ──
+// Started BEFORE the listener so boot_not_ready / scrip_master_stale page too. With no TELEGRAM_* /
+// HEALTHCHECKS_* configured nothing is sent (the monitor still writes its P1 rows for the dashboard).
+let scripStale = false;
+wired.health.setDraining(() => shuttingDown);
+wired.health.setSupervisorRunningSince(() => supervisorPassSince);
+// R4 review MED-1 — the webhook's intake failure goes DIRECT to the notifier (bound below).
+wired.setDirectAlert((kind, payload) => alerting.notifyDirect({ level: "P1", kind, payload }));
+wired.health.setScripMaster(() => {
+  try {
+    const mtime = statSync(config.angel.instrumentMasterCachePath).mtime;
+    return { asOf: mtime.toISOString(), ageH: Math.round((Date.now() - mtime.getTime()) / 360_000) / 10, stale: scripStale };
+  } catch {
+    return { asOf: null, ageH: null, stale: scripStale };
+  }
+});
+const alerting = startAlerting({
+  cfg: config.alerting,
+  instance: config.instance,
+  db: wired.db,
+  health: wired.health,
+  now: () => new Date(),
+  isTradingDay: wired.isTradingDay,
+  calendar: nseCalendar(),
+  autoMint: config.r3a.autoMintSession,
+  autoMintAt: config.r3a.autoMintAt,
+  loginBy: config.r3a.noSessionAlertAt,
+  p1,
+});
+const systemd = sdNotify();
+// R26 — a crash is logged and paged before the process exits (through the bounded drain). The hooks
+// are registered next to SIGTERM/SIGINT, once the drain exists.
+function onCrash(kind: "uncaught_exception" | "unhandled_rejection", e: unknown): void {
+  const payload = { cause: kind, message: safeMsg(e).slice(0, 300) };
+  log.error("process_crash", { ...payload, stack: e instanceof Error ? (e.stack ?? "").slice(0, 2_000) : undefined });
+  if (!p1("process_crash", payload)) alerting.notifyDirect({ level: "P1", kind: "process_crash", payload });
+  void shutdown(kind, { failed: true });
+}
+// ── end R4 ──
 const drain = makeShutdown({
   worker: wired.app.worker,
   stopBackground: () => {
+    alerting.stopBackground(); // R4 — monitor, digest, Healthchecks pings (a drain is not an outage)
+    systemd.stop();
     reconcilerLoop.stop();
     poller?.stop();
     obsMaintenance?.stop();
@@ -169,6 +238,8 @@ const drain = makeShutdown({
     if (server) await server.stop(false);
   },
   flush: async () => {
+    // R4 — the last alerts out (a final audit-tail poll + a bounded Telegram flush, ≤ 3 s).
+    await alerting.flush(3_000).catch(() => false);
     // T0b — best-effort final flush of the recorders; never more than ~1 s.
     if (recorders) await Promise.race([recorders.stop(), new Promise((r) => setTimeout(r, 1000))]);
     // R2 review M1 — the coalesced reject-audit rows still pending.
@@ -180,6 +251,7 @@ const drain = makeShutdown({
   closeDb: () => closeDb(wired.db),
   exit: (code) => process.exit(code),
   timeoutMs: config.shutdownDrainMs,
+  alert: (kind, payload) => p1(kind, payload), // R4 review HIGH-1 — drain_timeout
 });
 function shutdown(signal: string, opts?: { failed?: boolean }): Promise<void> {
   shuttingDown = true;
@@ -187,12 +259,16 @@ function shutdown(signal: string, opts?: { failed?: boolean }): Promise<void> {
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("uncaughtException", (e) => onCrash("uncaught_exception", e)); // R4 (R26)
+process.on("unhandledRejection", (e) => onCrash("unhandled_rejection", e));
 
 await listenFirstBoot({
   listen: () => {
     // R2 review L3 — the socket refuses huge bodies (413) before buffering them.
     server = Bun.serve({ port: config.port, hostname: config.host, fetch: wired.app.fetch, ...coreServeOptions(config.webhookMaxBodyBytes) });
     log.info("boot_listening", { host: config.host, port: server.port });
+    systemd.ready(); // R4 — optional sd_notify (only under systemd with NOTIFY_SOCKET)
+    systemd.startWatchdog();
   },
   // R2 review M2 — alerts are being accepted but nothing decides them: page once.
   notReadyAfterMs: config.bootNotReadyMs,
@@ -209,7 +285,10 @@ await listenFirstBoot({
             cachePath: config.angel.instrumentMasterCachePath,
             // Wave 2 F4 — the NFO index futures too (FUTIDX rows only; equity resolution is unchanged).
             exchanges: TRADED_EXCHANGES,
-            onStale: (why) => p1("scrip_master_stale", { why: safeMsg(why) }),
+            onStale: (why) => {
+              scripStale = true;
+              p1("scrip_master_stale", { why: safeMsg(why) });
+            },
             onRows: (rows) => {
               bootScripRows = rows.length;
               bootEquityRows = countEquity(rows, ["NSE"]);
@@ -250,6 +329,7 @@ await listenFirstBoot({
                   .map((s) => ({ symbol: s.symbol, underlying: s.underlying ?? s.symbol, rollDays: s.rollDaysBeforeExpiry ?? 0 })),
               alert: (kind, payload) => p1(kind, payload),
               apply: (r, rows) => {
+                scripStale = false;
                 resolver.set(r);
                 if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
               },
@@ -282,6 +362,9 @@ await listenFirstBoot({
           run: () => {
             obsMaintenance = startObservabilityMaintenance({
               tracer: wired.tracer,
+              // R4 — the prune time / window are configurable (NSE defaults; bad values are reported).
+              pruneAtIst: config.maintenance.pruneAtIst,
+              marketWindowIst: config.maintenance.marketWindowIst,
               retentionDays: config.traceRetentionDays,
               clockIntervalMs: config.clockCheckIntervalMs,
             });
@@ -330,7 +413,16 @@ await listenFirstBoot({
           name: "orderPoller",
           run: () => {
             if (!config.useOrderPoller) return;
-            poller = new OrderPoller({ broker: wired.live });
+            // R4 review HIGH-1 — the poller IS the fill path in this mode: its failures page too.
+            const pollerPager = failurePager({ kind: "order_poller_failing", alert: (kind, payload) => p1(kind, payload), active: () => wired.health.marketHoursNow() });
+            poller = new OrderPoller({
+              broker: wired.live,
+              onError: (e) => {
+                log.error("order_poller_error", { message: safeMsg(e) });
+                pollerPager.onError(new Error(safeMsg(e)));
+              },
+              onSuccess: () => pollerPager.onSuccess(),
+            });
             poller.start();
           },
         },
@@ -344,10 +436,15 @@ await listenFirstBoot({
         },
       ],
       shuttingDown: () => shuttingDown,
+      alert: (kind, payload) => p1(kind, payload), // R4 review HIGH-1 — boot_optional_step_failed
     });
   },
-  startWorker: () => wired.app.worker.start(),
-  onFatal: async () => {
+  startWorker: () => {
+    wired.app.worker.start();
+    alerting.coreStarted(performance.now() - bootT0); // R4 — a silent "core started"
+  },
+  onFatal: async (e) => {
+    p1("boot_fatal", { message: safeMsg(e).slice(0, 300) }); // R4 — paged before the exit (the drain flushes it)
     await shutdown("boot_fatal", { failed: true });
   },
 });

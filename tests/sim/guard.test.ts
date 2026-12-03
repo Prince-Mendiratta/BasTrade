@@ -110,6 +110,10 @@ describe("simSafetyViolations", () => {
     expect(simSafetyViolations({ ...SAFE, TELEGRAM_CHAT_ID: "1" }).join()).toContain("TELEGRAM_CHAT_ID");
     expect(simSafetyViolations({ ...SAFE, HEALTHCHECKS_URL: "https://hc-ping.com/x" }).join()).toContain("HEALTHCHECKS_URL");
     expect(simSafetyViolations({ ...SAFE, HEALTHCHECKS_PING_KEY: "k" }).join()).toContain("HEALTHCHECKS_PING_KEY");
+    // The exact names src/config.ts alertingConfigFromEnv reads (R4).
+    for (const key of ["TELEGRAM_API_BASE", "HEALTHCHECKS_PING_URL", "HEALTHCHECKS_INTERVAL_S"]) {
+      expect(simSafetyViolations({ ...SAFE, [key]: "x" }).join()).toContain(key);
+    }
   });
 });
 
