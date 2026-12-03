@@ -61,6 +61,12 @@ export interface Scenario {
   allowsP1?: P1Allowance[];
   /** P1 alerts this scenario's fault MUST raise in the window (the run fails if one never fires). */
   requiresP1?: P1Allowance[];
+  /**
+   * MCX M7 Part B — set while the scenario cannot run on this build (e.g. "pending Part A: MCX cannot
+   * trade until the gates open"): it is reported PENDING with this note, never run, and its symbols are
+   * not seeded. Remove it to enable the scenario.
+   */
+  pending?: string;
   run(ctx: ScenarioCtx): Promise<void>;
 }
 

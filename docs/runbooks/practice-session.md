@@ -34,6 +34,10 @@ bun scripts/sim-run.ts --only S01,S02 --keep      # a subset; keep the temp dir 
 bun scripts/sim-run.ts --report /tmp/sim.json     # the full report as JSON as well
 bun scripts/sim-run.ts --day futures              # the index-futures day (F01–F07)
 bun scripts/sim-run.ts --day v3                   # trading rules v3: GO LONG / GO SHORT / EXIT + reversal (V01–V06, src/sim/goldenV3.ts)
+# MCX (src/sim/goldenMcx.ts; docs/runbooks/mcx-sim-report.md): M01–M12 + drills K25–K27 (+ K25R) over
+# eight days — the evening session to 23:55 / 23:30, Angel's MCX RMS at its cut-off, an NSE holiday with
+# an MCX evening, a configured MCX holiday, a roll day, a tender day, an evening restart, a missed deadline
+bun scripts/sim-run.ts --days mcx-winter,mcx-summer,mcx-nse-holiday,mcx-holiday,mcx-roll,mcx-tender,mcx-restart,mcx-missed
 
 # A standalone fake Angel, for driving a dev core by hand
 bun scripts/angel-sim.ts --symbols RELIANCE:2885:1245,TCS:11536:3400 --speed 10

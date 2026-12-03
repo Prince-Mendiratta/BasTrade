@@ -215,3 +215,8 @@ budget) use `diskTmpdir()` from `tests/helpers/tmp.ts` and run in the latency la
   ports and temp dir. `test:sims` is exactly that.
 - **The in-suite sim e2e** (`tests/sim/simRun.e2e.test.ts`, part of `test:core`) runs a short day on
   the skip clock.
+- **The MCX golden days** (`src/sim/goldenMcx.ts`, `--day mcx-winter` and seven more; the list and
+  results are in `docs/runbooks/mcx-sim-report.md`) are NOT part of `test:sims` yet: run them by hand
+  after a change to MCX code, the evening supervision, the square-off or angel-sim's MCX support.
+  A scenario can be `pending` (reported PEND, never run); a day whose every scenario is pending boots
+  nothing and prints a NOTHING RAN warning.
