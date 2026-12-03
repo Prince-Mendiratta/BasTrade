@@ -17,11 +17,11 @@ export interface HealthOptions {
   /** Refuse a core that reports another BASTRADE_INSTANCE (dry runs pin "test"). */
   expectInstance?: string;
   /**
-   * Optional liveness probe (child-process services): false = a service process has exited, so the
+   * Optional liveness probe (child-process services): true, or WHICH service's process has exited — the
    * gate fails AT ONCE instead of waiting out the deadline. Lets the deadline be generous for slow
    * starts on a loaded VM without slowing down a release that is simply broken.
    */
-  alive?: () => boolean | Promise<boolean>;
+  alive?: () => true | "core" | "web" | Promise<true | "core" | "web">;
   fetchImpl?: typeof fetch;
 }
 
@@ -125,8 +125,11 @@ export async function waitHealthy(t: HealthTargets, o: HealthOptions): Promise<H
   let core: CoreHealth = { ok: false, via: null, detail: "not checked" };
   let web: { ok: boolean; detail: string } | null = t.webUrl ? { ok: false, detail: "not checked" } : null;
   for (;;) {
-    if (o.alive && !(await o.alive())) {
-      return { ok: false, core: { ok: false, via: null, detail: "a service process exited (it crashed on start)" }, web, ms: Math.round(performance.now() - t0) };
+    const dead = o.alive ? await o.alive() : true;
+    if (dead !== true) {
+      const exited = { ok: false, detail: `the ${dead} process exited (it crashed on start)` };
+      const ms = Math.round(performance.now() - t0);
+      return dead === "core" ? { ok: false, core: { ...exited, via: null }, web, ms } : { ok: false, core, web: exited, ms };
     }
     if (!core.ok) core = await checkCore(t.coreUrl, o);
     if (t.webUrl && web && !web.ok) web = await checkWeb(t.webUrl, o);

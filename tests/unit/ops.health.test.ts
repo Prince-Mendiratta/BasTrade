@@ -108,9 +108,9 @@ describe("waitHealthy", () => {
     const core = serve(() => json({}, 404));
     const url = core.replace(/:\d+$/, ":1");
     const t0 = performance.now();
-    const r = await waitHealthy({ coreUrl: url, webUrl: null }, { timeoutMs: 20_000, intervalMs: 50, alive: () => false });
+    const r = await waitHealthy({ coreUrl: url, webUrl: null }, { timeoutMs: 20_000, intervalMs: 50, alive: () => "core" });
     expect(r.ok).toBe(false);
-    expect(r.core.detail).toContain("exited");
+    expect(r.core.detail).toContain("core process exited");
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 

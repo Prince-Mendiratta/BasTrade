@@ -90,7 +90,7 @@ function rig(): Rig {
           wait: () =>
             waitHealthy(
               { coreUrl: `http://127.0.0.1:${corePort}`, webUrl: `http://127.0.0.1:${webPort}` },
-              { timeoutMs: 20_000, intervalMs: 50, alive: () => services.pid("core") !== null && services.pid("web") !== null },
+              { timeoutMs: 20_000, intervalMs: 50, alive: () => (services.pid("core") === null ? "core" : services.pid("web") === null ? "web" : true) },
             ),
         },
         db: { coreDb: join(shared, "data", "bastrade.db"), authDb: join(shared, "web-data", "auth.db") },
