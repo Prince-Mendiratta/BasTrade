@@ -656,8 +656,10 @@ export async function handleDashboardApi(
       // Wave 2 R2 — derived from the live lane's pending + open positions (their capital charge):
       // what the capital gate uses. It survives the day rollover (CNC carried overnight) and
       // includes entries not filled yet. The day_state ledger stays as the per-day booking record.
-      deployedCapital: positionsRepo.deployedCapital(db, "live"),
-      paperDeployedCapital: positionsRepo.deployedCapital(db, "paper"),
+      // MCX M1 — an unknown deployed capital (a row of unknown ₹ per point: Infinity, which JSON would
+      // send as null) is flagged explicitly; the value is then null and the flag true.
+      ...deployedField("deployedCapital", positionsRepo.deployedCapital(db, "live")),
+      ...deployedField("paperDeployedCapital", positionsRepo.deployedCapital(db, "paper")),
       tradesCount: day.tradesCount,
       halted: day.halted,
       marketOpen,
@@ -721,4 +723,10 @@ export async function handleDashboardApi(
   void broker;
 
   return null;
+}
+
+/** MCX M1 — `{key: value, keyUnknown: false}`, or `{key: null, keyUnknown: true}` for an unknown (non-finite) amount. */
+function deployedField<K extends string>(key: K, v: number): Record<K | `${K}Unknown`, number | boolean | null> {
+  const known = Number.isFinite(v);
+  return { [key]: known ? v : null, [`${key}Unknown`]: !known } as Record<K | `${K}Unknown`, number | boolean | null>;
 }

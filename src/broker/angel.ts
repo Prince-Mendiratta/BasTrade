@@ -41,6 +41,7 @@ import type { Instrument, InstrumentResolver } from "./instruments.ts";
 import { roundToTickDirected } from "./tick.ts";
 import { assertNfoOrder, assertWellFormedSpec, needsLimit, needsTrigger, noteExitAboveFreeze, v1LongSpec } from "./orderSpec.ts";
 import { auditRepo, ordersRepo, positionsRepo } from "../store/repositories.ts";
+import { isDerivativeExchange, isInstrumentExchange } from "../market/segment.ts";
 import { getLogger } from "../observability/logger.ts";
 
 // SmartAPI REST endpoints (research §2/§10).
@@ -244,7 +245,11 @@ export class AngelBroker implements Broker {
   /** The SmartAPI order payload for a spec (see placeOrder) and the broker-held prices. */
   private buildPayload(spec: OrderSpec): { payload: Record<string, string>; out: PlacedOrder } {
     assertWellFormedSpec(spec);
+    // MCX M1 — no MCX order is sent until MCX M6's checks exist (quantity unit, lot multiple, max order
+    // size, accepted order types): unchecked, a stored-snapshot MCX spec would go out as-is. Fail closed.
+    if (spec.instrument?.exchange === "MCX") throw mcxNotEnabled(spec);
     const inst = this.instrumentFor(spec);
+    if (inst.exchange === "MCX") throw mcxNotEnabled(spec);
     const trigger = needsTrigger(spec)
       ? roundToTickDirected(spec.triggerPrice!, inst.tickSize, spec.triggerRounding ?? "nearest")
       : undefined;
@@ -496,20 +501,22 @@ export class AngelBroker implements Broker {
 
   /**
    * Wave 2 F3 — the symbol a broker-book row is reported under. Equity: `equitySymbol` (unchanged).
-   * NFO: Angel's `symbolname` is the UNDERLYING ("NIFTY"), shared by every expiry, and our rows are
-   * keyed by the alert symbol ("NIFTY1!"). So an NFO row reports the symbol of the LIVE position that
-   * holds that exact contract (exchange + token; open / pending first, then the newest), else the
-   * contract's full tradingsymbol — never the bare underlying. The supervisor's symbol matching then
-   * sees our futures position as ours, and an unknown one as an orphan of a specific contract.
+   * A derivative exchange (NFO; MCX since MCX M1): Angel's `symbolname` is the UNDERLYING ("NIFTY",
+   * "GOLDM"), shared by every expiry, and our rows are keyed by the alert symbol ("NIFTY1!",
+   * "MCX:GOLDM1!"). So such a row reports the symbol of the LIVE position that holds that exact
+   * contract — EXCHANGE + token (MCX shares 117 tokens with NSE / NFO); open / pending first, then the
+   * newest — else the contract's full tradingsymbol, never the bare underlying. The supervisor's
+   * symbol matching then sees our futures position as ours (an MCX one used to read as flat: its
+   * stop and target were cancelled), and an unknown one as an orphan of a specific contract.
    */
   private viewSymbol(r: { exchange?: string; symboltoken?: string; tradingsymbol: string }, equitySymbol: string): string {
-    if (r.exchange !== "NFO" || !r.symboltoken) return equitySymbol;
+    if (!isDerivativeExchange(r.exchange) || !r.symboltoken) return equitySymbol;
     const row = this.db
-      .query<{ symbol: string }, [string]>(
-        `SELECT symbol FROM positions WHERE mode = 'live' AND inst_exchange = 'NFO' AND inst_token = ?
+      .query<{ symbol: string }, [string, string]>(
+        `SELECT symbol FROM positions WHERE mode = 'live' AND inst_exchange = ? AND inst_token = ?
           ORDER BY CASE WHEN status IN ('open', 'pending') THEN 0 ELSE 1 END, id DESC LIMIT 1`,
       )
-      .get(r.symboltoken);
+      .get(r.exchange!, r.symboltoken);
     return row?.symbol ?? r.tradingsymbol;
   }
 
@@ -646,10 +653,22 @@ function timeoutOf(opts: ReadOpts): { timeoutMs?: number } {
   return opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {};
 }
 
-/** The instrument key of a getPosition / getOrderBook row, when it carries exchange + token. */
+/**
+ * The instrument key of a getPosition / getOrderBook / getTradeBook row, when it carries exchange +
+ * token on an exchange we model (NSE, BSE, NFO, MCX — MCX M1: an MCX row used to carry no key, so an
+ * orphan could only be matched by its bare underlying name).
+ */
 function rowKey(r: { exchange?: string; symboltoken?: string }): InstrumentKey | undefined {
-  if (!r.symboltoken || (r.exchange !== "NSE" && r.exchange !== "BSE" && r.exchange !== "NFO")) return undefined;
+  if (!r.symboltoken || !isInstrumentExchange(r.exchange)) return undefined;
   return { exchange: r.exchange, token: r.symboltoken };
+}
+
+/** MCX M1 — the refusal of an MCX order (MCX M6 replaces it with assertMcxOrder). */
+function mcxNotEnabled(spec: OrderSpec): BrokerError {
+  return new BrokerError(
+    "MCX_NOT_ENABLED",
+    `AngelBroker: MCX orders are not enabled yet (no MCX order checks until MCX M6); refused ${spec.purpose} ${spec.side} ${spec.qty} ${spec.symbol}`,
+  );
 }
 
 /** Map SmartAPI's free-form orderstatus string to the normalised BrokerOrderStatus enum. */

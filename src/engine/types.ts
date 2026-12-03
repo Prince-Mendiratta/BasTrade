@@ -14,8 +14,12 @@ export type Product = "MIS" | "CNC" | "NRML";
 // after a futures roll the symbol maps to a DIFFERENT contract. Types only: the engine does
 // not read them yet (F2 adds kind-aware gates).
 
-/** Exchange segment of an instrument. Tokens are unique only WITHIN an exchange. */
-export type InstrumentExchange = "NSE" | "BSE" | "NFO";
+/**
+ * Exchange of an instrument. Tokens are unique only WITHIN an exchange (MCX shares 117 tokens with
+ * NSE / NFO: docs/research/2026-11-28-algo/10-mcx-code-impact.md §2.1). MCX M1 — "MCX" is
+ * representable everywhere; it cannot trade until the three gates open (MCX M7; src/market/segment.ts).
+ */
+export type InstrumentExchange = "NSE" | "BSE" | "NFO" | "MCX";
 
 /** The identity of one tradeable contract: exchange + numeric token (stringified "NFO:58875"). */
 export interface InstrumentKey {
@@ -24,6 +28,12 @@ export interface InstrumentKey {
 }
 
 export type ContractKind = "EQ" | "FUT";
+
+/**
+ * MCX M1 — what the broker's order `quantity` counts for a contract: "units" = lots × lotSize (NSE
+ * equity, NFO, and MCX per 02 §1.1, pending the M0 canary) or "lots".
+ */
+export type QtyUnit = "units" | "lots";
 
 /** The contract a position traded, frozen at entry (positions.inst_* columns). */
 export interface ContractSnapshot extends InstrumentKey {
@@ -37,6 +47,23 @@ export interface ContractSnapshot extends InstrumentKey {
   lotSize: number;
   /** Tick in RUPEES (the scrip master stores paise). */
   tickSize: number;
+  /**
+   * MCX M1 (03 §3.9) — what the order quantity (and `qty` everywhere) counts. Absent = "units" on NSE /
+   * NFO (every EQ and NFO snapshot). FAIL-SAFE: absent on MCX, or null (an unusable stored value) =
+   * UNKNOWN — every ₹ computation refuses (src/market/segment.ts pointValueOf / qtyUnitOf). FUT only.
+   */
+  qtyUnit?: QtyUnit | null;
+  /**
+   * MCX M1 (03 §3.9) — ₹ of P&L per 1.0 price move PER UNIT OF ORDER QUANTITY (per `qtyUnit`) — NOT
+   * per lot. Absent = 1 (every EQ and NFO snapshot). On MCX the master's lotsize is not the rupee
+   * multiplier (02 §1.4), so per unit = ₹ per point per lot ÷ lotsize: GOLDM 10 / 100 = 0.1; GOLD
+   * 100 / 1 = 100; ZINC 5000 / 5 = 1000; CRUDEOIL 100 / 100 = 1. (Feeding the per-lot figure — M3a's
+   * `pointValuePerLot` — would be a 100× error on GOLDM.) Every ₹ figure (P&L, notional, risk) is
+   * price × qty × pointValue. FUT only; never inferred — the MCX contract-spec table (M3) supplies it.
+   * FAIL-SAFE: the absent = 1 default is NSE / NFO only. Absent on MCX (or without a known qtyUnit), or
+   * null (an unusable stored value) = UNKNOWN: every ₹ computation refuses, never assumes 1.
+   */
+  pointValue?: number | null;
 }
 
 /**
@@ -294,6 +321,12 @@ export interface OpenPosition {
   pending?: boolean;
   /** `{{time}}` (bar time) of the alert that opened it; null/absent = unknown (openedAt is used). */
   signalBarTime?: string | null;
+  /**
+   * MCX M1 — the snapshot's ₹ per point per unit of qty (ContractSnapshot.pointValue). Absent = 1 (NSE /
+   * NFO); null = UNKNOWN (an MCX row without a usable value): its open risk and notional are unknown, and
+   * the futures gates fail closed.
+   */
+  pointValue?: number | null;
 }
 
 export interface DayState {

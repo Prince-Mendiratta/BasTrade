@@ -19,7 +19,7 @@
 //   • the exchange publishes "<n>NSETEST" test instruments on NSE and NFO — never tradeable,
 //     filtered out of every index here.
 
-import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey } from "../engine/types.ts";
+import type { ContractKind, ContractSnapshot, InstrumentExchange, InstrumentKey, QtyUnit } from "../engine/types.ts";
 import { nseCalendar } from "../util/calendar.ts";
 
 export type { ContractKind, ContractSnapshot, InstrumentKey } from "../engine/types.ts";
@@ -53,6 +53,14 @@ export interface Contract extends Instrument {
    * `freezeQty − 1` units. Absent when the master row lacks it → futures ENTRIES fail closed.
    */
   freezeQty?: number;
+  /**
+   * MCX M1 — what the order quantity counts, and the ₹ per point PER UNIT OF ORDER QUANTITY (not per
+   * lot; ContractSnapshot.pointValue: GOLDM 0.1, GOLD 100, ZINC 1000).
+   * Absent on every NSE / NFO contract (= "units" / 1). MCX M3 fills them from the MCX contract-spec
+   * table (the master does not carry the multiplier: 02 §1.4); snapshotOf carries them to the position.
+   */
+  qtyUnit?: QtyUnit;
+  pointValue?: number;
 }
 
 export interface ResolveFutureOptions {
@@ -120,6 +128,8 @@ export function snapshotOf(c: Contract): ContractSnapshot {
     tickSize: c.tickSize,
   };
   if (c.expiry !== undefined) s.expiry = c.expiry;
+  if (c.qtyUnit !== undefined) s.qtyUnit = c.qtyUnit;
+  if (c.pointValue !== undefined) s.pointValue = c.pointValue;
   return s;
 }
 

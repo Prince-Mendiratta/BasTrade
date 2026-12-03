@@ -4,6 +4,7 @@
 import { Database } from "bun:sqlite";
 import { readFileSync } from "fs";
 import { join } from "path";
+import { pointValueSql } from "../market/segment.ts";
 
 // Read the schema once at module load rather than on every openDb call.
 const SCHEMA_SQL = readFileSync(join(import.meta.dir, "schema.sql"), "utf-8");
@@ -165,6 +166,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "positions", column: "exit_signal", def: "TEXT" },
   { table: "alert_inbox", column: "exchange", def: "TEXT" },
   { table: "orders", column: "repriced_at", def: "TEXT" },
+  // MCX M1 — the snapshot's quantity unit and point value. Nullable, no default: NULL = 'units' / 1,
+  // which every existing EQ / NFO row is, so no row is rewritten.
+  { table: "positions", column: "inst_qty_unit", def: "TEXT" },
+  { table: "positions", column: "inst_point_value", def: "REAL" },
 ];
 
 /**
@@ -216,11 +221,12 @@ function migrate(db: Database): void {
   }
   // Wave 2 R2 — backfill the capital charge of rows opened before it existed (idempotent: only
   // NULLs, only rows that hold capital). A legacy PENDING row has no known price: it stays NULL
-  // and counts 0 until its fill writes the charge.
+  // and counts 0 until its fill writes the charge. MCX M1 — × the point value (1 for every EQ / NFO
+  // row: unchanged); an MCX row of UNKNOWN value stays NULL (never × 1) and its lane fails closed.
   const posCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(positions)").all().map((r) => r.name));
-  if (["capital_charge", "qty", "entry_price", "status"].every((c) => posCols.has(c))) {
+  if (["capital_charge", "qty", "entry_price", "status", "inst_kind", "inst_exchange", "inst_point_value", "inst_qty_unit"].every((c) => posCols.has(c))) {
     db.exec(
-      "UPDATE positions SET capital_charge = qty * entry_price WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL",
+      `UPDATE positions SET capital_charge = qty * entry_price * ${pointValueSql()} WHERE capital_charge IS NULL AND status = 'open' AND entry_price IS NOT NULL`,
     );
   }
   // F4 review low 3 — a futures UNDERLYING's lockout is keyed "FUT:<underlying>" now. A bare row a
