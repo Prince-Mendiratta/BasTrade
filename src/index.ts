@@ -38,12 +38,13 @@ import { extractFuturesRows, type FuturesMasterRow } from "./broker/futuresContr
 import { createRawRecorder, startRecorders } from "./observability/recorders.ts";
 import { coreServeOptions, listenFirstBoot, makeShutdown, runRecovery } from "./server/lifecycle.ts";
 import { ScripMasterRefresher, countEquity, countFutIdx } from "./broker/scripMasterRefresh.ts";
+import { enabledMcxFutures, mcxMasterIssue, refreshMcxDevolvement, scanMcxBootRows } from "./broker/mcxInstruments.ts";
 import { TRADED_EXCHANGES } from "./market/segment.ts";
 import { statSync } from "node:fs";
 import { startAlerting } from "./notify/wiring.ts";
 import { failurePager } from "./notify/failureStreak.ts";
 import { sdNotify } from "./notify/sdNotify.ts";
-import { nseCalendar } from "./util/calendar.ts";
+import { istDate, nseCalendar } from "./util/calendar.ts";
 
 // Fail closed (I1): refuse to start if DASHBOARD_PASSWORD / SESSION_SECRET are unset.
 assertAuthConfigured({ password: config.dashboardPassword, sessionSecret: config.sessionSecret });
@@ -60,6 +61,10 @@ let futuresRows: FuturesMasterRow[] = [];
 let bootScripRows = 0;
 let bootEquityRows = 0;
 let bootFutRows = 0;
+/** MCX M3b — the boot master's MCX FUTCOM rows (the refresh's MCX baseline once MCX is enabled). */
+let bootMcxRows = 0;
+/** MCX M3b review (a) — the IST day the boot paged mcx_master_invalid (the refresher's page is spent). */
+let bootMcxAlertDay: string | null = null;
 let scripRefresher: ScripMasterRefresher | null = null;
 
 // T0b — opt-in recorders (RECORDER_ENABLED=1). Raw recorder first: wireApp wraps /webhook with it.
@@ -298,9 +303,22 @@ await listenFirstBoot({
               bootEquityRows = countEquity(rows, ["NSE"]);
               bootFutRows = countFutIdx(rows);
               if (config.recorder.enabled) futuresRows = extractFuturesRows(rows, config.recorder.futUnderlyings);
+              // MCX M3b — the MCX baseline count and the M2 carry-over (the boot master's devolvement
+              // days feed the MCX calendar), in one call that never throws: a corrupt MCX row must not
+              // fail the boot (review MED). On failure the static devolvement list stays.
+              const mcxScan = scanMcxBootRows(rows, istDate(new Date()));
+              bootMcxRows = mcxScan.futcomRows;
+              if (mcxScan.error) log.error("mcx_devolvement_refresh_failed", { message: safeMsg(mcxScan.error) });
             },
           }),
         );
+        // MCX M3b — a commodity whose rows fail the spec cross-check is not tradable: page (never a
+        // throw that stops the boot). Nothing to report while MCX is not a traded exchange.
+        const mcxIssue = mcxMasterIssue(resolver.mcxMaster());
+        if (mcxIssue) {
+          p1("mcx_master_invalid", { underlyings: mcxIssue.underlyings, problems: mcxIssue.problems });
+          bootMcxAlertDay = istDate(new Date());
+        }
       },
       optional: [
         {
@@ -331,6 +349,10 @@ await listenFirstBoot({
                   .listEnabled(wired.db)
                   .filter((s) => s.kind === "FUT")
                   .map((s) => ({ symbol: s.symbol, underlying: s.underlying ?? s.symbol, rollDays: s.rollDaysBeforeExpiry ?? 0 })),
+              // MCX M3b — read only once MCX is a traded exchange (M7): every enabled MCX symbol must
+              // still resolve; and every refresh feeds the MCX calendar its devolvement days.
+              requiredMcxFutures: () => enabledMcxFutures(symbolsRepo.listEnabled(wired.db)),
+              mcxDevolvement: refreshMcxDevolvement,
               alert: (kind, payload) => p1(kind, payload),
               apply: (r, rows) => {
                 scripStale = false;
@@ -340,6 +362,8 @@ await listenFirstBoot({
             });
             scripRefresher.noteCounts(bootScripRows, bootEquityRows);
             scripRefresher.noteFutures(bootFutRows);
+            scripRefresher.noteMcxFutures(bootMcxRows);
+            scripRefresher.noteMcxMasterAlerted(bootMcxAlertDay); // review (a): one page a day, boot included
             scripRefresher.start(60_000);
           },
         },
