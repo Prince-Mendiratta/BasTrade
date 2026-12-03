@@ -1448,9 +1448,24 @@ export class OrderManager {
   async rearm(
     positionId: number,
     legs: { stop: boolean; target: boolean },
-    opts: { book?: readonly BrokerOrder[] } = {},
+    /**
+     * `snapshotAt` — when the caller's view (`book`) was read. v3: a leg the row got SINCE then (the
+     * order manager re-arms a failed signal close itself, under the lock) is already re-armed: the
+     * caller's stale "missing" verdict must not stack a second one (the guard would refuse it, P1).
+     */
+    opts: { book?: readonly BrokerOrder[]; snapshotAt?: Date } = {},
   ): Promise<{ rearmed: number; flattened: boolean; held: string | null }> {
-    return this.withLock(positionId, async () => this.rearmUnlocked(positionsRepo.getById(this.db, positionId), legs, opts));
+    return this.withLock(positionId, async () => {
+      const pos = positionsRepo.getById(this.db, positionId);
+      const since = (id: string | null | undefined): boolean => {
+        if (!id || !opts.snapshotAt) return false;
+        const i = ordersRepo.getByBrokerOrderId(this.db, id);
+        return !!i && (i.state === "placed" || i.state === "intent" || i.state === "unknown") && Date.parse(i.createdAt) > opts.snapshotAt.getTime();
+      };
+      const wanted = { stop: legs.stop && !since(pos?.slOrderId), target: legs.target && !since(pos?.targetOrderId) };
+      if (!wanted.stop && !wanted.target) return { rearmed: 0, flattened: false, held: null };
+      return this.rearmUnlocked(pos, wanted, opts);
+    });
   }
 
   /** `rearm` without taking the position lock (the caller holds it). */
