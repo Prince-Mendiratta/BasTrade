@@ -1,0 +1,27 @@
+# Wave 2 R4 — the OnFailure handler: ONE Telegram P1 when a BasTrade unit enters the failed state
+# (systemd gave up restarting it: StartLimitBurst hit in a crash loop, or a hard failure).
+#
+# TEMPLATE ONLY — R4 never installs it. R5's runbook installs it to
+# /etc/systemd/system/bastrade-alert@.service. Layout (R5): /home/prince/bastrade/{current,shared,logs},
+# a pinned bun inside each release (runtime/bun).
+# Each unit opts in with:   [Unit] OnFailure=bastrade-alert@%n.service   (see the .service.d drop-ins)
+# %i is the failed unit's name (e.g. bastrade.service). The script always exits 0.
+# Docs: docs/runbooks/alerts.md
+
+[Unit]
+Description=BasTrade alert: %i failed
+
+[Service]
+Type=oneshot
+User=prince
+WorkingDirectory=/home/prince/bastrade/current
+# TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID / BASTRADE_INSTANCE come from the core's env file.
+EnvironmentFile=/home/prince/bastrade/shared/.env
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=/home/prince/bastrade/current/runtime/bun scripts/notify-unit-failed.ts %i
+TimeoutStartSec=30
+# Sandbox (as R5's units): it only reads the release and the env file, and talks to Telegram.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true

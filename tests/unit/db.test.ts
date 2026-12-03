@@ -30,6 +30,10 @@ const EXPECTED_TABLES = [
   "alert_inbox",
   // Wave 2 R3b — the end-of-day square-off's run-once record.
   "eod_run",
+  // Wave 2 R4 — the notifier's cursor + delivered-at keys, and the health write probe.
+  "notify_state",
+  "notify_sent",
+  "health_probe",
 ];
 
 describe("openDb", () => {

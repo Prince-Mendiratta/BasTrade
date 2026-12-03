@@ -1,0 +1,298 @@
+//@version=6
+indicator('Anjana Reversal Candle + Swing Break Alerts + SL', overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+// =========================================================
+//  ALERT 1 - REVERSAL CANDLE
+//    BUY : run of red candles, then a GREEN candle breaks
+//          ABOVE the last red candle
+//    SELL: run of green candles, then a RED candle breaks
+//          BELOW the last green candle
+//
+//  ALERT 2 - SWING BREAK
+//    UP  : price breaks above the last swing HIGH
+//    DOWN: price breaks below the last swing LOW
+//
+//    TOUCH: price reaches the last swing high/low without breaking it
+//
+//  Each swing level alerts at most once for a touch and once for a break.
+//
+//  ALERT 3 - EXIT: target hit / trailing SL hit / SL hit / opposite signal
+//
+//  STOP-LOSS (shown on chart + included in alert 1)
+//    BUY : low of the last candle  (minus optional buffer)
+//    SELL: high of the last candle (plus optional buffer)
+// =========================================================
+
+// ============ INPUTS ============
+g1 = 'Reversal candle'
+minRun    = input.int(1, 'Min red/green candles before the reversal', minval = 1, maxval = 20, group = g1, tooltip = 'How many candles in a row must go against the signal first. 1 = any single red/green candle.')
+breakSrc  = input.string('Wick (High / Low)', 'Break level of the last candle', options = ['Wick (High / Low)', 'Body (Open / Close)'], group = g1, tooltip = 'Wick: green candle must go above the last red candle HIGH (red candle below the last green candle LOW).\nBody: only needs to clear the body (candle OPEN).')
+maxGap    = input.int(2, 'Max small candles between the last red/green candle and the breakout', minval = 0, maxval = 10, group = g1, tooltip = 'BUY = a green candle breaks above the LAST red candle, even if up to this many candles (small greens, dojis) sit in between. 0 = old behaviour (the breakout must be the very next candle).\nEach red candle can trigger only one BUY (each green candle only one SELL).')
+showBull  = input.bool(true, 'Bullish (BUY) signals', group = g1)
+showBear  = input.bool(true, 'Bearish (SELL) signals', group = g1)
+useEma    = input.bool(false, 'Trend filter: only on the trend side of an EMA', group = g1, tooltip = 'BUY only if the last red candle closed below the EMA; SELL only if the last green candle closed above it.')
+emaLen    = input.int(20, 'EMA length', minval = 1, group = g1)
+showEma   = input.bool(false, 'Plot EMA', group = g1)
+
+gSL = 'Stop-loss'
+showSL    = input.bool(true, 'Show stop-loss', group = gSL)
+slSource  = input.string('Previous candle', 'SL candle', options = ['Previous candle', 'Broken candle', 'Signal candle', 'Lowest/highest since broken candle'], group = gSL, tooltip = 'Previous candle: the candle just before the BUY/SELL candle.\nBroken candle: the last red candle (BUY) / last green candle (SELL) that was broken.\nSignal candle: the BUY/SELL candle itself.\nLowest/highest since broken candle: the extreme of all candles from the broken candle to the signal candle (widest, safest SL).')
+slBuffer  = input.float(0.0, 'SL buffer (points)', minval = 0, step = 0.5, group = gSL, tooltip = 'Extra room beyond the candle low/high. Example: 2 = SL two points below the low for BUY.')
+slBars    = input.int(10, 'SL line length (bars)', minval = 1, maxval = 200, group = gSL)
+
+gEx = 'Exit / profit booking'
+exitOn    = input.bool(true, 'Track trades and alert exits', group = gEx, tooltip = 'After a BUY/SELL the script follows the trade and fires alert 3 when it should be closed.')
+tgtR      = input.float(1.5, 'Target (x risk)', minval = 0, step = 0.25, group = gEx, tooltip = 'Target = entry + this many times the SL distance. 1.5 with a 20-point SL = 30-point target. 0 = no fixed target.')
+trailMode = input.string('After 1x risk in profit', 'Trailing stop-loss', options = ['Off', 'Every candle', 'After 1x risk in profit'], group = gEx, tooltip = 'Moves the SL to the previous candle low (BUY) / high (SELL) after every candle. It only ever moves in your favour.\n"After 1x risk in profit" waits until the trade has gained as much as it risked, so normal noise right after entry does not stop you out.')
+exitOnOpp = input.bool(true, 'Exit on opposite signal', group = gEx, tooltip = 'A SELL signal closes an open BUY (and vice versa).')
+
+g2 = 'Swing high / low'
+swingOn   = input.bool(true, 'Swing break signals', group = g2)
+swingLen  = input.int(5, 'Swing strength (bars left/right)', minval = 1, maxval = 50, group = g2, tooltip = 'A swing high must be the highest of this many bars on each side. Bigger = only major swings. The swing is confirmed this many bars after it forms.')
+showSwing = input.bool(true, 'Draw swing high / low lines', group = g2)
+touchOn   = input.bool(true, 'Also alert when a swing level is TOUCHED', group = g2)
+touchTol  = input.float(0.02, 'Touch tolerance %', minval = 0, maxval = 2, step = 0.01, group = g2, tooltip = 'How close price must come to count as a touch. 0.02% of 25,500 = about 5 points. 0 = must hit the exact price.')
+
+g3 = 'Timing & display'
+trigMode  = input.string('Intrabar (as soon as price breaks)', 'Signal on', options = ['Candle close', 'Intrabar (as soon as price breaks)'], group = g3, tooltip = 'Applies to BOTH alerts.\nCandle close: candle must CLOSE beyond the level -> set the alert to "Once per bar close".\nIntrabar: fires the moment price trades beyond the level -> set the alert to "Once per bar".')
+showLevel = input.bool(true, 'Mark the broken candle level', group = g3)
+bullCol   = input.color(color.lime, 'Bullish colour', group = g3)
+bearCol   = input.color(color.red, 'Bearish colour', group = g3)
+
+intrabar  = trigMode != 'Candle close'
+confirmed = intrabar or barstate.isconfirmed   // close mode: only once the candle is done
+
+// =========================================================
+// 1) REVERSAL CANDLE
+// =========================================================
+isGreen = close > open
+isRed   = close < open
+
+int redRun = 0
+int greenRun = 0
+redRun   := isRed ? nz(redRun[1]) + 1 : 0
+greenRun := isGreen ? nz(greenRun[1]) + 1 : 0
+
+ema = ta.ema(close, emaLen)
+plot(showEma ? ema : na, 'EMA', color = color.new(color.gray, 0))
+
+useWick = breakSrc == 'Wick (High / Low)'
+
+// ---- the LAST red / green candle (not necessarily the previous bar) ----
+// Small candles / dojis in between no longer block the signal.
+var float lrLvl  = na       // last red candle: break level (high or open)
+var float lrLow  = na
+var int   lrBar  = na
+var int   lrRun  = 0
+var bool  lrEma  = false
+var bool  lrUsed = true     // each red candle can give only one BUY
+var float lgLvl  = na       // last green candle: break level (low or open)
+var float lgHigh = na
+var int   lgBar  = na
+var int   lgRun  = 0
+var bool  lgEma  = false
+var bool  lgUsed = true     // each green candle can give only one SELL
+
+bullLevel = lrLvl
+bearLevel = lgLvl
+
+bullSetup = showBull and not lrUsed and not na(lrBar) and bar_index - lrBar - 1 <= maxGap and lrRun >= minRun and (not useEma or lrEma)
+bearSetup = showBear and not lgUsed and not na(lgBar) and bar_index - lgBar - 1 <= maxGap and lgRun >= minRun and (not useEma or lgEma)
+
+bullBreak = intrabar ? (isGreen and high > bullLevel) : (isGreen and close > bullLevel)
+bearBreak = intrabar ? (isRed and low < bearLevel) : (isRed and close < bearLevel)
+
+bullSig = bullSetup and bullBreak and confirmed
+bearSig = bearSetup and bearBreak and confirmed
+
+if bullSig
+    lrUsed := true
+if bearSig
+    lgUsed := true
+
+plotshape(bullSig, 'BUY candle', style = shape.labelup, location = location.belowbar, color = bullCol, text = 'BUY', textcolor = color.black, size = size.small)
+plotshape(bearSig, 'SELL candle', style = shape.labeldown, location = location.abovebar, color = bearCol, text = 'SELL', textcolor = color.white, size = size.small)
+
+// ---- stop-loss ----
+nbR = na(lrBar) ? 1 : math.max(1, bar_index - lrBar + 1)
+nbG = na(lgBar) ? 1 : math.max(1, bar_index - lgBar + 1)
+lowestSince  = ta.lowest(low, nbR)
+highestSince = ta.highest(high, nbG)
+bullSL = (slSource == 'Previous candle' ? low[1] : slSource == 'Broken candle' ? lrLow : slSource == 'Signal candle' ? low : lowestSince) - slBuffer
+bearSL = (slSource == 'Previous candle' ? high[1] : slSource == 'Broken candle' ? lgHigh : slSource == 'Signal candle' ? high : highestSince) + slBuffer
+stopLoss = bullSig ? bullSL : bearSig ? bearSL : na
+riskPts  = bullSig ? close - bullSL : bearSig ? bearSL - close : na
+
+if showSL and bullSig and barstate.isconfirmed
+    line.new(bar_index, bullSL, bar_index + slBars, bullSL, color = color.orange, width = 2, style = line.style_dashed)
+    label.new(bar_index + slBars, bullSL, 'SL ' + str.tostring(bullSL, format.mintick), style = label.style_label_left, color = color.new(color.orange, 80), textcolor = color.orange, size = size.small)
+if showSL and bearSig and barstate.isconfirmed
+    line.new(bar_index, bearSL, bar_index + slBars, bearSL, color = color.orange, width = 2, style = line.style_dashed)
+    label.new(bar_index + slBars, bearSL, 'SL ' + str.tostring(bearSL, format.mintick), style = label.style_label_left, color = color.new(color.orange, 80), textcolor = color.orange, size = size.small)
+
+if showLevel and bullSig and barstate.isconfirmed
+    line.new(lrBar, bullLevel, bar_index + 1, bullLevel, color = bullCol, width = 2)
+if showLevel and bearSig and barstate.isconfirmed
+    line.new(lgBar, bearLevel, bar_index + 1, bearLevel, color = bearCol, width = 2)
+
+// =========================================================
+// 1b) TRADE TRACKING / EXITS
+// =========================================================
+var int   pos     = 0       // 1 = in a BUY, -1 = in a SELL, 0 = flat
+var float pEntry  = na
+var float pSL     = na
+var float pInitSL = na
+var float pTgt    = na
+var float pRisk   = na
+var int   pBar    = na
+var float pBest   = na      // best price reached since entry
+
+int   exitCode = 0          // 1 target, 2 trailing SL, 3 stop-loss, 4 opposite signal
+float exitPx   = na
+float exitPnl  = na
+
+if exitOn and pos != 0 and bar_index > pBar
+    // 1) trail the stop using the previous (completed) candle
+    pBest := pos == 1 ? math.max(pBest, high[1]) : math.min(pBest, low[1])
+    trailActive = trailMode == 'Every candle' or (trailMode == 'After 1x risk in profit' and (pos == 1 ? pBest - pEntry >= pRisk : pEntry - pBest >= pRisk))
+    if trailActive
+        pSL := pos == 1 ? math.max(pSL, low[1] - slBuffer) : math.min(pSL, high[1] + slBuffer)
+    // 2) stop / target hit on this candle (if both, assume the stop - conservative)
+    slHit  = pos == 1 ? low <= pSL : high >= pSL
+    tgtHit = not na(pTgt) and (pos == 1 ? high >= pTgt : low <= pTgt)
+    if slHit
+        exitCode := (pos == 1 ? pSL > pInitSL : pSL < pInitSL) ? 2 : 3
+        exitPx   := pSL
+    else if tgtHit
+        exitCode := 1
+        exitPx   := pTgt
+    // 3) opposite signal
+    else if exitOnOpp and ((pos == 1 and bearSig) or (pos == -1 and bullSig))
+        exitCode := 4
+        exitPx   := close
+
+exitSig = exitCode != 0 and confirmed
+if exitSig
+    exitPnl := pos == 1 ? exitPx - pEntry : pEntry - exitPx
+    if barstate.isconfirmed
+        label.new(bar_index, exitPx, (exitCode == 1 ? 'TARGET' : exitCode == 2 ? 'TRAIL SL' : exitCode == 3 ? 'SL HIT' : 'EXIT') + '\n' + (exitPnl >= 0 ? '+' : '') + str.tostring(exitPnl, format.mintick), style = pos == 1 ? label.style_label_down : label.style_label_up, color = exitPnl >= 0 ? color.new(color.teal, 0) : color.new(color.gray, 0), textcolor = color.white, size = size.small)
+    pos := 0
+
+// open a new trade on a signal (after any exit above, so a reverse works on the same candle)
+if exitOn and (bullSig or bearSig) and pos == 0
+    pos     := bullSig ? 1 : -1
+    pEntry  := intrabar ? (bullSig ? bullLevel : bearLevel) : close
+    pSL     := bullSig ? bullSL : bearSL
+    pInitSL := pSL
+    pRisk   := math.max(math.abs(pEntry - pSL), syminfo.mintick)
+    pTgt    := tgtR > 0 ? (bullSig ? pEntry + tgtR * pRisk : pEntry - tgtR * pRisk) : na
+    pBar    := bar_index
+    pBest   := pEntry
+    if barstate.isconfirmed and not na(pTgt)
+        line.new(bar_index, pTgt, bar_index + slBars, pTgt, color = color.teal, width = 2, style = line.style_dashed)
+        label.new(bar_index + slBars, pTgt, 'T ' + str.tostring(pTgt, format.mintick), style = label.style_label_left, color = color.new(color.teal, 80), textcolor = color.teal, size = size.small)
+
+// live stop-loss line while in a trade
+plot(exitOn and pos != 0 ? pSL : na, 'Live stop-loss', color = color.orange, style = plot.style_linebr, linewidth = 1)
+
+// ---- remember this candle as the newest red / green candle (after the checks above) ----
+if isRed
+    lrLvl  := useWick ? high : open
+    lrLow  := low
+    lrBar  := bar_index
+    lrRun  := redRun
+    lrEma  := close < ema
+    lrUsed := false
+if isGreen
+    lgLvl  := useWick ? low : open
+    lgHigh := high
+    lgBar  := bar_index
+    lgRun  := greenRun
+    lgEma  := close > ema
+    lgUsed := false
+
+// =========================================================
+// 2) SWING HIGH / LOW BREAK
+// =========================================================
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float swHigh = na
+var float swLow = na
+var bool  swHighDone = true
+var bool  swLowDone = true
+var bool  swHighTouched = true
+var bool  swLowTouched = true
+var line  swHighLn = na
+var line  swLowLn = na
+
+if not na(ph)
+    swHigh := ph
+    swHighDone := false
+    swHighTouched := false
+    if showSwing and swingOn
+        swHighLn := line.new(bar_index - swingLen, ph, bar_index, ph, extend = extend.right, color = color.new(bearCol, 30), width = 1, style = line.style_dashed)
+
+if not na(pl)
+    swLow := pl
+    swLowDone := false
+    swLowTouched := false
+    if showSwing and swingOn
+        swLowLn := line.new(bar_index - swingLen, pl, bar_index, pl, extend = extend.right, color = color.new(bullCol, 30), width = 1, style = line.style_dashed)
+
+swHighBreak = swingOn and not swHighDone and not na(swHigh) and (intrabar ? high > swHigh : close > swHigh) and confirmed
+swLowBreak  = swingOn and not swLowDone and not na(swLow) and (intrabar ? low < swLow : close < swLow) and confirmed
+
+tolF = touchTol / 100.0
+swHighTouch = swingOn and touchOn and not swHighDone and not swHighTouched and not na(swHigh) and not swHighBreak and high >= swHigh * (1 - tolF) and confirmed
+swLowTouch  = swingOn and touchOn and not swLowDone and not swLowTouched and not na(swLow) and not swLowBreak and low <= swLow * (1 + tolF) and confirmed
+if swHighTouch
+    swHighTouched := true
+if swLowTouch
+    swLowTouched := true
+
+if swHighBreak
+    swHighDone := true
+    if not na(swHighLn)
+        line.set_extend(swHighLn, extend.none)
+        line.set_x2(swHighLn, bar_index)
+        line.set_style(swHighLn, line.style_solid)
+if swLowBreak
+    swLowDone := true
+    if not na(swLowLn)
+        line.set_extend(swLowLn, extend.none)
+        line.set_x2(swLowLn, bar_index)
+        line.set_style(swLowLn, line.style_solid)
+
+plotshape(swHighBreak, 'Swing high broken', style = shape.triangleup, location = location.belowbar, color = color.aqua, text = 'SH break', textcolor = color.aqua, size = size.tiny)
+plotshape(swHighTouch, 'Swing high touched', style = shape.circle, location = location.abovebar, color = color.aqua, text = 'SH touch', textcolor = color.aqua, size = size.tiny)
+plotshape(swLowTouch, 'Swing low touched', style = shape.circle, location = location.belowbar, color = color.fuchsia, text = 'SL touch', textcolor = color.fuchsia, size = size.tiny)
+plotshape(swLowBreak, 'Swing low broken', style = shape.triangledown, location = location.abovebar, color = color.fuchsia, text = 'SL break', textcolor = color.fuchsia, size = size.tiny)
+
+// =========================================================
+// ALERTS - exactly two
+// Direction / level are passed through hidden plots so one alert covers both sides.
+// =========================================================
+revDir   = bullSig ? 1 : bearSig ? -1 : 0
+revLevel = bullSig ? bullLevel : bearSig ? bearLevel : na
+swDir    = swHighBreak ? 1 : swLowBreak ? -1 : swHighTouch ? 2 : swLowTouch ? -2 : 0
+swLevel  = swHighBreak or swHighTouch ? swHigh : swLowBreak or swLowTouch ? swLow : na
+
+plot(revDir, 'Reversal dir', display = display.none)
+plot(revLevel, 'Reversal level', display = display.none)
+plot(stopLoss, 'Stop loss', display = display.none)
+plot(riskPts, 'Risk points', display = display.none)
+plot(exitSig ? exitCode : na, 'Exit code', display = display.none)
+plot(exitSig ? exitPx : na, 'Exit price', display = display.none)
+plot(exitSig ? exitPnl : na, 'Exit PnL pts', display = display.none)
+plot(swDir, 'Swing dir', display = display.none)
+plot(swLevel, 'Swing level', display = display.none)
+
+alertcondition(bullSig or bearSig, '1 - Reversal candle broke last candle high/low', 'REVERSAL CANDLE {{ticker}} {{interval}} | direction {{plot("Reversal dir")}} (1 = BUY: green broke last red HIGH, -1 = SELL: red broke last green LOW) | level {{plot("Reversal level")}} | price {{close}} | SL {{plot("Stop loss")}} | risk {{plot("Risk points")}} pts')
+
+// separate BUY / SELL alerts (use these for broker webhooks - paste the broker's JSON in the message box
+// and put {{plot("Stop loss")}} wherever the broker wants the stop-loss price)
+alertcondition(bullSig, '1a - BUY signal (with SL)', 'BUY {{ticker}} {{interval}} | price {{close}} | SL {{plot("Stop loss")}} | risk {{plot("Risk points")}} pts')
+alertcondition(bearSig, '1b - SELL signal (with SL)', 'SELL {{ticker}} {{interval}} | price {{close}} | SL {{plot("Stop loss")}} | risk {{plot("Risk points")}} pts')
+alertcondition(exitSig, '3 - Exit / book profit', 'EXIT {{ticker}} {{interval}} | price {{close}} | exit level {{plot("Exit price")}} | P/L {{plot("Exit PnL pts")}} pts | reason {{plot("Exit code")}} (1 = target hit, 2 = trailing SL hit - profit locked, 3 = stop-loss hit, 4 = opposite signal)')
+alertcondition(swHighBreak or swLowBreak or swHighTouch or swLowTouch, '2 - Last swing high/low touched or broken', 'SWING {{ticker}} {{interval}} | code {{plot("Swing dir")}} (1 = swing HIGH broken, -1 = swing LOW broken, 2 = swing HIGH touched, -2 = swing LOW touched) | level {{plot("Swing level")}} | price {{close}}')

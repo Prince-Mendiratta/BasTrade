@@ -136,6 +136,8 @@ export interface RecoverySteps {
   /** Review L2 — checked before the boot pass, the feeds and the safety steps. */
   shuttingDown: () => boolean;
   log?: Logger;
+  /** R4 review HIGH-1 — P1 sink: a failed optional step pages `boot_optional_step_failed`. */
+  alert?: (kind: string, payload: Record<string, unknown>) => void;
 }
 
 /**
@@ -158,6 +160,11 @@ export async function runRecovery(steps: RecoverySteps): Promise<"done" | "abort
         await s.run();
       } catch (e) {
         log.error("boot_optional_step_failed", { step: s.name, message: message(e) });
+        try {
+          steps.alert?.("boot_optional_step_failed", { step: s.name, message: message(e).slice(0, 300) });
+        } catch {
+          /* an alarm must not break the boot */
+        }
       }
     }
   };
@@ -203,6 +210,11 @@ export interface DrainSteps {
   exit: (code: number) => void;
   timeoutMs: number;
   log?: Logger;
+  /**
+   * R4 review HIGH-1 — P1 sink: an in-flight entry / fill handler cut off by the deadline pages
+   * `drain_timeout` (raised before the final flush, so the notifier still sends it).
+   */
+  alert?: (kind: string, payload: Record<string, unknown>) => void;
 }
 
 /** Race `p` against the remaining drain time; true when `p` settled in time. */
@@ -246,6 +258,13 @@ export function makeShutdown(steps: DrainSteps): (signal: string, opts?: { faile
       step("stopBackground", steps.stopBackground);
       const bgDone = await within(steps.backgroundIdle(), deadline);
       if (!bgDone) log.error("drain_background_timeout", {});
+      if (!workerDone || !bgDone) {
+        try {
+          steps.alert?.("drain_timeout", { signal, worker: !workerDone, background: !bgDone, timeoutMs: steps.timeoutMs });
+        } catch {
+          /* the drain goes on */
+        }
+      }
       step("stopFeeds", steps.stopFeeds);
       const serverDone = await within(steps.stopServer(), deadline);
       if (!serverDone) log.warn("drain_server_timeout", {});

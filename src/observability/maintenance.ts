@@ -86,10 +86,18 @@ export function startObservabilityMaintenance(deps: MaintenanceDeps): Maintenanc
     log.info("trace_prune", { retentionDays: deps.retentionDays, deleted });
   }
 
-  function schedulePrune(): void {
+  function schedulePrune(delayMs?: number): void {
     if (stopped) return;
-    nextPruneMs = msUntilNextIst(pruneAt, now());
+    nextPruneMs = delayMs ?? msUntilNextIst(pruneAt, now());
     pruneTimer = setTimeout(() => {
+      // R4 review round 2 — never a large DELETE during trading, whatever the configured time: a
+      // prune that fires inside the market window is deferred to the window's end.
+      const hhmm = istHHMM(now());
+      if (hhmm >= marketStart && hhmm < marketEnd) {
+        log.warn("trace_prune_deferred", { at: hhmm, until: marketEnd });
+        schedulePrune(msUntilNextIst(marketEnd, now()));
+        return;
+      }
       prune();
       schedulePrune();
     }, nextPruneMs);

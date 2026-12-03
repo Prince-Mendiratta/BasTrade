@@ -16,15 +16,28 @@
 //            1.5% is ~₹390 on NIFTY — far enough not to fill in the seconds the order lives,
 //            close enough to stay inside LPP. If the market falls fast the reference can sit
 //            above LTP and the exchange may still reject: that is harmless and is captured.
+//   mcx    — MCX M0: 1 lot of the near-month MCX future (default CRUDEOILM: cash-settled, lotsize
+//            10 so units ≠ lots), producttype INTRADAY, in the quantity unit the margin probe
+//            settled (--qty-unit units → qty = lotsize; lots → qty = 1; required, no default).
+//            Far BUY LIMIT at the bottom of the band (DPR) → modify → cancel, then probe orders,
+//            each closed before the next: a far BUY SL-L just under the upper circuit, an off-tick
+//            LIMIT and a LIMIT below the lower circuit (never marketable). Two interlocks stop a
+//            too-big order BEFORE it is sent: a margin preflight on the exact order, INTRADAY and
+//            CARRYFORWARD (more than one lot's margin → refused), and, for --qty-unit units, a
+//            qty-1 order first that must be rejected AS a lot-multiple error (anything else:
+//            STOP). Fill risk: every order is re-priced from a quote ≤ 10 s old taken right
+//            before it, ≥ 2% from LTP; no order in the US-data / EIA blackouts. Window
+//            09:15–22:30 IST Mon–Fri; the fixture records the session (day / evening).
 //
 // Guards (all hard): qty capped at 1 share / exactly 1 lot; refuses outside 09:20–15:00 IST on
-// weekdays; refuses unless the host's public IP is the registered static IP; refuses without
+// weekdays (MCX: 09:15–22:30); refuses unless the host's public IP is the registered static IP; refuses without
 // --confirm-live; auto-cancels on any error or abort (SIGINT); a final order-book check that no
 // canary order is still open (one cancel retry, then a loud failure).
 //
 // Everything written is redacted (session tokens, API key, client code, MPIN) before it hits disk.
 
 import { istDate, nseCalendar } from "../util/calendar.ts";
+import { BrokerError, isAmbiguousBrokerError } from "../broker/smartApiRest.ts";
 import type { OrderUpdate } from "../broker/types.ts";
 import type { Instrument, ScripMasterRow } from "../broker/instruments.ts";
 import { roundToTickDirected } from "../broker/tick.ts";
@@ -35,9 +48,38 @@ import { nowUs } from "../observability/trace.ts";
 import { chmodSync, writeFileSync } from "node:fs";
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from "../observability/ndjsonWriter.ts";
 import { join } from "node:path";
+import { CanaryRefused } from "./errors.ts";
+import {
+  MCX_CANARY_WINDOW,
+  MCX_DEFAULT_UNDERLYING,
+  MCX_MAX_LOT_UNITS,
+  MCX_MIN_OFFSET_PCT,
+  MCX_POINT_VALUE,
+  belowBandPrice,
+  isBullion,
+  isLotMultipleRejection,
+  mcxBlackout,
+  isMcxCanaryWindow,
+  istTimeOf,
+  judgePreflightMargin,
+  mcxLimitPrice,
+  mcxModifyPrice,
+  mcxQtyFor,
+  mcxSession,
+  mcxStopLossPrices,
+  offTickPrice,
+  oneLotNotional,
+  pickMcxFutures,
+  type McxSession,
+  type QtyUnit,
+} from "./mcx.ts";
 
+export { CanaryRefused };
 export const REGISTERED_STATIC_IP = "20.219.30.202";
-export type CanaryMode = "equity" | "nfo";
+export type CanaryMode = "equity" | "nfo" | "mcx";
+/** MCX probe orders / reads that --mcx-skip can leave out. */
+export type McxCheckName = "lot" | "sl" | "tick" | "band" | "positions";
+export const MCX_CHECK_NAMES: readonly McxCheckName[] = ["lot", "sl", "tick", "band", "positions"];
 
 /** SmartAPI REST paths the canary calls (research §2/§10). */
 export const CANARY_PATHS = {
@@ -46,6 +88,10 @@ export const CANARY_PATHS = {
   modify: "/rest/secure/angelbroking/order/v1/modifyOrder",
   cancel: "/rest/secure/angelbroking/order/v1/cancelOrder",
   orderBook: "/rest/secure/angelbroking/order/v1/getOrderBook",
+  /** MCX M0 — read-only. */
+  margin: "/rest/secure/angelbroking/margin/v1/batch",
+  positions: "/rest/secure/angelbroking/order/v1/getPosition",
+  tradeBook: "/rest/secure/angelbroking/order/v1/getTradeBook",
 } as const;
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -61,17 +107,8 @@ export const CANARY_TAG_PREFIX = "BTCANARY";
 export const MIN_LIVE_SETTLE_MS = 1000;
 /** A quote older than this (by its exchFeedTime) is not trusted. */
 const DEFAULT_MAX_QUOTE_AGE_SEC = 60;
-
-/** A guard said no. `code` is stable for tests and exit handling. */
-export class CanaryRefused extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "CanaryRefused";
-  }
-}
+/** MCX (review M2): a far order is priced from a quote at most this old. */
+const MCX_MAX_QUOTE_AGE_SEC = 10;
 
 /** The run was aborted (SIGINT / SIGTERM / SIGHUP, or an AbortSignal with any reason). */
 export class CanaryAborted extends Error {
@@ -102,6 +139,8 @@ export interface LiveGuardDeps {
   now: () => Date;
   publicIp: () => Promise<string>;
   expectedIp?: string;
+  /** Picks the window: MCX runs 09:15–22:30 IST Mon–Fri; equity / NFO 09:20–15:00 on NSE days. */
+  mode?: CanaryMode;
 }
 
 /** --confirm-live first (no network), then the window, then the public-IP check. */
@@ -109,7 +148,9 @@ export async function checkLiveGuards(d: LiveGuardDeps): Promise<void> {
   if (!d.confirmLive) {
     throw new CanaryRefused("confirm_live_missing", "live run refused: pass --confirm-live to place a real (far-from-market) order");
   }
-  if (!isCanaryWindow(d.now())) {
+  if (d.mode === "mcx") {
+    assertMcxOrderTime(d.now());
+  } else if (!isCanaryWindow(d.now())) {
     throw new CanaryRefused("outside_window", "refused: the live canary runs only 09:20–15:00 IST on weekdays");
   }
   const expected = d.expectedIp ?? REGISTERED_STATIC_IP;
@@ -122,6 +163,18 @@ export async function checkLiveGuards(d: LiveGuardDeps): Promise<void> {
   if (ip !== expected) {
     throw new CanaryRefused("ip_mismatch", `refused: public IP ${ip} is not the registered static IP ${expected}; run it on the VM`);
   }
+}
+
+/** MCX: inside the window and outside every news blackout, else refused. Checked before EVERY MCX order. */
+export function assertMcxOrderTime(now: Date): void {
+  if (!isMcxCanaryWindow(now)) {
+    throw new CanaryRefused(
+      "outside_window",
+      `refused: the MCX live canary runs only ${MCX_CANARY_WINDOW.open.slice(0, 5)}–${MCX_CANARY_WINDOW.close.slice(0, 5)} IST, Monday to Friday (clear of Angel's MCX square-offs)`,
+    );
+  }
+  const b = mcxBlackout(now);
+  if (b) throw new CanaryRefused("news_blackout", `refused: news blackout — ${b}`);
 }
 
 function assertPositive(v: number, code: string, what: string): void {
@@ -184,17 +237,38 @@ export function nfoLimitPrice(a: { ltp: number; tick: number; offsetPct?: number
   return price;
 }
 
-/** "BTCANARY" + E|F + IST MMDDHHMMSS — 19 alphanumeric chars (Angel's ordertag limit is 20). */
-export function makeCanaryTag(mode: CanaryMode, now: Date): string {
+/**
+ * "BTCANARY" + a letter + IST MMDDHHMMSS — 19 alphanumeric chars (Angel's ordertag limit is 20).
+ * E equity, F NFO futures, M the MCX 1-lot order; MCX probe orders pass their own letter
+ * (Q qty-1 lot check, S SL-L, T off-tick, B below-band).
+ */
+export function makeCanaryTag(mode: CanaryMode, now: Date, letter?: string): string {
   const s = ist(now).toISOString(); // YYYY-MM-DDTHH:MM:SS
   const stamp = s.slice(5, 7) + s.slice(8, 10) + s.slice(11, 13) + s.slice(14, 16) + s.slice(17, 19);
-  return `BTCANARY${mode === "equity" ? "E" : "F"}${stamp}`;
+  return `BTCANARY${letter ?? (mode === "equity" ? "E" : mode === "nfo" ? "F" : "M")}${stamp}`;
 }
 
-/** 1 share for equity; exactly 1 lot (a sane lot) for NFO. */
-export function assertCanaryQty(a: { mode: CanaryMode; qty: number; lotSize?: number }): void {
+/** 1 share for equity; exactly 1 lot (a sane lot) for NFO; for MCX exactly 1 lot in the settled unit. */
+export function assertCanaryQty(a: { mode: CanaryMode; qty: number; lotSize?: number; qtyUnit?: QtyUnit | null; freezeQty?: number | null }): void {
   if (a.mode === "equity") {
     if (a.qty !== 1) throw new CanaryRefused("qty_cap", `refused: equity canary qty must be exactly 1 (got ${a.qty})`);
+    return;
+  }
+  if (a.mode === "mcx") {
+    if (a.qtyUnit !== "units" && a.qtyUnit !== "lots") {
+      throw new CanaryRefused("qty_unit_missing", "refused: MCX mode needs --qty-unit units|lots (run scripts/mcx-margin-probe.ts first; there is no default)");
+    }
+    const lot = a.lotSize ?? 0;
+    if (!Number.isInteger(lot) || lot <= 0 || lot > MCX_MAX_LOT_UNITS) {
+      throw new CanaryRefused("lot_unknown", `refused: MCX lot size ${lot} is unknown or implausible`);
+    }
+    const want = mcxQtyFor(a.qtyUnit, lot);
+    if (a.qty !== want) {
+      throw new CanaryRefused("qty_cap", `refused: MCX canary qty must be exactly 1 lot = ${want} with --qty-unit ${a.qtyUnit} (got ${a.qty})`);
+    }
+    if (a.freezeQty !== null && a.freezeQty !== undefined && a.qty > a.freezeQty) {
+      throw new CanaryRefused("qty_cap", `refused: qty ${a.qty} is above the contract's freeze quantity ${a.freezeQty}`);
+    }
     return;
   }
   const lot = a.lotSize ?? 0;
@@ -264,7 +338,7 @@ export interface CanaryOptions {
   product?: "DELIVERY" | "INTRADAY";
   /** Equity limit as a fraction of LTP (≤ 0.9). */
   equityPct?: number;
-  /** NFO underlying (default NIFTY). */
+  /** NFO underlying (default NIFTY); MCX underlying (default CRUDEOILM). */
   underlying?: string;
   nfoOffsetPct?: number;
   nfoModifyOffsetPct?: number;
@@ -275,6 +349,20 @@ export interface CanaryOptions {
   expectedIp?: string;
   /** Refuse a quote whose exchFeedTime is older than this (s). Default 60. */
   maxQuoteAgeSec?: number;
+  /** MCX: the quantity unit the margin probe settled. Required for mcx (no default). */
+  qtyUnit?: QtyUnit | null;
+  /** MCX: far-LIMIT distance below LTP, % (2–10). Default: two ticks above the lower circuit. */
+  mcxOffsetPct?: number;
+  /** MCX: SL-L trigger distance above LTP, % (2–10). Default: just under the upper circuit. */
+  mcxStopOffsetPct?: number;
+  /** MCX: probe orders / reads to leave out. */
+  mcxSkip?: readonly McxCheckName[];
+  /** MCX: allow a bullion underlying (physically settled; the tender trap). Default false. */
+  allowBullion?: boolean;
+  /** MCX: ₹ per ₹1 move per lot, when the underlying is not in MCX_POINT_VALUE. */
+  pointValue?: number;
+  /** MCX: skip contracts expiring within this many days. Default 1. */
+  minDaysToExpiry?: number;
 }
 
 export interface CanaryDeps {
@@ -317,10 +405,62 @@ export function canaryExitCode(status: CanaryStatus): number {
   }
 }
 
+/** What one MCX probe order did. */
+export interface McxCheckResult {
+  ordertag: string;
+  orderId: string | null;
+  request: Record<string, unknown>;
+  /**
+   * rejected_rest — placeOrder answered status:false (no order); rejected_exchange — accepted, then
+   * the order book shows it rejected; accepted_resting — it rested (and was cancelled); filled;
+   * unknown — not visible / ambiguous; skipped — not sent (see note).
+   */
+  outcome: "rejected_rest" | "rejected_exchange" | "accepted_resting" | "filled" | "unknown" | "skipped";
+  errorcode?: string;
+  message?: string;
+  orderStatus?: string;
+  text?: string;
+  cancelled?: boolean;
+  note?: string;
+}
+
+/** MCX M0 — what the MCX canary settles (each field is a fact the MCX build is waiting for). */
+export interface McxCanaryReport {
+  underlying: string;
+  qtyUnit: QtyUnit;
+  lotSize: number;
+  pointValue: number;
+  freezeQty: number | null;
+  session: McxSession;
+  /** INTRADAY and CARRYFORWARD margin for the exact order (CARRYFORWARD carries no broker leverage). */
+  marginPreflight: {
+    qty: number;
+    price: number;
+    notionalPerLot: number;
+    intraday: { totalMarginRequired: number; fraction: number } | null;
+    carryforward: { totalMarginRequired: number; fraction: number } | null;
+    verdict: "ok" | "refused" | "unavailable";
+    note: string;
+  } | null;
+  checks: { lotMultiple?: McxCheckResult; stopLossLimit?: McxCheckResult; offTick?: McxCheckResult; outOfBand?: McxCheckResult };
+  /** symbolname / exchange / quantity / lotsize … of the 1-lot order's order-book row. */
+  orderBookRow: Record<string, unknown> | null;
+  /**
+   * The book's `quantity` against what we sent: as_sent; book_in_lots (book shows sent ÷ lotsize);
+   * sent_read_as_lots (book shows sent × lotsize — Angel took our quantity as lots); other.
+   */
+  quantityEcho: "as_sent" | "book_in_lots" | "sent_read_as_lots" | "other" | null;
+  positionRows: Record<string, unknown>[];
+  tradeRows: Record<string, unknown>[];
+  netqtyNote: string;
+}
+
 export interface CanaryReport {
   kind: "bastrade-live-canary";
   version: 1;
   mode: CanaryMode;
+  /** MCX: the session the run was in (the MCX canary runs once by day and once after 20:00). */
+  session?: { name: McxSession; istTime: string };
   dryRun: boolean;
   startedAt: string;
   finishedAt: string;
@@ -349,9 +489,55 @@ export interface CanaryReport {
   };
   outcome: { status: CanaryStatus; errors: string[]; warnings: string[]; openCanaryOrdersRemaining: number };
   fixturePath: string;
+  mcx?: McxCanaryReport;
 }
 
 type OrderRow = Record<string, unknown>;
+
+/** A REST step failed; keeps the underlying error (a BrokerError says whether the call is ambiguous). */
+class StepError extends Error {
+  constructor(
+    readonly stepName: string,
+    readonly inner: unknown,
+  ) {
+    super(`${stepName} failed: ${msg(inner)}`);
+    this.name = "StepError";
+  }
+}
+
+/** One order this run sent (or tried to): the 1-lot order, or an MCX probe order. */
+interface OrderAttempt {
+  /** Step-name prefix ("" for the 1-lot order, so its step names are unchanged). */
+  prefix: string;
+  tag: string;
+  orderId: string | null;
+  variety: string;
+  qty: number;
+  /** A terminal state was observed (or verified closed): the final check skips it. */
+  settled: boolean;
+  /** placeOrder answered a DEFINITE status:false: no order exists unless the book shows one. */
+  definitelyNotPlaced: boolean;
+  /** After verification: 0 closed, n still open, -1 unknown. */
+  remaining: number;
+  finalRow: OrderRow | null;
+}
+
+const MCX_ROW_FIELDS = [
+  "symbolname",
+  "exchange",
+  "tradingsymbol",
+  "symboltoken",
+  "quantity",
+  "lotsize",
+  "producttype",
+  "variety",
+  "ordertype",
+  "instrumenttype",
+  "expirydate",
+  "orderstatus",
+  "status",
+  "text",
+] as const;
 
 function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -387,6 +573,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     kind: "bastrade-live-canary",
     version: 1,
     mode: opts.mode,
+    ...(opts.mode === "mcx" ? { session: { name: mcxSession(startedAt), istTime: istTimeOf(startedAt) } } : {}),
     dryRun: opts.dryRun,
     startedAt: startedAt.toISOString(),
     finishedAt: "",
@@ -408,6 +595,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     outcome: { status: "ok", errors: [], warnings: [], openCanaryOrdersRemaining: 0 },
     fixturePath: "",
   };
+  const mcxSkip = new Set<McxCheckName>(opts.mcxSkip ?? []);
 
   const checkAbort = (): void => {
     if (deps.signal?.aborted) throw new CanaryAborted(deps.signal.reason);
@@ -424,7 +612,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       } else {
         deps.captures[deps.captures.length - 1]!.error = msg(e);
       }
-      throw new Error(`${name} failed: ${msg(e)}`);
+      throw new StepError(name, e);
     } finally {
       for (let i = from; i < deps.captures.length; i += 1) {
         deps.captures[i]!.name = name;
@@ -438,14 +626,34 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     return Array.isArray(rows) ? rows : [];
   }
 
-  const ours = (rows: OrderRow[]): OrderRow[] =>
-    rows.filter((r) => (report.orderId !== null && r.orderid === report.orderId) || r.ordertag === tag);
-  const statusOf = (r: OrderRow | undefined): string => String(r?.orderstatus ?? r?.status ?? "").toLowerCase();
+  const oursFor = (a: OrderAttempt, rows: OrderRow[]): OrderRow[] =>
+    rows.filter((r) => (a.orderId !== null && r.orderid === a.orderId) || r.ordertag === a.tag);
+  const statusOf = (r: OrderRow | undefined | null): string => String(r?.orderstatus ?? r?.status ?? "").toLowerCase();
   /** C2 — "complete", or ANY filled quantity (a partial fill on a cancelled order is still a position). */
   const isFilled = (r: OrderRow | undefined): boolean => statusOf(r) === "complete" || (num(r?.filledshares) ?? 0) > 0;
 
-  let placeAttempted = false;
-  let settled = false; // the order reached a terminal state we observed (filled / rejected / cancelled)
+  // The 1-lot (or 1-share) order. Its orderId IS report.orderId, so the fixture and every log line
+  // keep reading the one field.
+  const main: OrderAttempt = {
+    prefix: "",
+    tag,
+    get orderId(): string | null {
+      return report.orderId;
+    },
+    set orderId(v: string | null) {
+      report.orderId = v;
+    },
+    variety: "NORMAL",
+    qty: 0,
+    settled: false,
+    definitelyNotPlaced: false,
+    remaining: 0,
+    finalRow: null,
+  };
+  /** Every order this run sent or tried to send, in order. The final check covers each unsettled one. */
+  const attempts: OrderAttempt[] = [];
+  const ours = (rows: OrderRow[]): OrderRow[] => oursFor(main, rows);
+
   let wsStarted = false;
   let filledAnnounced = false;
   let exchange = "";
@@ -453,21 +661,34 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
   let symboltoken = "";
   let producttype = "";
   let qty = 0;
+  let tick = 0;
+  let firstLc: number | null = null;
+  let firstUc: number | null = null;
+  /** MCX: the quote the latest order was priced from. */
+  let lastMcxQuote: QuoteSnapshot | null = null;
 
   /** A real position now exists: say so loudly, once, with square-off instructions. Exit code 3. */
-  function markFilled(r: OrderRow | undefined, when: string): void {
+  function markFilled(r: OrderRow | undefined, when: string, a: OrderAttempt = main): void {
     if (report.outcome.status !== "open_order_remaining") report.outcome.status = "filled";
     if (filledAnnounced) return;
     filledAnnounced = true;
-    const unit = opts.mode === "equity" ? `${qty} share` : `1 lot (${qty} units)`;
+    const q = a.qty || qty;
+    const unit =
+      opts.mode === "equity"
+        ? `${q} share`
+        : opts.mode === "nfo"
+          ? `1 lot (${q} units)`
+          : `quantity ${q}${opts.qtyUnit === "units" && report.mcx ? ` = ${q / report.mcx.lotSize} lot(s) if units` : " lot(s)"}`;
     log(
-      `[canary] !!! ORDER FILLED ${when}: filled ${String(r?.filledshares ?? "?")} of ${qty} @ ${String(r?.averageprice ?? "?")} — a REAL ${tradingsymbol} position now exists.`,
+      `[canary] !!! ORDER FILLED ${when}: filled ${String(r?.filledshares ?? "?")} of ${q} @ ${String(r?.averageprice ?? "?")} — a REAL ${tradingsymbol} position now exists.`,
     );
     log(
       `[canary] !!! SQUARE IT OFF: Angel One app → Positions → ${tradingsymbol} → Exit (${unit}). ` +
         (producttype === "DELIVERY"
           ? "DELIVERY: the share sits in holdings; sell it whenever you like."
-          : "INTRADAY: square off NOW (Angel auto-squares later and charges ~₹20 + GST)."),
+          : opts.mode === "mcx"
+            ? "INTRADAY: square off NOW (Angel auto-squares MCX at 23:40, or 23:10 on option-devolvement days, and charges ₹20 + GST)."
+            : "INTRADAY: square off NOW (Angel auto-squares later and charges ~₹20 + GST)."),
     );
   }
 
@@ -476,6 +697,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       confirmLive: opts.dryRun || opts.confirmLive,
       now: deps.now,
       publicIp: deps.publicIp,
+      mode: opts.mode,
       ...(opts.expectedIp !== undefined ? { expectedIp: opts.expectedIp } : {}),
     });
     // C6 — the order book is rate-limited to 1 request/s; a live run must settle ≥ 1 s per step.
@@ -484,7 +706,6 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     }
 
     // 1. Instrument + qty.
-    let tick: number;
     if (opts.mode === "equity") {
       if (!opts.symbol) throw new CanaryRefused("symbol_missing", "refused: equity mode needs --symbol");
       let inst: Instrument;
@@ -501,7 +722,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       qty = 1;
       assertCanaryQty({ mode: "equity", qty });
       report.instrument = { exchange, tradingsymbol, symboltoken, tickSize: tick };
-    } else {
+    } else if (opts.mode === "nfo") {
       const underlying = opts.underlying ?? "NIFTY";
       const today = ist(deps.now()).toISOString().slice(0, 10);
       const c = pickIndexFutures(deps.futuresRows(), { underlying, today, count: 1 })[0];
@@ -514,7 +735,10 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       qty = c.lotSize;
       assertCanaryQty({ mode: "nfo", qty, lotSize: c.lotSize });
       report.instrument = { exchange, tradingsymbol, symboltoken, tickSize: tick, lotSize: c.lotSize, expiry: c.expiry };
+    } else {
+      selectMcxContract();
     }
+    main.qty = qty;
 
     // 2. Quote (LTP + band). C5 — it must be for OUR token and fresh.
     checkAbort();
@@ -522,6 +746,8 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     report.quote = first;
     const ltp = first.ltp;
     const { lowerCircuit, upperCircuit } = first;
+    firstLc = lowerCircuit;
+    firstUc = upperCircuit;
 
     // 3. Prices (every guard runs before anything is sent).
     let price: number;
@@ -529,13 +755,18 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     if (opts.mode === "equity") {
       price = equityLimitPrice({ ltp, tick, lowerCircuit, ...(opts.equityPct !== undefined ? { pct: opts.equityPct } : {}) });
       modifyPrice = equityModifyPrice({ price, tick, lowerCircuit: lowerCircuit! });
-    } else {
+    } else if (opts.mode === "nfo") {
       price = nfoLimitPrice({ ltp, tick, offsetPct: opts.nfoOffsetPct ?? 1.5 });
       modifyPrice = nfoLimitPrice({ ltp, tick, offsetPct: opts.nfoModifyOffsetPct ?? 1.75 });
       if (lowerCircuit !== null && Math.min(price, modifyPrice) < lowerCircuit) {
         throw new CanaryRefused("below_band", `refused: ${Math.min(price, modifyPrice)} is below the contract's lower band ${lowerCircuit}`);
       }
       if (!(modifyPrice < price)) modifyPrice = null;
+    } else {
+      // Provisional (for the margin preflight and the log): every MCX order is re-priced from a
+      // fresh quote right before it is placed.
+      price = mcxLimitPrice({ ltp, tick, lowerCircuit, offsetPct: opts.mcxOffsetPct });
+      modifyPrice = mcxModifyPrice({ ltp, tick, lowerCircuit, placed: price });
     }
     report.prices = { place: price, modify: modifyPrice };
     log(
@@ -553,6 +784,12 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
         "canary_already_open",
         `refused: ${priorOpen.length} ${CANARY_TAG_PREFIX} order(s) already open (${priorOpen.map((r) => String(r.orderid)).join(", ")}); cancel them in the Angel One app first`,
       );
+    }
+
+    // MCX interlock 1 — the margin of the EXACT order must look like ONE lot (read-only).
+    if (opts.mode === "mcx") {
+      checkAbort();
+      await marginPreflight(ltp, price);
     }
 
     // 4. Order-update listener before placing, so no message is missed.
@@ -573,9 +810,39 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       log(`[canary] WARNING: order-update WebSocket did not connect: ${msg(e)}`);
     }
 
+    // MCX interlock 2 — with --qty-unit units, quantity 1 is NOT a whole lot and must not rest.
+    // If Angel accepts it, quantity is in LOTS and the 1-lot order (quantity = lotsize) would be
+    // lotsize lots: stop before sending it.
+    // Review H1: continue ONLY on a rejection that is positively the lot-multiple one.
+    if (opts.mode === "mcx" && opts.qtyUnit === "units" && report.mcx!.lotSize > 1) {
+      const lp = await freshMcxPrice("lot_");
+      const res = await probeOrder("lotMultiple", "lot_", "Q", limitBody(lp, 1));
+      if (res.outcome === "filled" || report.outcome.status !== "ok") return report;
+      if (res.outcome === "accepted_resting" || res.outcome === "unknown") {
+        throw new Error(
+          `Angel ACCEPTED quantity 1 on ${tradingsymbol} (lotsize ${report.mcx!.lotSize}): MCX quantity is NOT in units. Read as LOTS, the 1-lot order ` +
+            `(quantity ${qty}) would be ${qty} lots, so it was NOT placed; the quantity-1 order was cancelled. Re-run scripts/mcx-margin-probe.ts and use --qty-unit lots if it agrees`,
+        );
+      }
+      if (!isLotMultipleRejection(res)) {
+        const why = `${res.errorcode ? `${res.errorcode} ` : ""}${res.message ?? ""} ${res.text ?? ""}`.trim();
+        throw new Error(
+          `the quantity-1 check was rejected for a reason that is not the lot size ("${why}"), so it proves nothing about the quantity unit — ` +
+            `STOPPED before the 1-lot order (quantity ${qty}). Re-run later; if it repeats, tell the lead`,
+        );
+      }
+    }
+
+    // MCX — re-quote and re-price right before the place (review M2): the first quote is seconds old.
+    if (opts.mode === "mcx") {
+      price = await freshMcxPrice("");
+      modifyPrice = mcxModifyPrice({ ltp: lastMcxQuote!.ltp, tick, lowerCircuit: lastMcxQuote!.lowerCircuit ?? firstLc, placed: price });
+      report.prices = { place: price, modify: modifyPrice };
+    }
+
     // 5. Place.
     checkAbort();
-    placeAttempted = true;
+    attempts.push(main);
     const placed = await step<{ orderid?: string; uniqueorderid?: string }>("place", CANARY_PATHS.place, {
       variety: "NORMAL",
       tradingsymbol,
@@ -601,12 +868,12 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     if (!report.orderId && afterPlace?.orderid) report.orderId = String(afterPlace.orderid);
     if (isFilled(afterPlace)) {
       // A partial fill leaves the rest working: the finally block cancels the remainder.
-      if (TERMINAL.has(statusOf(afterPlace))) settled = true;
+      if (TERMINAL.has(statusOf(afterPlace))) main.settled = true;
       markFilled(afterPlace, "right after placing");
       return report;
     }
     if (statusOf(afterPlace) === "rejected") {
-      settled = true;
+      main.settled = true;
       report.outcome.status = "rejected";
       log(`[canary] order REJECTED by the broker/exchange: ${String(afterPlace?.text ?? "")}`);
       return report;
@@ -640,7 +907,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       const afterModify = ours(await orderBook("orderbook_after_modify"))[0];
       report.orderBookEntries.afterModify = afterModify ?? null;
       if (isFilled(afterModify)) {
-        if (TERMINAL.has(statusOf(afterModify))) settled = true;
+        if (TERMINAL.has(statusOf(afterModify))) main.settled = true;
         markFilled(afterModify, "after the modify");
         return report;
       }
@@ -655,6 +922,14 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       log(`[canary] cancel sent for ${report.orderId}`);
       await sleep(settleMs, deps.signal);
     }
+
+    // MCX — verify the 1-lot order is closed NOW, then run the probe orders one at a time.
+    if (opts.mode === "mcx") {
+      await verifyClosed(main);
+      main.settled = true;
+      if (report.outcome.status !== "ok") return report;
+      await mcxProbeOrders();
+    }
   } catch (e) {
     if (e instanceof CanaryRefused) report.outcome.status = "refused";
     else if (e instanceof CanaryAborted) report.outcome.status = "aborted";
@@ -663,8 +938,14 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     log(`[canary] ${report.outcome.status.toUpperCase()}: ${msg(e)}`);
   } finally {
     // 8. Clean up: whatever happened, no canary order may stay open — and a fill is never "ok".
-    if (placeAttempted && !settled) {
-      await finalCheck();
+    for (const a of attempts) {
+      if (a.settled) continue;
+      await verifyClosed(a);
+      a.settled = true;
+    }
+    // MCX — read the position and trade books (read-only) once any order went out; skipped on abort.
+    if (report.mcx && attempts.length > 0 && !mcxSkip.has("positions") && report.outcome.status !== "aborted") {
+      await readPositions();
     }
     if (wsStarted) {
       await sleep(Math.min(settleMs, 500));
@@ -676,6 +957,340 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     printSummary();
   }
   return report;
+
+  /** MCX: the contract, the quantity in the settled unit, and the report's mcx block. */
+  function selectMcxContract(): void {
+    if (opts.qtyUnit !== "units" && opts.qtyUnit !== "lots") {
+      throw new CanaryRefused("qty_unit_missing", "refused: MCX mode needs --qty-unit units|lots (run scripts/mcx-margin-probe.ts first; there is no default)");
+    }
+    if (opts.qtyUnit === "units" && mcxSkip.has("lot")) {
+      throw new CanaryRefused(
+        "lot_check_required",
+        "refused: --mcx-skip lot is not allowed with --qty-unit units — the quantity-1 check is what stops a lots-reading Angel from getting a lotsize× order",
+      );
+    }
+    const underlying = (opts.underlying ?? MCX_DEFAULT_UNDERLYING).toUpperCase();
+    if (isBullion(underlying) && !opts.allowBullion) {
+      throw new CanaryRefused(
+        "bullion",
+        `refused: ${underlying} is bullion (physically settled): Angel blocks it before the tender period and liquidates longs on tender day 1. ` +
+          "Use CRUDEOILM (cash-settled) for the canary, or pass --allow-bullion",
+      );
+    }
+    const today = ist(deps.now()).toISOString().slice(0, 10);
+    const c = pickMcxFutures(deps.futuresRows(), { underlying, today, minDaysToExpiry: opts.minDaysToExpiry ?? 1 })[0];
+    if (!c) throw new CanaryRefused("no_contract", `refused: no unexpired MCX ${underlying} future (exch_seg MCX, FUTCOM/FUTIDX) in the scrip master`);
+    const pointValue = opts.pointValue ?? MCX_POINT_VALUE[underlying];
+    if (!(pointValue !== undefined && Number.isFinite(pointValue) && pointValue > 0)) {
+      throw new CanaryRefused("point_value_unknown", `refused: the point value (₹ per ₹1 move per lot) of ${underlying} is not known; pass --point-value from the MCX contract specification`);
+    }
+    exchange = c.exchange;
+    tradingsymbol = c.tradingsymbol;
+    symboltoken = c.token;
+    tick = c.tickSize;
+    producttype = "INTRADAY";
+    qty = mcxQtyFor(opts.qtyUnit, c.lotSize);
+    assertCanaryQty({ mode: "mcx", qty, lotSize: c.lotSize, qtyUnit: opts.qtyUnit, freezeQty: c.freezeQty });
+    report.instrument = {
+      exchange,
+      tradingsymbol,
+      symboltoken,
+      tickSize: tick,
+      lotSize: c.lotSize,
+      expiry: c.expiry,
+      freezeQty: c.freezeQty,
+      instrumentType: c.instrumentType,
+    };
+    report.mcx = {
+      underlying,
+      qtyUnit: opts.qtyUnit,
+      lotSize: c.lotSize,
+      pointValue,
+      freezeQty: c.freezeQty,
+      session: report.session!.name,
+      marginPreflight: null,
+      checks: {},
+      orderBookRow: null,
+      quantityEcho: null,
+      positionRows: [],
+      tradeRows: [],
+      netqtyNote: "",
+    };
+  }
+
+  /** A plain far BUY LIMIT body for this contract. */
+  function limitBody(price: number, quantity: number): Record<string, unknown> {
+    return {
+      variety: "NORMAL",
+      tradingsymbol,
+      symboltoken,
+      transactiontype: "BUY",
+      exchange,
+      ordertype: "LIMIT",
+      producttype,
+      duration: "DAY",
+      price: String(price),
+      squareoff: "0",
+      stoploss: "0",
+      quantity: String(quantity),
+    };
+  }
+
+  /**
+   * MCX interlock 1: margin/v1/batch for the exact order, INTRADAY and CARRYFORWARD. More than one
+   * lot's margin in either → refused. CARRYFORWARD carries no broker leverage (a 4× leveraged
+   * INTRADAY margin can make ten lots look like one), so with quantity > 1 it must be available.
+   */
+  async function marginPreflight(ltp: number, price: number): Promise<void> {
+    const m = report.mcx!;
+    const notional = oneLotNotional(ltp, m.pointValue);
+    const one = async (product: "INTRADAY" | "CARRYFORWARD"): Promise<{ total: number | null; note: string }> => {
+      try {
+        const data = await step<{ totalMarginRequired?: unknown } | null>(`margin_preflight_${product.toLowerCase()}`, CANARY_PATHS.margin, {
+          positions: [{ exchange, qty, price, productType: product, token: symboltoken, tradeType: "BUY", orderType: "LIMIT" }],
+        });
+        const t = num(data?.totalMarginRequired);
+        return t !== null && t > 0 ? { total: t, note: "" } : { total: null, note: `no usable totalMarginRequired (${String(data?.totalMarginRequired)})` };
+      } catch (e) {
+        return { total: null, note: msg(e instanceof StepError ? e.inner : e) };
+      }
+    };
+    const intra = await one("INTRADAY");
+    const cf = await one("CARRYFORWARD");
+    const judged = (t: number | null) => (t === null ? null : { t, j: judgePreflightMargin({ margin: t, notionalPerLot: notional }) });
+    const ji = judged(intra.total);
+    const jc = judged(cf.total);
+    const mp: NonNullable<McxCanaryReport["marginPreflight"]> = {
+      qty,
+      price,
+      notionalPerLot: notional,
+      intraday: ji ? { totalMarginRequired: ji.t, fraction: ji.j.fraction } : null,
+      carryforward: jc ? { totalMarginRequired: jc.t, fraction: jc.j.fraction } : null,
+      verdict: "ok",
+      note: "",
+    };
+    m.marginPreflight = mp;
+    const bad = [ji && !ji.j.ok ? `INTRADAY: ${ji.j.reason}` : null, jc && !jc.j.ok ? `CARRYFORWARD: ${jc.j.reason}` : null].filter((x): x is string => x !== null);
+    if (bad.length > 0) {
+      mp.verdict = "refused";
+      mp.note = bad.join("; ");
+      log(`[canary] margin preflight: qty ${qty} → ${mp.note}`);
+      throw new CanaryRefused("margin_too_high", `refused: ${mp.note}. Nothing was placed. Re-run scripts/mcx-margin-probe.ts; if it says LOTS, use --qty-unit lots`);
+    }
+    if (jc === null) {
+      mp.verdict = "unavailable";
+      mp.note = `CARRYFORWARD margin unavailable (${cf.note})${ji ? `; INTRADAY: ${ji.j.reason}` : `; INTRADAY unavailable (${intra.note})`}`;
+      if (qty > 1) {
+        throw new CanaryRefused(
+          "margin_unavailable",
+          `refused: the margin preflight failed — ${mp.note}. With --qty-unit units the quantity (${qty}) is > 1, and the CARRYFORWARD margin (no broker leverage) ` +
+            "is what proves it is ONE lot — not placing. Re-run, or run scripts/mcx-margin-probe.ts",
+        );
+      }
+      report.outcome.warnings.push(`margin preflight unavailable (${mp.note}); the quantity is 1, so a misread unit cannot oversize the order — continuing`);
+      log(`[canary] WARNING: margin preflight unavailable; quantity 1 — continuing`);
+      return;
+    }
+    mp.note = `CARRYFORWARD: ${jc.j.reason}${ji ? `; INTRADAY: ${ji.j.reason}` : `; INTRADAY unavailable (${intra.note})`}`;
+    if (!ji) report.outcome.warnings.push(`INTRADAY margin preflight unavailable (${intra.note}); CARRYFORWARD shows one lot`);
+    log(`[canary] margin preflight: qty ${qty} → ${mp.note}`);
+  }
+
+  /**
+   * MCX (review M2): the window and blackouts re-checked, a fresh quote (≤ 10 s old) for THIS order,
+   * and the far LIMIT re-priced from it (≥ 2% below LTP). Refuses (CanaryRefused) otherwise.
+   */
+  async function freshMcxPrice(prefix: string): Promise<number> {
+    checkAbort();
+    assertMcxOrderTime(deps.now());
+    const q = await readQuote(prefix === "" ? "quote_before_place" : `${prefix}quote`);
+    lastMcxQuote = q;
+    return mcxLimitPrice({ ltp: q.ltp, tick, lowerCircuit: q.lowerCircuit ?? firstLc, offsetPct: opts.mcxOffsetPct });
+  }
+
+  /**
+   * One MCX probe order: place → book → (rejected | filled | cancel → verify). Every probe order is
+   * closed before this returns; on an abort or error the finally block verifies it instead.
+   */
+  async function probeOrder(
+    key: keyof McxCanaryReport["checks"],
+    prefix: string,
+    letter: string,
+    body: Record<string, unknown>,
+  ): Promise<McxCheckResult> {
+    const ptag = makeCanaryTag(opts.mode, startedAt, letter);
+    const a: OrderAttempt = {
+      prefix,
+      tag: ptag,
+      orderId: null,
+      variety: String(body.variety ?? "NORMAL"),
+      qty: Number(body.quantity),
+      settled: false,
+      definitelyNotPlaced: false,
+      remaining: 0,
+      finalRow: null,
+    };
+    const res: McxCheckResult = { ordertag: ptag, orderId: null, request: { ...body, ordertag: ptag }, outcome: "unknown" };
+    report.mcx!.checks[key] = res;
+    checkAbort();
+    attempts.push(a);
+    let restRejected = false;
+    try {
+      const placed = await step<{ orderid?: string }>(`${prefix}place`, CANARY_PATHS.place, { ...body, ordertag: ptag });
+      a.orderId = placed?.orderid ? String(placed.orderid) : null;
+    } catch (e) {
+      const inner = e instanceof StepError ? e.inner : e;
+      res.message = msg(inner);
+      if (inner instanceof BrokerError) res.errorcode = inner.errorcode;
+      // A DEFINITE status:false means no order exists (one book read confirms); anything else
+      // (timeout, transport, AB1004/AB2000…) may have placed it: the verify re-reads, else UNKNOWN.
+      restRejected = inner instanceof BrokerError && !isAmbiguousBrokerError(inner);
+      a.definitelyNotPlaced = restRejected;
+    }
+    res.orderId = a.orderId;
+    if (restRejected || a.orderId === null) {
+      // No order id: the book (by our tag) is the only witness. verifyClosed cancels anything working.
+      await verifyClosed(a);
+      a.settled = true;
+      res.orderId = a.orderId;
+      const fr = a.finalRow;
+      if (fr) {
+        res.orderStatus = statusOf(fr);
+        res.text = String(fr.text ?? "");
+        res.outcome = isFilled(fr) ? "filled" : statusOf(fr) === "rejected" ? "rejected_exchange" : "accepted_resting";
+        if (res.outcome === "accepted_resting") res.cancelled = a.remaining === 0;
+      } else if (restRejected) {
+        res.outcome = "rejected_rest";
+        log(`[canary] ${key}: rejected at placeOrder${res.errorcode ? ` (${res.errorcode})` : ""}: ${res.message ?? ""}`);
+      } else {
+        res.outcome = "unknown";
+      }
+      return res;
+    }
+    log(`[canary] ${key}: placed ${a.orderId}`);
+    await sleep(settleMs, deps.signal);
+    checkAbort();
+    const row = oursFor(a, await orderBook(`${prefix}orderbook_after_place`))[0];
+    if (row) {
+      res.orderStatus = statusOf(row);
+      res.text = String(row.text ?? "");
+    }
+    if (isFilled(row)) {
+      if (TERMINAL.has(statusOf(row))) a.settled = true;
+      res.outcome = "filled";
+      markFilled(row, `(the ${key} probe order)`, a);
+      return res;
+    }
+    if (statusOf(row) === "rejected") {
+      a.settled = true;
+      res.outcome = "rejected_exchange";
+      log(`[canary] ${key}: rejected by the broker/exchange: ${res.text}`);
+      return res;
+    }
+    // Working (open / trigger pending / …), or not visible yet: cancel it and verify.
+    res.outcome = row ? "accepted_resting" : "unknown";
+    checkAbort();
+    await step(`${prefix}cancel`, CANARY_PATHS.cancel, { variety: a.variety, orderid: a.orderId });
+    log(`[canary] ${key}: ${row ? `accepted (${res.orderStatus})` : "not visible"}; cancel sent for ${a.orderId}`);
+    await sleep(settleMs, deps.signal);
+    await verifyClosed(a);
+    a.settled = true;
+    res.cancelled = a.remaining === 0 && report.outcome.status !== "filled";
+    return res;
+  }
+
+  /**
+   * MCX probe orders after the 1-lot order is closed: SL-L, off-tick, below-band, each closed in turn.
+   * Each is priced from its own fresh quote, with the window and blackouts re-checked; if that
+   * refuses (too close, stale, blackout), the probe is skipped, not sent.
+   */
+  async function mcxProbeOrders(): Promise<void> {
+    const plan: { k: "sl" | "tick" | "band"; key: keyof McxCanaryReport["checks"]; prefix: string; letter: string }[] = [
+      { k: "sl", key: "stopLossLimit", prefix: "sl_", letter: "S" },
+      { k: "tick", key: "offTick", prefix: "tick_", letter: "T" },
+      { k: "band", key: "outOfBand", prefix: "band_", letter: "B" },
+    ];
+    for (const p of plan) {
+      if (mcxSkip.has(p.k)) continue;
+      checkAbort();
+      let body: Record<string, unknown>;
+      try {
+        assertMcxOrderTime(deps.now());
+        const q = await readQuote(`${p.prefix}quote`);
+        lastMcxQuote = q;
+        const lc = q.lowerCircuit ?? firstLc;
+        const uc = q.upperCircuit ?? firstUc;
+        if (p.k === "sl") {
+          const sl = mcxStopLossPrices({ ltp: q.ltp, tick, upperCircuit: uc, offsetPct: opts.mcxStopOffsetPct });
+          body = {
+            variety: "STOPLOSS",
+            tradingsymbol,
+            symboltoken,
+            transactiontype: "BUY",
+            exchange,
+            ordertype: "STOPLOSS_LIMIT",
+            producttype,
+            duration: "DAY",
+            price: String(sl.limit),
+            triggerprice: String(sl.trigger),
+            squareoff: "0",
+            stoploss: "0",
+            quantity: String(qty),
+          };
+        } else if (p.k === "tick") {
+          body = limitBody(offTickPrice(mcxLimitPrice({ ltp: q.ltp, tick, lowerCircuit: lc, offsetPct: opts.mcxOffsetPct }), tick), qty);
+        } else {
+          body = limitBody(belowBandPrice({ lowerCircuit: lc, tick }), qty);
+        }
+      } catch (e) {
+        if (!(e instanceof CanaryRefused)) throw e;
+        const why = e.message.replace(/^refused: /, "");
+        report.mcx!.checks[p.key] = { ordertag: "", orderId: null, request: {}, outcome: "skipped", note: why };
+        report.outcome.warnings.push(`${p.key} probe skipped: ${why}`);
+        log(`[canary] ${p.key} probe skipped: ${why}`);
+        continue;
+      }
+      await probeOrder(p.key, p.prefix, p.letter, body);
+      if (report.outcome.status !== "ok") return;
+    }
+  }
+
+  /** MCX: getPosition / getTradeBook (read-only), keeping only MCX rows. Never fails the run. */
+  async function readPositions(): Promise<void> {
+    const m = report.mcx!;
+    const mcxOnly = (rows: unknown): Record<string, unknown>[] =>
+      (Array.isArray(rows) ? (rows as Record<string, unknown>[]) : []).filter((r) => String(r?.exchange ?? "").toUpperCase() === "MCX");
+    try {
+      m.positionRows = mcxOnly(await step<unknown>("positions", CANARY_PATHS.positions, {}));
+    } catch (e) {
+      report.outcome.warnings.push(`getPosition failed: ${msg(e)}`);
+    }
+    try {
+      m.tradeRows = mcxOnly(await step<unknown>("tradebook", CANARY_PATHS.tradeBook, {}));
+    } catch (e) {
+      report.outcome.warnings.push(`getTradeBook failed: ${msg(e)}`);
+    }
+    const pos = m.positionRows.find((r) => String(r.symboltoken ?? "") === symboltoken);
+    const netqty = num(pos?.netqty);
+    // Review L2 — a position on the contract, or a trade of one of our orders, means something
+    // filled (ours, or a position the account already had): FILLED, loud, exit 3.
+    if (netqty !== null && netqty !== 0) {
+      markFilled({ filledshares: netqty, averageprice: pos?.buyavgprice ?? pos?.netprice ?? "?" }, `— getPosition shows netqty ${netqty} on ${tradingsymbol}`);
+    }
+    const ids = new Set(attempts.map((a) => a.orderId).filter((x): x is string => x !== null));
+    const tags = new Set(attempts.map((a) => a.tag));
+    const ourTrades = m.tradeRows.filter((r) => ids.has(String(r.orderid ?? "")) || tags.has(String(r.ordertag ?? "")));
+    if (ourTrades.length > 0) {
+      const t = ourTrades[0]!;
+      markFilled({ filledshares: t.fillsize ?? "?", averageprice: t.fillprice ?? "?" }, `— getTradeBook has ${ourTrades.length} trade(s) of our order(s) (${String(t.orderid ?? t.ordertag)})`);
+    }
+    m.netqtyNote =
+      netqty !== null && netqty !== 0
+        ? `getPosition netqty ${netqty} for ${tradingsymbol} (lotsize ${m.lotSize}): compare it with the filled quantity — ` +
+          (netqty % m.lotSize === 0 ? `${netqty / m.lotSize} lot(s) if netqty is in units, ${netqty} lot(s) if in lots` : "not a multiple of lotsize, so netqty is probably in lots")
+        : `no open MCX position for ${tradingsymbol} (nothing filled), so getPosition netqty units cannot be read from a ₹0 canary; ` +
+          "the first real MCX fill settles it (research 02 C10)";
+  }
 
   interface QuoteSnapshot {
     ltp: number;
@@ -697,7 +1312,7 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     const feedMs = parseExchangeTime(row.exchFeedTime);
     const ageSec = feedMs === undefined ? null : Math.round((deps.now().getTime() - feedMs) / 100) / 10;
     if (ltp === null || ltp <= 0) throw new CanaryRefused("no_ltp", "refused: the quote carried no LTP");
-    const maxAge = opts.maxQuoteAgeSec ?? DEFAULT_MAX_QUOTE_AGE_SEC;
+    const maxAge = opts.maxQuoteAgeSec ?? (opts.mode === "mcx" ? MCX_MAX_QUOTE_AGE_SEC : DEFAULT_MAX_QUOTE_AGE_SEC);
     if (ageSec === null) throw new CanaryRefused("quote_time_unknown", "refused: the quote carried no usable exchFeedTime, so its LTP cannot be trusted");
     if (Math.abs(ageSec) > maxAge) {
       throw new CanaryRefused(
@@ -739,6 +1354,13 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       if (!(m < placed) || m < lc) return skip("no lower price inside the band and ≤ 0.9 × the fresh LTP");
       return m;
     }
+    if (opts.mode === "mcx") {
+      const offNow = ((fq.ltp - placed) / fq.ltp) * 100;
+      if (offNow < MCX_MIN_OFFSET_PCT) return skip(`the market moved towards the order (it is now ${offNow.toFixed(2)}% below LTP ${fq.ltp})`);
+      const m = mcxModifyPrice({ ltp: fq.ltp, tick, lowerCircuit: fq.lowerCircuit ?? firstLc, placed });
+      if (m === null) return skip("no lower price inside the band, ≥ 2% below the fresh LTP");
+      return m;
+    }
     const offNow = ((fq.ltp - placed) / fq.ltp) * 100;
     if (offNow < NFO_MIN_OFFSET_PCT) return skip(`the market moved towards the order (it is now ${offNow.toFixed(2)}% below LTP ${fq.ltp})`);
     let m: number;
@@ -753,63 +1375,89 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     return m;
   }
 
-  async function finalCheck(): Promise<void> {
+  function setRemaining(): void {
+    const rs = attempts.map((x) => x.remaining).filter((x) => x !== 0);
+    report.outcome.openCanaryOrdersRemaining = rs.includes(-1) ? -1 : rs.reduce((s, x) => s + x, 0);
+  }
+
+  /**
+   * The final check for one order: no canary order may stay open, and a fill is never "ok".
+   * Reads the book, cancels anything of ours still working (by id even when the book does not show
+   * it yet), re-reads once, and reports what is still open or cannot be confirmed closed.
+   */
+  async function verifyClosed(a: OrderAttempt): Promise<void> {
+    const n = (s: string): string => `${a.prefix}${s}`;
+    const setFinal = (row: OrderRow | null): void => {
+      a.finalRow = row;
+      if (a === main) report.orderBookEntries.final = row;
+    };
     try {
-      let rows = ours(await orderBook("orderbook_final"));
+      let rows = oursFor(a, await orderBook(n("orderbook_final")));
       // M1 — the place call threw (Angel may still have accepted it): no orderId and nothing of
       // ours visible. Give the book one more settle and re-read; if still nothing, we cannot know
-      // whether an order exists, so say UNKNOWN loudly (exit 3), never a plain "error".
-      if (report.orderId === null && rows.length === 0) {
+      // whether an order exists, so say UNKNOWN loudly (exit 3), never a plain "error". A DEFINITE
+      // rejection (status:false) needs no re-read: no order exists.
+      if (a.orderId === null && rows.length === 0) {
+        if (a.definitelyNotPlaced) {
+          a.remaining = 0;
+          return;
+        }
         await sleep(Math.max(settleMs, opts.dryRun ? 0 : MIN_LIVE_SETTLE_MS));
-        rows = ours(await orderBook("orderbook_final_reread"));
+        rows = oursFor(a, await orderBook(n("orderbook_final_reread")));
         if (rows.length === 0) {
           report.outcome.status = "open_order_remaining";
-          report.outcome.openCanaryOrdersRemaining = -1;
+          a.remaining = -1;
+          setRemaining();
           log(
-            `[canary] !!! the place call failed and no ${tag} order is visible in the order book — Angel may still have accepted it. ` +
-              `UNKNOWN: check the Angel One order book for ${tag} NOW and cancel it if present.`,
+            `[canary] !!! the place call failed and no ${a.tag} order is visible in the order book — Angel may still have accepted it. ` +
+              `UNKNOWN: check the Angel One order book for ${a.tag} NOW and cancel it if present.`,
           );
           return;
         }
       }
-      if (report.orderId === null && rows[0]?.orderid) report.orderId = String(rows[0].orderid);
-      const ourRow = report.orderId !== null ? rows.find((r) => r.orderid === report.orderId) : undefined;
-      report.orderBookEntries.final = ourRow ?? rows[0] ?? null;
-      for (const r of rows) if (isFilled(r)) markFilled(r, "during the canary");
+      if (a.orderId === null && rows[0]?.orderid) a.orderId = String(rows[0].orderid);
+      const ourRow = a.orderId !== null ? rows.find((r) => r.orderid === a.orderId) : undefined;
+      setFinal(ourRow ?? rows[0] ?? null);
+      for (const r of rows) if (isFilled(r)) markFilled(r, "during the canary", a);
 
       // Cancel every one of ours still working, AND (C3) our order by id when the book does not
       // show it at all yet — after an abort/error we cannot assume an invisible order is gone.
       const toCancel = new Map<string, string>();
-      for (const r of rows) if (!TERMINAL.has(statusOf(r))) toCancel.set(String(r.orderid), String(r.variety ?? "NORMAL"));
-      if (report.orderId !== null && !ourRow) toCancel.set(report.orderId, "NORMAL");
-      if (toCancel.size === 0) return;
+      for (const r of rows) if (!TERMINAL.has(statusOf(r))) toCancel.set(String(r.orderid), String(r.variety ?? a.variety));
+      if (a.orderId !== null && !ourRow) toCancel.set(a.orderId, a.variety);
+      if (toCancel.size === 0) {
+        a.remaining = 0;
+        return;
+      }
       for (const [orderid, variety] of toCancel) {
         try {
-          await step("cleanup_cancel", CANARY_PATHS.cancel, { variety, orderid });
+          await step(n("cleanup_cancel"), CANARY_PATHS.cancel, { variety, orderid });
         } catch (e) {
           report.outcome.errors.push(`cleanup cancel failed for ${orderid}: ${msg(e)}`);
         }
       }
       await sleep(Math.max(settleMs, opts.dryRun ? 0 : MIN_LIVE_SETTLE_MS));
-      const rows2 = ours(await orderBook("orderbook_final_recheck"));
-      for (const r of rows2) if (isFilled(r)) markFilled(r, "during the cancel");
+      const rows2 = oursFor(a, await orderBook(n("orderbook_final_recheck")));
+      for (const r of rows2) if (isFilled(r)) markFilled(r, "during the cancel", a);
       const stillOpen = rows2.filter((r) => !TERMINAL.has(statusOf(r)));
-      const invisible = report.orderId !== null && !rows2.some((r) => r.orderid === report.orderId);
-      report.orderBookEntries.final = rows2.find((r) => r.orderid === report.orderId) ?? rows2[0] ?? report.orderBookEntries.final ?? null;
-      report.outcome.openCanaryOrdersRemaining = invisible ? -1 : stillOpen.length;
+      const invisible = a.orderId !== null && !rows2.some((r) => r.orderid === a.orderId);
+      setFinal(rows2.find((r) => r.orderid === a.orderId) ?? rows2[0] ?? a.finalRow ?? null);
+      a.remaining = invisible ? -1 : stillOpen.length;
+      setRemaining();
       if (stillOpen.length > 0 || invisible) {
         report.outcome.status = "open_order_remaining";
         if (stillOpen.length > 0) {
           log(`[canary] !!! ${stillOpen.length} canary order(s) STILL OPEN: ${stillOpen.map((r) => String(r.orderid)).join(", ")} — cancel in the Angel One app NOW.`);
         }
         if (invisible) {
-          log(`[canary] !!! order ${report.orderId} is not visible in the order book even after a cancel was sent — it cannot be confirmed closed. Check the Angel One order book NOW.`);
+          log(`[canary] !!! order ${a.orderId} is not visible in the order book even after a cancel was sent — it cannot be confirmed closed. Check the Angel One order book NOW.`);
         }
       }
     } catch (e) {
       report.outcome.errors.push(`final order-book check failed: ${msg(e)}`);
       report.outcome.status = "open_order_remaining";
-      report.outcome.openCanaryOrdersRemaining = -1;
+      a.remaining = -1;
+      setRemaining();
       log(`[canary] !!! could not verify that the canary order is closed (${msg(e)}) — check the Angel One order book NOW.`);
     }
   }
@@ -828,6 +1476,23 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       orderUpdates: report.orderUpdates.some((u) => JSON.stringify(u.message).includes(tag)),
     };
     report.observed.mapOrderUpdateResults = report.orderUpdates.map((u) => summariseMapOrderUpdate(mapOrderUpdate(u.message)));
+    if (report.mcx) {
+      const row: OrderRow = {};
+      if (ob) for (const k of MCX_ROW_FIELDS) if (k in ob) row[k] = ob[k];
+      report.mcx.orderBookRow = ob ? row : null;
+      const bookQty = num(ob?.quantity);
+      const L = report.mcx.lotSize;
+      report.mcx.quantityEcho =
+        ob === null
+          ? null
+          : bookQty === qty
+            ? "as_sent"
+            : bookQty !== null && bookQty * L === qty
+              ? "book_in_lots"
+              : bookQty !== null && bookQty === qty * L
+                ? "sent_read_as_lots"
+                : "other";
+    }
   }
 
   function writeFixture(): void {
@@ -838,13 +1503,32 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
       // R1 — private: 0700 dirs (incl. the out root), 0600 file, whatever the umask.
       ensurePrivateDir(opts.outDir);
       ensurePrivateDir(dir);
-      const path = join(dir, `canary-${opts.mode}-${d.slice(11, 19).replace(/:/g, "")}.json`);
+      const label = report.session ? `${opts.mode}-${report.session.name}` : opts.mode;
+      const path = join(dir, `canary-${label}-${d.slice(11, 19).replace(/:/g, "")}.json`);
       report.fixturePath = path;
       writeFileSync(path, redactRawText(JSON.stringify(report, null, 2), deps.secrets) + "\n", { mode: PRIVATE_FILE_MODE });
       chmodSync(path, PRIVATE_FILE_MODE);
     } catch (e) {
       report.fixturePath = "";
       report.outcome.errors.push(`could not write the fixture: ${msg(e)}`);
+    }
+  }
+
+  function describeCheck(c: McxCheckResult | undefined): string {
+    if (!c) return "(not run)";
+    switch (c.outcome) {
+      case "rejected_rest":
+        return `rejected at placeOrder${c.errorcode ? ` ${c.errorcode}` : ""}: ${c.message ?? ""}`;
+      case "rejected_exchange":
+        return `rejected by the broker/exchange: ${c.text ?? ""}`;
+      case "accepted_resting":
+        return `ACCEPTED (${c.orderStatus ?? "?"}), ${c.cancelled ? "cancelled" : "NOT confirmed cancelled"}`;
+      case "filled":
+        return "FILLED";
+      case "skipped":
+        return `skipped: ${c.note ?? ""}`;
+      default:
+        return `unknown (${c.orderStatus ?? "not visible"})${c.cancelled ? ", closed" : ""}`;
     }
   }
 
@@ -861,6 +1545,22 @@ export async function runCanary(opts: CanaryOptions, deps: CanaryDeps): Promise<
     log(`  ordertag echoed: place=${yn(o.ordertagEchoed.placeResponse)} orderbook=${yn(o.ordertagEchoed.orderBook)} ws=${yn(o.ordertagEchoed.orderUpdates)}`);
     const parsed = o.mapOrderUpdateResults.filter((r) => r !== null).length;
     log(`  mapOrderUpdate : understood ${parsed} of ${o.mapOrderUpdateResults.length} message(s) as terminal updates`);
+    const m = report.mcx;
+    if (m) {
+      const mp = m.marginPreflight;
+      log(`[canary] MCX ${tradingsymbol}: lotsize ${m.lotSize}, point value ₹${m.pointValue}, --qty-unit ${m.qtyUnit} (qty ${qty}), session ${report.session?.name} ${report.session?.istTime} IST`);
+      log(`  margin preflight : ${mp ? `${mp.verdict} — ${mp.note}` : "(not run)"}`);
+      if (report.prices.place !== undefined) log(`  1-lot order      : BUY LIMIT ${qty} @ ${report.prices.place} (re-priced from a fresh quote), modify → ${report.prices.modify ?? "(skipped)"}`);
+      if (m.qtyUnit === "units") log(`  qty 1 (lot check): ${describeCheck(m.checks.lotMultiple)}`);
+      log(`  SL-L             : ${describeCheck(m.checks.stopLossLimit)}`);
+      log(`  off-tick price   : ${describeCheck(m.checks.offTick)}`);
+      log(`  below the band   : ${describeCheck(m.checks.outOfBand)}`);
+      const r = m.orderBookRow;
+      log(
+        `  order book row   : ${r ? `symbolname=${String(r.symbolname ?? "?")} exchange=${String(r.exchange ?? "?")} quantity=${String(r.quantity ?? "?")} lotsize=${String(r.lotsize ?? "?")} (${m.quantityEcho})` : "(none)"}`,
+      );
+      if (m.netqtyNote) log(`  getPosition      : ${m.netqtyNote}`);
+    }
     const rem = report.outcome.openCanaryOrdersRemaining;
     log(`  open canary orders remaining: ${rem < 0 ? "UNKNOWN — verify in the Angel One order book" : rem}`);
     if (report.fixturePath) log(`[canary] fixture: ${report.fixturePath}`);

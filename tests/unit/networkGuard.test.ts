@@ -6,6 +6,7 @@
 //   • :8080 / :80 / :443 on any local address (loopback 127/8, ::1, 0.0.0.0, ::, link-local, any
 //     interface address, localhost, this machine's hostname) — the core and Caddy
 //   • :3000 (dashboard) and :8787 (an unrelated local service) on any host
+//   • R4 alerting: *.telegram.org · hc-ping.com · *.healthchecks.io (tests use local mocks)
 // Loopback on any OTHER port stays allowed: tests run their own servers on OS-picked ports.
 //
 // SAFETY OF THIS FILE ITSELF: every test that would open a real connection to a blocked target
@@ -123,6 +124,13 @@ const BLOCKED = [
   "http://localhost:3000/api/x",
   "http://127.0.0.1:8787/",
   "http://localhost:8787/webhook",
+  // R4 — the alerting integrations: tests use local mock servers, never the real services.
+  "https://api.telegram.org/bot123:abc/sendMessage",
+  "https://API.Telegram.org./bot1/getMe",
+  "https://hc-ping.com/0b6a9c3e-0000-4000-8000-000000000000",
+  "https://hc-ping.com/0b6a9c3e-0000-4000-8000-000000000000/fail",
+  "https://healthchecks.io/api/v3/checks/",
+  "https://eu.healthchecks.io/ping/x",
 ];
 
 const ALLOWED = [
