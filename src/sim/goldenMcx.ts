@@ -425,7 +425,6 @@ export function mcxWinterScenarios(): Scenario[] {
       title: "MCX:ALUMINI1! 2 lots while the exchange's maximum is 1 lot (tighter than the master's freeze) → the entry is acked, then rejected: no position, no retry, the slot released",
       symbols: [ALUMINI],
       focus: [["10:29", "10:33"]],
-      allowsP1: [{ kind: "alert:P1:entry_rejected", from: "10:30:00", to: "10:33:00" }],
       async run(ctx) {
         const { w } = ctx;
         w.sim.setMcxMaxOrderQty(ALUMINI.token, 1);
@@ -496,8 +495,6 @@ export const MCX_NSE_HOLIDAY_DAY: SimDay = mcxDay({
       focus: [["17:09", "17:12"], ["17:29", "17:33"], ["22:58", "23:04"]],
       async run(ctx) {
         const { w } = ctx;
-        const mint = w.sim.events.find((e) => e.kind === "login" || e.kind === "rest_login");
-        ctx.note(`first login event: ${mint ? w.hhmmss(mint.at) : "?"}`);
         await w.sleepUntil("17:10:00");
         const n = await w.alert("M09 BUY RELIANCE (NSE holiday)", { symbol: "RELIANCE", action: "BUY", price: 1000 });
         await decided(ctx, n, "SKIP", "outside_hours");
