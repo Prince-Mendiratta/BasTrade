@@ -24,7 +24,12 @@ SL 1% / target 2% (per symbol; a short's stop is above the fill, target below) �
 (target exits may re-enter) · one position/symbol (either side; an opposite alert is skipped) + global
 max-open cap · daily max-loss (₹) halt · **total capital re-confirmed each morning** · per-symbol price-band
 guard · **idempotency key** (`symbol+action+barTime`) for dedup · wire TradingView **indicator alert
-conditions** (KK v9 Condition 3 BUY / Condition 4 SELL), **never strategy order-fill alerts**.
+conditions** (KK v9 Condition 3 BUY / Condition 4 SELL), **never strategy order-fill alerts** — with ONE
+exception (decided by Prince, 2026-12-04): the trader's chosen **single strategy alert** ("Order fills
+only", message exactly `{{strategy.order.alert_message}}`), where every order carries its own BasTrade
+JSON in `alert_message` (open BUY → `BUY`, open SELL → `SELL`, every close → `EXIT`; a v3 symbol, e.g.
+NIFTY1! with `pine/scripts/s2.pine`; `docs/specs/tradingview-alert-setup.md` "One alert for a strategy").
+Indicator alerts remain supported.
 **v3 is opt-in per symbol** (`signalMode: "v3_long_short_exit"`; default `v2_entry_only` = the rules
 above, unchanged; `docs/specs/trading-decisions-v3-signals.md`): GO LONG / GO SHORT / EXIT alerts ·
 an opposite alert closes the position (cancel-proven → flatten) and opens the other side only after

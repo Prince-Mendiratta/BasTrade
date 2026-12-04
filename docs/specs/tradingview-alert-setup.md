@@ -3,7 +3,8 @@
 This page says exactly what to type into TradingView so its alerts reach BasTrade. The alerts come
 from the trader's **indicators** (scripts declared with `indicator(...)`), from their
 `alertcondition()` entries. You set up **one alert per signal on each chart**: GO LONG (BUY), GO
-SHORT (SELL) and, for symbols on the v3 rules, EXIT.
+SHORT (SELL) and, for symbols on the v3 rules, EXIT. A **strategy** that carries BasTrade's messages
+itself needs **one alert only**: see [One alert for a strategy (recommended for NIFTY)](#one-alert-for-a-strategy-recommended-for-nifty).
 
 The message text below is the only format BasTrade accepts. The project keeps it in
 `contracts/tv-alert.buy.json`, `contracts/tv-alert.sell.json` and `contracts/tv-alert.exit.json`, and
@@ -148,10 +149,13 @@ by an alert with the same `strategyId`.
 - **Use only the BUY, SELL and (v3) EXIT conditions.** Early-warning conditions (KK v9 Conditions 1
   and 2, "Support Touch" and "Resistance Touch"; Anjana Reversal "2 - swing high/low") are not wired
   to BasTrade.
-- **Never use strategy "order fills" alerts.** TradingView also offers alerts on the strategy's
-  own trades ("order fills", or messages with `{{strategy.order.action}}`). **Do not use them.**
-  The strategy sends a "sell" when it closes a long, and BasTrade would open a short in response.
-  Always create the alert from the conditions listed above.
+- **Never use strategy "order fills" alerts, except the one setup below.** TradingView also offers
+  alerts on a strategy's own trades ("order fills"). With the strategy's default message, or a message
+  built from `{{strategy.order.action}}`, the strategy sends a "sell" when it closes a long, and
+  BasTrade would open a short in response. **Do not use those.** The one exception is
+  [One alert for a strategy (recommended for NIFTY)](#one-alert-for-a-strategy-recommended-for-nifty):
+  there every order of the strategy carries its own BasTrade message, and a close sends
+  `"action":"EXIT"`.
 - **Keep the secret private.** It belongs only in the alert message box. Never put it in a chat,
   an email, a screenshot, the alert name, or anywhere else. If you think someone has seen it, tell
   Prince, who will change it. After that, every alert needs the new secret pasted in.
@@ -165,7 +169,116 @@ by an alert with the same `strategyId`.
 
 The same three messages work on an NSE index futures chart. `{{ticker}}` names the chart (for example
 `NIFTY1!`), and that name must match the symbol in the dashboard exactly. Ask Prince before adding an
-alert on a futures chart.
+alert on a futures chart. For NIFTY the recommended setup is the strategy below, with one alert.
+
+## One alert for a strategy (recommended for NIFTY)
+
+The trader's NIFTY setup uses the TradingView **strategy** "Anju V3 Reversal Strategy (Backtest)"
+(`pine/scripts/s2.pine`) and **one** alert. The strategy holds BasTrade's four messages in its settings,
+one for each kind of order. When an order of the strategy fills, the alert sends that order's message:
+
+| The strategy… | Sends | BasTrade does (on a "Long / short / exit" symbol) |
+|---|---|---|
+| opens a BUY | `"action":"BUY"` | opens a long |
+| opens a SELL | `"action":"SELL"` | opens a short |
+| closes a BUY (stop-loss, trailing stop, target, opposite signal or the day-end square-off) | `"action":"EXIT"` | closes the long |
+| closes a SELL (the same reasons) | `"action":"EXIT"` | closes the short |
+| reverses in one order (a SELL signal while long, a BUY signal while short) | `"action":"SELL"` / `"action":"BUY"` | closes the trade, **then** opens the other side once the close is confirmed |
+
+This one alert replaces the GO LONG, GO SHORT and EXIT alerts on that chart. **Do not add those as
+well.**
+
+### Step 1: the dashboard
+
+On **Symbols**, set up the row `NIFTY1!` (What does it trade? an index future):
+
+- **Signals:** **Long / short / exit**.
+- **Short:** switched **on** in the Symbols table (Long stays on).
+- **Broker stop (points):** **100**. This is only a safety net at the broker. The strategy's own
+  stop-loss and trailing stop send the EXIT.
+- **Target:** **No target**. Profit is taken by the strategy's EXIT.
+- **Which price does your TradingView chart show?** **Near-month future**.
+- **Holding:** Intraday (MIS), the only choice for futures.
+
+### Step 2: the strategy's settings on the chart
+
+1. Open a **real-time** `NIFTY1!` chart, on the timeframe you backtested. (A delayed chart's BUY and
+   SELL are refused: see "Things to check" above.)
+2. Add the strategy **Anju V3 Reversal Strategy (Backtest)** to the chart.
+3. Open its settings (the gear icon) and go to the **Inputs** tab:
+   - **Backtest period & intraday:** keep **Intraday only (square off at end of day)** ticked. Set
+     **Square-off time (HHMM, IST)** to `1505`. Leave **New entries only between (IST)** at `0915-1500`.
+   - **Broker commands (for alerts):** tick **Reverse in one order on opposite signal** (ON).
+   - Still under **Broker commands (for alerts)**, delete what is in each of the four boxes and paste
+     the matching command below. Each command is one line.
+
+**Command: open BUY**
+
+```json
+{"secret":"PASTE-YOUR-WEBHOOK-SECRET-HERE","symbol":"{{ticker}}","exchange":"{{exchange}}","price":{{close}},"barTime":"{{time}}","action":"BUY","strategyId":"anju-v3","firedAt":"{{timenow}}"}
+```
+
+**Command: open SELL (short)**
+
+```json
+{"secret":"PASTE-YOUR-WEBHOOK-SECRET-HERE","symbol":"{{ticker}}","exchange":"{{exchange}}","price":{{close}},"barTime":"{{time}}","action":"SELL","strategyId":"anju-v3","firedAt":"{{timenow}}"}
+```
+
+**Command: exit a BUY**
+
+```json
+{"secret":"PASTE-YOUR-WEBHOOK-SECRET-HERE","symbol":"{{ticker}}","exchange":"{{exchange}}","price":{{close}},"barTime":"{{time}}","action":"EXIT","strategyId":"anju-v3","firedAt":"{{timenow}}"}
+```
+
+**Command: exit a SELL**
+
+```json
+{"secret":"PASTE-YOUR-WEBHOOK-SECRET-HERE","symbol":"{{ticker}}","exchange":"{{exchange}}","price":{{close}},"barTime":"{{time}}","action":"EXIT","strategyId":"anju-v3","firedAt":"{{timenow}}"}
+```
+
+4. In **each** of the four boxes, replace `PASTE-YOUR-WEBHOOK-SECRET-HERE` with the real webhook
+   secret. Keep the quote marks around it. Prince will give you the secret.
+5. Check the four boxes: BUY in the first, SELL in the second, EXIT in **both** exit boxes, and
+   `"strategyId":"anju-v3"` in all four. Then click **OK**.
+6. On the **Properties** tab, the order size does not matter: BasTrade trades the **Lots per trade**
+   set on the dashboard. Leave **On every tick** (under Recalculate) unticked, so entries are decided
+   only when a candle has closed.
+
+### Step 3: the alert
+
+1. Click **Alert** (the alarm-clock icon), or press `Alt + A`.
+2. **Condition:** choose **Anju V3 Reversal Strategy (Backtest)**, then **Order fills only**.
+3. **Message:** delete everything in the box and type exactly this, and nothing else:
+
+   `{{strategy.order.alert_message}}`
+
+   No secret goes here. TradingView replaces this with the command of the order that filled.
+4. **Notifications:** tick **Webhook URL** and enter exactly:
+
+   `https://bastrade.princem.si/webhook`
+
+5. Give the alert a name you will recognise, for example `NIFTY1! Anju V3`. Click **Create**.
+
+### Good to know
+
+- **After changing any setting of the strategy, create the alert again.** A TradingView alert keeps
+  the settings the strategy had when the alert was created. So after changing a command, the
+  square-off time or any other input, delete the alert and create it again.
+- **The secret is now stored in the strategy's settings on this chart.** Do not share or publish this
+  chart or its layout, and do not screenshot the Inputs tab. If the secret changes, paste the new one
+  into all four boxes, then create the alert again.
+- **There is no "Once Per Bar Close" choice for this alert.** It fires when an order fills. The
+  strategy decides an entry when a candle closes, and the order fills at the start of the next candle.
+  A stop-loss or trailing stop can fill in the middle of a candle, and its EXIT is sent at once.
+- **An EXIT in the same candle as the entry** (a stop hit soon after the entry) is acted on when it
+  fired at least 2 seconds after the entry's alert. One within 2 seconds is ignored
+  (`exit_older_than_position`). The broker stop and the day-end square-off still protect that trade.
+- **The day-end EXIT.** The strategy closes the trade at the close of the first candle that starts at
+  or after 15:05. On a 5-minute chart that is 15:10. BasTrade's own square-off of an intraday future
+  at 15:10 still applies, and the two never sell twice.
+- **A reversal.** With "Reverse in one order" on, a SELL signal while long sends only the SELL
+  command. BasTrade closes the long, and opens the short only once the close is confirmed. If the
+  close fails, the long stays as it was, with its broker stop, and Prince is alerted.
 
 ## MCX commodity futures
 
