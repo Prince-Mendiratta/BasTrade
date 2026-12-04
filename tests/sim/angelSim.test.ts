@@ -59,7 +59,11 @@ async function login(): Promise<{ jwt: string; feed: string }> {
 }
 
 async function rest(path: string, body: unknown, jwt: string): Promise<{ status: number; json: Record<string, unknown> | null; text: string }> {
-  const r = await fetch(`${urls.rest}${path}`, { method: "POST", headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+  // Angel's read endpoints are GET-only (a POST gets an HTML "Request Rejected" page).
+  const get = /\/(getOrderBook|getTradeBook|getPosition|getHolding)$/.test(path);
+  const r = await fetch(`${urls.rest}${path}`, get
+    ? { method: "GET", headers: { authorization: `Bearer ${jwt}` } }
+    : { method: "POST", headers: { authorization: `Bearer ${jwt}`, "content-type": "application/json" }, body: JSON.stringify(body) });
   const text = await r.text();
   let json: Record<string, unknown> | null = null;
   try {
