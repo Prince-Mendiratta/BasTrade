@@ -153,6 +153,11 @@ The trader gets two "square-off failed" pages for a square-off that succeeds. M0
 23:10–23:11 until someone decides. Options: skip the round quietly until the first tick or a grace
 period, or page only when the deadline nears.
 
+**F2 fixed (4 Dec 2026, `feat/v2-friday-fixes`):** right after boot, a row whose exit has no price yet
+waits quietly, up to 30 s after the first watchdog tick and never past the live deadline minus the
+margin; still unpriced after that, the same two P1s as before. NSE equity and NFO alike; a priceable row
+(or a MARKET flatten) is squared off at once, as before. Test: `tests/integration/squareOff.bootPrice.test.ts`.
+
 **F3 (question for Prince; sim-side fixed).** The core counts the whole 15:30 minute as NSE market
 hours: `inSession` uses inclusive HH:MM, so 15:30:00–15:30:59 is in. angel-sim stopped NSE ticks at
 15:30:00, so the first MCX day paged `ltp_no_ticks` at 15:30:12. The existing days end before 15:30

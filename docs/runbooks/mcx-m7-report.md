@@ -207,6 +207,8 @@ K-MCX3 pins it mid-position.
   `squareoff_failed` per row; the next round (15 s later) squares off normally. NFO behaves the same, so a fix
   changes NSE paging — NOT done before the freeze. Recommended later: skip a round quietly while no LTP has
   arrived since boot, page only within N minutes of the deadline.
+  **Fixed 4 Dec 2026** (`feat/v2-friday-fixes`): a row with no price yet waits quietly up to 30 s after boot
+  (never past the deadline minus the margin), then pages exactly as before; see `mcx-sim-report.md` F2.
 - **F3 (M7b) — Angel's equity feed at 15:30:00:** the core counts the whole 15:30 minute as market hours; if
   Angel's real equity ticks stop at 15:30:00, production pages `ltp_no_ticks` / `ltp_symbol_stale` at about
   15:30:15. Worth one look at a live 15:30 (Prince).

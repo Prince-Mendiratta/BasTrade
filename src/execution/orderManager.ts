@@ -1946,6 +1946,23 @@ export class OrderManager {
     });
   }
 
+  /**
+   * F2 — could a square-off round price this OPEN row's exit right now? Exactly step 2b's probe, with
+   * no lock and nothing sent (a MARKET flatten always can; a LIMIT flatten needs its contract's live
+   * or last LTP — the last one pages the once-a-day flatten_priced_stale the round itself would).
+   * The watchdog asks it only right after boot, while the feed may not have ticked yet.
+   */
+  squareOffPriceable(positionId: number): boolean {
+    const pos = positionsRepo.getById(this.db, positionId);
+    if (!pos || pos.status !== "open") return true; // not ours to answer: the round decides
+    try {
+      this.policyOf(pos).flatten({ symbol: pos.symbol, qty: this.heldQty(pos), product: pos.product, positionSide: pos.side, mode: pos.mode });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Re-arm the stop of a held row whose square-off round did not get an exit working (under the lock). */
   private async rearmAfterFailedRound(positionId: number): Promise<void> {
     const pos = positionsRepo.getById(this.db, positionId);

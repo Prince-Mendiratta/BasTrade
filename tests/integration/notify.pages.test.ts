@@ -46,10 +46,13 @@ beforeEach(() => {
   tg.requests.length = 0;
 });
 
-/** The tail + notifier over `db`, sending to the mock. deliver() = one tail poll + a bounded flush. */
+/**
+ * The tail + notifier over `db`, sending to the mock. deliver() = one tail poll + a bounded flush.
+ * `now` (a simulated clock) goes to BOTH: the notifier's dedupe windows and the tail's 6 h look-back.
+ */
 function pipe(db: Database, now?: () => number) {
   const notifier = new Notifier({ sender: new TelegramSender({ botToken: TOKEN, chatId: "42", apiBase: tg.url, timeoutMs: 2_000 }), minIntervalMs: 1, retry: { baseMs: 5, capMs: 20 }, ...(now ? { now } : {}) });
-  const tail = new AuditTail({ db, notifier, pollMs: 60_000 });
+  const tail = new AuditTail({ db, notifier, pollMs: 60_000, ...(now ? { now } : {}) });
   tail.start();
   return {
     async deliver(): Promise<string[]> {
@@ -213,21 +216,27 @@ describe("required pages reach Telegram", () => {
     let clock = new Date("2026-12-03T04:00:00.000Z");
     const watchdog = () => new SquareOffWatchdog({ db, orderManager: {} as OrderManager, now: () => clock, calendar: cal, lanes: [] });
     const p = pipe(db, () => clock.getTime());
+    // Audit rows carry the WALL clock (auditRepo.append): stamp each new page row with the simulated
+    // time, as the dedupe windows and the tail's look-back use event time. Never the real date.
+    const stampLatestPage = () =>
+      db.query("UPDATE audit_log SET ts = ? WHERE id = (SELECT MAX(id) FROM audit_log WHERE reason = 'alert:P1:calendar_coverage_low')").run(clock.toISOString());
     try {
       const w = watchdog();
       await w.tick();
       await w.tick();
       await watchdog().tick(); // a restart the same day
+      stampLatestPage();
       let msgs = await p.deliver();
       expect(msgs).toHaveLength(1);
       expectPage(msgs[0]!, "calendar_coverage_low");
       expect(msgs[0]).toContain("daysLeft: 28");
       clock = new Date("2026-12-04T04:00:00.000Z"); // the next day: one more
       await watchdog().tick();
-      // Audit rows carry the wall clock; stamp the new row with the simulated day (windows use event time).
-      db.query("UPDATE audit_log SET ts = ? WHERE id = (SELECT MAX(id) FROM audit_log WHERE reason = 'alert:P1:calendar_coverage_low')").run(clock.toISOString());
+      stampLatestPage();
       msgs = await p.deliver();
       expect(msgs).toHaveLength(2);
+      expectPage(msgs[1]!, "calendar_coverage_low"); // the page itself (not a "catching up" note)
+      expect(msgs[1]).toContain("daysLeft: 27");
     } finally {
       p.stop();
       db.close();

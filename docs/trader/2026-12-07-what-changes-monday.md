@@ -273,6 +273,9 @@ to BasTrade.
 - `{{ticker}}` must match the symbol on the Symbols page **exactly**.
 - `sl`, `reason` and `interval` are sent but not used today.
 
+**For NIFTY with the Anju V3 Reversal Strategy (s2): ONE strategy alert replaces these three.** See
+`docs/specs/tradingview-alert-setup.md`, section "One alert for a strategy (recommended for NIFTY)".
+
 ---
 
 ## 4. Delayed charts: entries are refused
