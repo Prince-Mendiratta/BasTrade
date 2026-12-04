@@ -60,6 +60,9 @@ const ok = (data: unknown): Response => Response.json({ status: true, message: "
 /** Why an order changed (angel-sim pushes an order update for each). */
 export type OrderChange = "placed" | "modified" | "filled" | "cancelled" | "cancel_pending" | "rejected";
 
+/** Angel SmartAPI endpoints that only accept GET (a POST gets an HTML "Request Rejected" page). */
+const GET_ONLY_ENDPOINTS: ReadonlySet<string> = new Set(["getOrderBook", "getTradeBook", "getPosition", "getHolding"]);
+
 export class MockSmartApi {
   readonly orders: MockOrder[] = [];
   readonly trades: MockTrade[] = [];
@@ -253,6 +256,15 @@ export class MockSmartApi {
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     this.hits.push({ path, body });
     const name = path.slice(path.lastIndexOf("/") + 1);
+    // Angel's read endpoints are GET-only: its gateway answers a POST with an HTML
+    // "Request Rejected" page (HTTP 200), seen live 2026-12-04. Mirror that so a client that
+    // POSTs them fails here exactly as it does in production.
+    if (GET_ONLY_ENDPOINTS.has(name) && req.method !== "GET") {
+      return new Response("<html><head><title>Request Rejected</title></head><body>The requested URL was rejected.</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
     if (name === "loginByPassword") {
       if (this.loginFailures > 0) {
         this.loginFailures -= 1;

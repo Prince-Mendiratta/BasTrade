@@ -463,7 +463,7 @@ export class AngelBroker implements Broker {
   }
 
   async listOpenPositions(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerPosition[]> {
-    const rows = await this.rest.post<PositionRow[] | null>(GET_POSITION, {}, timeoutOf(opts));
+    const rows = await this.rest.get<PositionRow[] | null>(GET_POSITION, timeoutOf(opts));
     if (!rows) {
       if (opts.nullIsUnreadable) throw new BrokerError("EMPTY_RESPONSE", "getPosition returned data:null (unreadable while positions are open)");
       return [];
@@ -502,7 +502,7 @@ export class AngelBroker implements Broker {
 
   /** R1b — delivery holdings (settled + T1) as CNC LONG positions (getHolding). */
   async listHoldings(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerPosition[]> {
-    const rows = await this.rest.post<HoldingRow[] | null>(GET_HOLDING, {}, timeoutOf(opts));
+    const rows = await this.rest.get<HoldingRow[] | null>(GET_HOLDING, timeoutOf(opts));
     if (!rows) return [];
     const out: BrokerPosition[] = [];
     for (const r of rows) {
@@ -562,7 +562,7 @@ export class AngelBroker implements Broker {
    * Rate-limited 1/s — call sparingly (once at boot for v1).
    */
   async listOrders(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerOrder[]> {
-    const rows = await this.rest.post<OrderBookRow[] | null>(GET_ORDER_BOOK, {}, timeoutOf(opts));
+    const rows = await this.rest.get<OrderBookRow[] | null>(GET_ORDER_BOOK, timeoutOf(opts));
     if (!rows) return [];
     return rows.map((r) => {
       const status = normaliseOrderStatus(r.orderstatus);
@@ -602,7 +602,7 @@ export class AngelBroker implements Broker {
    * position cross-check.
    */
   async listTrades(_mode?: "paper" | "live", opts: ReadOpts = {}): Promise<BrokerTrade[]> {
-    const rows = await this.rest.post<TradeBookRow[] | null>(GET_TRADE_BOOK, {}, timeoutOf(opts));
+    const rows = await this.rest.get<TradeBookRow[] | null>(GET_TRADE_BOOK, timeoutOf(opts));
     if (!rows) return [];
     return rows.map((r) => {
       const t: BrokerTrade = {

@@ -141,10 +141,23 @@ export class SmartApiRest {
    * the Authorization bearer is sent (login itself is unauthed).
    */
   async post<T>(path: string, body: unknown, opts: { authed?: boolean; timeoutMs?: number } = {}): Promise<T> {
+    return this.request<T>("POST", path, body, opts);
+  }
+
+  /**
+   * GET `path` (no body). Angel's read endpoints (getOrderBook, getPosition, getTradeBook,
+   * getHolding) are GET-only: a POST to them is rejected by Angel's gateway with an HTML
+   * "Request Rejected" page (HTTP 200), seen live on 2026-12-04.
+   */
+  async get<T>(path: string, opts: { authed?: boolean; timeoutMs?: number } = {}): Promise<T> {
+    return this.request<T>("GET", path, undefined, opts);
+  }
+
+  private async request<T>(method: "GET" | "POST", path: string, body: unknown, opts: { authed?: boolean; timeoutMs?: number }): Promise<T> {
     const authed = opts.authed ?? true;
     const jwt = authed ? this.deps.getJwt() : "";
     try {
-      return await this.postOnce<T>(path, body, authed, jwt, opts.timeoutMs);
+      return await this.postOnce<T>(method, path, body, authed, jwt, opts.timeoutMs);
     } catch (e) {
       // R3a — a dead session: tell the SessionManager (single-flight re-mint), retry a safe call once.
       if (!authed || !this.deps.onAuthError || !(e instanceof BrokerError) || !isSessionAuthCode(e.errorcode)) throw e;
@@ -155,11 +168,11 @@ export class SmartApiRest {
         fresh = false;
       }
       if (!fresh || NEVER_RETRY_PATHS.has(path)) throw e;
-      return this.postOnce<T>(path, body, true, this.deps.getJwt(), opts.timeoutMs);
+      return this.postOnce<T>(method, path, body, true, this.deps.getJwt(), opts.timeoutMs);
     }
   }
 
-  private async postOnce<T>(path: string, body: unknown, authed: boolean, jwt: string, timeoutMsOpt: number | undefined): Promise<T> {
+  private async postOnce<T>(method: "GET" | "POST", path: string, body: unknown, authed: boolean, jwt: string, timeoutMsOpt: number | undefined): Promise<T> {
     await this.rateLimit(path);
     // Wave 2 R1a — every call has a hard deadline covering the response headers AND the body.
     // One attempt only: nothing here ever re-sends a request.
@@ -168,9 +181,9 @@ export class SmartApiRest {
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.deps.baseUrl}${path}`, {
-        method: "POST",
+        method,
         headers: this.headers(authed, jwt),
-        body: JSON.stringify(body),
+        ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
         signal,
       });
     } catch (e) {
