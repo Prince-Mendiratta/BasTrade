@@ -42,6 +42,11 @@
 // cut-off (`mcxOffsets`), the deadline Angel's cut-off. A row whose MCX window is null (MCX closed today,
 // or no calendar data) is never swept at a guessed time: P1 (live) / P2 (paper) squareoff_no_window once
 // per row per day. (The MCX calendar's coverage is paged by McxDailyChecks: P2 mcx_calendar_coverage_low.)
+// F2 — the boot catch-up (the first tick) runs BEFORE the LTP feed's first tick (index.ts: the boot pass,
+// then the feeds), so a LIMIT flatten cannot be priced yet. For BOOT_PRICE_WAIT_MS after the first tick
+// (never past a live row's deadline minus the margin) a row whose exit has no price YET is left to a
+// later tick, quietly; still unpriced after that → the round and its P1s exactly as before. A priceable
+// row (a warm price, or a MARKET flatten) is squared off at once, as before, in every segment.
 
 import type { Database } from "bun:sqlite";
 import { auditRepo, eodRunRepo, ordersRepo, positionsRepo, settingsRepo, type PositionMode, type PositionRecord } from "../store/repositories.ts";
@@ -91,6 +96,11 @@ export interface SquareOffDeps {
   mcxLive?: () => boolean;
   /** MCX M7 — the trader's MCX offsets (our MCX square-off = Angel's cut-off − the offset). Default M2's. */
   mcxOffsets?: () => Readonly<McxEodOffsets>;
+  /**
+   * F2 — how long after the watchdog's FIRST tick (the boot catch-up) a row whose exit has no price yet
+   * waits for the feed's first tick before the round runs (and pages). Default 30 s; 0 = no wait.
+   */
+  bootPriceWaitMs?: number;
 }
 
 export interface SquareOffReport {
@@ -129,6 +139,9 @@ export class SquareOffWatchdog {
   private readonly mcxOffsetsFn: () => Readonly<McxEodOffsets>;
   /** MCX M6 — segments swept by default in the paper lane only: no "nothing open" eod_run row for them. */
   private readonly paperOnly: ReadonlySet<Segment>;
+  /** F2 — the boot wait for a first price, and when the first tick ran (epoch ms; null before it). */
+  private readonly bootPriceWaitMs: number;
+  private firstTickAt: number | null = null;
 
   constructor(deps: SquareOffDeps) {
     this.db = deps.db;
@@ -147,6 +160,7 @@ export class SquareOffWatchdog {
     this.liveWithMcx = deps.segments ? null : Object.freeze([...SQUARE_OFF_SEGMENTS, "MCX_FUT" as const]);
     this.mcxLiveFn = deps.mcxLive ?? (() => false);
     this.mcxOffsetsFn = deps.mcxOffsets ?? (() => DEFAULT_MCX_EOD_OFFSETS);
+    this.bootPriceWaitMs = Math.max(0, deps.bootPriceWaitMs ?? BOOT_PRICE_WAIT_MS);
   }
 
   /** MCX M7 — MCX supervised in the live lane now? Never throws (a failing read = not live). */
@@ -177,6 +191,7 @@ export class SquareOffWatchdog {
   async tick(): Promise<SquareOffReport> {
     const report: SquareOffReport = { placed: 0, closed: 0, failed: 0, missed: 0 };
     const at = this.now();
+    this.firstTickAt ??= at.getTime();
     const date = istDate(at);
     const mcxLive = this.mcxLive();
     this.coverage(date); // NSE's; the MCX calendar's coverage is McxDailyChecks' (P2 mcx_calendar_coverage_low)
@@ -286,6 +301,11 @@ export class SquareOffWatchdog {
         if (e !== "opened") continue;
         // Part-filled: square the filled quantity off in this same run.
       }
+      // F2 — right after boot, no price for this row's exit YET: a later tick squares it off (no P1 now).
+      if (this.awaitingFirstPrice(lane, date, c)) {
+        getLogger().info("squareoff_awaiting_first_price", { positionId: c.pos.id, symbol: c.pos.symbol, lane, segment });
+        continue;
+      }
       const out = await this.mgr.squareOffPosition(c.pos.id, {
         maxAttempts: this.maxAttempts,
         // N1 — the M1 token re-place wait stops 30 s before the deadline.
@@ -325,6 +345,22 @@ export class SquareOffWatchdog {
     this.alertOnce(`squareoff_missed:${lane}:${segment}:${date}`, "P1", "squareoff_missed", {
       lane, segment, date, deadline: past[0]!.deadline, positions: past.map((c) => ({ positionId: c.pos.id, symbol: c.pos.symbol, side: c.pos.side })),
     });
+  }
+
+  /**
+   * F2 — within BOOT_PRICE_WAIT_MS of the first tick (and, live, before the deadline minus the margin),
+   * the row's exit cannot be priced yet. A probe that throws never holds a round back.
+   */
+  private awaitingFirstPrice(lane: PositionMode, date: string, c: Candidate): boolean {
+    if (this.firstTickAt === null || this.bootPriceWaitMs <= 0) return false;
+    let until = this.firstTickAt + this.bootPriceWaitMs;
+    if (lane === "live") until = Math.min(until, deadlineEpoch(date, c.deadline) - this.marginMs);
+    if (this.now().getTime() >= until) return false;
+    try {
+      return !this.mgr.squareOffPriceable(c.pos.id);
+    } catch {
+      return false;
+    }
   }
 
   /** N1 — `now` is later than the candidate's deadline minus the margin (to the second). */
@@ -497,6 +533,8 @@ function errMsg(e: unknown): string {
 /** N1 — default SQUAREOFF_DEADLINE_MARGIN_S (as ms), and the guard every wait keeps before a deadline. */
 export const DEFAULT_DEADLINE_MARGIN_MS = 60_000;
 const WAIT_GUARD_MS = 30_000;
+/** F2 — the longest a row waits for its first price after boot before the round runs (and pages). */
+export const BOOT_PRICE_WAIT_MS = 30_000;
 
 /** An IST "HH:MM" on IST `date` → epoch ms (L-1: the deadline as an instant). */
 function deadlineEpoch(date: string, hhmm: string): number {

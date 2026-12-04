@@ -653,9 +653,11 @@ export function mcxRestartScenarios(): Scenario[] {
       title: "the core is down 22:58–23:10, across the 23:00 square-off, with an MCX:NATGASMINI1! MIS open → the boot catch-up squares it off before the 23:40 cut-off (exit eod)",
       symbols: [NGMINI_RS, NGMINI_JAN],
       focus: [["20:59", "21:02"], ["22:57", "22:59"], ["23:09", "23:16"]],
-      // FINDING (reported): the boot catch-up runs before the first tick, so its first round cannot price
-      // the futures flatten (never priced off the entry): P1 squareoff_unpriced + squareoff_failed, then the
-      // next round (15 s) squares off. Allowed in the restart's first minute until the owner decides.
+      // FINDING F2 (reported): the boot catch-up runs before the first tick, so its first round could not
+      // price the futures flatten (never priced off the entry): P1 squareoff_unpriced + squareoff_failed,
+      // then the next round (15 s) squared off. FIXED (src/execution/squareOff.ts BOOT_PRICE_WAIT_MS: a row
+      // with no price yet waits up to 30 s after boot, quietly). The allowance stays until M06 is re-run by
+      // hand without these P1s; they now mean the feed gave no price for 30 s after the restart.
       allowsP1: [
         { kind: "alert:P1:squareoff_unpriced", from: "23:10:00", to: "23:11:00" },
         { kind: "alert:P1:squareoff_failed", from: "23:10:00", to: "23:11:00" },
