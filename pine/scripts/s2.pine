@@ -1,0 +1,200 @@
+//@version=6
+strategy('Anju V3 Reversal Strategy (Backtest)', overlay = true, initial_capital = 500000, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_order, commission_value = 20, slippage = 0, margin_long = 15, margin_short = 15, max_labels_count = 500, max_lines_count = 500)
+
+// =========================================================
+//  Backtest version of "Mendis Reversal Candle + Swing Break Alerts + SL"
+//  Same entry rules, stop-loss, breakeven, trailing SL and target.
+//  Entries are taken when the signal candle CLOSES (filled at the next candle's open).
+//  Set order size, commission and slippage in the Properties tab.
+// =========================================================
+
+// ============ ENTRY ============
+g1 = 'Entry'
+allowLong  = input.bool(true, 'Take BUY trades', group = g1)
+allowShort = input.bool(true, 'Take SELL trades', group = g1)
+minRun     = input.int(1, 'Min red/green candles before the reversal', minval = 1, maxval = 20, group = g1)
+maxGap     = input.int(2, 'Max small candles between last red/green candle and breakout', minval = 0, maxval = 10, group = g1)
+breakSrc   = input.string('Wick (High / Low)', 'Break level of the last candle', options = ['Wick (High / Low)', 'Body (Open / Close)'], group = g1)
+useEma     = input.bool(false, 'Trend filter: only on the trend side of an EMA', group = g1)
+emaLen     = input.int(20, 'EMA length', minval = 1, group = g1)
+
+// ============ STOP-LOSS ============
+gSL = 'Stop-loss'
+slSource = input.string('Previous candle', 'SL candle', options = ['Previous candle', 'Broken candle', 'Signal candle', 'Lowest/highest since broken candle'], group = gSL)
+slBuffer = input.float(0.0, 'SL buffer (points)', minval = 0, step = 0.5, group = gSL)
+
+// ============ EXITS ============
+gEx = 'Exit / profit booking'
+tgtR       = input.float(0, 'Fixed target (x risk)  0 = none', minval = 0, step = 0.5, group = gEx)
+beR        = input.float(1.0, 'Move SL to breakeven after (x risk)  0 = off', minval = 0, step = 0.25, group = gEx)
+trailMode  = input.string('ATR (follows volatility)', 'Trailing stop-loss', options = ['Off', 'Previous candle', 'Lowest/highest of last N candles', 'ATR (follows volatility)', 'Swing low/high'], group = gEx)
+trailStart = input.float(1.0, 'Start trailing after (x risk)', minval = 0, step = 0.25, group = gEx)
+trailN     = input.int(3, 'N candles (for last N candles)', minval = 2, maxval = 50, group = gEx)
+atrLen     = input.int(14, 'ATR length', minval = 1, group = gEx)
+atrMult    = input.float(2.5, 'ATR multiple', minval = 0.5, step = 0.25, group = gEx)
+swingLen   = input.int(5, 'Swing strength (for swing trailing)', minval = 1, maxval = 50, group = gEx)
+exitOnOpp  = input.bool(true, 'Opposite signal closes the trade', group = gEx)
+
+// ============ TIME FILTERS ============
+gT = 'Backtest period & intraday'
+startDate   = input.time(timestamp('2025-01-01T00:00:00'), 'Backtest from', group = gT)
+endDate     = input.time(timestamp('2099-12-31T00:00:00'), 'Backtest until', group = gT)
+useIntraday = input.bool(true, 'Intraday only (square off at end of day)', group = gT)
+entrySess   = input.session('0915-1500', 'New entries only between (IST)', group = gT)
+sqOffTime   = input.int(1515, 'Square-off time (HHMM, IST)', minval = 0, maxval = 2359, group = gT)
+
+// ============ BROKER / ALGO COMMANDS ============
+gB = 'Broker commands (for alerts)'
+cmdBuy   = input.text_area('BUY', 'Command: open BUY', group = gB, tooltip = 'Paste the command your broker / algo partner gives you for a BUY entry. TradingView placeholders like {{close}} {{ticker}} {{timenow}} work here.\nIn the alert, the Message box must contain only:  {{strategy.order.alert_message}}')
+cmdSell  = input.text_area('SELL', 'Command: open SELL (short)', group = gB)
+cmdExitL = input.text_area('EXIT BUY', 'Command: exit a BUY', group = gB, tooltip = 'Sent when an open BUY is closed (stop-loss, trailing SL, target, opposite signal or end of day). Use the broker exit / square-off command for a long position.')
+cmdExitS = input.text_area('EXIT SELL', 'Command: exit a SELL', group = gB, tooltip = 'Sent when an open SELL is closed. Use the broker exit / square-off command for a short position.')
+reverseOnOpp = input.bool(false, 'Reverse in one order on opposite signal', group = gB, tooltip = 'OFF (recommended for automation): an opposite signal only CLOSES the trade (sends the exit command); the next entry waits for a fresh signal.\nON: the trade is reversed in one order, which sends only the BUY/SELL command - your broker must understand that as close-and-reverse.')
+
+// =========================================================
+// SIGNALS (same logic as the indicator, candle-close mode)
+// =========================================================
+isGreen = close > open
+isRed   = close < open
+
+int redRun = 0
+int greenRun = 0
+redRun   := isRed ? nz(redRun[1]) + 1 : 0
+greenRun := isGreen ? nz(greenRun[1]) + 1 : 0
+
+ema = ta.ema(close, emaLen)
+useWick = breakSrc == 'Wick (High / Low)'
+
+var float lrLvl  = na
+var float lrLow  = na
+var int   lrBar  = na
+var int   lrRun  = 0
+var bool  lrEma  = false
+var bool  lrUsed = true
+var float lgLvl  = na
+var float lgHigh = na
+var int   lgBar  = na
+var int   lgRun  = 0
+var bool  lgEma  = false
+var bool  lgUsed = true
+
+bullSetup = not lrUsed and not na(lrBar) and bar_index - lrBar - 1 <= maxGap and lrRun >= minRun and (not useEma or lrEma)
+bearSetup = not lgUsed and not na(lgBar) and bar_index - lgBar - 1 <= maxGap and lgRun >= minRun and (not useEma or lgEma)
+bullSig = bullSetup and isGreen and close > lrLvl
+bearSig = bearSetup and isRed and close < lgLvl
+if bullSig
+    lrUsed := true
+if bearSig
+    lgUsed := true
+
+nbR = na(lrBar) ? 1 : math.max(1, bar_index - lrBar + 1)
+nbG = na(lgBar) ? 1 : math.max(1, bar_index - lgBar + 1)
+lowestSince  = ta.lowest(low, nbR)
+highestSince = ta.highest(high, nbG)
+bullSL = (slSource == 'Previous candle' ? low[1] : slSource == 'Broken candle' ? lrLow : slSource == 'Signal candle' ? low : lowestSince) - slBuffer
+bearSL = (slSource == 'Previous candle' ? high[1] : slSource == 'Broken candle' ? lgHigh : slSource == 'Signal candle' ? high : highestSince) + slBuffer
+
+if isRed
+    lrLvl  := useWick ? high : open
+    lrLow  := low
+    lrBar  := bar_index
+    lrRun  := redRun
+    lrEma  := close < ema
+    lrUsed := false
+if isGreen
+    lgLvl  := useWick ? low : open
+    lgHigh := high
+    lgBar  := bar_index
+    lgRun  := greenRun
+    lgEma  := close > ema
+    lgUsed := false
+
+// =========================================================
+// TIME FILTERS
+// =========================================================
+inPeriod = time >= startDate and time <= endDate
+inSess   = not na(time(timeframe.period, entrySess, 'Asia/Kolkata'))
+hhmm     = hour(time, 'Asia/Kolkata') * 100 + minute(time, 'Asia/Kolkata')
+canEnter = inPeriod and (not useIntraday or inSess)
+
+// =========================================================
+// TRADES
+// =========================================================
+trAtr = ta.atr(atrLen)
+trLowN  = ta.lowest(low, trailN)
+trHighN = ta.highest(high, trailN)
+trPH = ta.pivothigh(high, swingLen, swingLen)
+trPL = ta.pivotlow(low, swingLen, swingLen)
+var float swH = na
+var float swL = na
+if not na(trPH)
+    swH := trPH
+if not na(trPL)
+    swL := trPL
+
+var float curSL = na
+var float tgt   = na
+var float risk  = na
+var float best  = na
+
+pSize = strategy.position_size
+
+goLong  = allowLong and bullSig and canEnter and (pSize == 0 or (pSize < 0 and exitOnOpp and reverseOnOpp))
+goShort = allowShort and bearSig and canEnter and (pSize == 0 or (pSize > 0 and exitOnOpp and reverseOnOpp))
+
+// close (without reversing) when the opposite side is switched off
+if exitOnOpp and pSize > 0 and bearSig and not goShort
+    strategy.close('Long', comment = 'Opp signal', alert_message = cmdExitL)
+if exitOnOpp and pSize < 0 and bullSig and not goLong
+    strategy.close('Short', comment = 'Opp signal', alert_message = cmdExitS)
+
+if goLong
+    strategy.entry('Long', strategy.long, comment = 'BUY', alert_message = cmdBuy)
+    curSL := bullSL
+    risk  := math.max(close - bullSL, syminfo.mintick)
+    tgt   := tgtR > 0 ? close + tgtR * risk : na
+    best  := close
+    strategy.exit('XL', 'Long', stop = curSL, limit = tgt, comment_loss = 'SL', comment_profit = 'TARGET', alert_message = cmdExitL)
+else if goShort
+    strategy.entry('Short', strategy.short, comment = 'SELL', alert_message = cmdSell)
+    curSL := bearSL
+    risk  := math.max(bearSL - close, syminfo.mintick)
+    tgt   := tgtR > 0 ? close - tgtR * risk : na
+    best  := close
+    strategy.exit('XS', 'Short', stop = curSL, limit = tgt, comment_loss = 'SL', comment_profit = 'TARGET', alert_message = cmdExitS)
+else if pSize != 0
+    // update breakeven / trailing using this completed candle; the new stop applies from the next candle
+    entryPx = strategy.position_avg_price
+    isLong  = pSize > 0
+    best   := isLong ? math.max(nz(best, entryPx), high) : math.min(nz(best, entryPx), low)
+    gainR   = (isLong ? best - entryPx : entryPx - best) / risk
+    if beR > 0 and gainR >= beR
+        curSL := isLong ? math.max(curSL, entryPx) : math.min(curSL, entryPx)
+    if trailMode != 'Off' and gainR >= trailStart
+        float cand = na
+        if trailMode == 'Previous candle'
+            cand := isLong ? low - slBuffer : high + slBuffer
+        else if trailMode == 'Lowest/highest of last N candles'
+            cand := isLong ? trLowN - slBuffer : trHighN + slBuffer
+        else if trailMode == 'ATR (follows volatility)'
+            cand := isLong ? best - atrMult * trAtr : best + atrMult * trAtr
+        else
+            cand := isLong ? swL - slBuffer : swH + slBuffer
+        if not na(cand)
+            curSL := isLong ? math.max(curSL, cand) : math.min(curSL, cand)
+    if isLong
+        strategy.exit('XL', 'Long', stop = curSL, limit = tgt, comment_loss = 'SL', comment_profit = 'TARGET', alert_message = cmdExitL)
+    else
+        strategy.exit('XS', 'Short', stop = curSL, limit = tgt, comment_loss = 'SL', comment_profit = 'TARGET', alert_message = cmdExitS)
+
+// intraday square-off
+if useIntraday and hhmm >= sqOffTime and strategy.position_size != 0
+    strategy.close_all(comment = 'EOD', alert_message = strategy.position_size > 0 ? cmdExitL : cmdExitS)
+
+// =========================================================
+// CHART
+// =========================================================
+plotshape(bullSig and allowLong, 'BUY signal', style = shape.labelup, location = location.belowbar, color = color.lime, text = 'BUY', textcolor = color.black, size = size.small)
+plotshape(bearSig and allowShort, 'SELL signal', style = shape.labeldown, location = location.abovebar, color = color.red, text = 'SELL', textcolor = color.white, size = size.small)
+plot(strategy.position_size != 0 ? curSL : na, 'Stop-loss', color = color.orange, style = plot.style_linebr, linewidth = 2)
+plot(strategy.position_size != 0 ? tgt : na, 'Target', color = color.teal, style = plot.style_linebr, linewidth = 2)
