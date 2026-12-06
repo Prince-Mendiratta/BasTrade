@@ -10,7 +10,7 @@ import { Link } from "@tanstack/react-router";
 import { CircleCheck, CircleAlert, OctagonX, Play, ShieldCheck } from "lucide-react";
 import type { CoreActivePosition, CoreInboxRow, CoreStatus, CoreSystemHealth } from "@/server/core-data";
 import type { Readiness, StartDayPlan } from "@/lib/today";
-import { alertOutcome } from "@/lib/today";
+import { alertOutcome, sessionReady } from "@/lib/today";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -176,7 +176,7 @@ function HealthStrip({ status, health, globalPaperMode }: { status: CoreStatus; 
   const feed = feedChip(health);
   return (
     <section aria-label="Health" className="grid grid-cols-2 gap-3 md:grid-cols-5">
-      <Chip label="Angel login" value={status.sessionValid ? "Logged in" : "Not logged in"} tone={status.sessionValid ? "ok" : "bad"} testId="chip-session" />
+      <Chip label="Angel login" value={sessionReady(status) ? "Logged in today" : "Not logged in today"} tone={sessionReady(status) ? "ok" : "bad"} testId="chip-session" />
       <Chip label="Prices" value={feed.value} tone={feed.tone} testId="chip-feed" />
       <Chip label="Trading" value={status.killSwitch ? "On" : "Paused"} tone={status.killSwitch ? "ok" : "bad"} testId="chip-kill" />
       <Chip label="Mode" value={globalPaperMode ? "Paper" : "Live"} tone={globalPaperMode ? "ok" : "warn"} testId="chip-mode" />

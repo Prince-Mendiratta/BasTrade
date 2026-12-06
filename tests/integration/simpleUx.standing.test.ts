@@ -201,3 +201,14 @@ describe("the NIFTY futures preset (POST /api/symbols with create + the side swi
     await a.worker.stop(1000);
   });
 });
+
+describe("/api/status sessionToday", () => {
+  it("true for a session minted today, false for yesterday's (sessionValid stays as before)", async () => {
+    const { a, fetch } = app();
+    const cookie = await login(fetch);
+    expect((await api(fetch, cookie, "GET", "/api/status")).json).toMatchObject({ sessionValid: true, sessionToday: true });
+    angelSessionRepo.set(db, { jwtToken: "j", feedToken: "f", generatedAt: "2026-11-30T04:00:00.000Z" });
+    expect((await api(fetch, cookie, "GET", "/api/status")).json).toMatchObject({ sessionValid: true, sessionToday: false });
+    await a.worker.stop(1000);
+  });
+});

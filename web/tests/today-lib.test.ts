@@ -101,6 +101,12 @@ describe("readiness — one line, the ONE thing to do", () => {
     expect(readiness(input({ symbols: syms })).headline).toBe("Ready: paper trading A, B, C and 2 more");
   });
 
+  it("yesterday's session is not today's → Start the day", () => {
+    const r = readiness(input({ status: { sessionValid: true, sessionToday: false } }));
+    expect(r).toMatchObject({ headline: "Not ready: start the day", action: { kind: "start-day" } });
+    expect(startDayPlan(input({ status: { sessionValid: true, sessionToday: false } })).session).toBe(true);
+  });
+
   it("no session → Start the day", () => {
     const r = readiness(input({ status: { sessionValid: false } }));
     expect(r).toMatchObject({ ready: false, headline: "Not ready: start the day", action: { kind: "start-day" } });

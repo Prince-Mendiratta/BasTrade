@@ -49,6 +49,7 @@ import { isMcxConfigKey } from "../market/alertExchange.ts";
 import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
 import { paperCapitalStanding } from "../execution/standingCapital.ts";
+import { isEarlierIstDay } from "../util/calendar.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -744,8 +745,11 @@ export async function handleDashboardApi(
     const latencies = auditRepo.recentWebhookLatencies(db, 100);
     const { p50: latencyP50, p95: latencyP95 } = percentiles(latencies);
     const futBudgetToday = dayStateRepo.futMarginBudget(db, today);
+    const session = angelSessionRepo.get(db);
     return Response.json({
-      sessionValid: angelSessionRepo.get(db) !== undefined,
+      sessionValid: session !== undefined,
+      // Simple-UX — a session minted TODAY (IST; the session manager's rule): yesterday's does not count.
+      sessionToday: session !== undefined && !isEarlierIstDay(session.generatedAt, nowDate),
       capitalConfirmed: day.capitalConfirmed,
       // Simple-UX — the paper lane confirms itself from the saved paper capital (no morning form).
       paperCapitalConfirmed: day.capitalConfirmed || paperCapitalStanding(settings),

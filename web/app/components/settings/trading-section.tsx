@@ -14,9 +14,12 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
+import { CopyButton } from "@/components/settings/strategy-alert-panel";
 
 export interface TradingSectionProps {
   settings: CoreSettings;
+  /** Where TradingView sends alerts (shown with a copy button). */
+  webhookUrl?: string;
   switchingMode: boolean;
   togglingKill: boolean;
   savingSecret: boolean;
@@ -98,6 +101,17 @@ export function TradingSection(p: TradingSectionProps) {
             onCheckedChange={(next) => p.onSetTradingOn(next)}
           />
         </div>
+
+        {p.webhookUrl ? (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium">Webhook URL</span>
+            <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2">
+              <code className="truncate font-mono text-sm">{p.webhookUrl}</code>
+              <CopyButton value={p.webhookUrl} label="Copy webhook URL" />
+            </div>
+            <span className="text-xs text-muted-foreground">Paste it into every TradingView alert (Notifications → Webhook URL).</span>
+          </div>
+        ) : null}
 
         <form onSubmit={saveSecret} noValidate className="flex flex-col gap-2">
           <Field data-invalid={secretLocal || p.secretError ? true : undefined}>

@@ -20,8 +20,10 @@ import { LATENCY_WINDOWS } from "@/lib/latency-windows";
 // Mirrors the object the dashboard handler builds in src/server/dashboard.ts.
 
 export interface CoreStatus {
-  /** An Angel session JWT is present (broker reachable). */
+  /** An Angel session JWT is present (broker reachable) — possibly from an earlier day. */
   sessionValid: boolean;
+  /** Simple-UX — the session was minted TODAY (IST). Absent on an older core (then sessionValid is used). */
+  sessionToday?: boolean;
   /** Today's total capital re-confirmed by the operator. */
   capitalConfirmed: boolean;
   /** Kill switch state: true = ARMED = trading allowed. */

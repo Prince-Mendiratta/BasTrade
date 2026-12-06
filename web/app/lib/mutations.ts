@@ -148,8 +148,9 @@ export function useGenerateSession() {
   return useMutation({
     mutationFn: () => postSession(),
     onSuccess: () => {
-      // A fresh session flips status.sessionValid (the readiness row).
+      // A fresh session flips status.sessionToday (Today's status line) and the health strip.
       void qc.invalidateQueries({ queryKey: ["status"] });
+      void qc.invalidateQueries({ queryKey: ["system-health"] });
     },
   });
 }

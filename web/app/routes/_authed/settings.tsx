@@ -171,6 +171,7 @@ function SettingsPage() {
       <section id="trading" aria-label="Trading" className="scroll-mt-20">
         <TradingSection
           settings={current}
+          webhookUrl={webhookUrl()}
           switchingMode={saveSettings.isPending}
           togglingKill={toggleKill.isPending}
           savingSecret={saveSettings.isPending}

@@ -14,6 +14,11 @@ import { isMcxKey, symbolDisplay } from "@/lib/mcx";
 import { formatInr } from "@/lib/format";
 import { describeReason } from "@/lib/trader-labels";
 
+/** Logged in to Angel TODAY (an older core only says whether any session exists). */
+export function sessionReady(status: Pick<CoreStatus, "sessionValid" | "sessionToday">): boolean {
+  return status.sessionToday ?? status.sessionValid;
+}
+
 export interface TodayInput {
   status: CoreStatus;
   settings: CoreSettings;
@@ -107,7 +112,7 @@ export function readiness(i: TodayInput): Readiness {
     }
   }
   const liveCapital = formatInr(settings.totalCapital);
-  if (!status.sessionValid) {
+  if (!sessionReady(status)) {
     return {
       ready: false,
       headline: "Not ready: start the day",
@@ -152,7 +157,7 @@ export interface StartDayPlan {
 }
 
 export function startDayPlan(i: TodayInput): StartDayPlan {
-  const session = !i.status.sessionValid;
+  const session = !sessionReady(i.status);
   let capital: CapitalConfirmInput | null = null;
   let blocked: string | null = null;
   if (lanesInUse(i).live.length > 0 && !i.status.capitalConfirmed) {
