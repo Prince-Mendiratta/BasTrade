@@ -105,6 +105,11 @@ CREATE TABLE IF NOT EXISTS settings (
   mcx_last_entry              TEXT,
   mcx_max_basis_pct           REAL,
   mcx_margin_budget           REAL,
+  -- Simple-UX (Dec 2026): the STANDING futures margin budget (₹). Today's budget (day_state.fut_margin_budget)
+  -- falls back to it when none was confirmed for the day; NULL = none. THE TRADER'S DECISION.
+  fut_margin_budget_standing  REAL,
+  -- Simple-UX: when the first-run defaults were applied (src/store/firstRunDefaults.ts); NULL = not yet.
+  first_run_defaults_at       TEXT,
   -- Wave 2 R3b — end of day (IST "HH:MM"). THE TRADER'S DECISION; these defaults are a proposal.
   -- No entry after last_entry_time; our own MIS square-off at square_off_time (before Angel's
   -- 15:10 equity auto square-off) and fut_square_off_time (before Angel's 15:20 F&O cut-off).

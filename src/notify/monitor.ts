@@ -23,6 +23,7 @@ import { hhmmMinutes, istDate, istMinutes, parseHhmm } from "../util/calendar.ts
 /** MCX M7 — on an MCX day the capital page is due from the MCX open + 10 min (09:10's analogue). */
 const EXTRA_CAPITAL_AFTER_OPEN_MIN = 10;
 import { getLogger, type Logger } from "../observability/logger.ts";
+import { capitalConfirmationOwed } from "../execution/standingCapital.ts";
 
 export interface HealthMonitorDeps {
   health: HealthModel;
@@ -181,7 +182,8 @@ export class HealthMonitor {
     const enabled = this.deps.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM symbols WHERE enabled = 1").get()?.n ?? 0;
     if (enabled === 0) return;
     const day = this.deps.db.query<{ capital_confirmed: number }, [string]>("SELECT capital_confirmed FROM day_state WHERE date = ?").get(date);
-    if (day?.capital_confirmed === 1) return;
+    // Simple-UX — paper confirms itself from the saved paper capital: no page when only paper trades.
+    if (!capitalConfirmationOwed(this.deps.db, day?.capital_confirmed === 1)) return;
     this.capitalPagedFor = date;
     this.deps.alert("capital_not_confirmed", { date, enabledSymbols: enabled });
   }

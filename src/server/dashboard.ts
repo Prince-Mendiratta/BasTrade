@@ -48,6 +48,7 @@ import { isMcxUnderlying, parseMcxTvTicker } from "../market/mcx/index.ts";
 import { isMcxConfigKey } from "../market/alertExchange.ts";
 import type { InstrumentResolver } from "../broker/instruments.ts";
 import type { MarginCache } from "../broker/marginCache.ts";
+import { paperCapitalStanding } from "../execution/standingCapital.ts";
 
 export interface DashboardDeps {
   db: Database;
@@ -368,6 +369,15 @@ function parseSettingsPartial(raw: Record<string, unknown>): { partial: Partial<
       return { error: "webhookSecret must be a non-empty string" };
     }
     partial.webhookSecret = raw.webhookSecret;
+  }
+  // Simple-UX (Dec 2026) — the SAVED capital per lane (Settings → Money & risk). Setting it does not
+  // confirm the day: the live lane still needs today's confirmation (POST /api/capital); the paper lane
+  // is confirmed automatically by a positive saved paper capital (src/execution/standingCapital.ts).
+  for (const key of ["paperTotalCapital", "totalCapital"] as const) {
+    const v = raw[key];
+    if (v === undefined) continue;
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return { error: `${key} must be a number > 0` };
+    partial[key] = v;
   }
   // J.4 — globalPaperMode toggle. Boolean only; the broker-routing rule reads it on every
   // call so a flip takes effect on the next webhook.
@@ -733,9 +743,12 @@ export async function handleDashboardApi(
     // (a single fast/slow sample is uninformative and would spook the dashboard).
     const latencies = auditRepo.recentWebhookLatencies(db, 100);
     const { p50: latencyP50, p95: latencyP95 } = percentiles(latencies);
+    const futBudgetToday = dayStateRepo.futMarginBudget(db, today);
     return Response.json({
       sessionValid: angelSessionRepo.get(db) !== undefined,
       capitalConfirmed: day.capitalConfirmed,
+      // Simple-UX — the paper lane confirms itself from the saved paper capital (no morning form).
+      paperCapitalConfirmed: day.capitalConfirmed || paperCapitalStanding(settings),
       killSwitch: settings.killSwitch,
       openPositions: positionsRepo.getActive(db).length,
       realizedPnl: day.realizedPnl,
@@ -761,7 +774,10 @@ export async function handleDashboardApi(
       latencyP95,
       // Wave 2 F6 — today's confirmed futures margin budget (null = not confirmed today) and the
       // margin the active FUT positions hold, per lane.
-      futMarginBudget: dayStateRepo.futMarginBudget(db, today),
+      // Simple-UX — futMarginBudget is the budget IN FORCE (today's, else the standing one); its parts:
+      futMarginBudget: dayStateRepo.effectiveFutMarginBudget(db, today),
+      futMarginBudgetToday: futBudgetToday,
+      futMarginBudgetStanding: futuresSettingsRepo.get(db).futMarginBudgetStanding ?? null,
       futMarginUsed: futMarginUsed(db),
       // MCX M8 — the MCX segment today: the switch, M2's times with the trader's entry window, the phase.
       mcx: mcxStatus(nowDate, futuresSettingsRepo.get(db)),

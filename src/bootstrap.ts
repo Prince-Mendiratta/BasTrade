@@ -62,8 +62,15 @@ import type { ContractSnapshot } from "./engine/types.ts";
 import { planFeedSubscriptions, type FutFeedConfig, type HeldInstrument } from "./broker/feedPlan.ts";
 import { HealthModel, withHealthRoutes, type HealthThresholds } from "./notify/health.ts";
 import { Throttle } from "./notify/failureStreak.ts";
+import { applyFirstRunDefaults } from "./store/firstRunDefaults.ts";
 
 export interface WireConfig {
+  /**
+   * Simple-UX (Dec 2026) — apply the first-run defaults on boot (src/store/firstRunDefaults.ts): once,
+   * only unset values. The production boot (src/index.ts) sets it; tests that build a fresh app keep the
+   * schema defaults unless they opt in.
+   */
+  firstRunDefaults?: boolean;
   /**
    * Wave 2 F4 — the PAPER-only futures margin fallback, % of one lot's notional, used while Angel's
    * margin calculator has given no quote (THE TRADER'S DECISION; default 15). null disables it.
@@ -289,7 +296,9 @@ export function wireApp(cfg: WireConfig): WiredApp {
   const now = cfg.now ?? (() => new Date());
   const db = openDb(cfg.dbPath);
   // A brand-new prod DB boots ready: ensure the singleton settings row exists with safe defaults.
-  settingsRepo.ensureDefault(db);
+  const freshSettings = settingsRepo.ensureDefault(db);
+  // Simple-UX — the first-run defaults (once; only unset values; the production boot opts in).
+  if (cfg.firstRunDefaults === true) applyFirstRunDefaults(db, { fresh: freshSettings, now });
 
   // v2 Batch A — one batch-flushing recorder for the whole process. Session tokens are
   // scrubbed from serialised attrs at flush time (defence in depth).

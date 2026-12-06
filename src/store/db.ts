@@ -197,6 +197,10 @@ const COLUMN_MIGRATIONS: { table: string; column: string; def: string }[] = [
   { table: "settings", column: "mcx_last_entry", def: "TEXT" },
   { table: "settings", column: "mcx_max_basis_pct", def: "REAL" },
   { table: "settings", column: "mcx_margin_budget", def: "REAL" },
+  // Simple-UX (Dec 2026) — the standing futures margin budget (NULL = none: today's confirmed one only) and
+  // the first-run defaults marker (NULL = not applied yet). Nullable, no default.
+  { table: "settings", column: "fut_margin_budget_standing", def: "REAL" },
+  { table: "settings", column: "first_run_defaults_at", def: "TEXT" },
 ];
 
 /**

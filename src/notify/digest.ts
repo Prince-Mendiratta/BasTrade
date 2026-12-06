@@ -11,6 +11,7 @@ import { alertInfo, reasonInfo, ALERT_LABELS, REASON_LABELS } from "./labels.ts"
 import { istDate, istMidnight, istMinutes, parseHhmm, type TradingCalendar } from "../util/calendar.ts";
 import type { Instance } from "../config.ts";
 import { getLogger } from "../observability/logger.ts";
+import { capitalConfirmationOwed } from "../execution/standingCapital.ts";
 
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -75,7 +76,9 @@ export function buildDigest(db: Database, o: DigestOptions): string {
   const day = db.query<{ halted: number; paper_halted: number; capital_confirmed: number }, [string]>("SELECT halted, paper_halted, capital_confirmed FROM day_state WHERE date = ?").get(o.date);
   if (day?.halted) lines.push("Live trading halted today: the daily loss limit was hit.");
   if (day?.paper_halted) lines.push("Paper trading halted today: the daily loss limit was hit.");
-  if (!day?.capital_confirmed) lines.push("Capital was NOT confirmed today (every alert was skipped).");
+  // Simple-UX — paper confirms itself from the saved paper capital: only an owed confirmation is reported.
+  const capitalOwed = capitalConfirmationOwed(db, day?.capital_confirmed === 1);
+  if (capitalOwed) lines.push("Capital was NOT confirmed today (every alert was skipped).");
 
   // ── Skips by reason (coalesced reject rows counted in full) ──
   const skips = db
@@ -128,8 +131,10 @@ export function buildDigest(db: Database, o: DigestOptions): string {
   lines.push("", `<b>Next trading day: ${prettyDate(next)}</b>`);
   const loginBy = escapeHtml(o.loginBy ?? "09:10");
   if (o.autoMint) lines.push(`• The Angel auto-login runs at ${escapeHtml(o.autoMintAt ?? "08:45")}; check the dashboard shows a session by ${loginBy}.`);
-  else lines.push(`• Press Generate Session before ${loginBy} (the Angel login is manual).`);
-  lines.push(`• Confirm the capital before ${escapeHtml(o.capitalBy ?? "09:10")} (Setup).`);
+  else lines.push(`• Press Start the day before ${loginBy} (Today page: the Angel login is manual).`);
+  // Simple-UX — the capital step only when it is owed tomorrow too (a live symbol, or no saved paper capital).
+  if (capitalConfirmationOwed(db, false)) lines.push(`• Confirm the capital before ${escapeHtml(o.capitalBy ?? "09:10")} (Today → Start the day).`);
+  else lines.push("• Paper capital is confirmed automatically (the saved paper capital).");
   const carried = open.filter((p) => p.product !== "MIS").length;
   const openAt = o.calendar.sessionHours(next)?.open ?? "09:15";
   if (carried > 0) lines.push(`• ${carried} position${carried === 1 ? "" : "s"} carr${carried === 1 ? "ies" : "y"} overnight: check ${carried === 1 ? "it" : "them"} at ${escapeHtml(openAt)}.`);

@@ -92,7 +92,7 @@ describe("alerting e2e (production wiring, mock Telegram)", () => {
       expect(tg.requests).toHaveLength(1);
       const first = String(tg.messages()[0]!.body.text);
       expect(first).toContain("No Angel session");
-      expect(first).toContain("Generate the session on Setup.");
+      expect(first).toContain("Press Start the day on the Today page.");
       expect(first.startsWith("[test] <b>URGENT</b>")).toBe(true);
 
       // 2. The same P1 again (another emitter, or a restart re-raising it) → deduped.

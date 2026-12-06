@@ -66,7 +66,7 @@ describe("buildDigest", () => {
     expect(html).toMatch(/HDFCBANK.*LONG.*2.*CNC/);
     // Tomorrow (Friday is a holiday in this calendar → Monday) + the manual-login reminder.
     expect(html).toContain("Mon 7 Dec");
-    expect(html).toMatch(/Generate Session before 09:10/);
+    expect(html).toMatch(/Start the day before 09:10/);
     expect(html).toMatch(/Confirm the capital before 09:10/);
     expect(html.length).toBeLessThan(4_000);
   });
@@ -74,7 +74,7 @@ describe("buildDigest", () => {
   it("the checklist uses the CONFIGURED reminder times, not NSE constants", () => {
     const db = seed();
     const html = buildDigest(db, { date: DATE, calendar: cal, autoMint: false, instance: "prod", loginBy: "08:50", capitalBy: "08:55" });
-    expect(html).toMatch(/Generate Session before 08:50/);
+    expect(html).toMatch(/Start the day before 08:50/);
     expect(html).toMatch(/Confirm the capital before 08:55/);
     const auto = buildDigest(db, { date: DATE, calendar: cal, autoMint: true, instance: "prod", autoMintAt: "08:30", loginBy: "08:50" });
     expect(auto).toMatch(/auto-login runs at 08:30; check the dashboard shows a session by 08:50/);
@@ -86,7 +86,7 @@ describe("buildDigest", () => {
     const html = buildDigest(db, { date: DATE, calendar: cal, autoMint: true, instance: "prod" });
     expect(html).toMatch(/No trades today/);
     expect(html).toMatch(/auto-login runs at 08:45/i);
-    expect(html).not.toMatch(/Generate Session before 09:10/);
+    expect(html).not.toMatch(/Start the day before 09:10/);
   });
 
   it("a non-production box is tagged once (the notifier adds the tag, not the digest)", async () => {

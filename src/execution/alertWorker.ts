@@ -92,6 +92,7 @@ import { getMetrics } from "../observability/metrics.ts";
 import { nowUs, type Trace, type TraceRecorder } from "../observability/trace.ts";
 import { runWithTrace } from "../observability/traceContext.ts";
 import { guardTrace, resumeTraceSafe } from "../observability/traceGuard.ts";
+import { paperCapitalStanding } from "./standingCapital.ts";
 
 /**
  * R1 re-verify addendum — the live-entry readiness answer: true / false (legacy), or the reason
@@ -379,12 +380,15 @@ export class AlertWorker {
     return { ltp, label, instrument, ...(q ? { marginSource: q.source } : {}) };
   }
 
-  /** Wave 2 F4 — the stored futures risk settings + today's confirmed margin budget (configured keys only). */
+  /**
+   * Wave 2 F4 — the stored futures risk settings + the margin budget in force today (configured keys
+   * only). Simple-UX: today's confirmed budget, else the standing one (dayStateRepo.effectiveFutMarginBudget).
+   */
   private futuresRiskSettings(today: string): Partial<EngineSettings> {
     const stored = futuresSettingsRepo.get(this.deps.db);
     const out: Record<string, unknown> = {};
     for (const k of FUT_RISK_KEYS) if (stored[k] !== undefined) out[k] = stored[k];
-    const budget = dayStateRepo.futMarginBudget(this.deps.db, today);
+    const budget = dayStateRepo.effectiveFutMarginBudget(this.deps.db, today);
     if (budget !== null) out.futMarginBudget = budget;
     return out as Partial<EngineSettings>;
   }
@@ -832,6 +836,10 @@ export class AlertWorker {
         mode === "paper"
           ? {
               ...persistedDay,
+              // Simple-UX — the paper lane's capital is confirmed automatically by a saved paper capital
+              // (no morning form for paper). The shared day flag is never written here: live still needs
+              // today's confirmation (the trader's rule), and decide()'s gate is unchanged.
+              capitalConfirmed: persistedDay.capitalConfirmed || paperCapitalStanding(settings),
               realizedPnl: persistedDay.paperRealizedPnl,
               deployedCapital: deployed,
               tradesCount: persistedDay.paperTradesCount,

@@ -389,8 +389,9 @@ export const settingsRepo = {
    * webhook_secret="". The operator then sets webhookSecret + totalCapital via the dashboard
    * before trading. (decide() refuses to trade with the empty webhook secret — fail-closed.)
    */
-  ensureDefault(db: Database): void {
-    db.query("INSERT OR IGNORE INTO settings (id) VALUES (1)").run();
+  ensureDefault(db: Database): boolean {
+    // Simple-UX — true when the row was just created (a brand-new database: first-run defaults apply).
+    return db.query("INSERT OR IGNORE INTO settings (id) VALUES (1)").run().changes > 0;
   },
 
   update(db: Database, partial: Partial<Settings>): void {
@@ -462,6 +463,11 @@ export interface FuturesStoredSettings {
   mcxLastEntry?: string;
   mcxMaxBasisPct?: number;
   mcxMarginBudget?: number;
+  /**
+   * Simple-UX (Dec 2026) — the STANDING futures margin budget (₹): today's budget falls back to it when
+   * none was confirmed for the day (dayStateRepo.effectiveFutMarginBudget). Absent = none.
+   */
+  futMarginBudgetStanding?: number;
 }
 
 /** A partial update: a value sets it, null clears it (back to "not configured" / the default). */
@@ -498,6 +504,7 @@ export const FUTURES_SETTINGS_COLUMNS: { [K in keyof FuturesStoredSettings]-?: s
   mcxLastEntry: "mcx_last_entry",
   mcxMaxBasisPct: "mcx_max_basis_pct",
   mcxMarginBudget: "mcx_margin_budget",
+  futMarginBudgetStanding: "fut_margin_budget_standing",
 };
 
 /** MCX M8 — stored settings kept as SQLite integers (0 / 1) and read back as booleans. */
@@ -1785,6 +1792,16 @@ export const dayStateRepo = {
   /** Wave 2 F4 — the futures margin budget confirmed for `date` (null = not confirmed that day). */
   futMarginBudget(db: Database, date: string): number | null {
     return db.query<{ b: number | null }, [string]>("SELECT fut_margin_budget AS b FROM day_state WHERE date = ?").get(date)?.b ?? null;
+  },
+
+  /**
+   * Simple-UX (Dec 2026) — the futures margin budget IN FORCE on `date`: the one confirmed for that day,
+   * else the standing one (settings.fut_margin_budget_standing); null = neither (futures_not_configured).
+   */
+  effectiveFutMarginBudget(db: Database, date: string): number | null {
+    const day = dayStateRepo.futMarginBudget(db, date);
+    if (day !== null) return day;
+    return db.query<{ b: number | null }, []>("SELECT fut_margin_budget_standing AS b FROM settings WHERE id = 1").get()?.b ?? null;
   },
 
   /** Wave 2 F4 — confirm the futures margin budget for `date` (the row must exist: ensureToday). */

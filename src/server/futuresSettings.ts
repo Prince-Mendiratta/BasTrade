@@ -83,6 +83,8 @@ const CHECKS: { [K in keyof FuturesStoredSettings]-?: Check } = {
   mcxLastEntry: mcxHhmm,
   mcxMaxBasisPct: num(0, MCX_MAX_BASIS_PCT_MAX),
   mcxMarginBudget: num(0, MCX_MARGIN_BUDGET_MAX),
+  // Simple-UX (Dec 2026) — the standing futures margin budget (₹): positive, with the MCX budget's ceiling.
+  futMarginBudgetStanding: num(0, MCX_MARGIN_BUDGET_MAX),
 };
 
 /** Validate a PUT body against the current stored values; returns the update or an error. */

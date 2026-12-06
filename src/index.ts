@@ -77,6 +77,8 @@ const rawRecorder = createRawRecorder(
 
 const wired = wireApp({
   dbPath: config.dbPath,
+  // Simple-UX — a new database boots with futures configured and the kill switch armed (paper by default).
+  firstRunDefaults: true,
   auth: { password: config.dashboardPassword, sessionSecret: config.sessionSecret },
   angel: {
     apiKey: config.angel.apiKey,
