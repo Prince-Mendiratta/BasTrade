@@ -51,6 +51,12 @@ export interface SymbolConfigInput {
   targetMode?: "fixed" | "none";
   /** F6 review — the dashboard's Add: the core refuses (409 symbol_exists) to overwrite a symbol. */
   create?: boolean;
+  /**
+   * Simple-UX — the side switches of a NEW symbol (with `create`). An edit changes them through
+   * POST /api/symbols/:symbol/sides (audited; a live short asks first).
+   */
+  allowLong?: boolean;
+  allowShort?: boolean;
 }
 
 /** What the core says it did (an older core answers only { ok, symbol }). */
@@ -99,7 +105,11 @@ export async function saveSymbolConfig(
   if (cfg.signalMode === "v3_long_short_exit") {
     for (const k of ["slPoints", "targetMode", "targetPoints"] as const) if (cfg[k] !== undefined) body[k] = cfg[k];
   }
-  if (cfg.create === true) body.create = true;
+  if (cfg.create === true) {
+    body.create = true;
+    if (cfg.allowLong !== undefined) body.allowLong = cfg.allowLong;
+    if (cfg.allowShort !== undefined) body.allowShort = cfg.allowShort;
+  }
   return client.post("/api/symbols", body);
 }
 

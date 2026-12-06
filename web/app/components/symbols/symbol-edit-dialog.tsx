@@ -22,7 +22,7 @@
 // validator so an obviously bad value is caught before the round-trip; the core's own error (if
 // any) arrives via the `error` prop.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -43,6 +43,9 @@ import {
 } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import { Disclosure } from "@/components/disclosure";
+import { defaultAllowShort, defaultBandRef, defaultSignalMode, underlyingFromTicker } from "@/lib/symbol-presets";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { FuturesHints } from "@/components/symbols/futures-hints";
 import { BAND_REF_OPTIONS, UNDERLYINGS } from "@/lib/futures";
@@ -82,6 +85,9 @@ interface FormState {
   v3Target: string;
   /** Review MED-2 — a price to show an equity stop as a % (not saved). */
   v3RefPrice: string;
+  /** Simple-UX — the side switches, in the dialog (a new symbol saves them; an edit sends a change). */
+  allowLong: boolean;
+  allowShort: boolean;
 }
 
 /** Review MED-2 — the dialog warns above this % (the core refuses more than 10% of the live price). */
@@ -114,6 +120,8 @@ const EMPTY: FormState = {
   v3Stop: String(V3_DEFAULT_STOP_POINTS),
   v3Target: "",
   v3RefPrice: "",
+  allowLong: true,
+  allowShort: false,
 };
 
 function toForm(s: CoreSymbol | null): FormState {
@@ -140,7 +148,40 @@ function toForm(s: CoreSymbol | null): FormState {
     v3Stop: String(s.signalMode === "v3_long_short_exit" && s.slPoints !== undefined ? s.slPoints : V3_DEFAULT_STOP_POINTS),
     v3Target: s.signalMode === "v3_long_short_exit" && s.targetPoints !== undefined ? String(s.targetPoints) : "",
     v3RefPrice: "",
+    allowLong: s.allowLong !== false,
+    allowShort: s.allowShort === true,
   };
+}
+
+/** What the trader has set by hand (an automatic default never overrides it). */
+interface Touched {
+  signal: boolean;
+  sides: boolean;
+  bandRef: boolean;
+  underlying: boolean;
+}
+
+/**
+ * Simple-UX — the automatic defaults after a change: futures default to long / short / exit, which turns
+ * short on; a continuous ticker (NIFTY1!) names its index and is charted as the near-month future; CNC
+ * cannot short. A value the trader set by hand is kept.
+ */
+export function withDefaults(f: FormState, key: keyof FormState, creating: boolean, t: Touched): FormState {
+  const out = { ...f };
+  if (creating && key === "kind" && !t.signal) out.signalMode = defaultSignalMode(out.kind);
+  if (creating && out.kind === "FUT" && (key === "symbol" || key === "kind")) {
+    const u = underlyingFromTicker(out.symbol);
+    if (u && !t.underlying) out.underlying = u;
+    const b = defaultBandRef(out.symbol);
+    if (b && !t.bandRef) out.bandRef = b;
+  }
+  if ((key === "signalMode" || (creating && key === "kind")) && !t.sides) {
+    const short = defaultAllowShort(out.signalMode, out.kind === "EQ" ? out.product : "MIS");
+    // A new symbol follows the default both ways; an edit only ever turns short ON automatically.
+    if (creating || short) out.allowShort = short;
+  }
+  if (key === "product" && out.product === "CNC") out.allowShort = false;
+  return out;
 }
 
 /** v3 — the broker stop in points, and the target (none, or points). */
@@ -353,7 +394,8 @@ export function SymbolEditDialog({
   existingSymbols?: readonly string[];
   pending: boolean;
   error: string | null;
-  onSubmit: (cfg: SymbolConfigInput) => void;
+  /** `sides`: an EDIT's changed side switches (a new symbol carries them in `cfg`). */
+  onSubmit: (cfg: SymbolConfigInput, sides?: { allowLong?: boolean; allowShort?: boolean }) => void;
   onOpenChange: (open: boolean) => void;
 }) {
   const creating = symbol === null;
@@ -371,20 +413,39 @@ export function SymbolEditDialog({
       setForm(toForm(symbol));
       setErrors({});
       setRefPrice("");
+      touched.current = { signal: false, sides: false, bandRef: false, underlying: false };
     }
   }, [open, symbol]);
 
+  const touched = useRef<Touched>({ signal: false, sides: false, bandRef: false, underlying: false });
   function set<K extends keyof FormState>(key: K, value: FormState[K]) {
-    setForm((f) => ({ ...f, [key]: value }));
+    if (key === "signalMode") touched.current.signal = true;
+    if (key === "allowLong" || key === "allowShort") touched.current.sides = true;
+    if (key === "bandRef") touched.current.bandRef = true;
+    if (key === "underlying") touched.current.underlying = true;
+    setForm((f) => withDefaults({ ...f, [key]: value }, key, creating, touched.current));
   }
+
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const found = validate(form, creating, existingSymbols, mcxSpecs);
     setErrors(found);
     if (Object.keys(found).length > 0) return;
-    onSubmit(toConfig(form, symbol?.enabled ?? true, symbol?.signalMode ?? "v2_entry_only"));
+    const cfg = toConfig(form, symbol?.enabled ?? true, symbol?.signalMode ?? "v2_entry_only");
+    if (creating) {
+      onSubmit({ ...cfg, allowLong: form.allowLong, allowShort: form.allowShort });
+      return;
+    }
+    // An edit: the side switches go through the audited sides route, only when changed.
+    const sides: { allowLong?: boolean; allowShort?: boolean } = {};
+    if (form.allowLong !== (symbol.allowLong !== false)) sides.allowLong = form.allowLong;
+    if (form.allowShort !== (symbol.allowShort === true)) sides.allowShort = form.allowShort;
+    if (Object.keys(sides).length > 0) onSubmit(cfg, sides);
+    else onSubmit(cfg);
   }
+
+  const advancedError = (["product", "underlying", "bandRef", "rollDays", "bandLowerPct", "bandUpperPct"] as const).some((k) => errors[k] !== undefined);
 
   const mcx = form.kind === "MCX";
   const fut = form.kind === "FUT" || mcx;
@@ -504,15 +565,21 @@ export function SymbolEditDialog({
               ) : fut ? (
                 <FuturesFields form={form} errors={errors} set={set} />
               ) : (
-                <EquityFields form={form} errors={errors} set={set} allowShort={symbol?.allowShort === true} />
+                <EquityFields form={form} errors={errors} set={set} />
               )}
 
               {form.signalMode === "v3_long_short_exit" ? <V3ExitFields form={form} errors={errors} set={set} /> : null}
 
-              <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-                <NumberField id="edit-band-lower" label="Price band − %" value={form.bandLowerPct} error={errors.bandLowerPct} onChange={(v) => set("bandLowerPct", v)} />
-                <NumberField id="edit-band-upper" label="Price band + %" value={form.bandUpperPct} error={errors.bandUpperPct} onChange={(v) => set("bandUpperPct", v)} />
-              </div>
+              <SidesField form={form} set={set} />
+
+              <Disclosure title="More settings" hint={fut && !mcx ? "index, chart price, roll, price band" : mcx ? "price band" : "product, price band"} defaultOpen={advancedError}>
+                {fut && !mcx ? <FuturesAdvancedFields form={form} errors={errors} set={set} /> : null}
+                {!fut ? <EquityAdvancedFields form={form} set={set} /> : null}
+                <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+                  <NumberField id="edit-band-lower" label="Price band − %" value={form.bandLowerPct} error={errors.bandLowerPct} help="How far below the live price an alert price may be." onChange={(v) => set("bandLowerPct", v)} />
+                  <NumberField id="edit-band-upper" label="Price band + %" value={form.bandUpperPct} error={errors.bandUpperPct} help="How far above the live price an alert price may be." onChange={(v) => set("bandUpperPct", v)} />
+                </div>
+              </Disclosure>
 
               <FieldDescription>Changes take effect on the symbol's next entry signal.</FieldDescription>
 
@@ -562,28 +629,9 @@ export function SymbolEditDialog({
 
 type SetFn = <K extends keyof FormState>(key: K, value: FormState[K]) => void;
 
-function EquityFields({ form, errors, set, allowShort }: { form: FormState; errors: Errors; set: SetFn; allowShort: boolean }) {
+function EquityFields({ form, errors, set }: { form: FormState; errors: Errors; set: SetFn }) {
   return (
     <>
-      <Field>
-        <FieldLabel id="edit-product-label">Product</FieldLabel>
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          value={form.product}
-          onValueChange={(v) => {
-            if (v === "MIS" || v === "CNC") set("product", v);
-          }}
-          aria-labelledby="edit-product-label"
-        >
-          <ToggleGroupItem value="MIS">MIS (intraday)</ToggleGroupItem>
-          <ToggleGroupItem value="CNC" disabled={allowShort} aria-describedby={allowShort ? "edit-product-why" : undefined}>
-            CNC (delivery)
-          </ToggleGroupItem>
-        </ToggleGroup>
-        {allowShort ? <FieldDescription id="edit-product-why">{CNC_NEEDS_SHORT_OFF}</FieldDescription> : null}
-      </Field>
-
       <NumberField id="edit-qty" label="Quantity (shares)" value={form.qty} error={errors.qty} step={1} min={1} inputMode="numeric" onChange={(v) => set("qty", v)} />
 
       {form.signalMode === "v3_long_short_exit" ? null : (
@@ -593,6 +641,57 @@ function EquityFields({ form, errors, set, allowShort }: { form: FormState; erro
         </div>
       )}
     </>
+  );
+}
+
+/** Shares: intraday or delivery (under "More settings"). CNC is off-limits while Short is on. */
+function EquityAdvancedFields({ form, set }: { form: FormState; set: SetFn }) {
+  return (
+    <Field>
+      <FieldLabel id="edit-product-label">Product</FieldLabel>
+      <ToggleGroup
+        type="single"
+        variant="outline"
+        value={form.product}
+        onValueChange={(v) => {
+          if (v === "MIS" || v === "CNC") set("product", v);
+        }}
+        aria-labelledby="edit-product-label"
+      >
+        <ToggleGroupItem value="MIS">MIS (intraday)</ToggleGroupItem>
+        <ToggleGroupItem value="CNC" disabled={form.allowShort} aria-describedby={form.allowShort ? "edit-product-why" : undefined}>
+          CNC (delivery)
+        </ToggleGroupItem>
+      </ToggleGroup>
+      {form.allowShort ? <FieldDescription id="edit-product-why">{CNC_NEEDS_SHORT_OFF}</FieldDescription> : null}
+    </Field>
+  );
+}
+
+/** Simple-UX — Long (BUY) / Short (SELL) in the dialog, not only in the table. Shorts are MIS only. */
+function SidesField({ form, set }: { form: FormState; set: SetFn }) {
+  const cnc = form.kind === "EQ" && form.product === "CNC";
+  return (
+    <fieldset className="flex flex-col gap-2">
+      <legend className="mb-1 text-sm font-medium">Trades</legend>
+      <div className="flex flex-wrap gap-x-8 gap-y-3">
+        <label className="inline-flex items-center gap-2 text-sm">
+          <Switch checked={form.allowLong} onCheckedChange={(v) => set("allowLong", v)} aria-label="Long (BUY)" />
+          Long (BUY)
+        </label>
+        <label className="inline-flex items-center gap-2 text-sm">
+          <Switch checked={form.allowShort} disabled={cnc} onCheckedChange={(v) => set("allowShort", v)} aria-label="Short (SELL)" />
+          Short (SELL)
+        </label>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {cnc
+          ? "Shorts are intraday (MIS) only."
+          : form.signalMode === "v3_long_short_exit" && !form.allowShort
+            ? "With Short off, GO SHORT alerts are skipped."
+            : "A switched-off side's alerts are skipped."}
+      </p>
+    </fieldset>
   );
 }
 
@@ -616,7 +715,7 @@ function SignalModeField({ form, set }: { form: FormState; set: SetFn }) {
       </ToggleGroup>
       <FieldDescription id="signal-mode-help">
         {form.signalMode === "v3_long_short_exit"
-          ? "GO LONG, GO SHORT and EXIT alerts. An opposite alert closes the trade, then opens the other side. Profit is taken by the EXIT alert."
+          ? "For the one strategy alert (or GO LONG / GO SHORT / EXIT alerts). An opposite alert closes the trade, then opens the other side. Profit is taken by the EXIT."
           : "BUY opens a long, SELL a short; the trade closes at its stop-loss, target or the end of the day."}
       </FieldDescription>
     </Field>
@@ -696,6 +795,57 @@ function EquityStopHint({ form, set }: { form: FormState; set: SetFn }) {
 function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors; set: SetFn }) {
   return (
     <>
+      <NumberField
+          id="fut-lots"
+          label="Lots per trade"
+          value={form.lots}
+          error={errors.lots}
+          step={1}
+          min={1}
+          inputMode="numeric"
+          help="Every trade uses this many lots."
+          onChange={(v) => set("lots", v)}
+        />
+      {form.signalMode === "v3_long_short_exit" ? null : (
+      <>
+      <Field>
+        <FieldLabel id="fut-exit-label">Stop-loss and target in</FieldLabel>
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          value={form.exitMode}
+          onValueChange={(v) => {
+            if (v === "pct" || v === "points") set("exitMode", v);
+          }}
+          aria-labelledby="fut-exit-label"
+        >
+          <ToggleGroupItem value="pct">% of the price</ToggleGroupItem>
+          <ToggleGroupItem value="points">Index points</ToggleGroupItem>
+        </ToggleGroup>
+      </Field>
+
+      {form.exitMode === "pct" ? (
+        <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+          <NumberField id="edit-sl" label="Stop-loss %" value={form.slPct} error={errors.slPct} onChange={(v) => set("slPct", v)} />
+          <NumberField id="edit-target" label="Target %" value={form.targetPct} error={errors.targetPct} onChange={(v) => set("targetPct", v)} />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
+          <NumberField id="fut-sl-points" label="Stop-loss (points)" value={form.slPoints} error={errors.slPoints} step={1} onChange={(v) => set("slPoints", v)} />
+          <NumberField id="fut-target-points" label="Target (points)" value={form.targetPoints} error={errors.targetPoints} step={1} onChange={(v) => set("targetPoints", v)} />
+        </div>
+      )}
+      </>
+      )}
+
+    </>
+  );
+}
+
+/** Simple-UX — the futures fields with sensible automatic defaults (under "More settings"). */
+function FuturesAdvancedFields({ form, errors, set }: { form: FormState; errors: Errors; set: SetFn }) {
+  return (
+    <>
       <Field data-invalid={errors.underlying ? true : undefined}>
         <FieldLabel id="fut-underlying-label">Index</FieldLabel>
         <ToggleGroup
@@ -717,34 +867,20 @@ function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors;
         {errors.underlying ? <FieldError>{errors.underlying}</FieldError> : null}
       </Field>
 
-      <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-        <NumberField
-          id="fut-lots"
-          label="Lots per trade"
-          value={form.lots}
-          error={errors.lots}
-          step={1}
-          min={1}
-          inputMode="numeric"
-          help="Every trade uses this many lots."
-          onChange={(v) => set("lots", v)}
-        />
         <Field>
-          <FieldLabel id="fut-holding-label">Holding</FieldLabel>
-          <ToggleGroup type="single" variant="outline" value="MIS" aria-labelledby="fut-holding-label">
-            <ToggleGroupItem value="MIS">Intraday (MIS)</ToggleGroupItem>
-            <ToggleGroupItem value="NRML" disabled aria-describedby="fut-nrml-why">
-              Carry-forward (NRML)
-            </ToggleGroupItem>
-          </ToggleGroup>
-          <FieldDescription id="fut-nrml-why">Carry-forward comes later. Every futures position closes the same day.</FieldDescription>
-        </Field>
-      </div>
-
+        <FieldLabel id="fut-holding-label">Holding</FieldLabel>
+        <ToggleGroup type="single" variant="outline" value="MIS" aria-labelledby="fut-holding-label">
+          <ToggleGroupItem value="MIS">Intraday (MIS)</ToggleGroupItem>
+          <ToggleGroupItem value="NRML" disabled aria-describedby="fut-nrml-why">
+            Carry-forward (NRML)
+          </ToggleGroupItem>
+        </ToggleGroup>
+        <FieldDescription id="fut-nrml-why">Carry-forward comes later. Every futures position closes the same day.</FieldDescription>
+      </Field>
       <fieldset className="flex flex-col gap-3" aria-describedby="fut-bandref-help" data-invalid={errors.bandRef ? true : undefined}>
         <legend className="text-sm font-medium">Which price does your TradingView chart show?</legend>
         <p id="fut-bandref-help" className="text-sm text-muted-foreground">
-          The alert's price is checked against this before trading. Required — there is no default.
+          The alert's price is checked against this before trading. A continuous ticker like NIFTY1! is the near-month future.
         </p>
         <div className="grid gap-2">
           {BAND_REF_OPTIONS.map((o) => {
@@ -777,38 +913,6 @@ function FuturesFields({ form, errors, set }: { form: FormState; errors: Errors;
         </div>
         {errors.bandRef ? <FieldError>{errors.bandRef}</FieldError> : null}
       </fieldset>
-
-      {form.signalMode === "v3_long_short_exit" ? null : (
-      <>
-      <Field>
-        <FieldLabel id="fut-exit-label">Stop-loss and target in</FieldLabel>
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          value={form.exitMode}
-          onValueChange={(v) => {
-            if (v === "pct" || v === "points") set("exitMode", v);
-          }}
-          aria-labelledby="fut-exit-label"
-        >
-          <ToggleGroupItem value="pct">% of the price</ToggleGroupItem>
-          <ToggleGroupItem value="points">Index points</ToggleGroupItem>
-        </ToggleGroup>
-      </Field>
-
-      {form.exitMode === "pct" ? (
-        <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-          <NumberField id="edit-sl" label="Stop-loss %" value={form.slPct} error={errors.slPct} onChange={(v) => set("slPct", v)} />
-          <NumberField id="edit-target" label="Target %" value={form.targetPct} error={errors.targetPct} onChange={(v) => set("targetPct", v)} />
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-          <NumberField id="fut-sl-points" label="Stop-loss (points)" value={form.slPoints} error={errors.slPoints} step={1} onChange={(v) => set("slPoints", v)} />
-          <NumberField id="fut-target-points" label="Target (points)" value={form.targetPoints} error={errors.targetPoints} step={1} onChange={(v) => set("targetPoints", v)} />
-        </div>
-      )}
-      </>
-      )}
 
       <NumberField
         id="fut-roll-days"

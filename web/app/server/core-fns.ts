@@ -289,8 +289,18 @@ export const saveSymbol = createServerFn({ method: "POST" })
         v3[key] = v;
       }
     }
+    // Simple-UX — the side switches travel with a NEW symbol only (an edit changes them through the
+    // audited sides route, which asks first for a live short).
+    const sides: Partial<SymbolConfigInput> = {};
+    for (const key of ["allowLong", "allowShort"] as const) {
+      if (o[key] === undefined) continue;
+      if (typeof o[key] !== "boolean") throw new Error(`${key} must be a boolean`);
+      if (o.create !== true) throw new Error(`${key} is set with a new symbol only (use the sides switch)`);
+      sides[key] = o[key] as boolean;
+    }
     const base: SymbolConfigInput = {
       ...(o.create === true ? { create: true } : {}),
+      ...sides,
       ...v3,
       symbol: o.symbol.trim(),
       enabled: o.enabled === undefined ? true : Boolean(o.enabled),

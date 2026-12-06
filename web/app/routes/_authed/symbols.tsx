@@ -16,6 +16,10 @@ import {
 } from "@/lib/mutations";
 import type { CoreSymbol } from "@/server/core-data";
 import type { SymbolConfigInput } from "@/server/core-mutations";
+import { Plus } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { NIFTY_FUTURES_PRESET, NIFTY_PRESET_SYMBOL } from "@/lib/symbol-presets";
 
 export const Route = createFileRoute("/_authed/symbols")({
   component: SymbolsPage,
@@ -145,9 +149,10 @@ function SymbolsPage() {
     setEditing(symbol);
   }
 
-  function handleSaveEdit(cfg: SymbolConfigInput) {
+  function handleSaveEdit(cfg: SymbolConfigInput, sides?: { allowLong?: boolean; allowShort?: boolean }) {
     setEditError(null);
     const creating = editing === "new";
+    const edited = editing === "new" ? undefined : editing;
     // F6 review — Add never overwrites: the core 409s (symbol_exists) when the symbol exists.
     save.mutate(creating ? { ...cfg, create: true } : cfg, {
       onSuccess: (res) => {
@@ -156,8 +161,18 @@ function SymbolsPage() {
         const lane = res?.mode ? ` (${res.mode === "live" ? "LIVE" : "paper"})` : "";
         toast.success(`${res?.symbol ?? cfg.symbol} ${verb}${lane}.`);
         setEditing(null);
+        // Simple-UX — an edit's changed side switches go through the audited sides route (a live short asks first).
+        if (edited && sides) handleChangeSides(edited, sides);
       },
       onError: (e) => setEditError(errorMessage(e, "Could not save the symbol.", "edit", cfg.symbol)),
+    });
+  }
+
+  // Simple-UX — one click: NIFTY1! as the one-strategy-alert setup (paper; long + short; 100-point stop).
+  function handleAddNiftyPreset() {
+    save.mutate(NIFTY_FUTURES_PRESET, {
+      onSuccess: () => toast.success("NIFTY futures added (paper): one strategy alert, long and short, 100-point safety stop."),
+      onError: (e) => toast.error(errorMessage(e, "Could not add NIFTY futures.", "edit", NIFTY_PRESET_SYMBOL)),
     });
   }
 
@@ -181,8 +196,23 @@ function SymbolsPage() {
     });
   }
 
+  const hasNifty = (symbols.data ?? []).some((x) => x.symbol.toUpperCase() === NIFTY_PRESET_SYMBOL);
   return (
-    <div className="mx-auto max-w-6xl">
+    <div className="mx-auto flex max-w-6xl flex-col gap-6">
+      {symbols.data && !hasNifty ? (
+        <section aria-label="Quick add" className="flex flex-col gap-3 rounded-2xl border border-primary/30 bg-primary/5 p-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-1">
+            <p className="font-semibold">Trading NIFTY futures?</p>
+            <p className="text-sm text-muted-foreground">
+              Adds NIFTY1! ready for the one strategy alert: paper, 1 lot, long and short, a 100-point safety stop at the broker, no target.
+            </p>
+          </div>
+          <Button onClick={handleAddNiftyPreset} disabled={save.isPending} className="shrink-0">
+            {save.isPending ? <Spinner data-icon="inline-start" /> : <Plus data-icon="inline-start" />}
+            Add NIFTY futures
+          </Button>
+        </section>
+      ) : null}
       {symbols.data ? (
         <SymbolsTable
           symbols={symbols.data}

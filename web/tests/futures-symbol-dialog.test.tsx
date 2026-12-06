@@ -46,10 +46,30 @@ async function startFuture() {
   await userEvent.click(screen.getByRole("radio", { name: "NIFTY" }));
 }
 
+/** Simple-UX: a new future defaults to long / short / exit; these tests use the entry-only exits. */
+async function entryOnly() {
+  await userEvent.click(screen.getByRole("radio", { name: "Entry only" }));
+}
+
 describe("add an index future", () => {
-  it("refuses to save without a band reference, in plain words", async () => {
+  it("Simple-UX: NIFTY1! defaults to the one strategy alert, short on, the near-month band and the index from the ticker", async () => {
     const { onSubmit } = renderDialog();
-    await startFuture();
+    await userEvent.click(screen.getByRole("radio", { name: "Index future" }));
+    await userEvent.type(screen.getByLabelText("TradingView symbol"), "NIFTY1!");
+    expect(screen.getByRole("radio", { name: /Near-month future/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "NIFTY" })).toHaveAttribute("data-state", "on");
+    expect(screen.getByRole("switch", { name: "Short (SELL)" })).toBeChecked();
+    await userEvent.click(screen.getByRole("button", { name: "Add symbol" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: "NIFTY1!", kind: "FUT", underlying: "NIFTY", bandRef: "chart_contract", signalMode: "v3_long_short_exit", slPoints: 30, targetMode: "none", allowLong: true, allowShort: true, rollDaysBeforeExpiry: 0, bandLowerPct: 1, bandUpperPct: 1 }),
+    );
+  });
+
+  it("refuses to save without a band reference, in plain words (a ticker with no default)", async () => {
+    const { onSubmit } = renderDialog();
+    await userEvent.click(screen.getByRole("radio", { name: "Index future" }));
+    await userEvent.type(screen.getByLabelText("TradingView symbol"), "NIFTYDEC");
+    await userEvent.click(screen.getByRole("radio", { name: "NIFTY" }));
     await userEvent.click(screen.getByRole("button", { name: "Add symbol" }));
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByText(/Choose which price your TradingView chart shows/)).toBeInTheDocument();
@@ -58,6 +78,7 @@ describe("add an index future", () => {
   it("shows the contract, lot size and the ₹ at stop per lot and in total; margin marked as an estimate", async () => {
     renderDialog();
     await startFuture();
+    await entryOnly();
     const lots = screen.getByLabelText("Lots per trade");
     await userEvent.clear(lots);
     await userEvent.type(lots, "2");
@@ -77,6 +98,7 @@ describe("add an index future", () => {
     getFuturesQuote.mockResolvedValue({ ...QUOTE, margin: { perLot: 190_000, asOf: new Date().toISOString(), source: "angel" } });
     renderDialog();
     await startFuture();
+    await entryOnly();
     await userEvent.click(screen.getByRole("radio", { name: "Index points" }));
     await userEvent.type(screen.getByLabelText("Stop-loss (points)"), "50");
     await userEvent.type(screen.getByLabelText("Target (points)"), "120");
@@ -91,6 +113,7 @@ describe("add an index future", () => {
     getFuturesQuote.mockResolvedValue({ ...QUOTE, ltp: null });
     renderDialog();
     await startFuture();
+    await entryOnly();
     const panel = await screen.findByRole("region", { name: "What this means in rupees" });
     expect(within(panel).getByText(/Enter the lots and an approximate price/)).toBeInTheDocument();
     await userEvent.type(within(panel).getByLabelText("Approximate price"), "25700");
@@ -115,6 +138,7 @@ describe("add an index future", () => {
   it("saves the full FUT config (MIS, qty 0, lots, bandRef, exits, roll days)", async () => {
     const { onSubmit } = renderDialog();
     await startFuture();
+    await entryOnly();
     await userEvent.click(screen.getByRole("radio", { name: /Near-month future/ }));
     const roll = screen.getByLabelText("Move to next month's contract");
     await userEvent.clear(roll);
@@ -135,6 +159,8 @@ describe("add an index future", () => {
       bandRef: "chart_contract",
       exitMode: "pct",
       rollDaysBeforeExpiry: 3,
+      allowLong: true,
+      allowShort: false,
     });
   });
 });

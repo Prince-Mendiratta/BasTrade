@@ -184,3 +184,20 @@ describe("PUT /api/settings — the saved capital", () => {
     await a.worker.stop(1000);
   });
 });
+
+describe("the NIFTY futures preset (POST /api/symbols with create + the side switches)", () => {
+  it("creates NIFTY1! on paper with long AND short on, v3, a 100-point stop, no target", async () => {
+    symbolsRepo.remove(db, "NIFTY1!");
+    const { a, fetch } = app();
+    const cookie = await login(fetch);
+    const r = await api(fetch, cookie, "POST", "/api/symbols", {
+      symbol: "NIFTY1!", enabled: true, product: "MIS", qty: 0, slPct: 1, targetPct: 2, bandLowerPct: 1, bandUpperPct: 1,
+      kind: "FUT", underlying: "NIFTY", lots: 1, bandRef: "chart_contract", exitMode: "pct", rollDaysBeforeExpiry: 0,
+      signalMode: "v3_long_short_exit", slPoints: 100, targetMode: "none", create: true, allowLong: true, allowShort: true,
+    });
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ created: true, mode: "paper" });
+    expect(symbolsRepo.get(db, "NIFTY1!")).toMatchObject({ paperMode: true, allowLong: true, allowShort: true, signalMode: "v3_long_short_exit", slPoints: 100, targetMode: "none", bandRef: "chart_contract" });
+    await a.worker.stop(1000);
+  });
+});

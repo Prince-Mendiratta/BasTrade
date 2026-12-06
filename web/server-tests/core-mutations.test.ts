@@ -22,6 +22,7 @@ import {
   saveSymbolConfig,
   setSymbolMode,
   updateSettings,
+  updateFuturesSettings,
   setKillSwitch,
   confirmCapital,
   generateSession,
@@ -214,5 +215,27 @@ describe("generateSession", () => {
       },
     } as unknown as CoreClient;
     await expect(generateSession(client)).rejects.toThrowError(/Invalid TOTP/);
+  });
+});
+
+describe("Simple-UX — the side switches and the saved capital", () => {
+  test("a NEW symbol carries allowLong / allowShort; an edit never does (the audited sides route does)", async () => {
+    const { client, calls } = stubClient({ ok: true, symbol: "NIFTY1!" });
+    await saveSymbolConfig(client, { ...SYMBOL_INPUT, create: true, allowLong: true, allowShort: true });
+    await saveSymbolConfig(client, { ...SYMBOL_INPUT, allowShort: true });
+    expect(calls[0]!.body).toMatchObject({ create: true, allowLong: true, allowShort: true });
+    expect(calls[1]!.body).not.toHaveProperty("allowShort");
+  });
+
+  test("PUT /api/settings forwards the saved paper / live capital", async () => {
+    const { client, calls } = stubClient({ ok: true, settings: {} });
+    await updateSettings(client, { paperTotalCapital: 500_000, totalCapital: 300_000 });
+    expect(calls[0]).toEqual({ method: "PUT", path: "/api/settings", body: { paperTotalCapital: 500_000, totalCapital: 300_000 } });
+  });
+
+  test("PUT /api/futures-settings forwards the standing futures margin budget", async () => {
+    const { client, calls } = stubClient({ ok: true, settings: {} });
+    await updateFuturesSettings(client, { futMarginBudgetStanding: 400_000 });
+    expect(calls[0]!.body).toEqual({ futMarginBudgetStanding: 400_000 });
   });
 });
