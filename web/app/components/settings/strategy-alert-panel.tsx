@@ -41,7 +41,45 @@ function CopyLine({ title, value, label }: { title: string; value: string; label
   );
 }
 
-export function StrategyAlertPanel({ webhookUrl }: { webhookUrl: string }) {
+export function StrategyAlertPanel({ webhookUrl, bare = false }: { webhookUrl: string; bare?: boolean }) {
+  const content = (
+    <div className="flex flex-col gap-5">
+      <p className="text-sm text-muted-foreground">
+        The Anju V3 strategy sends a long, a short and every exit through ONE TradingView alert. Its symbol must be set to
+        &quot;Long / short / exit&quot; on Symbols (Add NIFTY futures does this).
+      </p>
+      <ol className="flex list-decimal flex-col gap-1.5 pl-5 text-sm">
+        <li>
+          On a <span className="font-medium">real-time</span> NIFTY1! chart, open the strategy&apos;s settings → Inputs →{" "}
+          <span className="font-medium">Broker commands (for alerts)</span>. Tick <span className="font-medium">Reverse in one order on opposite signal</span>.
+        </li>
+        <li>
+          Paste the four commands below into the four boxes, in order. In each, replace <code>{SECRET_PLACEHOLDER}</code> with the webhook
+          secret (keep the quote marks).
+        </li>
+        <li>
+          Create the alert: Condition <span className="font-medium">Anju V3 Reversal Strategy (Backtest)</span> →{" "}
+          <span className="font-medium">Order fills only</span>. Message: only <code>{STRATEGY_ALERT_MESSAGE}</code>. Tick{" "}
+          <span className="font-medium">Webhook URL</span> and paste the URL below.
+        </li>
+        <li>After changing any strategy setting, delete the alert and create it again.</li>
+      </ol>
+
+      <CopyLine title="Webhook URL" value={webhookUrl} label="Copy webhook URL" />
+      <CopyLine title="Alert message (the whole Message box)" value={STRATEGY_ALERT_MESSAGE} label="Copy the alert message" />
+
+      <div className="flex flex-col gap-4">
+        {STRATEGY_COMMAND_BOXES.map(({ box, signal }, i) => (
+          <CopyLine key={box} title={box} value={strategyCommand(signal)} label={`Copy the command for box ${i + 1}: ${box}`} />
+        ))}
+        <p className="text-xs text-muted-foreground">
+          All four carry <code>&quot;strategyId&quot;:&quot;{STRATEGY_ALERT_ID}&quot;</code>: an EXIT closes only this strategy&apos;s trade. Do not
+          add separate GO LONG / GO SHORT / EXIT alerts on the same chart.
+        </p>
+      </div>
+    </div>
+  );
+  if (bare) return content;
   return (
     <Card>
       <CardHeader>
@@ -49,42 +87,9 @@ export function StrategyAlertPanel({ webhookUrl }: { webhookUrl: string }) {
           <Workflow className="size-4 text-muted-foreground" aria-hidden="true" />
           One strategy alert (recommended for NIFTY)
         </CardTitle>
-        <CardDescription>
-          The Anju V3 strategy sends a long, a short and every exit through ONE TradingView alert. Its symbol must be set to
-          &quot;One strategy alert&quot; on Symbols.
-        </CardDescription>
+        <CardDescription>One TradingView alert for longs, shorts and exits.</CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-col gap-5">
-        <ol className="flex list-decimal flex-col gap-1.5 pl-5 text-sm">
-          <li>
-            On a <span className="font-medium">real-time</span> NIFTY1! chart, open the strategy&apos;s settings → Inputs →{" "}
-            <span className="font-medium">Broker commands (for alerts)</span>. Tick <span className="font-medium">Reverse in one order on opposite signal</span>.
-          </li>
-          <li>
-            Paste the four commands below into the four boxes, in order. In each, replace <code>{SECRET_PLACEHOLDER}</code> with the webhook
-            secret (keep the quote marks).
-          </li>
-          <li>
-            Create the alert: Condition <span className="font-medium">Anju V3 Reversal Strategy (Backtest)</span> →{" "}
-            <span className="font-medium">Order fills only</span>. Message: only <code>{STRATEGY_ALERT_MESSAGE}</code>. Tick{" "}
-            <span className="font-medium">Webhook URL</span> and paste the URL below.
-          </li>
-          <li>After changing any strategy setting, delete the alert and create it again.</li>
-        </ol>
-
-        <CopyLine title="Webhook URL" value={webhookUrl} label="Copy webhook URL" />
-        <CopyLine title="Alert message (the whole Message box)" value={STRATEGY_ALERT_MESSAGE} label="Copy the alert message" />
-
-        <div className="flex flex-col gap-4">
-          {STRATEGY_COMMAND_BOXES.map(({ box, signal }, i) => (
-            <CopyLine key={box} title={box} value={strategyCommand(signal)} label={`Copy the command for box ${i + 1}: ${box}`} />
-          ))}
-          <p className="text-xs text-muted-foreground">
-            All four carry <code>&quot;strategyId&quot;:&quot;{STRATEGY_ALERT_ID}&quot;</code>: an EXIT closes only this strategy&apos;s trade. Do not
-            add separate GO LONG / GO SHORT / EXIT alerts on the same chart.
-          </p>
-        </div>
-      </CardContent>
+      <CardContent>{content}</CardContent>
     </Card>
   );
 }

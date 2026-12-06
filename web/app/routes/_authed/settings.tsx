@@ -6,7 +6,7 @@
 //     (the old Futures page), MCX, and the alert-timing (latency) page.
 // The dangerous directions ask first: going live, pausing trading, switching order types, MCX on.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, Link, useRouterState } from "@tanstack/react-router";
 import { Timer } from "lucide-react";
 import { toast } from "sonner";
@@ -75,6 +75,15 @@ function SettingsPage() {
   const [confirm, setConfirm] = useState<{ kind: "live" } | { kind: "pause" } | null>(null);
 
   const mcxLive = (symbols.data ?? []).filter((s) => isMcxKey(s.symbol) && s.enabled && !s.paperMode).map((s) => s.symbol);
+
+  // A link to a part of the page (/settings#money, #advanced): scroll to it once the page has rendered.
+  const loaded = settings.data !== undefined;
+  useEffect(() => {
+    if (!loaded || !hash) return;
+    // After the router's own scroll handling on navigation (it would scroll back to the top).
+    const t = setTimeout(() => document.getElementById(hash)?.scrollIntoView({ block: "start" }), 100);
+    return () => clearTimeout(t);
+  }, [loaded, hash]);
 
   if (settings.isError) return <ScreenError error={settings.error} onRetry={() => settings.refetch()} />;
   if (!settings.data) return <ScreenSkeleton rows={4} />;
@@ -158,11 +167,8 @@ function SettingsPage() {
   const confirmPending = confirm?.kind === "live" ? saveSettings.isPending : toggleKill.isPending;
 
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-10">
-      <section id="trading" aria-labelledby="trading-h" className="flex scroll-mt-20 flex-col gap-4">
-        <h2 id="trading-h" className="text-lg font-semibold tracking-tight">
-          Trading
-        </h2>
+    <div className="mx-auto flex max-w-5xl flex-col gap-6">
+      <section id="trading" aria-label="Trading" className="scroll-mt-20">
         <TradingSection
           settings={current}
           switchingMode={saveSettings.isPending}
@@ -176,16 +182,9 @@ function SettingsPage() {
             saveSettingsPatch({ webhookSecret: secret }, "Webhook secret saved. Update it in your TradingView alerts.", setSecretError);
           }}
         />
-        <StrategyAlertPanel webhookUrl={webhookUrl()} />
-        <Disclosure title="Indicator alerts" hint="one alert per signal (KK v9, Anjana Reversal, others)">
-          <WebhookPanel webhookUrl={webhookUrl()} webhookSecretSet={current.webhookSecretSet} />
-        </Disclosure>
       </section>
 
-      <section id="money" aria-labelledby="money-h" className="flex scroll-mt-20 flex-col gap-4">
-        <h2 id="money-h" className="text-lg font-semibold tracking-tight">
-          Money &amp; risk
-        </h2>
+      <section id="money" aria-label="Money and risk" className="scroll-mt-20">
         {futures.data ? (
           <MoneyRiskForm
             settings={current}
@@ -199,6 +198,15 @@ function SettingsPage() {
         ) : (
           <ScreenSkeleton rows={2} />
         )}
+      </section>
+
+      <section id="alerts" aria-label="TradingView alerts" className="flex scroll-mt-20 flex-col gap-3">
+        <Disclosure title="One strategy alert (recommended for NIFTY)" hint="copy the webhook URL, the message and the four commands">
+          <StrategyAlertPanel webhookUrl={webhookUrl()} bare />
+        </Disclosure>
+        <Disclosure title="Indicator alerts" hint="one alert per signal (KK v9, Anjana Reversal, others)">
+          <WebhookPanel webhookUrl={webhookUrl()} webhookSecretSet={current.webhookSecretSet} />
+        </Disclosure>
       </section>
 
       <section id="advanced" aria-label="Advanced" className="scroll-mt-20">

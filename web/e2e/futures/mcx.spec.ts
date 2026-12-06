@@ -27,7 +27,7 @@ test.describe.serial("MCX", () => {
   });
 
   test("set the MCX times: entry window, margin budget; the resolved times show", async ({ page }) => {
-    await page.goto("/settings");
+    await page.goto("/settings#advanced");
     const card = page.getByRole("region", { name: "MCX settings" });
     await card.getByLabel("First MCX entry").fill("09:30");
     await card.getByLabel("Last MCX entry").fill("22:00");

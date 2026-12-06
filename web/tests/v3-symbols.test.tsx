@@ -39,7 +39,7 @@ describe("symbol dialog — v3 signals", () => {
   it("switching to v3 shows a 30-point stop and no target, and saves them", async () => {
     const { onSubmit } = renderDialog(RELIANCE);
     await userEvent.click(screen.getByRole("radio", { name: /Long \/ short \/ exit/i }));
-    const stop = screen.getByLabelText("Broker stop (points)") as HTMLInputElement;
+    const stop = screen.getByLabelText("Safety-net stop (points)") as HTMLInputElement;
     expect(stop.value).toBe("30");
     expect(screen.queryByLabelText("Stop-loss %")).toBeNull();
     expect(screen.getByRole("radio", { name: "No target" })).toHaveAttribute("aria-checked", "true");
@@ -49,7 +49,7 @@ describe("symbol dialog — v3 signals", () => {
 
   it("a target in points needs a positive number", async () => {
     const { onSubmit } = renderDialog({ ...RELIANCE, signalMode: "v3_long_short_exit", slPoints: 25, targetMode: "none" });
-    expect((screen.getByLabelText("Broker stop (points)") as HTMLInputElement).value).toBe("25");
+    expect((screen.getByLabelText("Safety-net stop (points)") as HTMLInputElement).value).toBe("25");
     await userEvent.click(screen.getByRole("radio", { name: "Target in points" }));
     await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
     expect(onSubmit).not.toHaveBeenCalled();

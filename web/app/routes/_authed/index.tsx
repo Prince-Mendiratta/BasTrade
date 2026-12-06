@@ -97,7 +97,7 @@ function TodayPage() {
       arm={{ pending: kill.isPending, onArm: handleArm }}
       health={health.data}
       positions={positions.data?.active}
-      alerts={inbox.data}
+      alerts={inbox.data ?? (inbox.isError ? [] : undefined)}
       orderTypes={orders.data ? { line: orderTypesLine(orders.data) ?? "", fallback: orders.data.effective.orderPolicy === "market_slm" } : null}
     >
       {status.data.mcx && (status.data.mcx.enabled || mcxSymbols) ? <McxSegmentCard status={status.data} /> : null}

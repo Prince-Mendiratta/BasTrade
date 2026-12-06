@@ -9,14 +9,7 @@ test.describe("control-plane shell", () => {
     await expect(page).toHaveTitle(/BasTrade/);
 
     const nav = page.getByRole("navigation", { name: /primary/i });
-    for (const label of [
-      "Home",
-      "Symbols",
-      "Positions",
-      "Reports",
-      "Settings",
-      "Setup",
-    ]) {
+    for (const label of ["Today", "Trades", "Symbols", "Settings"]) {
       await expect(nav.getByRole("link", { name: label })).toBeVisible();
     }
 
@@ -31,8 +24,9 @@ test.describe("control-plane shell", () => {
       page.getByRole("status", { name: /trading mode/i }),
     ).toBeVisible();
 
-    // Home is the active route.
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Home");
+    // Today is the active route, with its one status line.
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Today");
+    await expect(page.getByTestId("today-status")).toBeVisible();
   });
 
   test("theme toggle flips the document theme and persists", async ({
@@ -79,8 +73,19 @@ test.describe("control-plane shell", () => {
 
   test("navigates between routes", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("link", { name: "Reports" }).click();
-    await expect(page).toHaveURL(/\/reports$/);
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Reports");
+    await page.getByRole("link", { name: "Trades", exact: true }).click();
+    await expect(page).toHaveURL(/\/trades/);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Trades");
+  });
+
+  test("the old URLs redirect (Simple-UX)", async ({ page }) => {
+    await page.goto("/reports");
+    await expect(page).toHaveURL(/\/trades\?tab=reports/);
+    await page.goto("/positions");
+    await expect(page).toHaveURL(/\/trades\?tab=open/);
+    await page.goto("/setup");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Today");
+    await page.goto("/futures");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Settings");
   });
 });

@@ -28,10 +28,10 @@ export interface MoneyRiskFormProps {
 }
 
 const FIELDS: ReadonlyArray<{ key: keyof MoneyForm; label: string; help: string; unit: "₹" | null; placeholder?: string }> = [
-  { key: "paperTotalCapital", label: "Paper capital", help: "Pretend money for paper trades. Confirmed automatically every day.", unit: "₹", placeholder: "5,00,000" },
+  { key: "paperTotalCapital", label: "Paper capital", help: "Pretend money for paper trades. Confirmed automatically every day.", unit: "₹", placeholder: "e.g. 5,00,000" },
   { key: "totalCapital", label: "Live capital", help: "The real money BasTrade may use. Start the day confirms it each morning in one click.", unit: "₹", placeholder: "Not set" },
-  { key: "futMarginBudgetStanding", label: "Futures margin budget", help: "The most margin all open futures trades may use at once. Used every day.", unit: "₹", placeholder: "4,00,000" },
-  { key: "maxRiskPerTrade", label: "Max loss per futures trade", help: "A futures trade is skipped if its loss at the stop-loss would be more than this.", unit: "₹", placeholder: "7,000" },
+  { key: "futMarginBudgetStanding", label: "Futures margin budget", help: "The most margin all open futures trades may use at once. Used every day.", unit: "₹", placeholder: "e.g. 4,00,000 (not set)" },
+  { key: "maxRiskPerTrade", label: "Max loss per futures trade", help: "A futures trade is skipped if its loss at the stop-loss would be more than this.", unit: "₹", placeholder: "e.g. 7,000 (not set)" },
   { key: "maxDailyLoss", label: "Daily loss limit", help: "Trading stops for the day after this much loss. 0 turns it off (futures need it on).", unit: "₹" },
   { key: "maxOpenPositions", label: "Max open positions", help: "Across all symbols, paper and live together.", unit: null },
 ];

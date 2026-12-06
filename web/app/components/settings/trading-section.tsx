@@ -54,7 +54,7 @@ export function TradingSection(p: TradingSectionProps) {
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-col gap-0.5">
             <span id="mode-label" className="text-sm font-medium">
-              Money
+              Paper or live
             </span>
             <span className="text-xs text-muted-foreground">
               {settings.globalPaperMode

@@ -197,6 +197,11 @@ function Stat({ label, value, tone, hint, testId }: { label: string; value: stri
   );
 }
 
+/** "1 trade" / "3 trades". */
+function trades(n: number): string {
+  return n === 1 ? "1 trade" : `${formatNumber(n)} trades`;
+}
+
 function MoneyStrip({ status }: { status: CoreStatus }) {
   const paperTone = TONE_TEXT[pnlTone(status.paperRealizedPnl)];
   const liveTone = TONE_TEXT[pnlTone(status.realizedPnl)];
@@ -206,14 +211,14 @@ function MoneyStrip({ status }: { status: CoreStatus }) {
         label="Paper P&L today"
         value={formatPnl(status.paperRealizedPnl)}
         tone={paperTone}
-        hint={status.paperTradesCount !== null ? `${formatNumber(status.paperTradesCount)} trades · capital ${formatInr(status.paperTotalCapital)}` : `Capital ${formatInr(status.paperTotalCapital)}`}
+        hint={status.paperTradesCount !== null ? `${trades(status.paperTradesCount)} · capital ${formatInr(status.paperTotalCapital)}` : `Capital ${formatInr(status.paperTotalCapital)}`}
         testId="pnl-paper"
       />
       <Stat
         label="Live P&L today"
         value={formatPnl(status.realizedPnl)}
         tone={liveTone}
-        hint={`${formatNumber(status.tradesCount)} trades · capital ${formatInr(status.totalCapital)}`}
+        hint={`${trades(status.tradesCount)} · capital ${formatInr(status.totalCapital)}`}
         testId="pnl-live"
       />
       <Stat

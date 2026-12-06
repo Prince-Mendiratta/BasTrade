@@ -231,10 +231,9 @@ export function SymbolsTable({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base">Symbol universe</CardTitle>
+        <CardTitle className="text-base">Your symbols</CardTitle>
         <CardDescription>
-          Per-symbol trading config ({formatNumber(symbols.length)}). Toggle, edit, or
-          flip a symbol's lane.
+          Alerts are traded only for these ({formatNumber(symbols.length)}). New symbols start on paper; promote one to live when you are ready.
         </CardDescription>
         {onAdd ? (
           <CardAction>

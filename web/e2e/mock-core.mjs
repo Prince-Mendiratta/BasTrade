@@ -222,6 +222,10 @@ const server = createServer(async (req, res) => {
       stoppedOutToday: ["E2EMIS"],
       latencyP50: 2,
       latencyP95: 3,
+      paperCapitalConfirmed: true,
+      paperRealizedPnl: 150,
+      paperTradesCount: 1,
+      futMarginBudget: null,
     });
   }
   if (path === "/api/settings") {
@@ -272,6 +276,20 @@ const server = createServer(async (req, res) => {
     });
   }
   if (path === "/api/log") return json(res, 200, { entries: [] });
+  // Simple-UX — the alert inbox (Today's latest alerts, Trades → Alerts) and the futures settings.
+  if (path === "/api/inbox") {
+    return json(res, 200, {
+      counts: { done: 2 },
+      worker: { started: true, inFlight: 0 },
+      rows: [
+        { id: 2, receivedAt: iso(now - 60_000), symbol: "E2EMIS", action: "BUY", price: 200, strategyId: null, state: "done", decision: "SKIP", reason: "stopped_out_today", mode: null, heldReason: null },
+        { id: 1, receivedAt: iso(now - 600_000), symbol: "RELIANCE", action: "BUY", price: 2500, strategyId: "kk-v9", state: "done", decision: "PLACE", reason: null, mode: "paper", heldReason: null },
+      ],
+    });
+  }
+  if (path === "/api/futures-settings" && method === "GET") {
+    return json(res, 200, { settings: { futLeverageCap: 5, maxRiskPerTrade: 7000, futLastEntry: "15:00", futExpiryCutoff: "14:30" } });
+  }
 
   if (path === "/api/reports/strategy") {
     const side = (url.searchParams.get("side") ?? "").toUpperCase();

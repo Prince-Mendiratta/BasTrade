@@ -728,11 +728,11 @@ function V3ExitFields({ form, errors, set }: { form: FormState; errors: Errors; 
     <>
       <NumberField
         id="v3-stop"
-        label="Broker stop (points)"
+        label="Safety-net stop (points)"
         value={form.v3Stop}
         error={errors.v3Stop}
         step={1}
-        help={`Points from the entry price. ${V3_DEFAULT_STOP_POINTS} by default. The safety net if an EXIT alert is late.`}
+        help={`A stop-loss at the broker, this many points from the entry (${V3_DEFAULT_STOP_POINTS} by default). It protects the trade if an EXIT alert is late.`}
         onChange={(v) => set("v3Stop", v)}
       />
       <Field>

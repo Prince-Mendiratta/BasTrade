@@ -95,8 +95,10 @@ test.describe.serial("futures", () => {
     await shot(page, "f6-symbols");
   });
 
-  test("futures settings: OFF until set, then ON (with today's margin budget)", async ({ page }) => {
+  test("futures settings: OFF until set, then ON (with the standing margin budget; no morning form)", async ({ page }) => {
+    // Simple-UX: the old /futures page redirects to Settings → Advanced (opened).
     await page.goto("/futures");
+    await expect(page).toHaveURL(/\/settings#advanced/);
     const off = page.getByRole("status").filter({ hasText: "Futures are OFF until these are set" });
     await expect(off).toBeVisible();
     await expect(off.getByText("Leverage cap")).toBeVisible();
@@ -115,25 +117,21 @@ test.describe.serial("futures", () => {
     await page.getByLabel("Last futures entry").fill("14:45");
     await page.getByRole("button", { name: "Save futures settings" }).click();
     await expect(page.getByText("Futures settings saved.")).toBeVisible();
-    // Still OFF: only today's margin budget is missing now.
+    // Still OFF: only the margin budget is missing now.
     await expect(off.getByText("Leverage cap")).toBeHidden();
     await expect(off.getByText("Futures margin budget (Money & risk)")).toBeVisible();
 
-    await page.goto("/setup");
-    await page.getByLabel("Amount (₹)").fill("1000000");
-    await page.getByLabel(/Futures margin budget/).fill("500000");
-    await page.getByRole("button", { name: "Confirm capital" }).click();
-    await expect(page.getByText(/futures margin budget ₹5,00,000.00/)).toBeVisible();
-    await expect(page.getByLabel(/Futures margin budget/)).toHaveAccessibleDescription(/Today: ₹5,00,000.00 confirmed/);
-    await shot(page, "f6-setup-capital");
-
-    await page.goto("/futures");
+    // Money & risk: the STANDING budget, saved once (no daily capital form).
+    const money = page.getByRole("form", { name: "Money and risk" });
+    await money.getByLabel(/Futures margin budget/).fill("500000");
+    await money.getByRole("button", { name: "Save money & risk" }).click();
+    await expect(page.getByText("Money & risk saved.")).toBeVisible();
     await expect(page.getByRole("status").filter({ hasText: "Futures are ON" })).toBeVisible();
     await shot(page, "f6-futures-on");
   });
 
   test("day-end times: past 15:08 / 15:13 is refused with Angel's reason", async ({ page }) => {
-    await page.goto("/settings");
+    await page.goto("/settings#advanced");
     const card = page.getByRole("form", { name: "Day-end times" });
     await expect(page.getByText(/Angel closes intraday positions on its own/)).toBeVisible();
     await card.getByLabel("Equity square-off").fill("15:09");
@@ -154,6 +152,8 @@ test.describe.serial("futures", () => {
 
   test("health: session, the price feed by symbol and the margin figure", async ({ page }) => {
     await page.goto("/");
+    // Simple-UX: the full health panel is folded under Today → Health details.
+    await page.getByText("Health details").click();
     const health = page.getByRole("region", { name: "System health" });
     await expect(health.getByText("Logged in today")).toBeVisible();
     await expect(health.getByRole("region", { name: "Margin figures" }).getByText(/^Fresh/)).toBeVisible();
