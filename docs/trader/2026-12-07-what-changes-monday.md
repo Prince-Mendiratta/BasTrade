@@ -41,12 +41,13 @@
 - **MCX stays off.** BasTrade receives and records MCX alerts, then skips them. No commodity order is
   placed.
 - **Index futures (NIFTY):** their orders were already LIMIT and stop-limit, so nothing changes.
-- **The morning routine** (Angel login and capital confirmation) is the same as before.
+- **The morning routine** is one button now: **Today → Start the day** (section 5). Paper trading
+  needs no daily capital form.
 
 **One condition.** On Friday 4 Dec, Prince tests whether Angel accepts these new order types. **If
 Angel refuses them, Monday trades with MARKET and SL-M orders, as today**, and section 2 does not
-apply yet. Prince will tell you the result by Saturday. The Home page shows which order types are in
-use (section 5).
+apply yet. Prince will tell you the result by Saturday. If the fallback is on, the Today page says so
+in red (section 5).
 
 ---
 
@@ -253,7 +254,7 @@ to BasTrade.
 3. **Trigger:** choose **Once Per Bar Close**.
 4. **Message:** delete everything in the box and paste the message. Either copy it from this page,
    or get it from the dashboard:
-   - go to **Setup → TradingView webhook**;
+   - go to **Settings → Indicator alerts** (open it);
    - under *Indicator*, pick **Anjana Reversal (s1)**;
    - under *Signal*, pick the alert;
    - press **Copy** next to *Alert message*.
@@ -262,8 +263,8 @@ to BasTrade.
 5. In the pasted text, replace `PASTE-YOUR-WEBHOOK-SECRET-HERE` with the webhook secret Prince
    gives you. Keep the quote marks around it.
    - Never put the secret anywhere else: not in a chat, a screenshot or the alert's name.
-6. **Notifications:** tick **Webhook URL** and paste the address from the dashboard: **Setup → TradingView
-   webhook → Webhook URL → Copy**.
+6. **Notifications:** tick **Webhook URL** and paste the address from the dashboard: **Settings →
+   Trading → Webhook URL → Copy**.
 7. Name the alert, for example `RELIANCE GO LONG`, then press **Create**.
 
 **Things to check:**
@@ -313,30 +314,23 @@ We have not checked the plan prices themselves: see TradingView's pricing page.
 
 Telegram sends a warning at 09:10 if either step 1 or step 2 is not done.
 
-1. **Angel login.** Dashboard → **Setup** → *SmartAPI session* → **Generate session**. The badge must
-   read **Valid**.
-   - This is manual every day. Until it is done, **every alert is skipped**.
-2. **Capital.** **Setup** → *Confirm today's capital*.
-   - Pick the **Lane** you trade: Paper or Live.
-   - Enter the **Amount (₹)**, then press **Confirm capital**.
-   - Fill in the futures margin budget only if you trade futures.
-3. **Home page.**
-   - **Mode:** the top line reads "PAPER mode global" (practice; no real orders) or "LIVE mode armed".
-     Make sure it is the one you expect.
-   - **Order types**, in the *Readiness* card:
-     - "Order types: LIMIT + stop-limit" if Friday's Angel test passed;
-     - "Order types: MARKET + stop-market (fallback)", in red, if it failed.
-
-     It must match what Prince told you on Saturday.
-   - **Kill switch:** ARMED, "Trading allowed".
-   - **Readiness:**
-     - Angel session: **Valid**;
-     - Capital confirmed: **Yes**;
-     - NSE market window: **Open** (from 09:15).
-   - **MCX (commodities):** **OFF**.
-   - **System health:**
-     - Angel session reads "Logged in today";
-     - the *Live prices* table shows fresh prices for your symbols.
+1. **Start the day.** Dashboard → **Today** → press **Start the day** (one button).
+   - It logs in to Angel. Until that is done, **every alert is skipped**.
+   - If any symbol trades **live**, the same click confirms today's live capital with the amount saved
+     in **Settings → Money & risk** (change it there first if needed).
+   - **Paper needs nothing else:** the paper capital and the futures margin budget are saved once in
+     Settings → Money & risk and used every day.
+   - The button then reads **Day started**.
+2. **The status line on Today** must read **"Ready: paper trading …"** (or "live trading …"). If it
+   reads "Not ready: …", it names the one thing to do and shows the button that fixes it.
+3. **The strip under it:**
+   - **Angel login:** Logged in today;
+   - **Trading:** On (the kill switch is armed);
+   - **Mode:** Paper (practice; no real orders) or Live. Make sure it is the one you expect;
+   - **Market:** Open (from 09:15).
+   - If the share order types are on the MARKET fallback, a red line under the status says so. It must
+     match what Prince told you on Saturday.
+   - **Prices:** OK. Open **Health details** at the bottom of Today to see each symbol's last price.
 4. **Symbols:** each symbol shows the Signals mode you want. Every symbol is on "Entry only" unless
    you switched it.
 5. **TradingView:**
@@ -381,8 +375,8 @@ If you cannot reach him and a trade has no working stop, close it yourself in th
 These are today's defaults. Tell Prince "keep" or give your number.
 
 1. **Day-end times.**
-   - Last new stock trade **14:55**. Futures have their own "Last futures entry" time, set on the
-     Futures page (no default).
+   - Last new stock trade **14:55**. Futures have their own "Last futures entry" time: **15:00** unless
+     you set another (Settings → Advanced → Futures details).
    - Stocks squared off at **15:00**, futures at **15:10**.
    - Ours are set before Angel's own forced square-off: 15:10 for shares and 15:20 for futures, as
      we last checked. Angel's API pages list later times from 7 Dec: 15:25 and 15:23.
