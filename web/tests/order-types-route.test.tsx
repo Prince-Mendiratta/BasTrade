@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ReactNode } from "react";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { renderWithRouter } from "@/test/router-utils";
 import type { CoreOrderSettings, CoreSettings } from "@/server/core-data";
 
 const ORDERS: CoreOrderSettings = {
@@ -25,6 +26,7 @@ vi.mock("@/lib/queries", () => ({
   useFuturesSettings: () => ({ data: {} }),
   useMcxOverview: () => ({ data: null }),
   useOrderSettings: () => ({ data: ORDERS }),
+  useStatus: () => ({ data: undefined }),
 }));
 vi.mock("@/lib/mutations", () => {
   const idle = () => ({ mutate: vi.fn(), isPending: false });
@@ -48,7 +50,7 @@ beforeEach(() => {
 
 describe("Settings → the order-types switch", () => {
   it("choosing the fallback asks first, then PUTs orderPolicy market_slm", async () => {
-    render(<SettingsPage />);
+    await renderWithRouter(<SettingsPage />);
     const card = screen.getByRole("region", { name: "Share order types" });
     await userEvent.click(within(card).getByRole("radio", { name: /MARKET \+ stop-market \(fallback\)/ }));
     expect(saveOrders).not.toHaveBeenCalled();
@@ -60,7 +62,7 @@ describe("Settings → the order-types switch", () => {
   });
 
   it("cancelling the confirmation saves nothing", async () => {
-    render(<SettingsPage />);
+    await renderWithRouter(<SettingsPage />);
     await userEvent.click(screen.getByRole("radio", { name: /MARKET \+ stop-market \(fallback\)/ }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
     expect(saveOrders).not.toHaveBeenCalled();
@@ -69,7 +71,7 @@ describe("Settings → the order-types switch", () => {
 
 describe("Settings → MCX switch", () => {
   it("turning MCX on asks first, then saves mcxEnabled true", async () => {
-    render(<SettingsPage />);
+    await renderWithRouter(<SettingsPage />);
     const card = screen.getByRole("region", { name: "MCX settings" });
     await userEvent.click(within(card).getByRole("switch"));
     expect(saveFutures).not.toHaveBeenCalled();

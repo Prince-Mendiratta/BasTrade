@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as AuthedRouteImport } from './routes/_authed'
 import { Route as AuthedIndexRouteImport } from './routes/_authed/index'
+import { Route as AuthedTradesRouteImport } from './routes/_authed/trades'
 import { Route as AuthedSymbolsRouteImport } from './routes/_authed/symbols'
 import { Route as AuthedSetupRouteImport } from './routes/_authed/setup'
 import { Route as AuthedSettingsRouteImport } from './routes/_authed/settings'
@@ -33,6 +34,11 @@ const AuthedRoute = AuthedRouteImport.update({
 const AuthedIndexRoute = AuthedIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AuthedRoute,
+} as any)
+const AuthedTradesRoute = AuthedTradesRouteImport.update({
+  id: '/trades',
+  path: '/trades',
   getParentRoute: () => AuthedRoute,
 } as any)
 const AuthedSymbolsRoute = AuthedSymbolsRouteImport.update({
@@ -86,6 +92,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof AuthedSettingsRoute
   '/setup': typeof AuthedSetupRoute
   '/symbols': typeof AuthedSymbolsRoute
+  '/trades': typeof AuthedTradesRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
 export interface FileRoutesByTo {
@@ -97,6 +104,7 @@ export interface FileRoutesByTo {
   '/settings': typeof AuthedSettingsRoute
   '/setup': typeof AuthedSetupRoute
   '/symbols': typeof AuthedSymbolsRoute
+  '/trades': typeof AuthedTradesRoute
   '/': typeof AuthedIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -111,6 +119,7 @@ export interface FileRoutesById {
   '/_authed/settings': typeof AuthedSettingsRoute
   '/_authed/setup': typeof AuthedSetupRoute
   '/_authed/symbols': typeof AuthedSymbolsRoute
+  '/_authed/trades': typeof AuthedTradesRoute
   '/_authed/': typeof AuthedIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -126,6 +135,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/symbols'
+    | '/trades'
     | '/api/auth/$'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -137,6 +147,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/symbols'
+    | '/trades'
     | '/'
     | '/api/auth/$'
   id:
@@ -150,6 +161,7 @@ export interface FileRouteTypes {
     | '/_authed/settings'
     | '/_authed/setup'
     | '/_authed/symbols'
+    | '/_authed/trades'
     | '/_authed/'
     | '/api/auth/$'
   fileRoutesById: FileRoutesById
@@ -181,6 +193,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AuthedIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/_authed/trades': {
+      id: '/_authed/trades'
+      path: '/trades'
+      fullPath: '/trades'
+      preLoaderRoute: typeof AuthedTradesRouteImport
       parentRoute: typeof AuthedRoute
     }
     '/_authed/symbols': {
@@ -250,6 +269,7 @@ interface AuthedRouteChildren {
   AuthedSettingsRoute: typeof AuthedSettingsRoute
   AuthedSetupRoute: typeof AuthedSetupRoute
   AuthedSymbolsRoute: typeof AuthedSymbolsRoute
+  AuthedTradesRoute: typeof AuthedTradesRoute
   AuthedIndexRoute: typeof AuthedIndexRoute
 }
 
@@ -261,6 +281,7 @@ const AuthedRouteChildren: AuthedRouteChildren = {
   AuthedSettingsRoute: AuthedSettingsRoute,
   AuthedSetupRoute: AuthedSetupRoute,
   AuthedSymbolsRoute: AuthedSymbolsRoute,
+  AuthedTradesRoute: AuthedTradesRoute,
   AuthedIndexRoute: AuthedIndexRoute,
 }
 

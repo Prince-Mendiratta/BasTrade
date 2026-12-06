@@ -65,19 +65,23 @@ describe("app shell", () => {
     expect(screen.getByRole("status", { name: /trading mode/i })).toBeInTheDocument();
   });
 
-  it("highlights the active route (Home at /)", async () => {
+  it("has four places: Today, Trades, Symbols, Settings", () => {
+    expect(NAV_ITEMS.map((n) => n.label)).toEqual(["Today", "Trades", "Symbols", "Settings"]);
+  });
+
+  it("highlights the active route (Today at /)", async () => {
     await renderShell("/");
     const active = activeNavLink();
-    expect(active).toHaveTextContent("Home");
+    expect(active).toHaveTextContent("Today");
     expect(active).toHaveAttribute("aria-current", "page");
   });
 
-  it("highlights the active route (Reports at /reports)", async () => {
-    await renderShell("/reports");
+  it("highlights the active route (Trades at /trades)", async () => {
+    await renderShell("/trades");
     const active = activeNavLink();
-    expect(active).toHaveTextContent("Reports");
+    expect(active).toHaveTextContent("Trades");
     // Non-active items must not carry the active marker.
-    const home = screen.getByRole("link", { name: "Home" });
+    const home = screen.getByRole("link", { name: "Today" });
     expect(home).not.toHaveAttribute("data-status", "active");
   });
 
@@ -99,9 +103,9 @@ describe("app shell", () => {
     const user = userEvent.setup();
     const { router } = await renderShell("/");
 
-    await user.click(screen.getByRole("link", { name: "Positions" }));
+    await user.click(screen.getByRole("link", { name: "Trades" }));
 
-    expect(router.state.location.pathname).toBe("/positions");
-    expect(activeNavLink()).toHaveTextContent("Positions");
+    expect(router.state.location.pathname).toBe("/trades");
+    expect(activeNavLink()).toHaveTextContent("Trades");
   });
 });

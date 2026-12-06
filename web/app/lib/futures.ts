@@ -212,9 +212,9 @@ export function futuresOffReasons(
 ): string[] {
   const missing: string[] = [];
   for (const f of FUTURES_FIELDS) if (f.required && (s as Record<string, unknown>)[f.key] === undefined) missing.push(f.label);
-  if (!(ctx.futMarginBudget !== null && ctx.futMarginBudget > 0)) missing.push("Today's futures margin budget (Setup)");
+  if (!(ctx.futMarginBudget !== null && ctx.futMarginBudget > 0)) missing.push("Futures margin budget (Money & risk)");
   if ((s.riskBudgetMode ?? "daily") === "daily" && !(ctx.maxDailyLoss !== null && ctx.maxDailyLoss > 0)) {
-    missing.push("Daily max-loss above ₹0 (Settings), or turn the daily risk budget off");
+    missing.push("Daily max-loss above ₹0 (Money & risk), or turn the daily risk budget off");
   }
   return missing;
 }

@@ -67,8 +67,8 @@ describe("futures settings fields", () => {
       "Max ₹ risk per trade",
       "Last futures entry",
       "Expiry-day cut-off",
-      "Today's futures margin budget (Setup)",
-      "Daily max-loss above ₹0 (Settings), or turn the daily risk budget off",
+      "Futures margin budget (Money & risk)",
+      "Daily max-loss above ₹0 (Money & risk), or turn the daily risk budget off",
     ]);
     const all = { futLeverageCap: 3, maxRiskPerTrade: 20_000, futLastEntry: "14:45", futExpiryCutoff: "13:00" };
     expect(futuresOffReasons(all, { futMarginBudget: 500_000, maxDailyLoss: 10_000 })).toEqual([]);

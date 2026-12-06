@@ -44,7 +44,7 @@ import {
   latencyMetricsQueryOptions,
 } from "@/lib/queries";
 import { Route } from "@/routes/_authed/latency";
-import { NAV_ITEMS } from "@/components/shell/nav-items";
+import { EXTRA_TITLES, NAV_ITEMS } from "@/components/shell/nav-items";
 
 const LatencyPage = Route.options.component as () => ReactNode;
 
@@ -291,8 +291,10 @@ describe("latency queries", () => {
 });
 
 describe("Latency page", () => {
-  it("is in the primary navigation", () => {
-    expect(NAV_ITEMS.some((n) => n.to === "/latency" && n.label === "Latency")).toBe(true);
+  it("is reached from Settings → Advanced, not the primary navigation", () => {
+    // Simple-UX: reached from Settings → Advanced, with its own page title (not in the four-item nav).
+    expect(NAV_ITEMS.some((n) => n.to === "/latency")).toBe(false);
+    expect(EXTRA_TITLES["/latency"]).toBe("Alert timing");
   });
 
   it("renders alerts, percentiles and clock health; a row opens its timeline", async () => {

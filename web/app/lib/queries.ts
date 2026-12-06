@@ -29,6 +29,7 @@ import {
   getOrderSettings,
   getFuturesReport,
   getSystemHealth,
+  getInbox,
 } from "@/server/core-fns";
 import type { ReportFilters } from "@/server/core-data";
 
@@ -278,4 +279,19 @@ export function useFuturesReport(filters: ReportFilters) {
 
 export function useSystemHealth() {
   return useQuery(systemHealthQueryOptions());
+}
+
+// ── Simple-UX — the alert inbox (every alert with its decision) ─────────────────────
+
+export function inboxQueryOptions(limit = 50) {
+  return queryOptions({
+    queryKey: ["inbox", limit] as const,
+    queryFn: () => getInbox({ data: { limit } }),
+    staleTime: LIVE_STALE_MS,
+    refetchInterval: LOG_REFETCH_MS,
+  });
+}
+
+export function useInbox(limit = 50) {
+  return useQuery(inboxQueryOptions(limit));
 }

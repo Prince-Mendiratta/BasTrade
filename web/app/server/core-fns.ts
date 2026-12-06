@@ -36,6 +36,7 @@ import {
   fetchOrderSettings,
   fetchFuturesReport,
   fetchSystemHealth,
+  fetchInbox,
   parseTraceId,
   parseLatencyWindow,
   type CoreStatus,
@@ -55,6 +56,7 @@ import {
   type CoreOrderSettings,
   type CoreFuturesReport,
   type CoreSystemHealth,
+  type CoreInboxRow,
   type ReportFilters,
 } from "./core-data";
 import {
@@ -109,6 +111,18 @@ export const getLog = createServerFn({ method: "GET" })
   .handler(async ({ data }): Promise<CoreLogEntry[]> => {
     await requireOperatorSession();
     return fetchLog(getCoreClient(), data.limit);
+  });
+
+/** Simple-UX — the latest alerts (the core's alert inbox, newest first) with their decisions. */
+export const getInbox = createServerFn({ method: "GET" })
+  .validator((input: unknown): { limit: number } => {
+    const raw = (input as { limit?: unknown } | undefined)?.limit;
+    const limit = typeof raw === "number" && Number.isInteger(raw) && raw > 0 && raw <= 500 ? raw : 50;
+    return { limit };
+  })
+  .handler(async ({ data }): Promise<CoreInboxRow[]> => {
+    await requireOperatorSession();
+    return fetchInbox(getCoreClient(), data.limit);
   });
 
 export const getSettings = createServerFn({ method: "GET" }).handler(async (): Promise<CoreSettings> => {
@@ -384,6 +398,12 @@ export const saveSettings = createServerFn({ method: "POST" })
     if (o.globalPaperMode !== undefined) {
       if (typeof o.globalPaperMode !== "boolean") throw new Error("globalPaperMode must be a boolean");
       patch.globalPaperMode = o.globalPaperMode;
+    }
+    // Simple-UX — the saved capital per lane (does not confirm the day; the core re-checks it).
+    for (const key of ["paperTotalCapital", "totalCapital"] as const) {
+      if (o[key] === undefined) continue;
+      if (!isFiniteNumber(o[key]) || (o[key] as number) <= 0) throw new Error(`${key} must be a number > 0`);
+      patch[key] = o[key] as number;
     }
     // R3b day-end times. The caps (15:08 / 15:13) and their order are the core's to enforce.
     for (const key of ["lastEntryTime", "squareOffTime", "futSquareOffTime"] as const) {

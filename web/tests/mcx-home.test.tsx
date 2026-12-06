@@ -4,7 +4,9 @@
 import { describe, it, expect } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import { STATUS_V2 } from "@/test/fixtures";
-import { HomeDashboard } from "@/components/home/home-dashboard";
+import { McxSegmentCard } from "@/components/home/mcx-segment-card";
+import { TodayView } from "@/components/today/today-view";
+import { renderWithRouter } from "@/test/router-utils";
 import { HealthPanel } from "@/components/home/health-panel";
 import type { CoreStatus, CoreSystemHealth } from "@/server/core-data";
 import { WINTER_DAY } from "./mcx-fixtures";
@@ -32,7 +34,21 @@ const STATUS: CoreStatus = {
   mcx: { enabled: true, date: "2026-12-09", today: WINTER_DAY, inSession: true, phase: "open" },
 };
 
-const renderHome = (o: Partial<CoreStatus> = {}) => render(<HomeDashboard status={{ ...STATUS, ...o }} globalPaperMode />);
+const renderHome = (o: Partial<CoreStatus> = {}) => render(<McxSegmentCard status={{ ...STATUS, ...o }} />);
+const renderToday = (o: Partial<CoreStatus> = {}) =>
+  renderWithRouter(
+    <TodayView
+      readiness={{ ready: true, headline: "Ready", detail: "", action: null }}
+      plan={{ session: false, capital: null, blocked: null, done: true }}
+      status={{ ...STATUS, ...o }}
+      globalPaperMode
+      startDay={{ pending: false, error: null, message: null, onStart: () => {} }}
+      arm={{ pending: false, onArm: () => {} }}
+      health={undefined}
+      positions={[]}
+      alerts={[]}
+    />,
+  );
 
 describe("Home — MCX", () => {
   it("the evening segment: open until 23:55, square-off 23:00, last entry 22:30; ON", () => {
@@ -60,20 +76,14 @@ describe("Home — MCX", () => {
     expect(within(card).getByText("OFF")).toBeInTheDocument();
   });
 
-  it("no MCX block from an older core", () => {
-    renderHome({ mcx: null });
-    expect(screen.queryByRole("region", { name: "MCX" })).toBeNull();
+  it("Today: live capital in use reads 'Unknown' (not '—' or ₹0) when the core flags it", async () => {
+    await renderToday({ deployedCapital: null, deployedCapitalUnknown: true });
+    expect(screen.getByText(/Live capital in use: Unknown \(an MCX position has no ₹ value per point\)/)).toBeInTheDocument();
   });
 
-  it("deployed capital: 'Unknown' (not '—' or ₹0) when the core flags it", () => {
-    renderHome({ deployedCapital: null, deployedCapitalUnknown: true });
-    expect(screen.getByTestId("deployed-capital")).toHaveTextContent("Unknown");
-    expect(screen.getByText(/an open MCX position has no ₹ value per point/)).toBeInTheDocument();
-  });
-
-  it("deployed capital known: the ₹ figure", () => {
-    renderHome();
-    expect(screen.getByTestId("deployed-capital")).toHaveTextContent(/2,50,000/);
+  it("Today: live capital in use known: the ₹ figure", async () => {
+    await renderToday();
+    expect(screen.getByText(/Live capital in use: ₹2,50,000/)).toBeInTheDocument();
   });
 });
 

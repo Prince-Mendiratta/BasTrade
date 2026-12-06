@@ -39,11 +39,11 @@ export function sessionView(s: NonNullable<CoreSystemHealth["session"]>): { labe
   }
   if (s.state === "minting") return { label: "Logging in…", detail: "An Angel login is in progress.", tone: "muted" };
   if (s.manualOnly) {
-    return { label: "Manual login needed", detail: "Angel rejected the login details; automatic logins stopped for today. Fix the MPIN / TOTP, then Generate Session on Setup.", tone: "urgent" };
+    return { label: "Manual login needed", detail: "Angel rejected the login details; automatic logins stopped for today. Fix the MPIN / TOTP, then press Start the day.", tone: "urgent" };
   }
   return {
     label: "Not logged in today",
-    detail: s.autoMint ? "No live orders until a session exists. The system retries; or Generate Session on Setup." : "Generate the session on Setup before 09:15.",
+    detail: s.autoMint ? "No orders until a session exists. The system retries; or press Start the day." : "Press Start the day before 09:15.",
     tone: "urgent",
   };
 }

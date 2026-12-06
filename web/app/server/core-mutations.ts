@@ -159,6 +159,9 @@ export interface SettingsPatchInput {
   lastEntryTime?: string;
   squareOffTime?: string;
   futSquareOffTime?: string;
+  /** Simple-UX — the saved capital per lane (₹ > 0). Saving it does not confirm the day. */
+  paperTotalCapital?: number;
+  totalCapital?: number;
 }
 
 const SETTINGS_KEYS: readonly (keyof SettingsPatchInput)[] = [
@@ -171,6 +174,8 @@ const SETTINGS_KEYS: readonly (keyof SettingsPatchInput)[] = [
   "lastEntryTime",
   "squareOffTime",
   "futSquareOffTime",
+  "paperTotalCapital",
+  "totalCapital",
 ];
 
 /**
@@ -235,6 +240,8 @@ export const FUTURES_SETTINGS_KEYS: readonly (keyof CoreFuturesSettings)[] = [
   "mcxLastEntry",
   "mcxMaxBasisPct",
   "mcxMarginBudget",
+  // Simple-UX — the standing futures margin budget.
+  "futMarginBudgetStanding",
 ];
 
 /** PUT /api/futures-settings — only the known keys are forwarded (the core refuses unknown ones). */

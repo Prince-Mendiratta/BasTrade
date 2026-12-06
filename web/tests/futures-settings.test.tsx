@@ -21,7 +21,7 @@ describe("FuturesSettingsView", () => {
     renderView();
     const status = screen.getByRole("status");
     expect(within(status).getByText("Futures are OFF until these are set")).toBeInTheDocument();
-    for (const t of ["Leverage cap", "Max ₹ risk per trade", "Last futures entry", "Expiry-day cut-off", "Today's futures margin budget (Setup)"]) {
+    for (const t of ["Leverage cap", "Max ₹ risk per trade", "Last futures entry", "Expiry-day cut-off", "Futures margin budget (Money & risk)"]) {
       expect(within(status).getByText(t)).toBeInTheDocument();
     }
     expect(screen.getAllByText("Not set")).toHaveLength(4);

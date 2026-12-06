@@ -765,6 +765,10 @@ export async function handleDashboardApi(
       ...deployedField("deployedCapital", positionsRepo.deployedCapital(db, "live")),
       ...deployedField("paperDeployedCapital", positionsRepo.deployedCapital(db, "paper")),
       tradesCount: day.tradesCount,
+      // Simple-UX — the paper lane's day too (the Today page shows both lanes' P&L).
+      paperRealizedPnl: day.paperRealizedPnl,
+      paperTradesCount: day.paperTradesCount,
+      paperHalted: day.paperHalted,
       halted: day.halted,
       marketOpen,
       nowIst: hhmm,

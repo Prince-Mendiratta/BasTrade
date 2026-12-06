@@ -8,8 +8,7 @@ import { SYMBOL_V2 } from "@/test/fixtures";
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import { SymbolsTable } from "@/components/symbols/symbols-table";
-import { SettingsView } from "@/components/settings/settings-view";
-import type { CoreSymbol, CoreSettings } from "@/server/core-data";
+import type { CoreSymbol } from "@/server/core-data";
 
 const symbolHandlers = () => ({
   onToggleEnabled: vi.fn(),
@@ -48,17 +47,6 @@ const SYMBOLS: CoreSymbol[] = [
   },
 ];
 
-const SETTINGS: CoreSettings = {
-  killSwitch: true,
-  maxOpenPositions: 5,
-  maxDailyLoss: 5000,
-  totalCapital: 1000000,
-  tradingStart: "09:15",
-  tradingEnd: "15:15",
-  globalPaperMode: true,
-  paperTotalCapital: 500000,
-  webhookSecretSet: true,
-};
 
 describe("SymbolsTable", () => {
   it("renders each symbol's config row", () => {
@@ -90,61 +78,6 @@ describe("SymbolsTable", () => {
     document.documentElement.classList.add("dark");
     render(<SymbolsTable symbols={SYMBOLS} {...symbolHandlers()} />);
     expect(screen.getByText("RELIANCE")).toBeInTheDocument();
-    document.documentElement.classList.remove("dark");
-  });
-});
-
-const settingsHandlers = () => ({
-  onSaveRules: vi.fn(),
-  onToggleGlobalPaper: vi.fn(),
-  onToggleKillSwitch: vi.fn(),
-});
-
-function renderSettings(over: Partial<CoreSettings> = {}) {
-  render(
-    <SettingsView
-      settings={{ ...SETTINGS, ...over }}
-      savingRules={false}
-      rulesError={null}
-      togglingPaper={false}
-      togglingKill={false}
-      {...settingsHandlers()}
-    />,
-  );
-}
-
-describe("SettingsView", () => {
-  it("renders the global rules (now editable)", () => {
-    renderSettings();
-    expect(screen.getByLabelText(/max open positions/i)).toHaveValue(5);
-    expect(screen.getByLabelText(/trading start/i)).toHaveValue("09:15");
-    expect(screen.getByLabelText(/trading end/i)).toHaveValue("15:15");
-  });
-
-  it("shows the global paper mode and kill-switch toggles", () => {
-    renderSettings();
-    expect(screen.getByRole("switch", { name: /global paper/i })).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: /kill switch/i })).toBeInTheDocument();
-  });
-
-  it("indicates the webhook secret is set WITHOUT showing it", () => {
-    renderSettings();
-    // The "Configured" pill + the "already set" helper text both indicate it.
-    expect(screen.getAllByText(/configured|already set/i).length).toBeGreaterThanOrEqual(1);
-    // The plaintext secret value is never echoed (the input is empty).
-    const secret = screen.getByLabelText(/webhook secret/i) as HTMLInputElement;
-    expect(secret.value).toBe("");
-  });
-
-  it("indicates when the webhook secret is not set", () => {
-    renderSettings({ webhookSecretSet: false });
-    expect(screen.getByText(/not set|not configured/i)).toBeInTheDocument();
-  });
-
-  it("renders in dark theme", () => {
-    document.documentElement.classList.add("dark");
-    renderSettings();
-    expect(screen.getByLabelText(/max open positions/i)).toBeInTheDocument();
     document.documentElement.classList.remove("dark");
   });
 });

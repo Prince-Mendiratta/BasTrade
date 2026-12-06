@@ -14,6 +14,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ReactNode } from "react";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { renderWithRouter } from "@/test/router-utils";
 import type {
   CoreLatencyMetrics,
   CoreSettings,
@@ -37,6 +38,8 @@ vi.mock("@/lib/queries", () => ({
   useMcxOverview: () => ({ data: null }),
   // Settings shows the share order types (GET /api/order-settings).
   useOrderSettings: () => ({ data: null }),
+  // Simple-UX — Settings reads the futures margin budget in force.
+  useStatus: () => ({ data: undefined }),
 }));
 vi.mock("@/lib/mutations", () => {
   const idle = () => ({ mutate: vi.fn(), isPending: false, variables: undefined });
@@ -166,8 +169,8 @@ describe("M2 — global paper mode OFF lists every symbol that would short with 
       ],
       isError: false,
     });
-    render(<SettingsPage />);
-    await userEvent.click(screen.getByRole("switch", { name: /global paper mode/i }));
+    await renderWithRouter(<SettingsPage />);
+    await userEvent.click(screen.getByRole("radio", { name: "Live" }));
     const dialog = await screen.findByRole("alertdialog");
     expect(dialog).toHaveTextContent(
       /Shorts are ON for SBIN, TATASTEEL: SELL alerts will open intraday shorts with real money\./,
@@ -177,8 +180,8 @@ describe("M2 — global paper mode OFF lists every symbol that would short with 
 
   it("no shorts line when no live symbol has shorts on", async () => {
     useSymbols.mockReturnValue({ data: [sym({ symbol: "SBIN", paperMode: false })], isError: false });
-    render(<SettingsPage />);
-    await userEvent.click(screen.getByRole("switch", { name: /global paper mode/i }));
+    await renderWithRouter(<SettingsPage />);
+    await userEvent.click(screen.getByRole("radio", { name: "Live" }));
     expect(await screen.findByRole("alertdialog")).not.toHaveTextContent(/Shorts are ON/);
   });
 });

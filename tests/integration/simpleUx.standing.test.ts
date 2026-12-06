@@ -135,7 +135,7 @@ describe("paper capital is confirmed automatically; live keeps the morning confi
     expect(await alert(fetch, { symbol: "RELIANCE", price: 2500 })).toMatchObject({ decision: "PLACE" });
     const cookie = await login(fetch);
     const s = (await api(fetch, cookie, "GET", "/api/status")).json;
-    expect(s).toMatchObject({ capitalConfirmed: false, paperCapitalConfirmed: true });
+    expect(s).toMatchObject({ capitalConfirmed: false, paperCapitalConfirmed: true, paperRealizedPnl: 0, paperTradesCount: 0, paperHalted: false });
     await a.worker.stop(1000);
   });
 

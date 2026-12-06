@@ -42,7 +42,7 @@ function toForm(s: CoreFuturesSettings): FormState {
 
 export interface FuturesSettingsViewProps {
   settings: CoreFuturesSettings;
-  /** Today's confirmed futures margin budget (Setup); null = not confirmed today. */
+  /** The futures margin budget in force today (today's, else the standing one); null = none. */
   futMarginBudget: number | null;
   /** The global daily max-loss (Settings). */
   maxDailyLoss: number | null;
@@ -99,9 +99,9 @@ export function FuturesSettingsView({ settings, futMarginBudget, maxDailyLoss, s
               ))}
             </ul>
             <p className="mt-2">
-              Every futures alert is skipped until then. The margin budget is set each morning on{" "}
-              <Link to="/setup" className="font-medium underline underline-offset-2">
-                Setup
+              Every futures alert is skipped until then. The futures margin budget and the max loss per trade are under{" "}
+              <Link to="/settings" hash="money" className="font-medium underline underline-offset-2">
+                Money &amp; risk
               </Link>
               .
             </p>

@@ -23,4 +23,4 @@ export const ACTIVE_V2 = {
 
 export const CLOSED_V2 = { mode: null, kind: "EQ", underlying: null, contract: null, lots: null, pnlPoints: null } as const;
 
-export const STATUS_V2 = { futMarginBudget: null, futMarginUsed: null } as const;
+export const STATUS_V2 = { futMarginBudget: null, futMarginUsed: null, paperCapitalConfirmed: true, paperRealizedPnl: null, paperTradesCount: null } as const;

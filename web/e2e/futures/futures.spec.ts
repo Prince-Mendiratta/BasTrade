@@ -100,7 +100,7 @@ test.describe.serial("futures", () => {
     const off = page.getByRole("status").filter({ hasText: "Futures are OFF until these are set" });
     await expect(off).toBeVisible();
     await expect(off.getByText("Leverage cap")).toBeVisible();
-    await expect(off.getByText("Today's futures margin budget (Setup)")).toBeVisible();
+    await expect(off.getByText("Futures margin budget (Money & risk)")).toBeVisible();
     await expect(page.getByLabel("Leverage cap")).toHaveAccessibleDescription(/Allowed: more than 0, up to 20 ×/);
     await shot(page, "f6-futures-off");
 
@@ -117,7 +117,7 @@ test.describe.serial("futures", () => {
     await expect(page.getByText("Futures settings saved.")).toBeVisible();
     // Still OFF: only today's margin budget is missing now.
     await expect(off.getByText("Leverage cap")).toBeHidden();
-    await expect(off.getByText("Today's futures margin budget (Setup)")).toBeVisible();
+    await expect(off.getByText("Futures margin budget (Money & risk)")).toBeVisible();
 
     await page.goto("/setup");
     await page.getByLabel("Amount (₹)").fill("1000000");

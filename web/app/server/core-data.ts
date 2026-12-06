@@ -59,8 +59,25 @@ export interface CoreStatus {
   latencyP50: number | null;
   /** Rolling webhook latency p95 (ms); null with < 5 samples. */
   latencyP95: number | null;
-  /** Wave 2 F6 — today's confirmed futures margin budget (₹); null = not confirmed today / older core. */
+  /**
+   * The futures margin budget IN FORCE today (₹): today's confirmed one, else the standing one (Simple-UX);
+   * null = neither (futures OFF).
+   */
   futMarginBudget: number | null;
+  /** Simple-UX — the budget confirmed for today only (null = none); absent on an older core. */
+  futMarginBudgetToday?: number | null;
+  /** Simple-UX — the standing budget (Settings → Money & risk); null = none; absent on an older core. */
+  futMarginBudgetStanding?: number | null;
+  /**
+   * Simple-UX — the paper lane is confirmed (today's confirmation, or a saved paper capital: automatic).
+   * An older core does not send it: the shared capitalConfirmed is used.
+   */
+  paperCapitalConfirmed: boolean;
+  /** Simple-UX — the paper lane's day (null on an older core). */
+  paperRealizedPnl: number | null;
+  paperTradesCount: number | null;
+  /** Simple-UX — the paper lane's daily-loss halt (absent on an older core). */
+  paperHalted?: boolean;
   /** Wave 2 F6 — margin held by active futures positions, per lane; null on an older core. */
   futMarginUsed: { paper: number; live: number } | null;
   /** MCX M8 — the MCX segment today (src/server/mcxView.ts mcxStatus); null / absent on an older core. */
@@ -104,7 +121,10 @@ export interface CoreMcxStatus {
 }
 
 export async function fetchStatus(client: CoreClient): Promise<CoreStatus> {
-  const res = await client.get<Omit<CoreStatus, "futMarginBudget" | "futMarginUsed" | "deployedCapitalUnknown" | "mcx"> & {
+  const res = await client.get<Omit<CoreStatus, "futMarginBudget" | "futMarginUsed" | "deployedCapitalUnknown" | "mcx" | "paperCapitalConfirmed" | "paperRealizedPnl" | "paperTradesCount"> & {
+    paperCapitalConfirmed?: boolean;
+    paperRealizedPnl?: number | null;
+    paperTradesCount?: number | null;
     futMarginBudget?: number | null;
     futMarginUsed?: { paper: number; live: number } | null;
     deployedCapitalUnknown?: boolean;
@@ -115,6 +135,11 @@ export async function fetchStatus(client: CoreClient): Promise<CoreStatus> {
     deployedCapital: typeof res.deployedCapital === "number" && Number.isFinite(res.deployedCapital) ? res.deployedCapital : null,
     deployedCapitalUnknown: res.deployedCapitalUnknown === true,
     futMarginBudget: res.futMarginBudget ?? null,
+    futMarginBudgetToday: res.futMarginBudgetToday ?? null,
+    futMarginBudgetStanding: res.futMarginBudgetStanding ?? null,
+    paperCapitalConfirmed: res.paperCapitalConfirmed ?? res.capitalConfirmed,
+    paperRealizedPnl: num(res.paperRealizedPnl),
+    paperTradesCount: num(res.paperTradesCount),
     futMarginUsed: res.futMarginUsed ?? null,
     mcx: res.mcx ?? null,
   };
@@ -399,6 +424,45 @@ export interface CoreLogEntry {
 export async function fetchLog(client: CoreClient, limit = 100): Promise<CoreLogEntry[]> {
   const res = await client.get<{ entries: CoreLogEntry[] }>(`/api/log?limit=${limit}`);
   return res.entries ?? [];
+}
+
+// ── alert inbox (GET /api/inbox?limit=N → { rows: InboxRecord[] }) — Simple-UX ──────
+// Every alert TradingView sent, newest first, with the worker's decision (src/store/repositories.ts
+// InboxRecord). Only the fields the dashboard shows are kept.
+
+export interface CoreInboxRow {
+  id: number;
+  receivedAt: string;
+  symbol: string;
+  /** BUY / SELL / EXIT. */
+  action: string;
+  price: number | null;
+  strategyId: string | null;
+  /** received | processing | done | failed | stale. */
+  state: string;
+  /** PLACE | SKIP | null (not decided yet). */
+  decision: string | null;
+  reason: string | null;
+  mode: "paper" | "live" | null;
+  heldReason: string | null;
+}
+
+export async function fetchInbox(client: CoreClient, limit = 50): Promise<CoreInboxRow[]> {
+  const res = await client.get<{ rows?: Array<Record<string, unknown>> }>(`/api/inbox?limit=${limit}`);
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return (res.rows ?? []).map((r) => ({
+    id: typeof r.id === "number" ? r.id : 0,
+    receivedAt: str(r.receivedAt) ?? "",
+    symbol: str(r.symbol) ?? "",
+    action: str(r.action) ?? "",
+    price: num(r.price),
+    strategyId: str(r.strategyId),
+    state: str(r.state) ?? "",
+    decision: str(r.decision),
+    reason: str(r.reason),
+    mode: asMode(r.mode),
+    heldReason: str(r.heldReason),
+  }));
 }
 
 // ── settings (GET /api/settings → { settings }) ─────────────────────────────
@@ -806,6 +870,8 @@ export interface CoreFuturesSettings {
   mcxLastEntry?: string;
   mcxMaxBasisPct?: number;
   mcxMarginBudget?: number;
+  /** Simple-UX — the standing futures margin budget (₹): today's budget falls back to it. */
+  futMarginBudgetStanding?: number;
 }
 
 // ── equity order types (GET /api/order-settings; docs/runbooks/order-types.md) ─────

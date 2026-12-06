@@ -1,4 +1,4 @@
-// The TradingView alert messages the Setup page hands out (docs/specs/tradingview-alert-setup.md).
+// The TradingView alert messages Settings → Trading hands out (docs/specs/tradingview-alert-setup.md).
 // No React, no I/O. Every message is pinned by web/tests/alert-templates.test.tsx to its source:
 //   • KK v9           → contracts/tv-alert.{buy,sell,exit}.json, byte for byte;
 //   • Anjana Reversal → pine/scripts/s1-alerts.md (one line each, with the extra sl / reason /
@@ -77,4 +77,30 @@ function s1Message(signal: AlertSignal): string {
 export function alertMessage(indicator: AlertIndicator, signal: AlertSignal): string {
   if (indicator === "anjana-rev") return s1Message(signal);
   return contractMessage(signal, indicator === "kk-v9" ? "kk-v9" : OTHER_STRATEGY_PLACEHOLDER);
+}
+
+// ── One alert for a strategy (docs/specs/tradingview-alert-setup.md "One alert for a strategy") ──
+// The strategy (Anju V3 Reversal, pine/scripts/s2.pine) holds four broker commands in its settings;
+// ONE TradingView alert ("Order fills only") sends the command of the order that filled.
+
+/** The whole alert Message box: TradingView replaces it with the filled order's command. */
+export const STRATEGY_ALERT_MESSAGE = "{{strategy.order.alert_message}}";
+
+/** The strategyId the four commands carry (an EXIT closes only this strategy's trade). */
+export const STRATEGY_ALERT_ID = "anju-v3";
+
+/** The four boxes under the strategy's "Broker commands (for alerts)", in order. */
+export const STRATEGY_COMMAND_BOXES: ReadonlyArray<{ box: string; signal: AlertSignal }> = [
+  { box: "Open BUY", signal: "BUY" },
+  { box: "Open SELL (short)", signal: "SELL" },
+  { box: "Exit a BUY", signal: "EXIT" },
+  { box: "Exit a SELL", signal: "EXIT" },
+];
+
+/** One command (one line), exactly as the setup guide prints it. */
+export function strategyCommand(signal: AlertSignal): string {
+  return (
+    `{"secret":"${SECRET_PLACEHOLDER}","symbol":"{{ticker}}","exchange":"{{exchange}}","price":{{close}},` +
+    `"barTime":"{{time}}","action":"${signal}","strategyId":"${STRATEGY_ALERT_ID}","firedAt":"{{timenow}}"}`
+  );
 }

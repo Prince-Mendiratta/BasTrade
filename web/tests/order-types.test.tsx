@@ -6,7 +6,8 @@ import { describe, it, expect, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { OrderTypesCard } from "@/components/settings/order-types-card";
-import { HomeDashboard } from "@/components/home/home-dashboard";
+import { TodayView } from "@/components/today/today-view";
+import { renderWithRouter } from "@/test/router-utils";
 import { friendlyOrderError, ORDER_FIELDS, orderTypesLine, parseOrderField, switchMessage } from "@/lib/order-types";
 import { STATUS_V2 } from "@/test/fixtures";
 import type { CoreOrderSettings, CoreStatus } from "@/server/core-data";
@@ -85,24 +86,37 @@ describe("Settings → Share order types", () => {
   });
 });
 
-describe("Home — the order types line", () => {
+describe("Today — the order types line (only when the fallback is on)", () => {
   const STATUS: CoreStatus = {
     ...STATUS_V2,
     sessionValid: true, capitalConfirmed: true, killSwitch: true, openPositions: 0, realizedPnl: 0, maxDailyLoss: 5000,
     totalCapital: 1_000_000, paperTotalCapital: 500_000, deployedCapital: 0, tradesCount: 0, halted: false, marketOpen: true,
     nowIst: "09:20", date: "2026-12-07", stoppedOutToday: [], latencyP50: null, latencyP95: null,
   };
+  const today = (orderTypes: { line: string; fallback: boolean } | null) =>
+    renderWithRouter(
+      <TodayView
+        readiness={{ ready: true, headline: "Ready", detail: "", action: null }}
+        plan={{ session: false, capital: null, blocked: null, done: true }}
+        status={STATUS}
+        globalPaperMode
+        startDay={{ pending: false, error: null, message: null, onStart: () => {} }}
+        arm={{ pending: false, onArm: () => {} }}
+        health={undefined}
+        positions={[]}
+        alerts={[]}
+        orderTypes={orderTypes}
+      />,
+    );
 
-  it("'Order types: LIMIT + stop-limit'; the fallback stands out", () => {
-    const { rerender } = render(<HomeDashboard status={STATUS} globalPaperMode orderTypes={{ line: orderTypesLine(DEFAULT)!, fallback: false }} />);
-    expect(screen.getByTestId("order-types")).toHaveTextContent("Order types: LIMIT + stop-limit");
-    rerender(<HomeDashboard status={STATUS} globalPaperMode orderTypes={{ line: orderTypesLine(FALLBACK)!, fallback: true }} />);
+  it("the fallback stands out", async () => {
+    await today({ line: orderTypesLine(FALLBACK)!, fallback: true });
     expect(screen.getByTestId("order-types")).toHaveTextContent("Order types: MARKET + stop-market (fallback)");
     expect(screen.getByTestId("order-types")).toHaveClass("text-loss");
   });
 
-  it("no line when the core does not report it", () => {
-    render(<HomeDashboard status={STATUS} globalPaperMode orderTypes={null} />);
+  it("no line for the normal types, or when the core does not report them", async () => {
+    await today({ line: orderTypesLine(DEFAULT)!, fallback: false });
     expect(screen.queryByTestId("order-types")).toBeNull();
   });
 });

@@ -15,12 +15,14 @@ import { SidebarNav } from "./sidebar-nav";
 import { LiveModeBanner } from "./mode-banner";
 import { ThemeToggle } from "./theme-toggle";
 import { AccountMenu } from "./account-menu";
-import { NAV_ITEMS } from "./nav-items";
+import { EXTRA_TITLES, NAV_ITEMS } from "./nav-items";
 
 /** Resolve the page title from the longest matching nav route. */
 function usePageTitle(): string {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  let title = "Home";
+  const extra = EXTRA_TITLES[pathname];
+  if (extra) return extra;
+  let title = "Today";
   let bestLen = -1;
   for (const item of NAV_ITEMS) {
     const matches = item.exact
@@ -58,7 +60,7 @@ export function AppShell({
           <Brand className="px-1 py-1" />
           <SidebarNav className="mt-1 flex-1" />
           <div className="rounded-lg bg-sidebar-accent/60 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-            TradingView → Angel One bridge. Control plane only.
+            TradingView alerts → Angel One orders.
           </div>
         </div>
       </aside>

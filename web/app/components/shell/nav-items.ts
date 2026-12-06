@@ -1,14 +1,4 @@
-import {
-  LayoutDashboard,
-  ListChecks,
-  Briefcase,
-  BarChart3,
-  Settings,
-  Wrench,
-  Timer,
-  TrendingUp,
-  type LucideIcon,
-} from "lucide-react";
+import { ArrowLeftRight, ListChecks, Settings, Sun, type LucideIcon } from "lucide-react";
 
 export interface NavItem {
   label: string;
@@ -18,14 +8,19 @@ export interface NavItem {
   exact?: boolean;
 }
 
-/** Primary navigation for the control-plane. Order is intentional. */
+/**
+ * Primary navigation (Simple-UX): four places. Order is intentional. The old pages redirect
+ * (/setup → Today, /positions and /reports → Trades, /futures → Settings); the latency page is
+ * reached from Settings → Advanced.
+ */
 export const NAV_ITEMS: readonly NavItem[] = [
-  { label: "Home", to: "/", icon: LayoutDashboard, exact: true },
+  { label: "Today", to: "/", icon: Sun, exact: true },
+  { label: "Trades", to: "/trades", icon: ArrowLeftRight },
   { label: "Symbols", to: "/symbols", icon: ListChecks },
-  { label: "Positions", to: "/positions", icon: Briefcase },
-  { label: "Reports", to: "/reports", icon: BarChart3 },
-  { label: "Latency", to: "/latency", icon: Timer },
-  { label: "Futures", to: "/futures", icon: TrendingUp },
   { label: "Settings", to: "/settings", icon: Settings },
-  { label: "Setup", to: "/setup", icon: Wrench },
 ] as const;
+
+/** Pages outside the navigation, with their own title. */
+export const EXTRA_TITLES: Readonly<Record<string, string>> = {
+  "/latency": "Alert timing",
+};

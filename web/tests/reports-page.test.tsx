@@ -32,9 +32,9 @@ vi.mock("@/lib/csv-download", () => ({
   reportCsvName: () => "bastrade-strategy.csv",
 }));
 
-import { Route } from "@/routes/_authed/reports";
+import { ReportsPanel } from "@/components/reports/reports-panel";
 
-const ReportsPage = Route.options.component as () => ReactNode;
+const ReportsPage = ReportsPanel as () => ReactNode;
 
 const SYMBOLS: CoreSymbol[] = [
   { ...SYMBOL_V2,
